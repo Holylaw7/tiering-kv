@@ -4,7 +4,9 @@ import { ElMessage } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import { dashboardApi, instanceApi } from '@/api'
 import type { OverviewView, TrendPoint } from '@/api/types'
+import { useAuthStore } from '@/stores/auth'
 import { useInstanceStore } from '@/stores/instance'
+import { publishFiringAlertHint, useEventStream } from '@/composables/useEventStream'
 import { usePolling } from '@/composables/usePolling'
 import { formatUptime } from '@/utils/format'
 import EmptyState from '@/components/EmptyState.vue'
@@ -21,6 +23,7 @@ const TIME_RANGES = [
   { value: 180, label: '3h', title: '近 3 小时' }
 ] as const
 
+const authStore = useAuthStore()
 const instanceStore = useInstanceStore()
 const overview = ref<OverviewView>()
 const trends = ref<TrendPoint[]>([])
@@ -28,6 +31,7 @@ const minutes = ref(30)
 const autoRefresh = ref(true)
 const loading = ref(false)
 const tablesVisible = ref(false)
+let overviewRefreshInFlight = false
 
 const live = computed(() => overview.value?.live)
 const selected = computed(() => instanceStore.selected)
@@ -51,6 +55,7 @@ async function load(silent = false) {
     ])
     overview.value = ov
     trends.value = tr
+    publishFiringAlertHint(ov.firingAlerts ?? 0)
     if (ov.selected) {
       instanceStore.syncInstance(
         ov.live && ov.selected.status === 'UNKNOWN' ? { ...ov.selected, status: 'UP' } : ov.selected
@@ -75,14 +80,99 @@ const poller = usePolling(() => load(true), {
   refreshOnVisible: true
 })
 
-watch([() => instanceStore.selectedId, minutes], () => {
+async function refreshOverviewQuietly(instanceId: number) {
+  if (overviewRefreshInFlight || instanceStore.selectedId !== instanceId) return
+  overviewRefreshInFlight = true
+  try {
+    const ov = await dashboardApi.overview(instanceId)
+    if (instanceStore.selectedId !== instanceId) return
+    overview.value = ov
+    publishFiringAlertHint(ov.firingAlerts ?? 0)
+    if (ov.selected) {
+      instanceStore.syncInstance(
+        ov.live && ov.selected.status === 'UNKNOWN' ? { ...ov.selected, status: 'UP' } : ov.selected
+      )
+    }
+  } catch {
+    // 后台刷新静默忽略，避免打断实时流展示
+  } finally {
+    overviewRefreshInFlight = false
+  }
+}
+
+function appendTrendPoint(point: TrendPoint) {
+  const maxPoints = Math.max(60, Math.ceil((minutes.value * 60) / 5) + 12)
+  const list = trends.value
+  if (list.length > 0 && list[list.length - 1].time === point.time) {
+    trends.value = [...list.slice(0, -1), point]
+    return
+  }
+  const next = [...list, point]
+  trends.value = next.length > maxPoints ? next.slice(next.length - maxPoints) : next
+}
+
+const eventStream = useEventStream({
+  url: () => (instanceStore.selectedId ? `/api/v1/stream/dashboard?instanceId=${instanceStore.selectedId}` : null),
+  getToken: () => authStore.token,
+  onEvent: ({ event, data }) => {
+    try {
+      const payload = JSON.parse(data) as {
+        instanceId?: number
+        trend?: TrendPoint
+        firingAlerts?: number
+        status?: 'UP' | 'DOWN' | 'UNKNOWN'
+      }
+      if (typeof payload.firingAlerts === 'number') {
+        publishFiringAlertHint(payload.firingAlerts)
+        if (overview.value) {
+          overview.value = { ...overview.value, firingAlerts: payload.firingAlerts }
+        }
+      }
+      if (event === 'metrics' && payload.instanceId === instanceStore.selectedId) {
+        if (payload.trend) {
+          appendTrendPoint(payload.trend)
+        }
+        void refreshOverviewQuietly(payload.instanceId)
+      } else if (event === 'instance_status' && payload.instanceId === instanceStore.selectedId) {
+        void refreshOverviewQuietly(payload.instanceId)
+      }
+    } catch {
+      // 忽略异常负载帧，保持流连接不断开
+    }
+  },
+  onFallbackChange: (inFallback) => {
+    if (inFallback && autoRefresh.value) {
+      poller.start()
+    } else {
+      poller.stop()
+    }
+  },
+  onUnauthorized: () => {
+    poller.stop()
+  }
+})
+
+const liveToggleLabel = computed(() => {
+  if (!autoRefresh.value) return '已暂停'
+  return eventStream.status.value === 'open' ? '实时推送' : '自动刷新'
+})
+
+watch(() => instanceStore.selectedId, async () => {
+  await load()
+  if (autoRefresh.value) {
+    eventStream.restart()
+  }
+})
+
+watch(minutes, () => {
   void load()
 })
 
 watch(autoRefresh, (enabled) => {
   if (enabled) {
-    poller.start()
+    eventStream.start()
   } else {
+    eventStream.stop()
     poller.stop()
   }
 })
@@ -90,7 +180,7 @@ watch(autoRefresh, (enabled) => {
 onMounted(async () => {
   await load()
   if (autoRefresh.value) {
-    poller.start()
+    eventStream.start()
   }
 })
 </script>
@@ -121,7 +211,7 @@ onMounted(async () => {
         <div class="live-toggle" :class="{ 'is-live': autoRefresh }">
           <span class="live-dot" aria-hidden="true"></span>
           <el-switch v-model="autoRefresh" size="small" />
-          <span class="switch-label">{{ autoRefresh ? '自动刷新' : '已暂停' }}</span>
+          <span class="switch-label">{{ liveToggleLabel }}</span>
         </div>
 
         <el-button size="small" class="refresh-btn" aria-label="手动刷新" @click="load()">

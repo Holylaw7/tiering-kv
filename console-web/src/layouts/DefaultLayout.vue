@@ -23,6 +23,7 @@ import {
 } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { useInstanceStore } from '@/stores/instance'
+import { firingAlertHint } from '@/composables/useEventStream'
 import { alertApi, authApi } from '@/api'
 import StatusBadge from '@/components/StatusBadge.vue'
 
@@ -139,6 +140,12 @@ async function submitPassword() {
 
 onMounted(async () => {
   await Promise.all([instanceStore.load(), loadAlertSummary()])
+})
+
+watch(firingAlertHint, (count) => {
+  if (count !== null) {
+    firingAlertCount.value = count
+  }
 })
 
 watch(

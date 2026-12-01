@@ -48,6 +48,7 @@ public class MonitorService {
     private final DbLeaseLockService leaseLockService;
     private final ConsoleProperties properties;
     private ConsoleMetricsBinder metricsBinder;
+    private DashboardSseHub sseHub;
     private Executor collectExecutor;
     private static final long STATUS_PERSIST_INTERVAL_MS = 60_000L;
     private final Map<Long, Long> lastPersistedAt = new ConcurrentHashMap<>();
@@ -80,6 +81,11 @@ public class MonitorService {
     @Autowired(required = false)
     void setMetricsBinder(ConsoleMetricsBinder metricsBinder) {
         this.metricsBinder = metricsBinder;
+    }
+
+    @Autowired(required = false)
+    void setSseHub(DashboardSseHub sseHub) {
+        this.sseHub = sseHub;
     }
 
     @Autowired(required = false)
@@ -234,6 +240,9 @@ public class MonitorService {
             if (metricsBinder != null) {
                 metricsBinder.recordInstanceDown(instance);
             }
+            if (sseHub != null) {
+                sseHub.publishInstanceStatus(instance.getId(), InstanceStatus.DOWN);
+            }
             return null;
         }
         Map<String, Map<String, String>> sections = InfoParser.parse(infoText);
@@ -242,6 +251,9 @@ public class MonitorService {
         markStatus(instance, InstanceStatus.UP,
                 InfoParser.get(sections, "Server", "redis_version"));
         alertService.evaluate(instance.getId(), MetricMapper.metricDictionary(point, sections), now);
+        if (sseHub != null) {
+            sseHub.publishLocalSample(instance, point);
+        }
         if (metricsBinder != null) {
             Map<String, String> flat = InfoParser.flatten(sections);
             long coldTables = parseLong(firstNonNull(

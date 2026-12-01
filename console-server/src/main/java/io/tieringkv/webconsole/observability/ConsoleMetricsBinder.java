@@ -191,6 +191,25 @@ public class ConsoleMetricsBinder {
                 .register(registry);
     }
 
+    /** 记录 SSE 实时推送生命周期与事件计数（Wave 4 U1-b）。 */
+    public void recordSseEvent(String type) {
+        Counter.builder("tieringkv_console_sse_events_total")
+                .description("Cumulative SSE stream lifecycle and push events by type")
+                .tag("type", safeTag(type))
+                .register(registry)
+                .increment();
+    }
+
+    /** 注册当前活跃 SSE 连接数 Gauge。 */
+    public void registerSseActiveGauge(IntSupplier activeSupplier) {
+        if (activeSupplier == null) {
+            return;
+        }
+        Gauge.builder("tieringkv_console_sse_connections_active", activeSupplier, IntSupplier::getAsInt)
+                .description("Current active SSE dashboard stream connections on this replica")
+                .register(registry);
+    }
+
     private InstanceMetricState stateFor(DbInstance instance) {
         Long id = instance.getId();
         String name = instance.getName() == null ? "instance-" + id : instance.getName();
