@@ -74,8 +74,9 @@ onMounted(loadOverview)
         </p>
       </div>
       <div class="header-actions">
-        <el-button @click="loadOverview">
-          <el-icon><Refresh /></el-icon> 刷新全部模型
+        <el-button size="small" @click="loadOverview">
+          <el-icon><Refresh /></el-icon>
+          <span>刷新全部模型</span>
         </el-button>
       </div>
     </div>
@@ -161,7 +162,7 @@ onMounted(loadOverview)
   margin-bottom: 14px;
 }
 
-.mm-tabs {
-  padding: 6px 16px 16px;
+.mm-tabs :deep(.el-tabs__header) {
+  margin-bottom: 16px;
 }
 </style>

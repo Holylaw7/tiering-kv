@@ -107,14 +107,15 @@ onMounted(load)
     <div class="page-header">
       <div>
         <h2 class="page-title">慢查询日志</h2>
-        <p class="page-subtitle">实时读取数据面 SLOWLOG GET / LEN，敏感认证参数已自动脱敏</p>
+        <p class="page-subtitle">实时读取数据面 SLOWLOG GET / LEN，敏感认证参数已自动脱敏。</p>
       </div>
       <div class="header-actions">
-        <el-button @click="load">
+        <el-button size="small" @click="load">
           <el-icon><Refresh /></el-icon> 刷新
         </el-button>
         <el-button
           v-if="auth.canOperate"
+          size="small"
           type="danger"
           plain
           :loading="resetting"
@@ -132,7 +133,7 @@ onMounted(load)
       type="warning"
       show-icon
       :closable="false"
-      style="margin-bottom: 14px"
+      class="gap-bottom"
     />
 
     <div class="kpi-grid">
@@ -142,7 +143,7 @@ onMounted(load)
         label="当前最慢耗时"
         :value="filteredRows.length ? formatDuration(maxDurationMicros) : '—'"
         :tone="maxDurationMicros >= 50000 ? 'danger' : maxDurationMicros >= 10000 ? 'warn' : 'default'"
-        hint="≥ 50 ms 标记高延迟"
+        hint="≥ 10 ms 预警 · ≥ 50 ms 高危"
       />
       <StatCard
         label="筛选样本均耗"
@@ -165,50 +166,57 @@ onMounted(load)
         </el-select>
         <el-input
           v-model="commandFilter"
+          class="mono"
           placeholder="过滤命令，如 SET"
           clearable
-          style="width: 180px"
+          style="width: 184px"
         />
       </PageToolbar>
 
-      <el-table :data="filteredRows" size="small">
-        <template #empty>
-          <EmptyState title="暂无慢查询记录" description="当命令执行耗时达到 slowlog-threshold-micros 时会在此实时展示。" />
-        </template>
-        <el-table-column prop="id" label="ID" width="84">
-          <template #default="{ row }">
-            <span class="mono">#{{ row.id }}</span>
+      <div class="table-frame">
+        <el-table :data="filteredRows" size="small">
+          <template #empty>
+            <div class="empty-pad">
+              <EmptyState title="暂无慢查询记录" description="当命令执行耗时达到 slowlog-threshold-micros 时会在此实时展示。" />
+            </div>
           </template>
-        </el-table-column>
-        <el-table-column label="时间" width="180">
-          <template #default="{ row }">{{ formatTimestamp(row.timestampSeconds) }}</template>
-        </el-table-column>
-        <el-table-column label="耗时" width="128">
-          <template #default="{ row }">
-            <StatusBadge
-              :label="formatDuration(row.durationMicros)"
-              :tone="durationTone(row.durationMicros)"
-              dot
-              mono
-            />
-          </template>
-        </el-table-column>
-        <el-table-column label="命令" width="140">
-          <template #default="{ row }">
-            <StatusBadge :label="row.command || '—'" tone="accent" mono />
-          </template>
-        </el-table-column>
-        <el-table-column label="命令参数（已脱敏）" min-width="260">
-          <template #default="{ row }">
-            <span class="mono">{{ row.args.join(' ') }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="120" align="right">
-          <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openInTerminal(row as SlowLogEntryView)">带入终端</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
+          <el-table-column prop="id" label="ID" width="84">
+            <template #default="{ row }">
+              <span class="mono num muted">#{{ row.id }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="时间" width="180">
+            <template #default="{ row }">
+              <span class="mono num muted">{{ formatTimestamp(row.timestampSeconds) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="耗时" width="132">
+            <template #default="{ row }">
+              <StatusBadge
+                :label="formatDuration(row.durationMicros)"
+                :tone="durationTone(row.durationMicros)"
+                dot
+                mono
+              />
+            </template>
+          </el-table-column>
+          <el-table-column label="命令" width="136">
+            <template #default="{ row }">
+              <StatusBadge :label="row.command || '—'" tone="accent" mono />
+            </template>
+          </el-table-column>
+          <el-table-column label="命令参数（已脱敏）" min-width="260" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="mono args-text">{{ row.args.join(' ') }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="112" align="right">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click="openInTerminal(row as SlowLogEntryView)">带入终端</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
     </div>
   </div>
 </template>
@@ -219,5 +227,28 @@ onMounted(load)
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.gap-bottom {
+  margin-bottom: 14px;
+}
+
+.table-frame {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.empty-pad {
+  padding: 10px 16px;
+}
+
+.args-text {
+  color: var(--text-1);
+}
+
+.muted {
+  color: var(--text-3);
+  font-size: var(--text-xs);
 }
 </style>

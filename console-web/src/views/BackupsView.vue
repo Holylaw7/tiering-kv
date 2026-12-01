@@ -422,14 +422,14 @@ onUnmounted(stopPolling)
       <div class="checkpoint-meta">
         <StatusBadge label="BGSAVE / LASTSAVE" tone="accent" mono />
         <span class="meta-label">实例 #{{ store.selectedId }} 最近物理 Checkpoint：</span>
-        <span class="mono meta-value">{{ lastSaveLabel }}</span>
+        <span class="mono num meta-value">{{ lastSaveLabel }}</span>
         <StatusBadge
           v-if="checkpointStatus?.supported"
           :label="checkpointStatus.inProgress ? '落盘中' : checkpointStatus.lastStatus === 'err' ? '上次失败' : '就绪'"
           :tone="checkpointStatus.inProgress ? 'warn' : checkpointStatus.lastStatus === 'err' ? 'danger' : 'success'"
           dot
         />
-        <span v-if="checkpointStatus?.lastDurationMillis && checkpointStatus.lastSaveTime > 0" class="muted mono">
+        <span v-if="checkpointStatus?.lastDurationMillis && checkpointStatus.lastSaveTime > 0" class="muted mono num">
           耗时 {{ checkpointStatus.lastDurationMillis }} ms
         </span>
       </div>
@@ -510,7 +510,8 @@ onUnmounted(stopPolling)
 
 .meta-value {
   font-size: var(--text-sm);
-  color: var(--text-1);
+  font-weight: 500;
+  color: var(--text);
 }
 
 .muted {

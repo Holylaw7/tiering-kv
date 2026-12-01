@@ -11,6 +11,13 @@ import type {
 } from '@/api/types'
 import { useInstanceStore } from '@/stores/instance'
 import { useAuthStore } from '@/stores/auth'
+import {
+  CHART_AXIS_LABEL,
+  CHART_AXIS_LINE,
+  CHART_COLORS,
+  CHART_SPLIT_LINE,
+  CHART_TOOLTIP
+} from '@/utils/chartTheme'
 import ChartPanel from '@/components/ChartPanel.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import PageToolbar from '@/components/PageToolbar.vue'
@@ -44,32 +51,86 @@ const upgradeForm = ref({
 
 const backingUpCluster = ref<string | null>(null)
 
+const isHorizontalSlotChart = computed(() => (topology.value?.regions?.length ?? 0) > 6)
+
+const slotChartHeight = computed(() => {
+  const count = topology.value?.regions?.length ?? 0
+  if (count <= 6) return '256px'
+  return `${Math.min(480, Math.max(256, count * 30 + 56))}px`
+})
+
 const slotChartOption = computed<EChartsOption>(() => {
   const regions = topology.value?.regions ?? []
+  if (isHorizontalSlotChart.value) {
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        ...CHART_TOOLTIP,
+        axisPointer: { type: 'shadow' }
+      },
+      grid: { left: 168, right: 28, top: 18, bottom: 32 },
+      xAxis: {
+        type: 'value',
+        name: 'HashSlots',
+        nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 10 },
+        axisLabel: CHART_AXIS_LABEL,
+        splitLine: CHART_SPLIT_LINE,
+        axisLine: { show: false }
+      },
+      yAxis: {
+        type: 'category',
+        inverse: true,
+        data: regions.map((r) => `${r.regionId} (${r.host}:${r.port})`),
+        axisLabel: { ...CHART_AXIS_LABEL, interval: 0 },
+        axisLine: CHART_AXIS_LINE,
+        axisTick: { show: false }
+      },
+      series: [
+        {
+          name: '槽位数',
+          type: 'bar',
+          barMaxWidth: 18,
+          data: regions.map((r) => r.slotCount),
+          itemStyle: {
+            color: CHART_COLORS.accent,
+            borderRadius: [0, 4, 4, 0]
+          }
+        }
+      ]
+    }
+  }
   return {
+    backgroundColor: 'transparent',
     tooltip: {
-      trigger: 'axis',
+      ...CHART_TOOLTIP,
       axisPointer: { type: 'shadow' }
     },
-    grid: { left: 54, right: 20, top: 20, bottom: 32 },
+    grid: { left: 60, right: 20, top: 28, bottom: 40 },
     xAxis: {
       type: 'category',
-      data: regions.map((r) => `${r.regionId} (${r.host}:${r.port})`),
-      axisLabel: { color: '#94a3b8', fontSize: 11 }
+      data: regions.map((r) => `${r.regionId}\n${r.host}:${r.port}`),
+      axisLabel: { ...CHART_AXIS_LABEL, lineHeight: 15, interval: 0 },
+      axisLine: CHART_AXIS_LINE,
+      axisTick: { show: false }
     },
     yAxis: {
       type: 'value',
       name: 'HashSlots',
-      axisLabel: { color: '#94a3b8', fontSize: 11 },
-      splitLine: { lineStyle: { color: 'rgba(148,163,184,0.14)' } }
+      nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 10 },
+      axisLabel: CHART_AXIS_LABEL,
+      splitLine: CHART_SPLIT_LINE,
+      axisLine: { show: false }
     },
     series: [
       {
         name: '槽位数',
         type: 'bar',
-        barMaxWidth: 52,
+        barMaxWidth: 48,
         data: regions.map((r) => r.slotCount),
-        itemStyle: { borderRadius: [4, 4, 0, 0] }
+        itemStyle: {
+          color: CHART_COLORS.accent,
+          borderRadius: [4, 4, 0, 0]
+        }
       }
     ]
   }
@@ -191,8 +252,9 @@ onMounted(load)
         </p>
       </div>
       <div class="header-actions">
-        <el-button @click="load">
-          <el-icon><Refresh /></el-icon> 刷新拓扑
+        <el-button size="small" @click="load">
+          <el-icon><Refresh /></el-icon>
+          <span>刷新拓扑</span>
         </el-button>
       </div>
     </div>
@@ -236,71 +298,79 @@ onMounted(load)
         title="16384 HashSlot 分片分布"
         :hint="topology?.distributed ? 'CRC16(key) % N 均匀路由' : '单机模式独占全部 16384 槽位'"
         :option="slotChartOption"
-        height="260px"
+        :height="slotChartHeight"
       />
 
-      <div class="panel card-pad">
-        <h3 class="section-title">Region 节点清单</h3>
+      <section class="panel flush region-panel">
+        <div class="section-head">
+          <h3 class="section-title">Region 节点清单</h3>
+          <span class="section-count num">{{ topology?.regions?.length ?? 0 }} 个分片</span>
+        </div>
         <el-table :data="topology?.regions ?? []" size="small">
           <template #empty>
-            <EmptyState title="暂无 Region 数据" description="请确保当前选中实例在线并支持 INFO 命令。" />
+            <div class="empty-pad">
+              <EmptyState title="暂无 Region 数据" description="请确保当前选中实例在线并支持 INFO 命令。" />
+            </div>
           </template>
-          <el-table-column prop="regionId" label="Region" width="110">
+          <el-table-column prop="regionId" label="Region" width="112">
             <template #default="{ row }">
               <StatusBadge :label="row.regionId" :tone="topology?.distributed ? 'accent' : 'neutral'" mono />
             </template>
           </el-table-column>
-          <el-table-column label="节点地址" min-width="180">
+          <el-table-column label="节点地址" min-width="176" show-overflow-tooltip>
             <template #default="{ row }">
-              <span class="mono">{{ row.host }}:{{ row.port }}</span>
+              <span class="mono addr-text">{{ row.host }}:{{ row.port }}</span>
             </template>
           </el-table-column>
           <el-table-column label="槽位数" width="90" align="right">
             <template #default="{ row }"><span class="num">{{ row.slotCount }}</span></template>
           </el-table-column>
-          <el-table-column label="占比" width="150">
+          <el-table-column label="占比" width="148">
             <template #default="{ row }">
               <div class="pct-cell">
                 <el-progress :percentage="Math.round(row.slotPercent)" :stroke-width="6" :show-text="false" style="width: 72px" />
-                <span class="mono">{{ row.slotPercent.toFixed(1) }}%</span>
+                <span class="mono num muted">{{ row.slotPercent.toFixed(1) }}%</span>
               </div>
             </template>
           </el-table-column>
         </el-table>
-      </div>
+      </section>
     </div>
 
-    <div v-if="topology?.transaction" class="panel card-pad gap-bottom">
-      <h3 class="section-title">Percolator 2PC 分布式事务实时指标（# Transaction）</h3>
+    <section v-if="topology?.transaction" class="panel gap-bottom">
+      <div class="panel-title">
+        <span>Percolator 2PC 分布式事务实时指标</span>
+        <span class="code-chip"># Transaction</span>
+      </div>
       <div class="txn-grid">
         <div class="metric-box">
           <span class="metric-label">累计提交</span>
-          <strong class="metric-val mono">{{ topology.transaction.committedTxn }}</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.committedTxn }}</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">活跃事务</span>
-          <strong class="metric-val mono">{{ topology.transaction.activeTxn }}</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.activeTxn }}</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">冲突 / 回滚</span>
-          <strong class="metric-val mono">{{ topology.transaction.conflictTxn }} / {{ topology.transaction.rollbackTxn }}</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.conflictTxn }} / {{ topology.transaction.rollbackTxn }}</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">平均提交延迟</span>
-          <strong class="metric-val mono">{{ topology.transaction.commitLatencyMs.toFixed(3) }} ms</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.commitLatencyMs.toFixed(3) }} ms</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">平均 Prewrite 延迟</span>
-          <strong class="metric-val mono">{{ topology.transaction.prepareLatencyMs.toFixed(3) }} ms</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.prepareLatencyMs.toFixed(3) }} ms</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">锁持有 / 网络重试</span>
-          <strong class="metric-val mono">{{ topology.transaction.lockCount }} / {{ topology.transaction.networkRetry }}</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.lockCount }} / {{ topology.transaction.networkRetry }}</strong>
         </div>
       </div>
-    </div>
+    </section>
 
-    <div class="panel">
+    <section class="panel">
       <PageToolbar
         :meta="
           k8sView?.enabled
@@ -329,8 +399,8 @@ onMounted(load)
         <template #empty>
           <EmptyState title="当前命名空间暂无 TieringKVCluster CR" description="可使用 kubectl apply -f deploy/operator/kind-cluster-sample.yaml 创建集群。" />
         </template>
-        <el-table-column prop="name" label="集群名称" min-width="130">
-          <template #default="{ row }"><span class="mono">{{ row.name }}</span></template>
+        <el-table-column prop="name" label="集群名称" min-width="130" show-overflow-tooltip>
+          <template #default="{ row }"><span class="mono name-strong">{{ row.name }}</span></template>
         </el-table-column>
         <el-table-column label="状态" width="110">
           <template #default="{ row }">
@@ -342,17 +412,17 @@ onMounted(load)
             />
           </template>
         </el-table-column>
-        <el-table-column label="副本就绪 (Meta / Storage / GW)" width="200">
+        <el-table-column label="副本就绪 (Meta / Storage / GW)" width="204">
           <template #default="{ row }">
-            <span class="mono">
+            <span class="mono num">
               {{ row.readyMetadata }}/{{ row.metadataReplicas }} ·
               {{ row.readyStorage }}/{{ row.storageReplicas }} ·
               {{ row.readyGateway }}/{{ row.gatewayReplicas }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column prop="image" label="运行镜像" min-width="210">
-          <template #default="{ row }"><span class="mono">{{ row.image || '—' }}</span></template>
+        <el-table-column prop="image" label="运行镜像" min-width="210" show-overflow-tooltip>
+          <template #default="{ row }"><span class="mono muted">{{ row.image || '—' }}</span></template>
         </el-table-column>
         <el-table-column label="最近备份" width="150">
           <template #default="{ row }">
@@ -365,7 +435,7 @@ onMounted(load)
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
-        <el-table-column label="云原生操作" width="240">
+        <el-table-column label="云原生操作" width="240" align="right">
           <template #default="{ row }">
             <el-button v-if="auth.isAdmin" link type="primary" size="small" @click="openScale(row as K8sClusterSummary)">
               <el-icon><Setting /></el-icon> 扩缩容
@@ -386,10 +456,9 @@ onMounted(load)
           </template>
         </el-table-column>
       </el-table>
-    </div>
+    </section>
 
-    <!-- 在线扩缩容对话框 -->
-    <el-dialog v-model="scaleDialogVisible" :title="`在线扩缩容：${scaleForm.name}`" width="440px">
+    <el-dialog v-model="scaleDialogVisible" :title="`在线扩缩容：${scaleForm.name}`" width="440px" append-to-body>
       <el-form label-width="116px" @submit.prevent>
         <el-form-item label="Storage 副本数">
           <el-input-number v-model="scaleForm.storageReplicas" :min="1" :max="32" />
@@ -407,8 +476,7 @@ onMounted(load)
       </template>
     </el-dialog>
 
-    <!-- 滚动升级镜像对话框 -->
-    <el-dialog v-model="upgradeDialogVisible" :title="`滚动升级镜像：${upgradeForm.name}`" width="500px">
+    <el-dialog v-model="upgradeDialogVisible" :title="`滚动升级镜像：${upgradeForm.name}`" width="500px" append-to-body>
       <el-form label-width="96px" @submit.prevent>
         <el-form-item label="目标镜像">
           <el-input v-model="upgradeForm.image" placeholder="例如 ghcr.io/holylaw7/tiering-kv:v6.2.0" />
@@ -429,7 +497,7 @@ onMounted(load)
 }
 
 .gap-bottom {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 
 .topology-grid {
@@ -444,14 +512,42 @@ onMounted(load)
   }
 }
 
-.card-pad {
-  padding: 14px 16px;
+.region-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px 12px;
 }
 
 .section-title {
-  margin: 0 0 10px;
-  font-size: 13px;
+  margin: 0;
+  font-size: var(--text-base);
   font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.section-count {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
+.empty-pad {
+  padding: 10px 18px;
+}
+
+.addr-text {
+  color: var(--text-2);
+}
+
+.name-strong {
+  font-weight: 500;
   color: var(--text);
 }
 
@@ -463,14 +559,14 @@ onMounted(load)
 
 .txn-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
   gap: 10px;
 }
 
 .metric-box {
-  padding: 10px 12px;
+  padding: 11px 14px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line);
   background: var(--surface-2);
   display: flex;
   flex-direction: column;
@@ -484,11 +580,12 @@ onMounted(load)
 
 .metric-val {
   font-size: 15px;
+  font-weight: 600;
   color: var(--text);
 }
 
 .k8s-disabled {
-  padding: 14px 16px;
+  padding-top: 4px;
 }
 
 .muted {

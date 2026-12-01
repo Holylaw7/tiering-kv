@@ -158,7 +158,7 @@ async function deleteJsonPath() {
     <div class="split-grid">
       <div class="sub-card">
         <div class="query-bar">
-          <el-input v-model="patternModel" placeholder="键过滤模式 (*)" size="small" class="flex-1" />
+          <el-input v-model="patternModel" placeholder="键过滤模式 (*)" size="small" class="flex-1 mono" />
           <el-button size="small" @click="emit('refresh-keys')">筛选</el-button>
           <el-button
             v-if="canOperate"
@@ -170,25 +170,29 @@ async function deleteJsonPath() {
             <el-icon><Plus /></el-icon> 新建
           </el-button>
         </div>
-        <el-table :data="(jsonKeysInfo?.keys ?? []).map((k) => ({ key: k }))" size="small" style="margin-top: 8px">
-          <template #empty>
-            <EmptyState title="暂无 JSON 键" description="点击「新建」写入第一份 JSON 文档。" />
-          </template>
-          <el-table-column prop="key" label="JSON 键名">
-            <template #default="{ row }">
-              <el-button link type="primary" @click="selectJsonKey(row.key)">
-                <span class="mono">{{ row.key }}</span>
-              </el-button>
+        <div class="table-frame key-table">
+          <el-table :data="(jsonKeysInfo?.keys ?? []).map((k) => ({ key: k }))" size="small">
+            <template #empty>
+              <div class="empty-pad">
+                <EmptyState title="暂无 JSON 键" description="点击「新建」写入第一份 JSON 文档。" />
+              </div>
             </template>
-          </el-table-column>
-        </el-table>
+            <el-table-column prop="key" label="JSON 键名">
+              <template #default="{ row }">
+                <el-button link type="primary" @click="selectJsonKey(row.key)">
+                  <span class="mono">{{ row.key }}</span>
+                </el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
       </div>
 
       <div class="sub-card">
         <h4 class="sub-title">JSONPath 实时查询与原地编辑（JSON.GET / JSON.SET）</h4>
         <div class="query-bar">
-          <el-input v-model="jsonQueryForm.key" placeholder="JSON 键名" style="width: 190px" />
-          <el-input v-model="jsonQueryForm.path" placeholder="JSONPath，例如 $ 或 $.tags" class="flex-1" />
+          <el-input v-model="jsonQueryForm.key" class="mono" placeholder="JSON 键名" style="width: 190px" />
+          <el-input v-model="jsonQueryForm.path" class="mono flex-1" placeholder="JSONPath，例如 $ 或 $.tags" />
           <el-button
             type="primary"
             :loading="jsonQuerying"
@@ -213,6 +217,7 @@ async function deleteJsonPath() {
               size="small"
               text
               bg
+              class="mono"
               @click="drillIntoField(field)"
             >
               .{{ field }}
@@ -252,10 +257,10 @@ async function deleteJsonPath() {
     <el-dialog v-model="jsonDialogVisible" title="新建 JSON 文档（JSON.SET）" width="520px" append-to-body>
       <el-form label-width="84px" @submit.prevent>
         <el-form-item label="键名">
-          <el-input v-model="jsonCreateForm.key" placeholder="例如 doc:profile:1" />
+          <el-input v-model="jsonCreateForm.key" class="mono" placeholder="例如 doc:profile:1" />
         </el-form-item>
         <el-form-item label="路径">
-          <el-input v-model="jsonCreateForm.path" placeholder="$" />
+          <el-input v-model="jsonCreateForm.path" class="mono" placeholder="$" />
         </el-form-item>
         <el-form-item label="JSON 值">
           <el-input v-model="jsonCreateForm.value" type="textarea" :rows="8" class="mono" />
@@ -284,17 +289,17 @@ async function deleteJsonPath() {
 }
 
 .sub-card {
-  border: 1px solid var(--line-soft);
-  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
   background: var(--surface-2);
-  padding: 14px;
+  padding: 14px 16px;
 }
 
 .sub-title {
   margin: 0 0 10px;
   font-size: var(--text-sm);
   font-weight: 600;
-  color: var(--text-1);
+  color: var(--text);
 }
 
 .query-bar {
@@ -306,6 +311,21 @@ async function deleteJsonPath() {
 .flex-1 {
   flex: 1;
   min-width: 140px;
+}
+
+.table-frame {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.key-table {
+  margin-top: 10px;
+}
+
+.empty-pad {
+  padding: 10px 14px;
 }
 
 .json-meta {
@@ -332,9 +352,14 @@ async function deleteJsonPath() {
   margin-top: 10px;
 }
 
+.json-editor :deep(.el-textarea__inner) {
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
 .json-actions {
   display: flex;
   gap: 8px;
-  margin-top: 10px;
+  margin-top: 12px;
 }
 </style>

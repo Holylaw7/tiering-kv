@@ -9,7 +9,28 @@ const route = useRoute()
 const auth = useAuthStore()
 const formRef = ref<FormInstance>()
 const loading = ref(false)
-const form = reactive({ username: 'admin', password: '' })
+// 生产构建默认完全裁剪演示凭据与按钮文案，避免默认口令残留至 dist 产物
+const demoFillAction =
+  import.meta.env.VITE_DEMO_MODE === 'true' ||
+  (import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE !== 'false')
+    ? () => {
+        form.username = 'admin'
+        form.password = 'admin123'
+      }
+    : null
+const demoFillLabel =
+  import.meta.env.VITE_DEMO_MODE === 'true' ||
+  (import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE !== 'false')
+    ? '填入演示凭据'
+    : ''
+const form = reactive({
+  username:
+    import.meta.env.VITE_DEMO_MODE === 'true' ||
+    (import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE !== 'false')
+      ? 'admin'
+      : '',
+  password: ''
+})
 
 const rules = {
   username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
@@ -30,50 +51,51 @@ async function submit() {
     loading.value = false
   }
 }
-function fillDemo() {
-  form.username = 'admin'
-  form.password = 'admin123'
-}
 </script>
 
 <template>
   <div class="login">
     <header class="masthead">
       <div class="brand">
-        <svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.5" />
-          <path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.5" />
-        </svg>
-        <span>Tiering-KV</span>
+        <span class="mark-box" aria-hidden="true">
+          <svg class="mark" viewBox="0 0 24 24" fill="none">
+            <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.65" />
+            <path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.65" />
+          </svg>
+        </span>
+        <span class="brand-name">Tiering-KV</span>
         <span class="brand-badge">管理系统</span>
       </div>
-      <span class="tagline">Spring Boot · Vue 3 · 面向自研键值存储引擎</span>
+      <span class="tagline mono">Spring Boot 4 · Vue 3 · RESP Control Plane</span>
     </header>
 
     <main class="stage">
       <section class="intro">
-        <div class="eyebrow">控制平面 · 统一纳管平台</div>
+        <div class="eyebrow">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          <span>控制平面 · 统一纳管平台</span>
+        </div>
         <h1>键值存储实例的<br />统一监控、运维与安全治理。</h1>
         <p class="lede">
-          基于 RESP 协议无侵入纳管多节点键值存储实例，集成运行指标观测、键空间维护、双端备份恢复与独立事务审计。
+          基于 RESP 协议无侵入纳管多节点冷热分层存储实例，集成实时指标观测、多模型检索、双端备份恢复与全链路独立审计。
         </p>
 
         <dl class="facts">
           <div>
             <dt>多实例观测</dt>
-            <dd>指标采集三态区分 · 慢查询日志分析</dd>
+            <dd>冷热分层水位 · 指标三态区分 · 慢查询诊断</dd>
           </div>
           <div>
             <dt>安全访问</dt>
-            <dd>JWT 无状态鉴权 · 三级 RBAC · 终端凭据脱敏</dd>
+            <dd>JWT 即时吊销 · 三级 RBAC · 凭据与 Webhook 脱敏</dd>
           </div>
           <div>
             <dt>备份与快照</dt>
-            <dd>本地 / S3 对象存储 · BGSAVE 物理 Checkpoint</dd>
+            <dd>本地 / S3 对象存储 · Dry-Run 冲突预览 · BGSAVE Checkpoint</dd>
           </div>
           <div>
             <dt>审计与告警</dt>
-            <dd>规则阈值评估 · 独立事务审计 · RFC 4180 导出</dd>
+            <dd>HA 原子告警静默 · Request-ID 追踪 · RFC 4180 导出</dd>
           </div>
         </dl>
       </section>
@@ -86,7 +108,13 @@ function fillDemo() {
 
         <el-form ref="formRef" :model="form" :rules="rules" label-position="top" @keyup.enter="submit">
           <el-form-item prop="username" label="用户名">
-            <el-input v-model="form.username" size="large" autocomplete="username" placeholder="admin" />
+            <el-input
+              v-model="form.username"
+              size="large"
+              autocomplete="username"
+              data-testid="login-username"
+              placeholder="admin"
+            />
           </el-form-item>
           <el-form-item prop="password" label="密码">
             <el-input
@@ -95,6 +123,7 @@ function fillDemo() {
               type="password"
               show-password
               autocomplete="current-password"
+              data-testid="login-password"
               placeholder="请输入密码"
             />
           </el-form-item>
@@ -112,7 +141,9 @@ function fillDemo() {
 
         <div class="demo-bar">
           <span class="hint">首次登录后请于右上角及时更新默认口令</span>
-          <button type="button" class="demo-fill" @click="fillDemo">填入演示凭据</button>
+          <button v-if="demoFillAction" type="button" class="demo-fill" @click="demoFillAction">
+            {{ demoFillLabel }}
+          </button>
         </div>
       </section>
     </main>
@@ -129,8 +160,9 @@ function fillDemo() {
   display: flex;
   flex-direction: column;
   min-height: 100vh;
-  background: radial-gradient(circle at 12% 14%, rgba(59, 91, 219, 0.05), transparent 40%),
-    var(--bg);
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--line) 1px, transparent 1px);
+  background-size: 24px 24px;
   color: var(--text-1);
 }
 
@@ -140,39 +172,55 @@ function fillDemo() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 60px;
-  padding: 0 48px;
+  height: 56px;
+  padding: 0 40px;
   background: var(--surface);
-  border-bottom: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line);
   flex: none;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
+}
+
+.mark-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--ink);
+  color: var(--text-inverse);
+  box-shadow: var(--shadow-card);
+}
+
+.mark {
+  width: 16px;
+  height: 16px;
+}
+
+.brand-name {
   font-size: var(--text-md);
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
+  color: var(--text);
 }
 
 .brand-badge {
-  padding: 2px 7px;
-  border-radius: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-line);
   background: var(--accent-soft);
   color: var(--accent);
   font-size: var(--text-xs);
   font-weight: 500;
 }
 
-.mark {
-  width: 20px;
-  height: 20px;
-  color: var(--accent);
-}
-
 .tagline {
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   color: var(--text-3);
 }
 
@@ -184,92 +232,118 @@ function fillDemo() {
   grid-template-columns: minmax(0, 1.15fr) minmax(360px, 0.85fr);
   align-items: center;
   gap: 64px;
-  max-width: 1180px;
+  max-width: 1160px;
   width: 100%;
   margin: 0 auto;
-  padding: 48px 48px 64px;
+  padding: 44px 40px 60px;
 }
 
 .eyebrow {
-  display: inline-block;
-  margin-bottom: 12px;
-  padding: 3px 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 14px;
+  padding: 3px 10px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface);
+  box-shadow: var(--shadow-card);
   font-size: var(--text-xs);
   font-weight: 500;
   color: var(--text-2);
 }
 
+.eyebrow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
 .intro h1 {
   margin: 0;
   font-size: 32px;
-  line-height: 1.3;
+  line-height: 1.28;
   font-weight: 600;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.032em;
   color: var(--text);
 }
 
 .lede {
-  margin: 16px 0 0;
-  max-width: 44ch;
+  margin: 14px 0 0;
+  max-width: 46ch;
   font-size: var(--text-md);
-  line-height: 1.75;
+  line-height: 1.72;
   color: var(--text-2);
 }
 
 .facts {
-  margin: 36px 0 0;
+  margin: 30px 0 0;
   display: grid;
   gap: 0;
-  max-width: 500px;
+  max-width: 520px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
 }
 
 .facts > div {
   display: grid;
-  grid-template-columns: 108px minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 14px;
   align-items: baseline;
-  padding: 11px 0;
-  border-top: 1px solid var(--line-soft);
+  padding: 11px 16px;
 }
 
-.facts > div:last-child {
-  border-bottom: 1px solid var(--line-soft);
+.facts > div + div {
+  border-top: 1px solid var(--line-soft);
 }
 
 .facts dt {
   font-size: var(--text-xs);
   font-weight: 600;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   color: var(--text-3);
 }
 
 .facts dd {
   margin: 0;
   font-size: var(--text-sm);
-  color: var(--text-2);
+  color: var(--text-1);
 }
 
-/* ---------- 表单 ---------- */
+/* ---------- 认证卡片 ---------- */
 
 .auth-card {
+  position: relative;
+  overflow: hidden;
   width: 100%;
-  max-width: 392px;
+  max-width: 396px;
   justify-self: end;
   padding: 28px 30px 24px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--surface);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-raised);
+}
+
+.auth-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--ink);
 }
 
 .auth-head h2 {
   margin: 0;
   font-size: var(--text-xl);
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.022em;
   color: var(--text);
 }
 
@@ -282,7 +356,7 @@ function fillDemo() {
 .submit {
   width: 100%;
   margin-top: 6px;
-  height: 40px;
+  height: 38px;
 }
 
 .demo-bar {
@@ -303,17 +377,20 @@ function fillDemo() {
 
 .demo-fill {
   flex: none;
-  padding: 2px 8px;
+  padding: 3px 9px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: var(--surface-2);
   color: var(--text-2);
   font-size: var(--text-xs);
+  font-weight: 500;
   cursor: pointer;
+  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
 }
 
 .demo-fill:hover {
-  background: var(--surface-3);
+  background: var(--accent-soft);
   color: var(--accent);
   border-color: var(--accent-line);
 }
@@ -334,7 +411,7 @@ function fillDemo() {
 }
 
 :deep(.el-input__wrapper) {
-  height: 40px;
+  height: 38px;
 }
 
 /* ---------- 页脚 ---------- */
@@ -343,9 +420,10 @@ function fillDemo() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 56px;
-  padding: 0 48px;
-  border-top: 1px solid var(--line-soft);
+  height: 50px;
+  padding: 0 40px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
   font-size: var(--text-xs);
   color: var(--text-3);
   flex: none;
@@ -354,8 +432,8 @@ function fillDemo() {
 @media (max-width: 960px) {
   .stage {
     grid-template-columns: 1fr;
-    gap: 40px;
-    padding: 40px 28px 48px;
+    gap: 36px;
+    padding: 36px 24px 48px;
   }
 
   .auth-card {
@@ -365,7 +443,7 @@ function fillDemo() {
 
   .masthead,
   .foot {
-    padding: 0 28px;
+    padding: 0 24px;
   }
 
   .tagline {
@@ -374,10 +452,6 @@ function fillDemo() {
 
   .intro h1 {
     font-size: 26px;
-  }
-
-  .facts {
-    margin-top: 28px;
   }
 }
 </style>

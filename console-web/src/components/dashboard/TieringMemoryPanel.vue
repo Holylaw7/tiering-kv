@@ -59,169 +59,215 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
 
 <template>
   <section class="tiering">
-    <div class="tiering-head">
-      <h3>存储分层</h3>
-      <span class="hint">MemTable → Flush → SSTable，数据来自内核 <span class="mono">INFO # Tiering</span></span>
-      <span v-if="tieringBusy" class="busy">
-        <span class="busy-dot"></span>
-        {{ (live?.compactionInProgress ?? 0) > 0 ? 'Compaction 进行中' : 'Flush 进行中' }}
-      </span>
-    </div>
-
-    <div v-if="instanceOffline && !live" class="tiering-empty is-error">
-      实例不可达：未取到 INFO，分层指标不可用。请检查实例状态后重试。
-    </div>
-    <div v-else-if="!tieringReported" class="tiering-empty">
-      当前内核未上报分层指标（INFO 中无 <span class="mono"># Tiering</span> 段），此处不展示推算值。
-    </div>
-
-    <template v-else>
-      <div class="pipeline">
-        <div class="stage">
-          <div class="stage-head">
-            <span class="stage-name">MemTable</span>
-            <span class="stage-tag hot">热层</span>
-          </div>
-          <div class="stage-value num">{{ formatBytes(tiering.hot) }}</div>
-          <div class="stage-meta">
-            {{ formatNumber(tiering.entries) }} 个条目 · 上限 {{ formatBytes(live?.memtableMaxBytes) }}
-          </div>
+    <div class="tiering-shell">
+      <div class="tiering-head">
+        <div class="head-left">
+          <h3>存储分层</h3>
+          <span class="hint">
+            MemTable → Flush → SSTable · 来自内核 <span class="code-chip">INFO # Tiering</span>
+          </span>
         </div>
-
-        <div class="stage-arrow">
-          <span class="arrow-label">Flush {{ formatNumber(tiering.flushCount) }} 次</span>
-          <span class="arrow"></span>
-          <span class="arrow-sub num">{{ formatBytes(tiering.flushBytes) }}</span>
-        </div>
-
-        <div class="stage">
-          <div class="stage-head">
-            <span class="stage-name">SSTable</span>
-            <span class="stage-tag cold">冷层</span>
-          </div>
-          <div class="stage-value num">{{ formatBytes(tiering.cold) }}</div>
-          <div class="stage-meta">
-            <button class="link-btn" type="button" @click="emit('open-tables')">
-              {{ formatNumber(tiering.sstables) }} 个表
-            </button>
-            · 占存储 {{ formatPercent(tiering.coldShare) }}
-          </div>
-        </div>
-
-        <div class="stage-arrow">
-          <span class="arrow-label">迁移 {{ formatNumber(tiering.migrated) }} 次</span>
-          <span class="arrow"></span>
-          <span class="arrow-sub num">待处理 {{ tiering.pending }}</span>
-        </div>
-
-        <div class="stage">
-          <div class="stage-head">
-            <span class="stage-name">BlockCache</span>
-            <span class="stage-tag cache">读缓存</span>
-          </div>
-          <div class="stage-value num">{{ formatPercent(tiering.cacheHitRate) }}</div>
-          <div class="stage-meta">
-            命中 {{ formatNumber(tiering.cacheHits) }} · 未命中 {{ formatNumber(tiering.cacheMisses) }}
-          </div>
-        </div>
+        <span v-if="tieringBusy" class="busy">
+          <span class="busy-dot"></span>
+          {{ (live?.compactionInProgress ?? 0) > 0 ? 'Compaction 进行中' : 'Flush 进行中' }}
+        </span>
       </div>
 
-      <div class="composition">
-        <div class="comp-head">
-          <span class="comp-title">热层内存水位与存储构成</span>
-          <span class="comp-note">
-            键分布取 SSTable 表条目累加（含历史版本），非去重精确值
-          </span>
-        </div>
-
-        <div class="comp-row watermark-row">
-          <span class="comp-label">热水位</span>
-          <div class="watermark-track">
-            <div
-              class="watermark-fill"
-              :class="'is-' + memtableRatioTone"
-              :style="{ width: (memtableRatio * 100).toFixed(1) + '%' }"
-            ></div>
-            <span class="wm-tick" style="left: 70%" title="70% 触发 Flush"><i>70%</i></span>
-            <span class="wm-tick" style="left: 85%" title="85% 异步迁移"><i>85%</i></span>
-            <span class="wm-tick is-crit" style="left: 95%" title="95% 写背压"><i>95%</i></span>
-          </div>
-          <span class="comp-value num">
-            {{ formatPercent(memtableRatio) }} · {{ formatBytes(tiering.hot) }} / {{ formatBytes(live?.memtableMaxBytes) }}
-          </span>
-        </div>
-
-        <div class="comp-row">
-          <span class="comp-label">容量</span>
-          <div class="comp-bar" :class="{ empty: tiering.total === 0 }">
-            <template v-if="tiering.total > 0">
-              <div v-if="tiering.hot > 0" class="comp-hot" :style="{ width: Math.max(1, tiering.hotShare * 100) + '%' }"></div>
-              <div class="comp-cold" :style="{ width: Math.max(1, tiering.coldShare * 100) + '%' }"></div>
-            </template>
-          </div>
-          <span class="comp-value num">
-            <i class="dot hot"></i>{{ formatBytes(tiering.hot) }}
-            <i class="dot cold"></i>{{ formatBytes(tiering.cold) }}
-          </span>
-        </div>
-
-        <div class="comp-row">
-          <span class="comp-label">键</span>
-          <div class="comp-bar" :class="{ empty: tiering.hotKeys + tiering.coldEntries === 0 }">
-            <template v-if="tiering.hotKeys + tiering.coldEntries > 0">
-              <div v-if="tiering.hotKeys > 0" class="comp-hot" :style="{ width: Math.max(1, tiering.hotKeyShare * 100) + '%' }"></div>
-              <div class="comp-cold" :style="{ width: Math.max(1, (1 - tiering.hotKeyShare) * 100) + '%' }"></div>
-            </template>
-          </div>
-          <span class="comp-value num">
-            <i class="dot hot"></i>{{ formatNumber(tiering.hotKeys) }}
-            <i class="dot cold"></i>{{ formatNumber(tiering.coldEntries) }}
-          </span>
-        </div>
-
-        <div class="comp-foot">
-          <span>总占用 {{ formatBytes(tiering.total) }}</span>
-          <span v-if="tiering.total === 0">实例为空，尚无分层数据</span>
-          <span v-else>
-            热层占容量 {{ formatPercent(tiering.hotShare) }} · 键总数（去重）{{ formatNumber(live?.totalKeys) }}
-          </span>
-          <span>Compaction {{ formatNumber(tiering.compactionCount) }} 次 · 淘汰 {{ formatNumber(tiering.cacheEvictions) }}</span>
-        </div>
+      <div v-if="instanceOffline && !live" class="tiering-empty is-error">
+        实例不可达：未取到 INFO，分层指标不可用。请检查实例状态后重试。
       </div>
-    </template>
+      <div v-else-if="!tieringReported" class="tiering-empty">
+        当前内核未上报分层指标（INFO 中无 <span class="mono"># Tiering</span> 段），此处不展示推算值。
+      </div>
+
+      <template v-else>
+        <div class="pipeline">
+          <div class="stage is-hot">
+            <div class="stage-head">
+              <span class="stage-name">MemTable</span>
+              <span class="stage-tag hot">热层</span>
+            </div>
+            <div class="stage-value num">{{ formatBytes(tiering.hot) }}</div>
+            <div class="stage-meta num">
+              {{ formatNumber(tiering.entries) }} 个条目 · 上限 {{ formatBytes(live?.memtableMaxBytes) }}
+            </div>
+          </div>
+
+          <div class="stage-arrow">
+            <span class="arrow-label num">Flush {{ formatNumber(tiering.flushCount) }} 次</span>
+            <span class="arrow"></span>
+            <span class="arrow-sub num">{{ formatBytes(tiering.flushBytes) }}</span>
+          </div>
+
+          <div class="stage is-cold">
+            <div class="stage-head">
+              <span class="stage-name">SSTable</span>
+              <span class="stage-tag cold">冷层</span>
+            </div>
+            <div class="stage-value num">{{ formatBytes(tiering.cold) }}</div>
+            <div class="stage-meta num">
+              <button class="link-btn" type="button" @click="emit('open-tables')">
+                {{ formatNumber(tiering.sstables) }} 个表
+              </button>
+              · 占存储 {{ formatPercent(tiering.coldShare) }}
+            </div>
+          </div>
+
+          <div class="stage-arrow stage-arrow-mig">
+            <span class="arrow-label num">迁移 {{ formatNumber(tiering.migrated) }} 次</span>
+            <span class="arrow"></span>
+            <span class="arrow-sub num">待处理 {{ tiering.pending }}</span>
+          </div>
+
+          <div class="stage is-cache stage-cache">
+            <div class="stage-head">
+              <span class="stage-name">BlockCache</span>
+              <span class="stage-tag cache">读缓存</span>
+            </div>
+            <div class="stage-value num">{{ formatPercent(tiering.cacheHitRate) }}</div>
+            <div class="stage-meta num">
+              命中 {{ formatNumber(tiering.cacheHits) }} · 未命中 {{ formatNumber(tiering.cacheMisses) }}
+            </div>
+          </div>
+        </div>
+
+        <div class="composition">
+          <div class="comp-head">
+            <span class="comp-title">热层内存水位与存储构成</span>
+            <span class="comp-note">
+              键分布取 SSTable 表条目累加（含历史版本），非去重精确值
+            </span>
+          </div>
+
+          <div class="comp-row watermark-row">
+            <span class="comp-label">热水位</span>
+            <div class="watermark-track">
+              <div
+                class="watermark-fill"
+                :class="'is-' + memtableRatioTone"
+                :style="{ width: (memtableRatio * 100).toFixed(1) + '%' }"
+              ></div>
+              <span class="wm-tick" style="left: 70%" title="70% 触发 Flush"><i>70%</i></span>
+              <span class="wm-tick" style="left: 85%" title="85% 异步迁移"><i>85%</i></span>
+              <span class="wm-tick is-crit" style="left: 95%" title="95% 写背压"><i>95%</i></span>
+            </div>
+            <span class="comp-value num">
+              <strong>{{ formatPercent(memtableRatio) }}</strong>
+              <span class="dim">·</span>
+              {{ formatBytes(tiering.hot) }} / {{ formatBytes(live?.memtableMaxBytes) }}
+            </span>
+          </div>
+
+          <div class="comp-row">
+            <span class="comp-label">容量</span>
+            <div class="comp-bar" :class="{ empty: tiering.total === 0 }">
+              <template v-if="tiering.total > 0">
+                <div
+                  v-if="tiering.hot > 0"
+                  class="comp-hot"
+                  :style="{ width: Math.max(1, tiering.hotShare * 100) + '%' }"
+                ></div>
+                <div
+                  class="comp-cold"
+                  :style="{ width: Math.max(1, tiering.coldShare * 100) + '%' }"
+                ></div>
+              </template>
+            </div>
+            <span class="comp-value num">
+              <i class="dot hot"></i>{{ formatBytes(tiering.hot) }}
+              <i class="dot cold"></i>{{ formatBytes(tiering.cold) }}
+            </span>
+          </div>
+
+          <div class="comp-row">
+            <span class="comp-label">键</span>
+            <div class="comp-bar" :class="{ empty: tiering.hotKeys + tiering.coldEntries === 0 }">
+              <template v-if="tiering.hotKeys + tiering.coldEntries > 0">
+                <div
+                  v-if="tiering.hotKeys > 0"
+                  class="comp-hot"
+                  :style="{ width: Math.max(1, tiering.hotKeyShare * 100) + '%' }"
+                ></div>
+                <div
+                  class="comp-cold"
+                  :style="{ width: Math.max(1, (1 - tiering.hotKeyShare) * 100) + '%' }"
+                ></div>
+              </template>
+            </div>
+            <span class="comp-value num">
+              <i class="dot hot"></i>{{ formatNumber(tiering.hotKeys) }}
+              <i class="dot cold"></i>{{ formatNumber(tiering.coldEntries) }}
+            </span>
+          </div>
+
+          <div class="comp-foot num">
+            <span>总占用 {{ formatBytes(tiering.total) }}</span>
+            <span v-if="tiering.total === 0">实例为空，尚无分层数据</span>
+            <span v-else>
+              热层占容量 {{ formatPercent(tiering.hotShare) }} · 键总数（去重）{{ formatNumber(live?.totalKeys) }}
+            </span>
+            <span>Compaction {{ formatNumber(tiering.compactionCount) }} 次 · 淘汰 {{ formatNumber(tiering.cacheEvictions) }}</span>
+          </div>
+        </div>
+      </template>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .tiering {
-  margin-bottom: 22px;
+  margin-bottom: 18px;
+}
+
+.tiering-shell {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
 }
 
 .tiering-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  margin-bottom: 10px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--line-soft);
+  flex-wrap: wrap;
+}
+
+.head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .tiering-head h3 {
   margin: 0;
   font-size: var(--text-base);
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text);
 }
 
 .tiering-head .hint {
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   color: var(--text-3);
 }
 
 .busy {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+  font-size: var(--text-xs);
+  font-weight: 500;
   color: var(--warn);
 }
 
@@ -234,45 +280,81 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
 }
 
 @keyframes pulse {
-  0%, 100% { opacity: 0.35; }
-  50% { opacity: 1; }
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .busy-dot {
+    animation: none;
+    opacity: 1;
+  }
 }
 
 .tiering-empty {
-  padding: 16px 18px;
+  margin: 14px 18px;
+  padding: 14px 16px;
   border: 1px dashed var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   font-size: var(--text-sm);
-  color: var(--text-3);
+  color: var(--text-2);
   background: var(--surface-2);
 }
 
 .tiering-empty.is-error {
-  border-color: #f3cfcf;
+  border-style: solid;
+  border-color: var(--danger-line);
   background: var(--danger-soft);
   color: var(--danger);
 }
+
+/* ---------- 三级存储管线 ---------- */
 
 .pipeline {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 128px minmax(0, 1fr) 128px minmax(0, 1fr);
   align-items: stretch;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-  overflow: hidden;
+  border-bottom: 1px solid var(--line-soft);
 }
 
 .stage {
-  padding: 14px 16px 16px;
+  position: relative;
+  padding: 15px 18px 16px;
   min-width: 0;
+}
+
+.stage::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  opacity: 0.72;
+}
+
+.stage.is-hot::before {
+  background: var(--tier-hot);
+}
+
+.stage.is-cold::before {
+  background: var(--tier-cold);
+}
+
+.stage.is-cache::before {
+  background: var(--tier-cache);
 }
 
 .stage-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 7px;
 }
 
 .stage-name {
@@ -282,40 +364,45 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
 }
 
 .stage-tag {
-  padding: 0 6px;
-  height: 18px;
+  padding: 0 7px;
+  height: 20px;
   line-height: 18px;
-  border-radius: 3px;
-  font-size: 10.5px;
-  letter-spacing: 0.03em;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: 0.01em;
 }
 
 .stage-tag.hot {
   background: var(--tier-hot-soft);
-  color: var(--tier-hot);
+  border-color: var(--tier-hot-line);
+  color: var(--tier-hot-text);
 }
 
 .stage-tag.cold {
   background: var(--tier-cold-soft);
-  color: var(--tier-cold);
+  border-color: var(--tier-cold-line);
+  color: var(--tier-cold-text);
 }
 
 .stage-tag.cache {
   background: var(--tier-cache-soft);
-  color: var(--tier-cache);
+  border-color: var(--tier-cache-line);
+  color: var(--tier-cache-text);
 }
 
 .stage-value {
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--text);
-  line-height: 1.25;
+  line-height: 1.2;
 }
 
 .stage-meta {
-  margin-top: 3px;
-  font-size: 11.5px;
+  margin-top: 4px;
+  font-size: var(--text-xs);
   color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -327,23 +414,29 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 0 6px;
+  gap: 5px;
+  padding: 0 8px;
   border-left: 1px solid var(--line-soft);
   border-right: 1px solid var(--line-soft);
   background: var(--surface-2);
 }
 
-.arrow-label,
+.arrow-label {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
 .arrow-sub {
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   color: var(--text-3);
   white-space: nowrap;
 }
 
 .arrow {
   position: relative;
-  width: 52px;
+  width: 54px;
   height: 1px;
   background: var(--line-strong);
 }
@@ -352,18 +445,17 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
   content: '';
   position: absolute;
   right: -1px;
-  top: -3px;
+  top: -4px;
   border-left: 5px solid var(--line-strong);
-  border-top: 3.5px solid transparent;
-  border-bottom: 3.5px solid transparent;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
 }
 
+/* ---------- 水位与构成区 ---------- */
+
 .composition {
-  margin-top: 8px;
-  padding: 14px 16px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
+  padding: 14px 18px 13px;
+  background: var(--surface-2);
 }
 
 .comp-head {
@@ -372,6 +464,7 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+  flex-wrap: wrap;
 }
 
 .comp-title {
@@ -381,30 +474,31 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
 }
 
 .comp-note {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-3);
 }
 
 .comp-row {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) 220px;
+  grid-template-columns: 46px minmax(0, 1fr) 232px;
   align-items: center;
   gap: 14px;
 }
 
 .comp-row + .comp-row {
-  margin-top: 8px;
+  margin-top: 9px;
 }
 
 .comp-label {
-  font-size: 11.5px;
+  font-size: var(--text-xs);
+  font-weight: 500;
   color: var(--text-3);
 }
 
 .comp-bar {
   display: flex;
-  height: 8px;
-  border-radius: 999px;
+  height: 7px;
+  border-radius: var(--radius-pill);
   overflow: hidden;
   background: var(--surface-3);
 }
@@ -426,9 +520,14 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--text-2);
   white-space: nowrap;
+}
+
+.comp-value strong {
+  color: var(--text);
+  font-weight: 600;
 }
 
 .comp-value .dot {
@@ -453,21 +552,21 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
 }
 
 .watermark-row {
-  margin-bottom: 12px;
-  padding-bottom: 14px;
-  border-bottom: 1px dashed var(--line-soft);
+  margin-bottom: 14px;
+  padding-bottom: 20px;
+  border-bottom: 1px dashed var(--line);
 }
 
 .watermark-track {
   position: relative;
-  height: 10px;
-  border-radius: 999px;
+  height: 9px;
+  border-radius: var(--radius-pill);
   background: var(--surface-3);
 }
 
 .watermark-fill {
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--tier-cold);
   transition: width 0.25s var(--ease);
 }
@@ -485,7 +584,7 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
   top: -2px;
   bottom: -2px;
   width: 1px;
-  background: var(--text-3);
+  background: var(--text-4);
 }
 
 .wm-tick.is-crit {
@@ -494,17 +593,18 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
 
 .wm-tick i {
   position: absolute;
-  top: 13px;
+  top: 12px;
   left: 50%;
   transform: translateX(-50%);
   font-style: normal;
-  font-size: 9.5px;
+  font-size: var(--text-xs);
   color: var(--text-3);
   font-family: var(--font-mono);
 }
 
 .wm-tick.is-crit i {
   color: var(--danger);
+  font-weight: 600;
 }
 
 .link-btn {
@@ -513,10 +613,12 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
   background: transparent;
   color: var(--accent);
   font-size: inherit;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .link-btn:hover {
+  color: var(--accent-hover);
   text-decoration: underline;
 }
 
@@ -525,23 +627,34 @@ const memtableRatioTone = computed<'normal' | 'warn' | 'danger'>(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 10px;
+  flex-wrap: wrap;
+  margin-top: 11px;
   padding-top: 10px;
-  border-top: 1px dashed var(--line-soft);
-  font-size: 11px;
+  border-top: 1px dashed var(--line);
+  font-size: var(--text-xs);
   color: var(--text-3);
 }
 
-@media (max-width: 1280px) {
+@media (max-width: 1320px) {
   .pipeline {
-    grid-template-columns: minmax(0, 1fr) 92px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) 98px minmax(0, 1fr) 98px minmax(0, 1fr);
   }
 
-  .stage-arrow:last-of-type {
+  .arrow {
+    width: 38px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .pipeline {
+    grid-template-columns: minmax(0, 1fr) 96px minmax(0, 1fr);
+  }
+
+  .stage-arrow-mig {
     display: none;
   }
 
-  .stage:last-of-type {
+  .stage-cache {
     grid-column: 1 / -1;
     border-top: 1px solid var(--line-soft);
   }

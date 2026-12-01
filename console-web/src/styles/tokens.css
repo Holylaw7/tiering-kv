@@ -1,75 +1,101 @@
 /*
- * Tiering-KV 控制台设计令牌 —— Light-first（TD-094）
+ * Tiering-KV 控制台设计令牌 —— Precision Light（TD-094 v2）
  *
- * 依据：Linear / Vercel / Supabase / Stripe Dashboard 的设计方法——
- * 中性色打底、单一品牌色只用于"可交互与当前状态"、hairline 分隔代替投影、
- * 字阶克制（13/12/11）、数字等宽。
+ * 设计原则（参照 Vercel / Linear / Stripe / Supabase Light 的工程控制台方法）：
+ *   - 中性 zinc 灰阶打底，hairline 边框定义边界，阴影只做 1px 级微抬升；
+ *   - 墨色承担主操作，单一品牌蓝只用于「可交互 / 焦点 / 当前态」；
+ *   - 语义色一律 soft 底 + line 描边 + 深色文字，正文对比度 ≥ 4.5:1；
+ *   - 数值 tabular-nums、标识符等宽，字阶克制且下限 12px（12 / 13 / 14 / 16 / 20 / 26）。
  *
- * 结构：
- *   1. 中性色（面 / 线 / 文本）
- *   2. 品牌与语义色
- *   3. 尺寸（间距 / 圆角 / 层级）
- *   4. 字体
- *   5. Element Plus 变量映射（浅色）
+ * 兼容性：保留 v1 全部变量名（Phase 2 视图无需改名即可继承新数值）。
+ * 优先级：--el-* 映射挂在 html:root（特异性 0,1,1），不受 Element Plus
+ *         按需样式晚于本文件注入的影响。
+ *
+ * 结构：1 中性 · 2 品牌与语义 · 3 分层语义 · 4 终端 · 5 尺寸 · 6 层级 · 7 字体 · 8 Element Plus
  */
 :root {
   color-scheme: light;
 
-  /* ---------- 1. 中性 ---------- */
-  --bg: #f7f8fa;
+  /* ---------- 1. 中性（面 / 线 / 文本） ---------- */
+  --bg: #f7f7f8;
   --surface: #ffffff;
-  --surface-2: #fafbfc;
-  --surface-3: #f1f3f5;
-  --surface-inset: #f5f6f7;
+  --surface-2: #fafafa;
+  --surface-3: #f2f2f4;
+  --surface-inset: #f4f4f6;
+  --surface-hover: #f6f6f8;
 
-  --line: #e5e7eb;
-  --line-soft: #eceef1;
-  --line-strong: #d6dae0;
+  --line: #e6e6ea;
+  --line-soft: #efeff2;
+  --line-strong: #d4d4da;
 
-  --text: #16181c;
-  --text-1: #202124;
-  --text-2: #626b78;
-  --text-3: #9299a3;
+  --text: #0f0f12;
+  --text-1: #1f1f24;
+  --text-2: #55555f;
+  --text-3: #676771;
+  --text-4: #a3a3ad;
   --text-inverse: #ffffff;
 
   /* ---------- 2. 品牌与语义 ---------- */
-  --accent: #3b5bdb;
-  --accent-hover: #2f4bc4;
-  --accent-soft: #eef1fb;
-  --accent-line: #c9d2f4;
+  --accent: #2b5fd9;
+  --accent-hover: #234fbb;
+  --accent-soft: #f0f4fe;
+  --accent-line: #cddaf8;
+  --focus-ring: 0 0 0 3px rgba(43, 95, 217, 0.18);
 
-  --ink: #16181c;
-  --ink-hover: #2a2d33;
+  --ink: #17171c;
+  --ink-hover: #2c2c33;
 
-  --success: #18794e;
-  --success-soft: #eaf5ef;
-  --success-line: #cbe6d7;
-  --warn: #b45309;
-  --warn-soft: #fdf3e7;
-  --warn-line: #f0dcc3;
-  --danger: #c62828;
-  --danger-soft: #fdeeee;
-  --danger-line: #f3cfcf;
+  --success: #16794a;
+  --success-hover: #12633c;
+  --success-soft: #eef8f2;
+  --success-line: #c8e8d5;
+  --warn: #a8530c;
+  --warn-hover: #8f4609;
+  --warn-soft: #fdf5ea;
+  --warn-line: #f1dcbc;
+  --danger: #c8322b;
+  --danger-hover: #ad2721;
+  --danger-soft: #fdf1f0;
+  --danger-line: #f5d0cd;
 
-  /* 冷热分层语义色（浅色调高对比度） */
-  --tier-hot: #d97706;
-  --tier-hot-soft: #fef3e7;
-  --tier-cold: #3b5bdb;
-  --tier-cold-soft: #eef1fb;
-  --tier-cache: #0f766e;
-  --tier-cache-soft: #e6f6f4;
+  /* ---------- 3. 冷热分层语义与图表顺序梯阶（与 chartTheme.ts 保持单源一致） ---------- */
+  --tier-hot: #d9622b;
+  --tier-hot-text: #b24312;
+  --tier-hot-soft: #fdf2ec;
+  --tier-hot-line: #f6d6c6;
+  --tier-cold: #3b5bd9;
+  --tier-cold-text: #2e4cc8;
+  --tier-cold-soft: #f0f3fd;
+  --tier-cold-line: #d3dcf7;
+  --tier-cache: #0f8a7e;
+  --tier-cache-text: #0b6d63;
+  --tier-cache-soft: #ebf7f5;
+  --tier-cache-line: #c2e6e1;
 
-  /* 终端（浅色页面中的深色工作区） */
-  --term-bg: #0f1115;
-  --term-surface: #16191f;
-  --term-line: #262a31;
-  --term-text: #d7dce3;
-  --term-muted: #8b939e;
+  --chart-ttl-none: #475569;
+  --chart-ttl-short: #9bb7f0;
+  --chart-ttl-mid: #5f88e3;
+  --chart-ttl-long: #2b5fd9;
+
+  /* ---------- 4. 终端（浅色页面中的深色工作区） ---------- */
+  --term-bg: #0d0e12;
+  --term-surface: #15171c;
+  --term-line: #262931;
+  --term-line-strong: #3b414e;
+  --term-text: #dde1e8;
+  --term-text-strong: #f3f5f8;
+  --term-text-dim: #b5bcc7;
+  --term-muted: #9ca3af;
+  --term-placeholder: #8b93a1;
   --term-prompt: #7aa2f7;
+  --term-focus-ring: 0 0 0 3px rgba(122, 162, 247, 0.2);
+  --term-btn: #20242c;
+  --term-btn-hover: #2a2f3a;
   --term-error: #f2777a;
+  --term-error-line: #612c30;
   --term-success: #7ee2a8;
 
-  /* ---------- 3. 尺寸 ---------- */
+  /* ---------- 5. 尺寸 ---------- */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -79,48 +105,75 @@
   --space-8: 32px;
   --space-10: 40px;
 
+  --radius-xs: 4px;
   --radius-sm: 6px;
   --radius: 8px;
-  --radius-lg: 10px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
 
-  --shadow-pop: 0 8px 24px rgba(16, 24, 40, 0.08), 0 1px 2px rgba(16, 24, 40, 0.06);
-  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --control-h: 30px;
+  --control-h-sm: 26px;
+  --topbar-h: 52px;
+  --sidebar-w: 232px;
+  --sidebar-w-collapsed: 60px;
+  --page-max: 1440px;
 
-  /* ---------- 4. 字体 ---------- */
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
-    'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-  --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Consolas, 'Liberation Mono',
-    monospace;
+  /* ---------- 6. 层级（hairline 优先，阴影只做微抬升） ---------- */
+  --shadow-card: 0 1px 2px rgba(15, 15, 18, 0.04);
+  --shadow-raised: 0 1px 2px rgba(15, 15, 18, 0.05), 0 2px 8px -2px rgba(15, 15, 18, 0.06);
+  --shadow-pop: 0 1px 2px rgba(15, 15, 18, 0.06), 0 12px 32px -8px rgba(15, 15, 18, 0.16);
 
-  --text-xs: 11px;
+  /* ---------- 7. 字体（本地系统栈，零外部字体请求，兼容 CSP font-src 'self'） ---------- */
+  --font-sans: 'Inter', 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text',
+    'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei',
+    'Noto Sans SC', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'SFMono-Regular', 'Cascadia Code', 'Cascadia Mono',
+    ui-monospace, Menlo, Consolas, 'Liberation Mono', monospace;
+
+  --text-xs: 12px;
   --text-sm: 12px;
   --text-base: 13px;
   --text-md: 14px;
   --text-lg: 16px;
   --text-xl: 20px;
-  --text-2xl: 28px;
+  --text-2xl: 26px;
 
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur: 0.14s;
 }
 
-/* ---------- 5. Element Plus（浅色） ---------- */
-:root {
+/* ---------- 8. Element Plus（浅色映射，html:root 提升特异性） ---------- */
+html:root {
   --el-color-primary: var(--accent);
-  --el-color-primary-light-3: #6a82e6;
-  --el-color-primary-light-5: #97a7ec;
-  --el-color-primary-light-7: #c4ccf3;
-  --el-color-primary-light-8: #dce1f8;
+  --el-color-primary-light-3: #6b8fe4;
+  --el-color-primary-light-5: #95afec;
+  --el-color-primary-light-7: #bfcff4;
+  --el-color-primary-light-8: #d5dff8;
   --el-color-primary-light-9: var(--accent-soft);
   --el-color-primary-dark-2: var(--accent-hover);
 
   --el-color-success: var(--success);
+  --el-color-success-light-3: #5ca57f;
+  --el-color-success-light-5: #8bc0a4;
+  --el-color-success-light-7: #b9dbc9;
+  --el-color-success-light-8: var(--success-line);
   --el-color-success-light-9: var(--success-soft);
   --el-color-warning: var(--warn);
+  --el-color-warning-light-3: #c2875a;
+  --el-color-warning-light-5: #d4a985;
+  --el-color-warning-light-7: #e5cbb2;
+  --el-color-warning-light-8: var(--warn-line);
   --el-color-warning-light-9: var(--warn-soft);
   --el-color-danger: var(--danger);
+  --el-color-danger-light-3: #d9706b;
+  --el-color-danger-light-5: #e49995;
+  --el-color-danger-light-7: #efc2bf;
+  --el-color-danger-light-8: var(--danger-line);
   --el-color-danger-light-9: var(--danger-soft);
   --el-color-error: var(--danger);
+  --el-color-error-light-9: var(--danger-soft);
   --el-color-info: var(--text-2);
+  --el-color-info-light-9: var(--surface-3);
 
   --el-bg-color: var(--surface);
   --el-bg-color-page: var(--bg);
@@ -129,29 +182,46 @@
   --el-fill-color-light: var(--surface-2);
   --el-fill-color-lighter: var(--surface-2);
   --el-fill-color-extra-light: var(--surface-2);
+  --el-fill-color-dark: #ebebee;
   --el-fill-color-blank: var(--surface);
 
   --el-border-color: var(--line);
   --el-border-color-light: var(--line-soft);
   --el-border-color-lighter: var(--line-soft);
-  --el-border-color-extra-light: #f2f4f6;
+  --el-border-color-extra-light: #f5f5f7;
+  --el-border-color-dark: var(--line-strong);
+  --el-border-color-hover: var(--line-strong);
 
   --el-text-color-primary: var(--text-1);
-  --el-text-color-regular: #3c434d;
+  --el-text-color-regular: #3a3a42;
   --el-text-color-secondary: var(--text-2);
-  --el-text-color-placeholder: var(--text-3);
-  --el-text-color-disabled: #b4bac2;
+  --el-text-color-placeholder: var(--text-4);
+  --el-text-color-disabled: #b4b4bc;
 
   --el-border-radius-base: var(--radius-sm);
-  --el-border-radius-small: 4px;
+  --el-border-radius-small: var(--radius-xs);
+  --el-border-radius-round: var(--radius-pill);
 
   --el-font-family: var(--font-sans);
   --el-font-size-base: 13px;
+  --el-font-size-small: 12px;
+  --el-font-size-extra-small: 12px;
 
-  --el-box-shadow: 0 12px 32px rgba(16, 24, 40, 0.1);
-  --el-box-shadow-light: 0 2px 8px rgba(16, 24, 40, 0.06);
-  --el-box-shadow-lighter: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --el-component-size: var(--control-h);
+  --el-component-size-small: var(--control-h-sm);
+
+  --el-box-shadow: var(--shadow-pop);
+  --el-box-shadow-light: var(--shadow-raised);
+  --el-box-shadow-lighter: var(--shadow-card);
+  --el-box-shadow-dark: var(--shadow-pop);
+
+  --el-mask-color: rgba(250, 250, 251, 0.82);
+  --el-overlay-color-lighter: rgba(15, 15, 18, 0.28);
 
   --el-disabled-bg-color: var(--surface-3);
-  --el-disabled-text-color: var(--text-3);
+  --el-disabled-text-color: var(--text-4);
+  --el-disabled-border-color: var(--line);
+
+  --el-transition-duration: 0.18s;
+  --el-transition-duration-fast: 0.14s;
 }

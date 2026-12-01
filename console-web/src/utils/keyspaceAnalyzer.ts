@@ -1,6 +1,13 @@
-/** 键空间诊断纯函数工具（v6.4.0 D2）：大键尺寸格式化与 ECharts 柱图配置构建。 */
+/** 键空间诊断纯函数工具（v6.4.0 D2）：大键尺寸格式化与统一浅色主题 ECharts 柱图构建。 */
 import type { EChartsOption } from 'echarts'
 import type { PrefixStat, TtlDistribution } from '@/api/types'
+import {
+  CHART_AXIS_LABEL,
+  CHART_AXIS_LINE,
+  CHART_COLORS,
+  CHART_SPLIT_LINE,
+  CHART_TOOLTIP
+} from './chartTheme'
 import { formatBytes } from './format'
 
 export function formatBigKeySize(sizeUnits: number, unitLabel: string): string {
@@ -13,13 +20,22 @@ export function formatBigKeySize(sizeUnits: number, unitLabel: string): string {
 export function buildPrefixChartOption(prefixes: PrefixStat[]): EChartsOption {
   const ordered = [...prefixes].slice(0, 10).reverse()
   return {
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    grid: { left: 108, right: 24, top: 12, bottom: 24 },
-    xAxis: { type: 'value', minInterval: 1 },
+    backgroundColor: 'transparent',
+    tooltip: { ...CHART_TOOLTIP, axisPointer: { type: 'shadow' } },
+    grid: { left: 112, right: 24, top: 12, bottom: 24 },
+    xAxis: {
+      type: 'value',
+      minInterval: 1,
+      axisLabel: CHART_AXIS_LABEL,
+      splitLine: CHART_SPLIT_LINE,
+      axisLine: { show: false }
+    },
     yAxis: {
       type: 'category',
       data: ordered.map((p) => p.prefix),
-      axisLabel: { fontFamily: 'monospace', fontSize: 11 }
+      axisLabel: CHART_AXIS_LABEL,
+      axisLine: CHART_AXIS_LINE,
+      axisTick: { show: false }
     },
     series: [
       {
@@ -27,7 +43,7 @@ export function buildPrefixChartOption(prefixes: PrefixStat[]): EChartsOption {
         type: 'bar',
         data: ordered.map((p) => p.keyCount),
         barMaxWidth: 18,
-        itemStyle: { color: '#3b5bdb', borderRadius: [0, 4, 4, 0] }
+        itemStyle: { color: CHART_COLORS.accent, borderRadius: [0, 4, 4, 0] }
       }
     ]
   }
@@ -35,23 +51,34 @@ export function buildPrefixChartOption(prefixes: PrefixStat[]): EChartsOption {
 
 export function buildTtlChartOption(ttl: TtlDistribution): EChartsOption {
   return {
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    grid: { left: 48, right: 16, top: 16, bottom: 32 },
+    backgroundColor: 'transparent',
+    tooltip: { ...CHART_TOOLTIP, axisPointer: { type: 'shadow' } },
+    grid: { left: 48, right: 16, top: 16, bottom: 30 },
     xAxis: {
       type: 'category',
-      data: ['永久未设 TTL', '< 1 小时', '1–24 小时', '> 24 小时']
+      data: ['永久未设 TTL', '< 1 小时', '1–24 小时', '> 24 小时'],
+      axisLabel: CHART_AXIS_LABEL,
+      axisLine: CHART_AXIS_LINE,
+      axisTick: { show: false }
     },
-    yAxis: { type: 'value', minInterval: 1 },
+    yAxis: {
+      type: 'value',
+      minInterval: 1,
+      axisLabel: CHART_AXIS_LABEL,
+      splitLine: CHART_SPLIT_LINE,
+      axisLine: { show: false }
+    },
     series: [
       {
         name: '键数',
         type: 'bar',
         barMaxWidth: 36,
+        itemStyle: { borderRadius: [4, 4, 0, 0] },
         data: [
-          { value: ttl.noExpire, itemStyle: { color: '#e67700' } },
-          { value: ttl.under1h, itemStyle: { color: '#2b8a3e' } },
-          { value: ttl.between1hAnd24h, itemStyle: { color: '#3b5bdb' } },
-          { value: ttl.over24h, itemStyle: { color: '#5c7cfa' } }
+          { value: ttl.noExpire, itemStyle: { color: CHART_COLORS.ttlNone } },
+          { value: ttl.under1h, itemStyle: { color: CHART_COLORS.ttlShort } },
+          { value: ttl.between1hAnd24h, itemStyle: { color: CHART_COLORS.ttlMid } },
+          { value: ttl.over24h, itemStyle: { color: CHART_COLORS.ttlLong } }
         ]
       }
     ]

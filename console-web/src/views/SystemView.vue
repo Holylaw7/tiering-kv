@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Refresh } from '@element-plus/icons-vue'
 import { systemApi } from '@/api'
 import type { SystemInfo } from '@/api/types'
 import { useInstanceStore } from '@/stores/instance'
@@ -109,7 +110,7 @@ async function load() {
 }
 
 function uptime(seconds: number): string {
-  if (!seconds) return '-'
+  if (!seconds) return '—'
   const days = Math.floor(seconds / 86400)
   const hours = Math.floor((seconds % 86400) / 3600)
   const minutes = Math.floor((seconds % 3600) / 60)
@@ -131,10 +132,13 @@ onMounted(load)
       <div>
         <h2 class="page-title">系统信息</h2>
         <p class="page-subtitle">
-          直接读取内核 <span class="mono">INFO</span> 与 <span class="mono">CONFIG GET</span>（只读，不落库）
+          直接读取内核 <span class="code-chip">INFO</span> 与 <span class="code-chip">CONFIG GET</span>（只读，不落库）
         </p>
       </div>
-      <el-button @click="load">刷新</el-button>
+      <el-button size="small" @click="load">
+        <el-icon><Refresh /></el-icon>
+        <span>刷新</span>
+      </el-button>
     </div>
 
     <el-alert
@@ -147,76 +151,120 @@ onMounted(load)
     />
 
     <div class="cards">
-      <div class="panel card">
+      <section class="panel card">
         <div class="card-title">服务端</div>
         <el-descriptions :column="1" size="small" class="kv">
-          <el-descriptions-item label="版本">{{ info?.server.version || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="运行模式">{{ info?.server.mode || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="运行时长">{{ uptime(info?.server.uptimeSeconds ?? 0) }}</el-descriptions-item>
-          <el-descriptions-item label="监听端口">{{ info?.server.tcpPort || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="JDK">{{ info?.server.jdk || '-' }}</el-descriptions-item>
-          <el-descriptions-item label="系统 / 架构">
-            {{ info?.server.os || '-' }} / {{ info?.server.arch || '-' }} 位
+          <el-descriptions-item label="版本">
+            <span class="mono">{{ info?.server.version || '—' }}</span>
           </el-descriptions-item>
-          <el-descriptions-item label="进程 ID">{{ info?.server.processId || '-' }}</el-descriptions-item>
+          <el-descriptions-item label="运行模式">
+            <span class="mono">{{ info?.server.mode || '—' }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="运行时长">
+            <span class="num">{{ uptime(info?.server.uptimeSeconds ?? 0) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="监听端口">
+            <span class="mono num">{{ info?.server.tcpPort || '—' }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="JDK">
+            <span class="mono">{{ info?.server.jdk || '—' }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="系统 / 架构">
+            <span class="mono">{{ info?.server.os || '—' }} / {{ info?.server.arch || '—' }} 位</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="进程 ID">
+            <span class="mono num">{{ info?.server.processId || '—' }}</span>
+          </el-descriptions-item>
         </el-descriptions>
-      </div>
+      </section>
 
-      <div class="panel card">
+      <section class="panel card">
         <div class="card-title">连接</div>
         <el-descriptions :column="1" size="small" class="kv">
-          <el-descriptions-item label="当前连接">{{ info?.clients.connected ?? 0 }}</el-descriptions-item>
-          <el-descriptions-item label="处理中请求">{{ info?.clients.activeRequests ?? 0 }}</el-descriptions-item>
-          <el-descriptions-item label="累计连接">{{ info?.clients.totalConnections ?? 0 }}</el-descriptions-item>
-          <el-descriptions-item label="错误计数">{{ info?.clients.errors ?? 0 }}</el-descriptions-item>
+          <el-descriptions-item label="当前连接">
+            <span class="mono num">{{ info?.clients.connected ?? 0 }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="处理中请求">
+            <span class="mono num">{{ info?.clients.activeRequests ?? 0 }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="累计连接">
+            <span class="mono num">{{ info?.clients.totalConnections ?? 0 }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="错误计数">
+            <span class="mono num">{{ info?.clients.errors ?? 0 }}</span>
+          </el-descriptions-item>
         </el-descriptions>
-      </div>
+      </section>
 
-      <div class="panel card">
+      <section class="panel card">
         <div class="card-title">内存</div>
         <el-descriptions :column="1" size="small" class="kv">
-          <el-descriptions-item label="引擎已用">{{ formatBytes(info?.memory.usedBytes) }}</el-descriptions-item>
-          <el-descriptions-item label="引擎上限">{{ formatBytes(info?.memory.maxBytes) }}</el-descriptions-item>
-          <el-descriptions-item label="JVM 已用">{{ formatBytes(info?.memory.jvmUsedBytes) }}</el-descriptions-item>
-          <el-descriptions-item label="JVM 堆上限">{{ formatBytes(info?.memory.maxJvmHeapBytes) }}</el-descriptions-item>
+          <el-descriptions-item label="引擎已用">
+            <span class="mono num">{{ formatBytes(info?.memory.usedBytes) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="引擎上限">
+            <span class="mono num">{{ formatBytes(info?.memory.maxBytes) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="JVM 已用">
+            <span class="mono num">{{ formatBytes(info?.memory.jvmUsedBytes) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="JVM 堆上限">
+            <span class="mono num">{{ formatBytes(info?.memory.maxJvmHeapBytes) }}</span>
+          </el-descriptions-item>
           <el-descriptions-item label="引擎使用率">
             <el-progress
               :percentage="usage(info?.memory.usedBytes ?? 0, info?.memory.maxBytes ?? 0)"
-              :stroke-width="10"
+              :stroke-width="8"
               :status="usage(info?.memory.usedBytes ?? 0, info?.memory.maxBytes ?? 0) > 85 ? 'exception' : undefined"
             />
           </el-descriptions-item>
         </el-descriptions>
-      </div>
+      </section>
 
-      <div class="panel card">
+      <section class="panel card">
         <div class="card-title">吞吐</div>
         <el-descriptions :column="1" size="small" class="kv">
-          <el-descriptions-item label="QPS">{{ (info?.stats.qps ?? 0).toFixed(2) }}</el-descriptions-item>
-          <el-descriptions-item label="瞬时 OPS">
-            {{ (info?.stats.instantaneousOpsPerSec ?? 0).toFixed(2) }}
+          <el-descriptions-item label="QPS">
+            <span class="mono num">{{ (info?.stats.qps ?? 0).toFixed(2) }}</span>
           </el-descriptions-item>
-          <el-descriptions-item label="平均延迟">{{ (info?.stats.avgLatencyMs ?? 0).toFixed(3) }} ms</el-descriptions-item>
-          <el-descriptions-item label="键总数">{{ info?.stats.totalKeys ?? 0 }}</el-descriptions-item>
+          <el-descriptions-item label="瞬时 OPS">
+            <span class="mono num">{{ (info?.stats.instantaneousOpsPerSec ?? 0).toFixed(2) }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="平均延迟">
+            <span class="mono num">{{ (info?.stats.avgLatencyMs ?? 0).toFixed(3) }} ms</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="键总数">
+            <span class="mono num">{{ info?.stats.totalKeys ?? 0 }}</span>
+          </el-descriptions-item>
         </el-descriptions>
-      </div>
+      </section>
     </div>
 
-    <div class="panel">
+    <section class="panel">
       <div class="card-title">键空间</div>
-      <el-table :data="info?.keyspace ?? []" size="small" empty-text="暂无数据">
-        <el-table-column prop="db" label="库" width="120" />
-        <el-table-column prop="keys" label="键数" width="140" />
-        <el-table-column prop="expires" label="带过期" width="140" />
-        <el-table-column prop="avgTtl" label="平均 TTL (ms)" />
-      </el-table>
-    </div>
+      <div class="table-frame">
+        <el-table :data="info?.keyspace ?? []" size="small" empty-text="暂无数据">
+          <el-table-column prop="db" label="库" width="120">
+            <template #default="{ row }"><span class="mono">{{ row.db }}</span></template>
+          </el-table-column>
+          <el-table-column prop="keys" label="键数" width="140" align="right">
+            <template #default="{ row }"><span class="mono num">{{ row.keys }}</span></template>
+          </el-table-column>
+          <el-table-column prop="expires" label="带过期" width="140" align="right">
+            <template #default="{ row }"><span class="mono num">{{ row.expires }}</span></template>
+          </el-table-column>
+          <el-table-column prop="avgTtl" label="平均 TTL (ms)" align="right">
+            <template #default="{ row }"><span class="mono num">{{ row.avgTtl }}</span></template>
+          </el-table-column>
+        </el-table>
+      </div>
+    </section>
 
-    <div class="panel" data-testid="info-sections-panel">
+    <section class="panel" data-testid="info-sections-panel">
       <div class="config-head">
         <div class="section-heading">
-          <div class="card-title" style="margin-bottom: 0">内核扩展段落（INFO Sections）</div>
-          <span v-if="allSections.length" class="section-meta">
+          <div class="card-title no-gap">内核扩展段落（INFO Sections）</div>
+          <span v-if="allSections.length" class="section-meta num">
             共 {{ visibleSections.length }} 段
           </span>
         </div>
@@ -229,7 +277,8 @@ onMounted(load)
             placeholder="过滤指标键或值，如 memtable / rdb"
             clearable
             size="small"
-            style="width: 240px"
+            class="mono"
+            style="width: 244px"
           />
           <el-button
             size="small"
@@ -264,50 +313,57 @@ onMounted(load)
           :data-section="sec.name"
           @click="activeSectionName = sec.name"
         >
-          <span class="tab-name">{{ sec.name }}</span>
+          <span class="tab-name mono">{{ sec.name }}</span>
           <span v-if="sec.label !== sec.name" class="tab-label">{{ sec.label }}</span>
-          <span class="tab-count">{{ countSectionMatches(sec, sectionFilter) }}</span>
+          <span class="tab-count num">{{ countSectionMatches(sec, sectionFilter) }}</span>
         </button>
       </div>
 
-      <el-table
-        v-if="visibleSections.length"
-        :data="activeSectionEntries"
-        size="small"
-        max-height="360"
-        :empty-text="sectionFilter.trim() ? '当前段落无匹配指标' : '当前段落暂无指标'"
-      >
-        <el-table-column prop="key" label="指标键" min-width="240">
-          <template #default="{ row }"><span class="mono">{{ row.key }}</span></template>
-        </el-table-column>
-        <el-table-column prop="value" label="值" min-width="200">
-          <template #default="{ row }"><span class="mono">{{ row.value }}</span></template>
-        </el-table-column>
-      </el-table>
+      <div v-if="visibleSections.length" class="table-frame">
+        <el-table
+          :data="activeSectionEntries"
+          size="small"
+          max-height="360"
+          :empty-text="sectionFilter.trim() ? '当前段落无匹配指标' : '当前段落暂无指标'"
+        >
+          <el-table-column prop="key" label="指标键" min-width="240" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono key-text">{{ row.key }}</span></template>
+          </el-table-column>
+          <el-table-column prop="value" label="值" min-width="200" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono num">{{ row.value }}</span></template>
+          </el-table-column>
+        </el-table>
+      </div>
       <div v-else class="empty-sections">内核未返回 INFO 段落</div>
-    </div>
+    </section>
 
-    <div class="panel">
+    <section class="panel">
       <div class="config-head">
-        <div class="card-title" style="margin-bottom: 0">配置（只读）</div>
+        <div class="card-title no-gap">配置（只读）</div>
         <el-input
           v-model="configFilter"
           placeholder="过滤配置项，如 slowlog"
           clearable
-          style="width: 220px"
+          size="small"
+          class="mono"
+          style="width: 224px"
         />
       </div>
-      <el-table
-        :data="configEntries"
-        size="small"
-        empty-text="内核未返回配置"
-      >
-        <el-table-column prop="key" label="配置项" width="220" />
-        <el-table-column prop="value" label="值">
-          <template #default="{ row }"><span class="mono">{{ row.value }}</span></template>
-        </el-table-column>
-      </el-table>
-    </div>
+      <div class="table-frame">
+        <el-table
+          :data="configEntries"
+          size="small"
+          empty-text="内核未返回配置"
+        >
+          <el-table-column prop="key" label="配置项" width="240" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono key-text">{{ row.key }}</span></template>
+          </el-table-column>
+          <el-table-column prop="value" label="值" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono">{{ row.value }}</span></template>
+          </el-table-column>
+        </el-table>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -318,8 +374,8 @@ onMounted(load)
 
 .kv :deep(.el-descriptions__label) {
   width: 96px;
-  font-size: var(--text-sm);
-  color: var(--text-2) !important;
+  font-size: var(--text-xs);
+  color: var(--text-3) !important;
 }
 
 .kv :deep(.el-descriptions__content) {
@@ -342,6 +398,7 @@ onMounted(load)
 .kv :deep(tr:last-child) {
   border-bottom: none;
 }
+
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(248px, 1fr));
@@ -352,8 +409,13 @@ onMounted(load)
 .card-title {
   font-size: var(--text-base);
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text);
   margin-bottom: 10px;
+}
+
+.card-title.no-gap {
+  margin-bottom: 0;
 }
 
 .config-head {
@@ -369,6 +431,16 @@ onMounted(load)
   margin-top: 14px;
 }
 
+.table-frame {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.key-text {
+  color: var(--text);
+}
+
 .section-heading {
   display: flex;
   align-items: center;
@@ -379,8 +451,9 @@ onMounted(load)
   font-size: var(--text-xs);
   color: var(--text-2);
   padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--surface-2, rgba(148, 163, 184, 0.14));
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-soft);
+  background: var(--surface-2);
 }
 
 .section-tools {
@@ -393,7 +466,7 @@ onMounted(load)
 .section-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 7px;
   margin-bottom: 12px;
 }
 
@@ -402,23 +475,25 @@ onMounted(load)
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--line-soft);
-  background: transparent;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
   color: var(--text-1);
   font-size: var(--text-xs);
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+  transition: border-color var(--dur) var(--ease), background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease), opacity var(--dur) var(--ease);
 }
 
 .section-tab:hover {
-  border-color: var(--el-color-primary);
+  border-color: var(--line-strong);
+  background: var(--surface);
 }
 
 .section-tab.active {
-  border-color: var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
-  color: var(--el-color-primary);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -432,26 +507,26 @@ onMounted(load)
 }
 
 .section-tab.active .tab-label {
-  color: var(--el-color-primary);
+  color: var(--accent);
 }
 
 .tab-count {
   padding: 0 6px;
-  border-radius: 999px;
-  font-variant-numeric: tabular-nums;
-  background: rgba(148, 163, 184, 0.18);
+  border-radius: var(--radius-pill);
+  background: var(--surface-3);
   color: var(--text-2);
+  font-size: var(--text-xs);
 }
 
 .section-tab.active .tab-count {
-  background: var(--el-color-primary);
-  color: #fff;
+  background: var(--accent);
+  color: var(--text-inverse);
 }
 
 .empty-sections {
   padding: 24px 0;
   text-align: center;
-  color: var(--text-2);
+  color: var(--text-3);
   font-size: var(--text-sm);
 }
 

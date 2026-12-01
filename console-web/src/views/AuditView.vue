@@ -112,6 +112,12 @@ async function exportCsv() {
   }
 }
 
+function splitDateTime(ts?: string | null): [string, string] {
+  if (!ts) return ['—', '']
+  const parts = ts.trim().split(/[ T]/)
+  return parts.length >= 2 ? [parts[0], parts[1].slice(0, 8)] : [ts, '']
+}
+
 onMounted(load)
 </script>
 
@@ -120,9 +126,11 @@ onMounted(load)
     <div class="page-header">
       <div>
         <h2 class="page-title">审计日志</h2>
-        <p class="page-subtitle">所有写操作、登录行为与危险命令均留痕；支持按动作、操作人、结果与时间区间筛选</p>
+        <p class="page-subtitle">所有写操作、登录行为与危险命令均留痕；支持按动作、操作人、Request ID 与时间区间筛选。</p>
       </div>
-      <el-button :loading="exporting" @click="exportCsv">导出 CSV</el-button>
+      <div class="header-actions">
+        <el-button size="small" :loading="exporting" @click="exportCsv">导出 CSV</el-button>
+      </div>
     </div>
 
     <div class="panel">
@@ -132,7 +140,7 @@ onMounted(load)
           :fetch-suggestions="suggestActions"
           placeholder="动作，如 KEY_DELETE"
           clearable
-          style="width: 190px"
+          class="f-action mono"
           @keyup.enter="load"
         />
         <el-input v-model="username" placeholder="操作人" clearable class="f-user" @keyup.enter="load" />
@@ -149,48 +157,67 @@ onMounted(load)
           end-placeholder="结束日期"
           class="f-range"
         />
-        <el-button type="primary" @click="page = 1; load()">查询</el-button>
-        <el-button @click="reset">重置</el-button>
+        <el-button type="primary" size="small" @click="page = 1; load()">查询</el-button>
+        <el-button size="small" @click="reset">重置</el-button>
       </PageToolbar>
-      <el-table :data="rows" size="small">
-        <template #empty>
-          <EmptyState title="没有匹配的审计记录" description="调整筛选条件，或清空筛选查看全部操作。" />
-        </template>
-        <el-table-column prop="createdAt" label="时间" width="180" />
-        <el-table-column prop="username" label="操作人" width="120" />
-        <el-table-column label="动作" width="190">
-          <template #default="{ row }">
-            <StatusBadge :label="row.action" tone="neutral" mono />
+
+      <div class="table-frame">
+        <el-table :data="rows" size="small">
+          <template #empty>
+            <div class="empty-pad">
+              <EmptyState title="没有匹配的审计记录" description="调整筛选条件，或清空筛选查看全部操作。" />
+            </div>
           </template>
-        </el-table-column>
-        <el-table-column prop="target" label="对象" min-width="200" show-overflow-tooltip />
-        <el-table-column prop="detail" label="详情" min-width="180" show-overflow-tooltip />
-        <el-table-column prop="ip" label="来源 IP" width="136" />
-        <el-table-column label="Request ID" width="150">
-          <template #default="{ row }">
-            <el-tooltip v-if="row.requestId" :content="`${row.requestId}（点击复制）`" placement="top">
-              <el-button
-                link
-                size="small"
-                class="mono req-link"
-                @click="copyRequestId(row.requestId)"
-              >
-                {{ row.requestId.length > 14 ? `${row.requestId.slice(0, 14)}…` : row.requestId }}
-              </el-button>
-            </el-tooltip>
-            <span v-else class="muted">—</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="结果" width="94">
-          <template #default="{ row }">
-            <StatusBadge
-              :label="row.success ? '成功' : '失败'"
-              :tone="row.success ? 'success' : 'danger'"
-              dot
-            />
-          </template>
-        </el-table-column>
-      </el-table>
+          <el-table-column prop="createdAt" label="时间" width="104">
+            <template #default="{ row }">
+              <div class="time-stack mono num">
+                <span class="time-date">{{ splitDateTime(row.createdAt)[0] }}</span>
+                <span v-if="splitDateTime(row.createdAt)[1]" class="time-clock">{{ splitDateTime(row.createdAt)[1] }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column prop="username" label="操作人" width="102" show-overflow-tooltip>
+            <template #default="{ row }"><span class="name-strong">{{ row.username }}</span></template>
+          </el-table-column>
+          <el-table-column label="动作" width="166">
+            <template #default="{ row }">
+              <StatusBadge :label="row.action" tone="neutral" mono />
+            </template>
+          </el-table-column>
+          <el-table-column prop="target" label="对象" min-width="148" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono">{{ row.target || '—' }}</span></template>
+          </el-table-column>
+          <el-table-column prop="detail" label="详情" min-width="156" show-overflow-tooltip />
+          <el-table-column prop="ip" label="来源 IP" width="112">
+            <template #default="{ row }"><span class="mono num muted">{{ row.ip || '—' }}</span></template>
+          </el-table-column>
+          <el-table-column label="Request ID" width="148">
+            <template #default="{ row }">
+              <el-tooltip v-if="row.requestId" :content="`${row.requestId}（点击复制）`" placement="top" :trigger="['hover', 'focus']">
+                <el-button
+                  link
+                  size="small"
+                  class="mono req-link"
+                  @click="copyRequestId(row.requestId)"
+                >
+                  {{ row.requestId.length > 14 ? `${row.requestId.slice(0, 14)}…` : row.requestId }}
+                </el-button>
+              </el-tooltip>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="结果" width="90" align="right">
+            <template #default="{ row }">
+              <StatusBadge
+                :label="row.success ? '成功' : '失败'"
+                :tone="row.success ? 'success' : 'danger'"
+                dot
+              />
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+
       <el-pagination
         v-model:current-page="page"
         :page-size="size"
@@ -204,33 +231,77 @@ onMounted(load)
 </template>
 
 <style scoped>
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.table-frame {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.empty-pad {
+  padding: 10px 16px;
+}
+
+.name-strong {
+  font-weight: 500;
+  color: var(--text);
+}
+
 .pager {
   margin-top: 14px;
   justify-content: flex-end;
 }
 
+.f-action {
+  width: 184px;
+}
+
 .f-user {
-  width: 124px;
+  width: 120px;
 }
 
 .f-req {
-  width: 156px;
+  width: 152px;
+}
+
+.f-result {
+  width: 104px;
+}
+
+.f-range {
+  width: 240px;
 }
 
 .req-link {
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   padding: 0;
 }
 
 .muted {
   color: var(--text-3);
+  font-size: var(--text-xs);
 }
 
-.f-result {
-  width: 110px;
+.time-stack {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.4;
 }
 
-.f-range {
-  width: 250px;
+.time-date {
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.time-clock {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+  white-space: nowrap;
 }
 </style>

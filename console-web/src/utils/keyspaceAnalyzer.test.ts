@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { CHART_COLORS } from './chartTheme'
 import { buildPrefixChartOption, buildTtlChartOption, formatBigKeySize } from './keyspaceAnalyzer'
 
 describe('keyspaceAnalyzer utils', () => {
@@ -9,7 +10,7 @@ describe('keyspaceAnalyzer utils', () => {
     expect(formatBigKeySize(42, 'items')).toBe('42 items')
   })
 
-  it('builds prefix and ttl chart options without empty crashes', () => {
+  it('builds prefix and ttl chart options using non-colliding monochrome sequential ramp', () => {
     const prefixOpt = buildPrefixChartOption([
       { prefix: 'cache:*', keyCount: 80, totalSizeUnits: 4096, sharePercent: 80 },
       { prefix: 'user:*', keyCount: 20, totalSizeUnits: 512, sharePercent: 20 }
@@ -23,7 +24,13 @@ describe('keyspaceAnalyzer utils', () => {
       between1hAnd24h: 25,
       over24h: 15
     })
-    const series = ttlOpt.series as Array<{ data: Array<{ value: number }> }>
+    const series = ttlOpt.series as Array<{ data: Array<{ value: number; itemStyle: { color: string } }> }>
     expect(series[0].data.map((d) => d.value)).toEqual([50, 10, 25, 15])
+    expect(series[0].data.map((d) => d.itemStyle.color)).toEqual([
+      CHART_COLORS.ttlNone,
+      CHART_COLORS.ttlShort,
+      CHART_COLORS.ttlMid,
+      CHART_COLORS.ttlLong
+    ])
   })
 })
