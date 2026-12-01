@@ -38,6 +38,8 @@ import io.tieringkv.storage.cache.SampledLfuPolicy;
 import io.tieringkv.storage.cache.SegmentLFUPolicy;
 import io.tieringkv.storage.cache.TrackingStorageEngine;
 import io.tieringkv.storage.cold.ColdMigration;
+import io.tieringkv.storage.archive.LocalFilesystemArchiveStore;
+import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.io.IOStatistics;
 import io.tieringkv.storage.tiering.TieringController;
@@ -205,13 +207,28 @@ public final class Main {
                 Path.of(config.storage().snapshotDir()),
                 config.storage().maxRetainedSnapshots(),
                 walManager, memTable, cold, vectorRegistry, vectorCheckpointFile, observability.vector());
+        WalArchiver walArchiver = null;
+        if (config.wal().archive() != null && config.wal().archive().enabled()) {
+            LocalFilesystemArchiveStore archiveStore = new LocalFilesystemArchiveStore(
+                    Path.of(config.wal().archive().localDir()));
+            walArchiver = new WalArchiver(
+                    walManager,
+                    archiveStore,
+                    config.wal().archive().pollIntervalMillis(),
+                    config.wal().archive().timeoutSeconds());
+            walArchiver.start();
+            log.info("WAL continuous archiving enabled: localDir={}, pollMs={}, timeoutSec={}",
+                    archiveStore.rootDir(),
+                    config.wal().archive().pollIntervalMillis(),
+                    config.wal().archive().timeoutSeconds());
+        }
         // 可观测性收敛（ADR-0355）：INFO 输出 Redis 兼容标准 section，
         // 供 Web 控制台解析真实运行态
         ServerInfoProvider serverInfo = new ServerInfoProvider(
                 metrics, memoryManager, syncStorage::size,
                 config.server().port(), ServerVersion.current(),
                 tiering.metrics(), blockCache.statistics()::snapshot,
-                null, snapshotCoordinator, walManager); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
+                null, snapshotCoordinator, walManager, walArchiver); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
         Map<String, Supplier<String>> infoSections =
                 new HashMap<>(observability.infoSections());
         infoSections.putAll(serverInfo.sections());
@@ -274,7 +291,7 @@ public final class Main {
         };
         ShutdownManager shutdownManager = new ShutdownManager(
                 server, metrics, walManager, memTable, config.tiering().drainTimeoutMillis(),
-                managementHttp, snapshotCoordinator, vectorCloser, executor, tiering, cold, walManager);
+                managementHttp, snapshotCoordinator, walArchiver, vectorCloser, executor, tiering, cold, walManager);
         server.start();
         log.info("Tiering-KV listening on {}", server.boundPort());
         Runtime.getRuntime().addShutdownHook(new Thread(shutdownManager::shutdown));

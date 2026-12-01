@@ -26,6 +26,8 @@ import io.tieringkv.storage.wal.WALConfig;
 import io.tieringkv.storage.wal.WALManager;
 import io.tieringkv.storage.wal.WALStorageEngine;
 import io.tieringkv.config.TieringConfig;
+import io.tieringkv.storage.archive.LocalFilesystemArchiveStore;
+import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
 import io.tieringkv.storage.snapshot.SnapshotVerifier;
 import io.tieringkv.vector.collection.VectorCollectionRegistry;
@@ -308,7 +310,58 @@ class BgsaveAndLastSaveCommandTest {
                 assertThat(persistenceInfo)
                         .contains("consistent_snapshot_id:" + vr.manifest().snapshotId() + "\r\n")
                         .contains("consistent_snapshot_barrier_us:")
-                        .contains("consistent_snapshot_clear_epoch:0\r\n");
+                        .contains("consistent_snapshot_clear_epoch:0\r\n")
+                        .contains("wal_archive_enabled:0\r\n");
+            } finally {
+                coordinator.close();
+            }
+        } finally {
+            memTable.close();
+        }
+    }
+
+    @Test
+    void k32WalArchiveConfigAndInfoPersistenceExposeArchiverMetrics() throws Exception {
+        Path walDir = tempDir.resolve("k32-wal");
+        Path archiveDir = tempDir.resolve("k32-archive");
+        Path yaml = tempDir.resolve("k32-config.yml");
+        Files.writeString(yaml, """
+                storage:
+                  data-dir: %s
+                wal:
+                  archive:
+                    enabled: true
+                    local-dir: %s
+                    poll-interval-ms: 1000
+                    timeout-seconds: 30
+                """.formatted(tempDir.toString().replace("\\", "/"),
+                archiveDir.toString().replace("\\", "/")), StandardCharsets.UTF_8);
+        TieringConfig cfg = TieringConfig.load(yaml);
+        cfg.validate();
+        assertThat(cfg.wal().archive().enabled()).isTrue();
+        assertThat(cfg.wal().archive().localDir()).isEqualTo(archiveDir.toString().replace("\\", "/"));
+        assertThat(cfg.wal().archive().pollIntervalMillis()).isEqualTo(1000L);
+        assertThat(cfg.wal().archive().timeoutSeconds()).isEqualTo(30L);
+
+        MemTable memTable = MemTable.create(new MemoryManager(8 * 1024 * 1024));
+        try (WALManager wal = new WALManager(new WALConfig(walDir, 256 * 1024L, WALConfig.FsyncPolicy.NO));
+             LocalFilesystemArchiveStore store = new LocalFilesystemArchiveStore(archiveDir);
+             WalArchiver archiver = new WalArchiver(wal, store, 60_000L, 0L)) {
+            WALStorageEngine walStorage = new WALStorageEngine(wal, memTable);
+            walStorage.put("a".getBytes(StandardCharsets.UTF_8), "1".getBytes(StandardCharsets.UTF_8));
+            wal.flushAndForce();
+            archiver.archiveNow(true, false);
+
+            PhysicalSnapshotCoordinator coordinator = new PhysicalSnapshotCoordinator(() -> {});
+            try {
+                ServerInfoProvider info = new ServerInfoProvider(
+                        new MetricsRegistry(), new MemoryManager(8 * 1024 * 1024), memTable::size,
+                        6379, "6.4.0", null, null, null, coordinator, wal, archiver);
+                String text = info.sections().get("persistence").get();
+                assertThat(text)
+                        .contains("wal_archive_enabled:1\r\n")
+                        .contains("wal_archive_segments_total:1\r\n")
+                        .contains("wal_archive_min_sequence:1\r\n");
             } finally {
                 coordinator.close();
             }
