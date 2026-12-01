@@ -120,6 +120,22 @@ public final class CommandRegistry {
             RuntimeConfigBridge runtimeConfig,
             SlowLog slowLog,
             io.tieringkv.lifecycle.PhysicalSnapshotCoordinator snapshotCoordinator) {
+        return createDefaultWithRuntime(infoProvider, sections, registry,
+                metrics, vectorMetrics, aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, null);
+    }
+
+    /** Wave 4 K3-3 完整运行时接线（ADR-0378）：附加 @admin 只读 SNAPSHOT.VERIFY / PITR.WINDOW / PITR.PLAN。 */
+    public static CommandRegistry createDefaultWithRuntime(
+            Supplier<String> infoProvider,
+            Map<String, Supplier<String>> sections,
+            VectorCollectionRegistry registry,
+            MultiModelMetricsRegistry metrics,
+            VectorMetricsRegistry vectorMetrics,
+            AclPolicy aclPolicy,
+            RuntimeConfigBridge runtimeConfig,
+            SlowLog slowLog,
+            io.tieringkv.lifecycle.PhysicalSnapshotCoordinator snapshotCoordinator,
+            io.tieringkv.storage.archive.ArchiveStore archiveStore) {
         List<Command> extra = new java.util.ArrayList<>();
         if (registry != null) {
             extra.addAll(List.of(
@@ -159,6 +175,9 @@ public final class CommandRegistry {
         if (snapshotCoordinator != null) {
             extra.add(new BgsaveCommand(snapshotCoordinator));
             extra.add(new LastSaveCommand(snapshotCoordinator));
+            extra.add(new SnapshotVerifyCommand(snapshotCoordinator, archiveStore));
+            extra.add(new PitrCommand("pitr.window", snapshotCoordinator, archiveStore));
+            extra.add(new PitrCommand("pitr.plan", snapshotCoordinator, archiveStore));
         }
         return build(infoProvider, sections, extra, aclPolicy);
     }

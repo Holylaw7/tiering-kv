@@ -2,12 +2,17 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Finished, FolderAdd, Refresh } from '@element-plus/icons-vue'
-import { backupApi } from '@/api'
+import { backupApi, pitrApi } from '@/api'
 import type {
   BackupRecord,
   BackupScheduleRequest,
   BackupScheduleView,
   CheckpointStatusView,
+  PitrPlanApproveRequest,
+  PitrPlanView,
+  PitrPreviewRequest,
+  PitrPreviewView,
+  PitrWindowView,
   RestorePreviewView
 } from '@/api/types'
 import { useInstanceStore } from '@/stores/instance'
@@ -17,6 +22,8 @@ import StatCard from '@/components/StatCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import BackupSchedulePanel from '@/components/backups/BackupSchedulePanel.vue'
 import BackupRecordTable from '@/components/backups/BackupRecordTable.vue'
+import PitrPlanDialog from '@/components/backups/PitrPlanDialog.vue'
+import PitrRecoveryPanel from '@/components/backups/PitrRecoveryPanel.vue'
 import RestorePreviewDialog from '@/components/backups/RestorePreviewDialog.vue'
 
 const store = useInstanceStore()
@@ -41,6 +48,21 @@ const restoreSubmitting = ref(false)
 const restoreTarget = ref<BackupRecord | null>(null)
 const restorePreview = ref<RestorePreviewView | null>(null)
 const restoreCreateSafetySnapshot = ref(true)
+
+const pitrWindow = ref<PitrWindowView | null>(null)
+const pitrWindowError = ref('')
+const pitrPlans = ref<PitrPlanView[]>([])
+const pitrLoading = ref(false)
+const verifyingSnapshotId = ref<string | null>(null)
+const pitrDialogVisible = ref(false)
+const pitrInitialSnapshotId = ref<string | undefined>(undefined)
+const pitrPreview = ref<PitrPreviewView | null>(null)
+const pitrPreviewLoading = ref(false)
+const pitrApproving = ref(false)
+
+const selectedInstanceName = computed(() =>
+  store.list.find((item) => item.id === store.selectedId)?.name ?? ''
+)
 
 const filteredRows = computed(() => {
   if (!statusFilter.value) return rows.value
@@ -75,13 +97,90 @@ async function loadCheckpointStatus() {
   }
 }
 
+async function loadPitrState() {
+  if (!store.selectedId) {
+    pitrWindow.value = null
+    pitrWindowError.value = ''
+    pitrPlans.value = []
+    return
+  }
+  pitrLoading.value = true
+  try {
+    pitrWindowError.value = ''
+    const [win, plans] = await Promise.all([
+      pitrApi.window(store.selectedId),
+      pitrApi.plans(store.selectedId)
+    ])
+    pitrWindow.value = win
+    pitrPlans.value = plans
+  } catch (err: unknown) {
+    pitrWindow.value = null
+    pitrWindowError.value = err instanceof Error ? err.message : 'PITR 窗口读取失败'
+  } finally {
+    pitrLoading.value = false
+  }
+}
+
+async function verifyPhysicalSnapshot(snapshotId?: string) {
+  if (!store.selectedId) return
+  verifyingSnapshotId.value = snapshotId ?? 'LATEST'
+  try {
+    const res = await pitrApi.verifySnapshot(store.selectedId, snapshotId)
+    if (!res.supported) {
+      ElMessage.warning(res.errors[0] || '目标实例不支持 SNAPSHOT.VERIFY')
+    } else if (res.valid) {
+      ElMessage.success(
+        `快照 ${res.snapshotId ?? 'LATEST'} 校验通过（${res.fileCount} 个文件，${res.archivedInStore ? '已入归档' : '仅本地'}）`
+      )
+    } else {
+      ElMessage.error(`快照校验失败：${res.errors.join('; ') || '未知错误'}`)
+    }
+    await loadPitrState()
+  } finally {
+    verifyingSnapshotId.value = null
+  }
+}
+
+function openPitrWizard(snapshotId?: string) {
+  pitrInitialSnapshotId.value = snapshotId
+  pitrPreview.value = null
+  pitrDialogVisible.value = true
+}
+
+async function runPitrPreview(payload: PitrPreviewRequest) {
+  pitrPreviewLoading.value = true
+  try {
+    pitrPreview.value = await pitrApi.preview(payload)
+    if (pitrPreview.value.valid) {
+      ElMessage.success(`Dry-Run 预演通过：需重放 ${pitrPreview.value.segmentsToReplay} 个 WAL 段`)
+    } else {
+      ElMessage.error(pitrPreview.value.error || 'Dry-Run 预演失败')
+    }
+  } finally {
+    pitrPreviewLoading.value = false
+  }
+}
+
+async function approvePitrPlan(payload: PitrPlanApproveRequest) {
+  pitrApproving.value = true
+  try {
+    const saved = await pitrApi.approvePlan(payload)
+    ElMessage.success(`已生成审批计划 #${saved.id} 并写入审计台账`)
+    pitrDialogVisible.value = false
+    await loadPitrState()
+  } finally {
+    pitrApproving.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   try {
     await Promise.all([
       backupApi.list().then((list) => { rows.value = list }),
       backupApi.schedules().then((list) => { schedules.value = list }),
-      loadCheckpointStatus()
+      loadCheckpointStatus(),
+      loadPitrState()
     ])
   } finally {
     loading.value = false
@@ -360,7 +459,10 @@ function download(row: BackupRecord) {
     .catch(() => ElMessage.error('下载失败'))
 }
 
-watch(() => store.selectedId, loadCheckpointStatus)
+watch(() => store.selectedId, () => {
+  void loadCheckpointStatus()
+  void loadPitrState()
+})
 onMounted(async () => {
   await load()
   const running = rows.value.find((row) => row.status === 'RUNNING')
@@ -438,6 +540,19 @@ onUnmounted(stopPolling)
       </el-button>
     </div>
 
+    <PitrRecoveryPanel
+      v-if="store.selectedId"
+      :window="pitrWindow"
+      :window-error="pitrWindowError"
+      :plans="pitrPlans"
+      :loading="pitrLoading"
+      :verifying-snapshot-id="verifyingSnapshotId"
+      :can-operate="auth.canOperate"
+      @refresh="loadPitrState"
+      @verify-snapshot="verifyPhysicalSnapshot"
+      @open-wizard="openPitrWizard"
+    />
+
     <BackupSchedulePanel
       v-model:dialog-visible="scheduleDialogVisible"
       :schedules="schedules"
@@ -474,6 +589,21 @@ onUnmounted(stopPolling)
       :preview-loading="restorePreviewLoading"
       :submitting="restoreSubmitting"
       @confirm="confirmRestore"
+    />
+
+    <PitrPlanDialog
+      v-model="pitrDialogVisible"
+      :instance-id="store.selectedId"
+      :instance-name="selectedInstanceName"
+      :snapshots="pitrWindow?.snapshots ?? []"
+      :initial-snapshot-id="pitrInitialSnapshotId"
+      :default-latest-ts="pitrWindow?.latestTimestampMillis"
+      :preview="pitrPreview"
+      :preview-loading="pitrPreviewLoading"
+      :approving="pitrApproving"
+      :is-admin="auth.isAdmin"
+      @preview="runPitrPreview"
+      @approve="approvePitrPlan"
     />
   </div>
 </template>

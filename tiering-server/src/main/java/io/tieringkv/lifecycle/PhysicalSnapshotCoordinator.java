@@ -1,12 +1,15 @@
 package io.tieringkv.lifecycle;
 
 import io.tieringkv.observability.VectorMetricsRegistry;
+import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
 import io.tieringkv.storage.wal.WALManager;
 import io.tieringkv.vector.collection.VectorCollectionRegistry;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -54,8 +57,11 @@ public final class PhysicalSnapshotCoordinator implements AutoCloseable {
         }
     }
 
+    private static final Logger log = LoggerFactory.getLogger(PhysicalSnapshotCoordinator.class);
+
     private final SnapshotAction action;
     private final ConsistentSnapshotManager snapshotManager;
+    private final SnapshotArchiver snapshotArchiver;
     private final AtomicReference<ConsistentSnapshotManager.SnapshotResult> latestResult = new AtomicReference<>();
     private final ExecutorService executor;
     private final AtomicBoolean inProgress = new AtomicBoolean(false);
@@ -94,17 +100,35 @@ public final class PhysicalSnapshotCoordinator implements AutoCloseable {
             VectorCollectionRegistry vectorRegistry,
             Path compatVectorCheckpointFile,
             VectorMetricsRegistry vectorMetrics) {
+        this(snapshotDir, maxRetainedSnapshots, wal, memTable, cold, vectorRegistry,
+                compatVectorCheckpointFile, vectorMetrics, null);
+    }
+
+    /** K3-3 完整构造（ADR-0378）：附带可选基线快照归档器（本地提交成功后异步/容错上传至 ArchiveStore）。 */
+    public PhysicalSnapshotCoordinator(
+            Path snapshotDir,
+            int maxRetainedSnapshots,
+            WALManager wal,
+            MemTable memTable,
+            ColdStorageEngine cold,
+            VectorCollectionRegistry vectorRegistry,
+            Path compatVectorCheckpointFile,
+            VectorMetricsRegistry vectorMetrics,
+            SnapshotArchiver snapshotArchiver) {
         ConsistentSnapshotManager manager = createManagerIfConfigured(
                 snapshotDir, maxRetainedSnapshots, wal, memTable, cold, vectorRegistry, compatVectorCheckpointFile);
         this.snapshotManager = manager;
+        this.snapshotArchiver = snapshotArchiver;
         this.action = buildDefaultAction(
-                manager, wal, memTable, cold, vectorRegistry, compatVectorCheckpointFile, vectorMetrics, latestResult);
+                manager, wal, memTable, cold, vectorRegistry, compatVectorCheckpointFile,
+                vectorMetrics, snapshotArchiver, latestResult);
         this.executor = createExecutor();
     }
 
     public PhysicalSnapshotCoordinator(SnapshotAction action) {
         this.action = Objects.requireNonNull(action, "action");
         this.snapshotManager = null;
+        this.snapshotArchiver = null;
         this.executor = createExecutor();
     }
 
@@ -166,11 +190,22 @@ public final class PhysicalSnapshotCoordinator implements AutoCloseable {
             VectorCollectionRegistry vectorRegistry,
             Path vectorCheckpointFile,
             VectorMetricsRegistry vectorMetrics,
+            SnapshotArchiver snapshotArchiver,
             AtomicReference<ConsistentSnapshotManager.SnapshotResult> latestResult) {
         return () -> {
             if (manager != null) {
                 ConsistentSnapshotManager.SnapshotResult result = manager.createSnapshot();
                 latestResult.set(result);
+                // 失败隔离（ADR-0378）：本地 snapshots/snap-* 与 LATEST 已原子提交后才归档至 ArchiveStore；
+                // 远端抖动绝不回滚或影响本地有效快照，仅记录失败指标并允许补传重试
+                if (snapshotArchiver != null) {
+                    try {
+                        snapshotArchiver.archiveSnapshot(result.snapshotDir());
+                    } catch (Exception archiveEx) {
+                        log.warn("Snapshot {} committed locally but failed remote archive upload "
+                                + "(local snapshot preserved): {}", result.snapshotId(), archiveEx.getMessage());
+                    }
+                }
                 // 单机重启兼容收尾（屏障外）：将冷层 pending 刷入活跃冷目录，不干扰已提交不可变快照
                 if (cold != null) {
                     cold.flushPending();
@@ -209,6 +244,11 @@ public final class PhysicalSnapshotCoordinator implements AutoCloseable {
     /** 底层一致快照管理器（通过自定义 SnapshotAction 构造时为 null）。 */
     public ConsistentSnapshotManager snapshotManager() {
         return snapshotManager;
+    }
+
+    /** 可选基线快照异地归档器（关闭快照归档时为 null）。 */
+    public SnapshotArchiver snapshotArchiver() {
+        return snapshotArchiver;
     }
 
     /**

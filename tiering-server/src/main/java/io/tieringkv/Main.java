@@ -38,7 +38,10 @@ import io.tieringkv.storage.cache.SampledLfuPolicy;
 import io.tieringkv.storage.cache.SegmentLFUPolicy;
 import io.tieringkv.storage.cache.TrackingStorageEngine;
 import io.tieringkv.storage.cold.ColdMigration;
+import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.storage.archive.LocalFilesystemArchiveStore;
+import io.tieringkv.storage.archive.S3ArchiveStore;
+import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.io.IOStatistics;
@@ -203,25 +206,45 @@ public final class Main {
                 vectorStore, vectorDir, vectorCheckpointFile, config.vector().checkpointIntervalMillis());
         VectorCollectionRegistry vectorRegistry = VectorCollectionRegistry.ofDefault(vectorStore);
         vectorRegistry.configureCheckpoint(vectorDir);
-        PhysicalSnapshotCoordinator snapshotCoordinator = new PhysicalSnapshotCoordinator(
-                Path.of(config.storage().snapshotDir()),
-                config.storage().maxRetainedSnapshots(),
-                walManager, memTable, cold, vectorRegistry, vectorCheckpointFile, observability.vector());
+        ArchiveStore archiveStore = null;
         WalArchiver walArchiver = null;
+        SnapshotArchiver snapshotArchiver = null;
         if (config.wal().archive() != null && config.wal().archive().enabled()) {
-            LocalFilesystemArchiveStore archiveStore = new LocalFilesystemArchiveStore(
-                    Path.of(config.wal().archive().localDir()));
+            TieringConfig.Wal.Archive arcCfg = config.wal().archive();
+            String arcBackend = arcCfg.backend() == null
+                    ? "local"
+                    : arcCfg.backend().trim().toLowerCase(java.util.Locale.ROOT);
+            if ("s3".equals(arcBackend)) {
+                TieringConfig.Wal.Archive.S3 s3 = arcCfg.s3();
+                archiveStore = new S3ArchiveStore(new S3ArchiveStore.Config(
+                        s3.endpoint(), s3.region(), s3.bucket(), s3.prefix(),
+                        s3.accessKey(), s3.secretKey(), s3.pathStyle(), s3.autoCreateBucket(),
+                        null, null, 3, 200L));
+            } else {
+                archiveStore = new LocalFilesystemArchiveStore(Path.of(arcCfg.localDir()));
+            }
             walArchiver = new WalArchiver(
                     walManager,
                     archiveStore,
-                    config.wal().archive().pollIntervalMillis(),
-                    config.wal().archive().timeoutSeconds());
+                    arcCfg.pollIntervalMillis(),
+                    arcCfg.timeoutSeconds());
             walArchiver.start();
-            log.info("WAL continuous archiving enabled: localDir={}, pollMs={}, timeoutSec={}",
-                    archiveStore.rootDir(),
-                    config.wal().archive().pollIntervalMillis(),
-                    config.wal().archive().timeoutSeconds());
+            if (arcCfg.archiveSnapshots()) {
+                snapshotArchiver = new SnapshotArchiver(archiveStore);
+            }
+            log.info("WAL continuous archiving enabled: backend={}, location={}, archiveSnapshots={}, "
+                            + "pollMs={}, timeoutSec={}",
+                    archiveStore.backendType(),
+                    archiveStore.locationDescription(),
+                    arcCfg.archiveSnapshots(),
+                    arcCfg.pollIntervalMillis(),
+                    arcCfg.timeoutSeconds());
         }
+        PhysicalSnapshotCoordinator snapshotCoordinator = new PhysicalSnapshotCoordinator(
+                Path.of(config.storage().snapshotDir()),
+                config.storage().maxRetainedSnapshots(),
+                walManager, memTable, cold, vectorRegistry, vectorCheckpointFile,
+                observability.vector(), snapshotArchiver);
         // 可观测性收敛（ADR-0355）：INFO 输出 Redis 兼容标准 section，
         // 供 Web 控制台解析真实运行态
         ServerInfoProvider serverInfo = new ServerInfoProvider(
@@ -256,7 +279,7 @@ public final class Main {
                         serverInfo::render, Map.copyOf(infoSections),
                         vectorRegistry,
                         observability.multimodel(), observability.vector(),
-                        aclPolicy, runtimeConfig, slowLog, snapshotCoordinator),
+                        aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, archiveStore),
                 syncStorage, executor, memoryManager::isOverLimit, aclPolicy, slowLog);
         // 必须复用同一个 MetricsRegistry：否则 INFO 读取的实例与服务端
         // 实际埋点的实例不是同一个，qps/连接数会恒为 0（TD-082）

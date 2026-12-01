@@ -165,6 +165,16 @@ public final class LocalFilesystemArchiveStore implements ArchiveStore {
         Files.deleteIfExists(target);
     }
 
+    @Override
+    public String backendType() {
+        return "local";
+    }
+
+    @Override
+    public String locationDescription() {
+        return rootDir.toString();
+    }
+
     private Path resolveValidatedPath(String key) throws IOException {
         if (key == null || key.isBlank()) {
             throw new IOException("archive object key must not be blank");

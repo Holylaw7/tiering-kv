@@ -302,6 +302,108 @@ export interface CheckpointStatusView {
   lastError?: string
 }
 
+export interface PitrSnapshotSummary {
+  snapshotId: string
+  createdAtEpochMillis: number
+  clearEpoch: number
+  walShardCount: number
+  memTableEntries: number
+  coldTableCount: number
+  localAvailable: boolean
+  archivedInStore: boolean
+}
+
+export interface PitrWindowView {
+  supported: boolean
+  archiveEnabled: boolean
+  archiveBackend: string
+  archiveLocation: string
+  earliestTimestampMillis: number
+  latestTimestampMillis: number
+  vectorScope: string
+  snapshots: PitrSnapshotSummary[]
+}
+
+export interface SnapshotVerifyView {
+  supported: boolean
+  valid: boolean
+  snapshotId?: string
+  createdAtEpochMillis: number
+  clearEpoch: number
+  walShardCount: number
+  memTableEntries: number
+  coldTableCount: number
+  fileCount: number
+  archivedInStore: boolean
+  errors: string[]
+}
+
+export interface PitrGapDetail {
+  shardId: number
+  fromSequence: number
+  toSequence: number
+  reason: string
+}
+
+export interface PitrPreviewRequest {
+  instanceId: number
+  targetMode: 'LATEST' | 'TIMESTAMP'
+  targetTimestampMillis?: number
+  baseSnapshotId?: string
+  targetDataDir: string
+}
+
+export interface PitrPreviewView {
+  valid: boolean
+  selectedSnapshotId?: string
+  snapshotSource?: string
+  targetMode: string
+  targetTimestampMillis: number
+  baseCreatedAtEpochMillis: number
+  baseClearEpoch: number
+  estimatedClearEpoch: number
+  clearBarriersCrossed: number
+  shardCount: number
+  segmentsToReplay: number
+  bytesToReplay: number
+  vectorScope: string
+  archiveBackend: string
+  archiveLocation: string
+  gaps: PitrGapDetail[]
+  error?: string
+  cliCommand: string
+}
+
+export interface PitrPlanApproveRequest {
+  instanceId: number
+  targetMode: 'LATEST' | 'TIMESTAMP'
+  targetTimestampMillis?: number
+  baseSnapshotId?: string
+  targetDataDir: string
+  confirmInstanceName: string
+  note?: string
+}
+
+export interface PitrPlanView {
+  id: number
+  instanceId: number
+  instanceName: string
+  baseSnapshotId: string
+  targetMode: string
+  targetTimestampMillis: number
+  targetDataDir: string
+  archiveBackend: string
+  archiveLocation: string
+  segmentsToReplay: number
+  clearBarriersCrossed: number
+  vectorScope: string
+  cliCommand: string
+  status: string
+  approvedBy: string
+  note?: string
+  createdAt: string
+}
+
 export type BackupScheduleMode = 'LOGICAL' | 'CHECKPOINT'
 
 export interface BackupScheduleView {
