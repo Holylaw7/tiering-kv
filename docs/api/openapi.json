@@ -2612,6 +2612,15 @@
         },
         "type" : "object"
       },
+      "SseEmitter" : {
+        "properties" : {
+          "timeout" : {
+            "format" : "int64",
+            "type" : "integer"
+          }
+        },
+        "type" : "object"
+      },
       "SstableTable" : {
         "properties" : {
           "bytes" : {
@@ -5551,6 +5560,33 @@
           }
         },
         "tags" : [ "slow-log-controller" ]
+      }
+    },
+    "/api/v1/stream/dashboard" : {
+      "get" : {
+        "operationId" : "dashboardStream",
+        "parameters" : [ {
+          "in" : "query",
+          "name" : "instanceId",
+          "required" : false,
+          "schema" : {
+            "format" : "int64",
+            "type" : "integer"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/SseEmitter"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "stream-controller" ]
       }
     },
     "/api/v1/system/info" : {

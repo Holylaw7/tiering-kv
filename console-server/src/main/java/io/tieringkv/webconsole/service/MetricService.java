@@ -44,13 +44,23 @@ public class MetricService {
                 .findByInstanceIdAndCollectedAtBetweenOrderByCollectedAtAsc(instanceId, from, to);
         List<TrendPoint> result = new ArrayList<>(points.size());
         for (MetricPoint point : points) {
-            result.add(new TrendPoint(point.getCollectedAt().toString(),
-                    value(point.getQps()), value(point.getAvgLatencyMs()),
-                    intValue(point.getConnections()), longValue(point.getUsedMemory()),
-                    longValue(point.getTotalKeys()), longValue(point.getErrors()),
-                    longValue(point.getMaxMemory())));
+            result.add(toTrendPoint(point));
         }
         return result;
+    }
+
+    /** 将持久化指标点转换为前端趋势图表点 DTO（供 REST 与 SSE 共用）。 */
+    public static TrendPoint toTrendPoint(MetricPoint point) {
+        String time = point.getCollectedAt() == null ? "" : point.getCollectedAt().toString();
+        return new TrendPoint(
+                time,
+                value(point.getQps()),
+                value(point.getAvgLatencyMs()),
+                intValue(point.getConnections()),
+                longValue(point.getUsedMemory()),
+                longValue(point.getTotalKeys()),
+                longValue(point.getErrors()),
+                longValue(point.getMaxMemory()));
     }
 
     private static double value(Double raw) {

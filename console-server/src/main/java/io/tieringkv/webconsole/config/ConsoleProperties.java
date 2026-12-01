@@ -18,6 +18,7 @@ public class ConsoleProperties {
     private final Pool pool = new Pool();
     private final Security security = new Security();
     private final Kubernetes kubernetes = new Kubernetes();
+    private final Stream stream = new Stream();
 
     public Jwt getJwt() {
         return jwt;
@@ -53,6 +54,10 @@ public class ConsoleProperties {
 
     public Kubernetes getKubernetes() {
         return kubernetes;
+    }
+
+    public Stream getStream() {
+        return stream;
     }
 
     /** 启动引导：{@code name@host:port}，为空则沿用数据库中的实例。 */
@@ -477,5 +482,38 @@ public class ConsoleProperties {
         public void setConnectTimeoutMs(int connectTimeoutMs) { this.connectTimeoutMs = connectTimeoutMs; }
         public int getRequestTimeoutMs() { return requestTimeoutMs; }
         public void setRequestTimeoutMs(int requestTimeoutMs) { this.requestTimeoutMs = requestTimeoutMs; }
+    }
+
+    /** SSE 实时推送配置（Wave 4 U1-b / ADR-0375）。 */
+    public static class Stream {
+        private boolean enabled = true;
+        private int maxConnectionsPerUser = 5;
+        private int maxGlobalConnections = 200;
+        private long heartbeatIntervalMs = 20_000L;
+        private long standbyPollIntervalMs = 2_500L;
+        private long emitterTimeoutMs = 1_800_000L;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public int getMaxConnectionsPerUser() { return maxConnectionsPerUser; }
+        public void setMaxConnectionsPerUser(int maxConnectionsPerUser) {
+            this.maxConnectionsPerUser = maxConnectionsPerUser;
+        }
+        public int getMaxGlobalConnections() { return maxGlobalConnections; }
+        public void setMaxGlobalConnections(int maxGlobalConnections) {
+            this.maxGlobalConnections = maxGlobalConnections;
+        }
+        public long getHeartbeatIntervalMs() { return heartbeatIntervalMs; }
+        public void setHeartbeatIntervalMs(long heartbeatIntervalMs) {
+            this.heartbeatIntervalMs = heartbeatIntervalMs;
+        }
+        public long getStandbyPollIntervalMs() { return standbyPollIntervalMs; }
+        public void setStandbyPollIntervalMs(long standbyPollIntervalMs) {
+            this.standbyPollIntervalMs = standbyPollIntervalMs;
+        }
+        public long getEmitterTimeoutMs() { return emitterTimeoutMs; }
+        public void setEmitterTimeoutMs(long emitterTimeoutMs) {
+            this.emitterTimeoutMs = emitterTimeoutMs;
+        }
     }
 }

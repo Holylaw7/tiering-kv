@@ -126,6 +126,14 @@ console:
     token-path: ${CONSOLE_K8S_TOKEN_PATH:/var/run/secrets/kubernetes.io/serviceaccount/token}
     ca-cert-path: ${CONSOLE_K8S_CA_CERT_PATH:/var/run/secrets/kubernetes.io/serviceaccount/ca.crt}
     bearer-token: ${CONSOLE_K8S_BEARER_TOKEN:}
+  stream:
+    # SSE 实时推送配置（Wave 4 U1-b / ADR-0375，false 时前端自动降级为轮询）
+    enabled: ${CONSOLE_STREAM_ENABLED:true}
+    max-connections-per-user: ${CONSOLE_STREAM_MAX_PER_USER:5}
+    max-global-connections: ${CONSOLE_STREAM_MAX_GLOBAL:200}
+    heartbeat-interval-ms: ${CONSOLE_STREAM_HEARTBEAT_MS:20000}
+    standby-poll-interval-ms: ${CONSOLE_STREAM_STANDBY_POLL_MS:2500}
+    emitter-timeout-ms: ${CONSOLE_STREAM_EMITTER_TIMEOUT_MS:1800000}
 
 management:
   endpoints:
