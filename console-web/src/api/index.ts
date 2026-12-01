@@ -6,7 +6,9 @@ import type {
   InstanceView, JsonKeysView, JsonQueryView,
   K8sBackupTriggerResult, K8sClusterListView, K8sClusterSummary,
   KeyDetail, KeyScanPage, KeyspaceAnalysisView,
-  LoginResponse, OpLog, OverviewView, PageResult, RestorePreviewView, RestoreRequest, SlowLogView,
+  LoginResponse, OpLog, OverviewView, PageResult,
+  PitrPlanApproveRequest, PitrPlanView, PitrPreviewRequest, PitrPreviewView, PitrWindowView,
+  RestorePreviewView, RestoreRequest, SlowLogView, SnapshotVerifyView,
   SstableTableView, SystemInfo, TerminalHistory,
   TerminalResult, TimeSeriesKeysView, TimeSeriesPoint, TimeSeriesRangeView,
   TrendPoint, UserView, VectorCollectionsView, VectorSearchResultView, WebhookTestResult
@@ -120,6 +122,21 @@ export const backupApi = {
     http.delete<unknown, void>(`/backups/schedules/${id}`),
   runScheduleNow: (id: number) =>
     http.post<unknown, BackupScheduleRunResult>(`/backups/schedules/${id}/run-now`)
+}
+
+export const pitrApi = {
+  window: (instanceId: number) =>
+    http.get<unknown, PitrWindowView>('/pitr/window', { params: { instanceId } }),
+  verifySnapshot: (instanceId: number, snapshotId?: string) =>
+    http.post<unknown, SnapshotVerifyView>('/pitr/verify-snapshot', null, {
+      params: snapshotId ? { instanceId, snapshotId } : { instanceId }
+    }),
+  preview: (payload: PitrPreviewRequest) =>
+    http.post<unknown, PitrPreviewView>('/pitr/preview', payload),
+  approvePlan: (payload: PitrPlanApproveRequest) =>
+    http.post<unknown, PitrPlanView>('/pitr/plans', payload),
+  plans: (instanceId?: number) =>
+    http.get<unknown, PitrPlanView[]>('/pitr/plans', { params: instanceId ? { instanceId } : undefined })
 }
 
 export interface AuditQuery {

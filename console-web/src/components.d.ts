@@ -51,6 +51,8 @@ declare module 'vue' {
     InstanceSummaryStrip: typeof import('./components/dashboard/InstanceSummaryStrip.vue')['default']
     JsonTab: typeof import('./components/multimodel/JsonTab.vue')['default']
     PageToolbar: typeof import('./components/PageToolbar.vue')['default']
+    PitrPlanDialog: typeof import('./components/backups/PitrPlanDialog.vue')['default']
+    PitrRecoveryPanel: typeof import('./components/backups/PitrRecoveryPanel.vue')['default']
     RestorePreviewDialog: typeof import('./components/backups/RestorePreviewDialog.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

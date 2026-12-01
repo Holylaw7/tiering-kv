@@ -3,6 +3,7 @@ package io.tieringkv.observability;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.monitor.MetricsRegistry;
+import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.memory.MemoryManager;
 import io.tieringkv.storage.tiering.StorageMetrics;
@@ -336,6 +337,10 @@ public final class ServerInfoProvider {
         if (walArchiver != null) {
             WalArchiver.StatusSnapshot ar = walArchiver.status();
             sb.append("wal_archive_enabled:1\r\n")
+                    .append("wal_archive_backend:").append(walArchiver.store().backendType()).append("\r\n")
+                    .append("wal_archive_location:")
+                    .append(walArchiver.store().locationDescription().replace('\r', ' ').replace('\n', ' '))
+                    .append("\r\n")
                     .append("wal_archive_running:").append(ar.running() ? 1 : 0).append("\r\n")
                     .append("wal_archive_segments_total:").append(ar.totalArchivedSegments()).append("\r\n")
                     .append("wal_archive_bytes_total:").append(ar.totalArchivedBytes()).append("\r\n")
@@ -349,6 +354,24 @@ public final class ServerInfoProvider {
             }
         } else {
             sb.append("wal_archive_enabled:0\r\n");
+        }
+        SnapshotArchiver snapArchiver = snapshotCoordinator.snapshotArchiver();
+        if (snapArchiver != null) {
+            SnapshotArchiver.StatusSnapshot sa = snapArchiver.status();
+            sb.append("snapshot_archive_enabled:1\r\n")
+                    .append("snapshot_archive_total:").append(sa.totalArchivedSnapshots()).append("\r\n")
+                    .append("snapshot_archive_failed_total:").append(sa.failedAttempts()).append("\r\n")
+                    .append("snapshot_archive_last_time:").append(sa.lastArchivedEpochSeconds()).append("\r\n");
+            if (sa.lastArchivedSnapshotId() != null && !sa.lastArchivedSnapshotId().isBlank()) {
+                sb.append("snapshot_archive_last_id:").append(sa.lastArchivedSnapshotId()).append("\r\n");
+            }
+            if (sa.lastError() != null && !sa.lastError().isBlank()) {
+                sb.append("snapshot_archive_last_error:")
+                        .append(sa.lastError().replace('\r', ' ').replace('\n', ' '))
+                        .append("\r\n");
+            }
+        } else {
+            sb.append("snapshot_archive_enabled:0\r\n");
         }
         return sb.toString();
     }

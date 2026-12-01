@@ -948,6 +948,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/pitr/plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listPlans"];
+        put?: never;
+        post: operations["approvePlan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/pitr/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/pitr/verify-snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["verifySnapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/pitr/window": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["window"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/slowlog": {
         parameters: {
             query?: never;
@@ -1351,6 +1415,12 @@ export interface components {
             data?: components["schemas"]["InstanceView"][];
             message?: string;
         };
+        ApiResponseListPitrPlanView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["PitrPlanView"][];
+            message?: string;
+        };
         ApiResponseListTrendPoint: {
             /** Format: int32 */
             code?: number;
@@ -1400,6 +1470,24 @@ export interface components {
             data?: components["schemas"]["PageResultUserView"];
             message?: string;
         };
+        ApiResponsePitrPlanView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["PitrPlanView"];
+            message?: string;
+        };
+        ApiResponsePitrPreviewView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["PitrPreviewView"];
+            message?: string;
+        };
+        ApiResponsePitrWindowView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["PitrWindowView"];
+            message?: string;
+        };
         ApiResponsePurgeReport: {
             /** Format: int32 */
             code?: number;
@@ -1422,6 +1510,12 @@ export interface components {
             /** Format: int32 */
             code?: number;
             data?: components["schemas"]["SlowLogView"];
+            message?: string;
+        };
+        ApiResponseSnapshotVerifyView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["SnapshotVerifyView"];
             message?: string;
         };
         ApiResponseString: {
@@ -2036,6 +2130,115 @@ export interface components {
             lastSaveTime?: number;
             lastStatus?: string;
         };
+        PitrGapDetail: {
+            /** Format: int64 */
+            fromSequence?: number;
+            reason?: string;
+            /** Format: int32 */
+            shardId?: number;
+            /** Format: int64 */
+            toSequence?: number;
+        };
+        PitrPlanApproveRequest: {
+            baseSnapshotId?: string;
+            confirmInstanceName?: string;
+            /** Format: int64 */
+            instanceId?: number;
+            note?: string;
+            targetDataDir?: string;
+            targetMode?: string;
+            /** Format: int64 */
+            targetTimestampMillis?: number;
+        };
+        PitrPlanView: {
+            approvedBy?: string;
+            archiveBackend?: string;
+            archiveLocation?: string;
+            baseSnapshotId?: string;
+            /** Format: int32 */
+            clearBarriersCrossed?: number;
+            cliCommand?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            /** Format: int64 */
+            id?: number;
+            /** Format: int64 */
+            instanceId?: number;
+            instanceName?: string;
+            note?: string;
+            /** Format: int64 */
+            segmentsToReplay?: number;
+            status?: string;
+            targetDataDir?: string;
+            targetMode?: string;
+            /** Format: int64 */
+            targetTimestampMillis?: number;
+            vectorScope?: string;
+        };
+        PitrPreviewRequest: {
+            baseSnapshotId?: string;
+            /** Format: int64 */
+            instanceId?: number;
+            targetDataDir?: string;
+            targetMode?: string;
+            /** Format: int64 */
+            targetTimestampMillis?: number;
+        };
+        PitrPreviewView: {
+            archiveBackend?: string;
+            archiveLocation?: string;
+            /** Format: int64 */
+            baseClearEpoch?: number;
+            /** Format: int64 */
+            baseCreatedAtEpochMillis?: number;
+            /** Format: int64 */
+            bytesToReplay?: number;
+            /** Format: int32 */
+            clearBarriersCrossed?: number;
+            cliCommand?: string;
+            error?: string;
+            /** Format: int64 */
+            estimatedClearEpoch?: number;
+            gaps?: components["schemas"]["PitrGapDetail"][];
+            /** Format: int64 */
+            segmentsToReplay?: number;
+            selectedSnapshotId?: string;
+            /** Format: int32 */
+            shardCount?: number;
+            snapshotSource?: string;
+            targetMode?: string;
+            /** Format: int64 */
+            targetTimestampMillis?: number;
+            valid?: boolean;
+            vectorScope?: string;
+        };
+        PitrSnapshotSummary: {
+            archivedInStore?: boolean;
+            /** Format: int64 */
+            clearEpoch?: number;
+            /** Format: int32 */
+            coldTableCount?: number;
+            /** Format: int64 */
+            createdAtEpochMillis?: number;
+            localAvailable?: boolean;
+            /** Format: int32 */
+            memTableEntries?: number;
+            snapshotId?: string;
+            /** Format: int32 */
+            walShardCount?: number;
+        };
+        PitrWindowView: {
+            archiveBackend?: string;
+            archiveEnabled?: boolean;
+            archiveLocation?: string;
+            /** Format: int64 */
+            earliestTimestampMillis?: number;
+            /** Format: int64 */
+            latestTimestampMillis?: number;
+            snapshots?: components["schemas"]["PitrSnapshotSummary"][];
+            supported?: boolean;
+            vectorScope?: string;
+        };
         PrefixStat: {
             /** Format: int64 */
             keyCount?: number;
@@ -2141,6 +2344,25 @@ export interface components {
             supported?: boolean;
             /** Format: int64 */
             totalLen?: number;
+        };
+        SnapshotVerifyView: {
+            archivedInStore?: boolean;
+            /** Format: int64 */
+            clearEpoch?: number;
+            /** Format: int32 */
+            coldTableCount?: number;
+            /** Format: int64 */
+            createdAtEpochMillis?: number;
+            errors?: string[];
+            /** Format: int32 */
+            fileCount?: number;
+            /** Format: int32 */
+            memTableEntries?: number;
+            snapshotId?: string;
+            supported?: boolean;
+            valid?: boolean;
+            /** Format: int32 */
+            walShardCount?: number;
         };
         SseEmitter: {
             /** Format: int64 */
@@ -4047,6 +4269,121 @@ export interface operations {
                 };
                 content: {
                     "*/*": components["schemas"]["ApiResponseVectorSearchResultView"];
+                };
+            };
+        };
+    };
+    listPlans: {
+        parameters: {
+            query?: {
+                instanceId?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseListPitrPlanView"];
+                };
+            };
+        };
+    };
+    approvePlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PitrPlanApproveRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponsePitrPlanView"];
+                };
+            };
+        };
+    };
+    preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PitrPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponsePitrPreviewView"];
+                };
+            };
+        };
+    };
+    verifySnapshot: {
+        parameters: {
+            query: {
+                instanceId: number;
+                snapshotId?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseSnapshotVerifyView"];
+                };
+            };
+        };
+    };
+    window: {
+        parameters: {
+            query: {
+                instanceId: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponsePitrWindowView"];
                 };
             };
         };

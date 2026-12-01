@@ -235,11 +235,8 @@ public final class WalArchiver implements AutoCloseable {
         String sha256 = sha256Bounded(segmentPath, inspection.logicalBytes());
         String logKey = WalArchiveSegmentMeta.logObjectKey(shardId, sequence);
 
-        // 先上传不可变物理段 [0, logicalBytes)
-        try (InputStream bounded = new BoundedInputStream(Files.newInputStream(segmentPath),
-                inspection.logicalBytes())) {
-            store.putObject(logKey, bounded, inspection.logicalBytes(), sha256);
-        }
+        // 先流式上传不可变物理段 [0, logicalBytes)（S3 后端直走流式切片上传并支持重试）
+        store.putFileSlice(logKey, segmentPath, inspection.logicalBytes(), sha256);
 
         // 最后上传独立元对象 .meta.json 作为提交哨兵
         WalArchiveSegmentMeta meta = new WalArchiveSegmentMeta(
@@ -335,7 +332,7 @@ public final class WalArchiver implements AutoCloseable {
             throw new IllegalStateException("JDK missing SHA-256", ex);
         }
         byte[] buf = new byte[STREAM_BUFFER_BYTES];
-        try (InputStream in = new BoundedInputStream(Files.newInputStream(file), limitBytes)) {
+        try (InputStream in = new BoundedFileInputStream(Files.newInputStream(file), limitBytes)) {
             int n;
             while ((n = in.read(buf)) != -1) {
                 digest.update(buf, 0, n);
@@ -352,45 +349,5 @@ public final class WalArchiver implements AutoCloseable {
             long minClearEpoch,
             long maxClearEpoch,
             List<Long> clearEpochs) {
-    }
-
-    private static final class BoundedInputStream extends InputStream {
-        private final InputStream delegate;
-        private long remaining;
-
-        private BoundedInputStream(InputStream delegate, long limit) {
-            this.delegate = delegate;
-            this.remaining = Math.max(0L, limit);
-        }
-
-        @Override
-        public int read() throws IOException {
-            if (remaining <= 0L) {
-                return -1;
-            }
-            int b = delegate.read();
-            if (b != -1) {
-                remaining--;
-            }
-            return b;
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            if (remaining <= 0L) {
-                return -1;
-            }
-            int toRead = (int) Math.min(len, remaining);
-            int n = delegate.read(b, off, toRead);
-            if (n > 0) {
-                remaining -= n;
-            }
-            return n;
-        }
-
-        @Override
-        public void close() throws IOException {
-            delegate.close();
-        }
     }
 }

@@ -35,7 +35,7 @@ public final class AclPolicy {
 
     private static final Set<String> ADMIN_COMMANDS = Set.of(
             "acl", "config", "client", "command", "info", "slowlog",
-            "bgsave", "lastsave",
+            "bgsave", "lastsave", "snapshot.verify", "pitr.window", "pitr.plan",
             "flushdb", "flushall", "shutdown",
             "script", "eval", "evalsha", "vector.checkpoint");
 
@@ -53,7 +53,7 @@ public final class AclPolicy {
             "ping", "echo", "auth", "hello", "quit", "reset",
             "info", "dbsize", "flushdb", "flushall", "scan", "keys",
             "config", "client", "command", "acl", "slowlog",
-            "bgsave", "lastsave", "script",
+            "bgsave", "lastsave", "snapshot.verify", "pitr.window", "pitr.plan", "script",
             "eval", "evalsha", "multi", "exec", "discard", "unwatch",
             "publish", "subscribe", "unsubscribe", "psubscribe", "punsubscribe",
             "vector.list", "vector.checkpoint");
