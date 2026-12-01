@@ -2,6 +2,7 @@ package io.tieringkv.vector;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -14,6 +15,10 @@ public final class VectorStore {
 
     public void put(Embedding embedding) {
         embeddings.put(embedding.id(), embedding);
+    }
+
+    public Embedding get(String id) {
+        return embeddings.get(id);
     }
 
     public boolean delete(String id) {
@@ -31,6 +36,11 @@ public final class VectorStore {
     /** 全部向量快照（additive，ADR-0319：checkpoint/重建用）。 */
     public java.util.List<Embedding> embeddings() {
         return java.util.List.copyOf(embeddings.values());
+    }
+
+    /** 浅拷贝当前 id → Embedding 映射（供 COW 快照物化使用，ADR-0376）。 */
+    public Map<String, Embedding> copyEntries() {
+        return new HashMap<>(embeddings);
     }
 
     public List<ScoredEmbedding> search(float[] query, int topK) {

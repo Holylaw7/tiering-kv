@@ -32,7 +32,7 @@ import java.util.concurrent.Future;
  */
 public final class ShardedRecoveryManager {
 
-    static final String META_FILE = "META";
+    public static final String META_FILE = "META";
     private static final int FORMAT_VERSION_SHARDED = 2;
 
     private final WALConfig config;
@@ -389,17 +389,29 @@ public final class ShardedRecoveryManager {
         return -1;
     }
 
-    static void writeMeta(Path root, int shardCount) throws IOException {
+    public static void writeMeta(Path root, int shardCount) throws IOException {
         Files.createDirectories(root);
         Path tmp = root.resolve(META_FILE + ".tmp");
         Path target = root.resolve(META_FILE);
         String body = "formatVersion=" + FORMAT_VERSION_SHARDED + "\nshardCount=" + shardCount + "\n";
-        Files.writeString(tmp, body, StandardCharsets.UTF_8);
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                tmp,
+                java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer src = ByteBuffer.wrap(bytes);
+            while (src.hasRemaining()) {
+                ch.write(src);
+            }
+            ch.force(true);
+        }
         try {
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (java.nio.file.AtomicMoveNotSupportedException e) {
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
         }
+        CheckpointManager.fsyncDirectory(root);
     }
 
     private static void archiveLegacyRootLogs(Path root, List<Long> legacySeqs) throws IOException {

@@ -3,6 +3,7 @@ package io.tieringkv.storage;
 import io.tieringkv.storage.types.MultiModelCodec;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
+import io.tieringkv.storage.wal.WALStorageEngine;
 import io.tieringkv.vector.Embedding;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
 
@@ -10,17 +11,20 @@ import java.nio.charset.StandardCharsets;
 import java.util.function.UnaryOperator;
 
 /**
- * 向量索引同步装饰器（ADR-0320 M2 增强）：在存储层统一维护 VECTOR
+ * 向量索引同步装饰器（ADR-0320 M2 增强 + ADR-0376 L3 原子同步）：在存储层统一维护 VECTOR
  * 类型化值 → M1 VectorIndexStore 的索引生命周期。
  *
  * <p>put 写入 VECTOR 值 → 同步索引；delete 删除 VECTOR 值 → 同步移除；
  * 非 VECTOR 值不触碰索引。批量路径经 put/delete 委托自动同步；
  * 原子写（GETSET/GETDEL/SETNX/UPDATE）同样维护索引（ADR-0351）。
+ * 底层存在 WALStorageEngine 时，凡涉及向量写/删/清空均纳入 L3(keyLock) 或全局清空屏障，
+ * 保证与真一致快照切面的原子对齐。
  */
 public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator {
 
     private final VectorIndexStore vectorStore;
     private final VectorWriteMetrics metrics;
+    private final WALStorageEngine walStorage;
 
     public VectorIndexSyncStorageEngine(StorageEngine delegate,
                                         VectorIndexStore vectorStore) {
@@ -38,10 +42,34 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
         }
         this.vectorStore = vectorStore;
         this.metrics = metrics;
+        this.walStorage = locateWalStorage(delegate);
+    }
+
+    private static WALStorageEngine locateWalStorage(StorageEngine engine) {
+        StorageEngine cursor = engine;
+        while (cursor != null) {
+            if (cursor instanceof WALStorageEngine wal) {
+                return wal;
+            }
+            if (cursor instanceof AbstractStorageDecorator decorator) {
+                cursor = decorator.unwrapDelegate();
+            } else {
+                return null;
+            }
+        }
+        return null;
     }
 
     @Override
     public void put(byte[] key, byte[] value) {
+        if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
+            walStorage.walManager().withKeyLock(key, () -> {
+                byte[] old = vectorStore.size() > 0 ? delegate.get(key) : null;
+                delegate.put(key, value);
+                syncValueChange(key, old, value);
+            });
+            return;
+        }
         byte[] old = vectorStore.size() > 0 ? delegate.get(key) : null;
         delegate.put(key, value);
         syncValueChange(key, old, value);
@@ -49,6 +77,14 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
+        if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
+            walStorage.walManager().withKeyLock(key, () -> {
+                byte[] old = vectorStore.size() > 0 ? delegate.get(key) : null;
+                delegate.put(key, value, ttlMillis);
+                syncValueChange(key, old, value);
+            });
+            return;
+        }
         byte[] old = vectorStore.size() > 0 ? delegate.get(key) : null;
         delegate.put(key, value, ttlMillis);
         syncValueChange(key, old, value);
@@ -85,6 +121,14 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public void clear() {
+        if (walStorage != null) {
+            walStorage.walManager().runUnderClearBarrier(this::clearInternal);
+            return;
+        }
+        clearInternal();
+    }
+
+    private void clearInternal() {
         if (vectorStore.size() == 0) {
             delegate.clear();
             return;
@@ -111,6 +155,13 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public boolean delete(byte[] key) {
+        if (walStorage != null && vectorStore.size() > 0) {
+            return walStorage.walManager().withKeyLock(key, () -> deleteInternal(key));
+        }
+        return deleteInternal(key);
+    }
+
+    private boolean deleteInternal(byte[] key) {
         byte[] value = vectorStore.size() > 0 ? delegate.get(key) : null;
         boolean removed = delegate.delete(key);
         if (removed && value != null
@@ -126,6 +177,13 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public byte[] getSet(byte[] key, byte[] value) {
+        if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
+            return walStorage.walManager().withKeyLock(key, () -> {
+                byte[] old = atomic().getSet(key, value);
+                syncValueChange(key, old, value);
+                return old;
+            });
+        }
         byte[] old = atomic().getSet(key, value);
         syncValueChange(key, old, value);
         return old;
@@ -133,6 +191,13 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public byte[] getAndSetPreservingTtl(byte[] key, byte[] value) {
+        if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
+            return walStorage.walManager().withKeyLock(key, () -> {
+                byte[] old = atomic().getAndSetPreservingTtl(key, value);
+                syncValueChange(key, old, value);
+                return old;
+            });
+        }
         byte[] old = atomic().getAndSetPreservingTtl(key, value);
         syncValueChange(key, old, value);
         return old;
@@ -140,6 +205,13 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public byte[] getDelete(byte[] key) {
+        if (walStorage != null && vectorStore.size() > 0) {
+            return walStorage.walManager().withKeyLock(key, () -> getDeleteInternal(key));
+        }
+        return getDeleteInternal(key);
+    }
+
+    private byte[] getDeleteInternal(byte[] key) {
         byte[] old = atomic().getDelete(key);
         if (isVector(old)) {
             vectorStore.delete(new String(key, StandardCharsets.UTF_8));
@@ -152,6 +224,15 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public boolean putIfAbsent(byte[] key, byte[] value) {
+        if (walStorage != null && isVector(value)) {
+            return walStorage.walManager().withKeyLock(key, () -> {
+                boolean wrote = atomic().putIfAbsent(key, value);
+                if (wrote) {
+                    indexIfVector(key, value);
+                }
+                return wrote;
+            });
+        }
         boolean wrote = atomic().putIfAbsent(key, value);
         if (wrote) {
             indexIfVector(key, value);
@@ -161,8 +242,14 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public byte[] update(byte[] key, UnaryOperator<byte[]> transform) {
-        // 读旧值仅用于索引同步（newValue==null 时移除旧向量）；
-        // 原子 update 本身由底层段锁保证，索引同步为尽力而为。
+        if (walStorage != null && vectorStore.size() > 0) {
+            return walStorage.walManager().withKeyLock(key, () -> {
+                byte[] old = delegate.get(key);
+                byte[] updated = atomic().update(key, transform);
+                syncValueChange(key, old, updated);
+                return updated;
+            });
+        }
         byte[] old = delegate.get(key);
         byte[] updated = atomic().update(key, transform);
         syncValueChange(key, old, updated);

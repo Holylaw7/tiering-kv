@@ -25,6 +25,9 @@ import io.tieringkv.storage.wal.CheckpointManager;
 import io.tieringkv.storage.wal.WALConfig;
 import io.tieringkv.storage.wal.WALManager;
 import io.tieringkv.storage.wal.WALStorageEngine;
+import io.tieringkv.config.TieringConfig;
+import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
+import io.tieringkv.storage.snapshot.SnapshotVerifier;
 import io.tieringkv.vector.collection.VectorCollectionRegistry;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
 import org.junit.jupiter.api.Test;
@@ -236,6 +239,81 @@ class BgsaveAndLastSaveCommandTest {
             }
         } finally {
             coordinator.close();
+        }
+    }
+
+    @Test
+    void k3ConsistentSnapshotCreatesVerifiedDirectoryExposesInfoAndSupportsConfig() throws Exception {
+        Path walDir = tempDir.resolve("k3-wal");
+        Path coldDir = tempDir.resolve("k3-cold");
+        Path snapDir = tempDir.resolve("k3-snaps");
+        Path vectorFile = tempDir.resolve("k3-vector").resolve("default.vidx");
+
+        // 验证 TieringConfig YAML 正确解析 snapshot-dir 与 max-retained-snapshots
+        Path yaml = tempDir.resolve("k3-config.yml");
+        Files.writeString(yaml, """
+                storage:
+                  data-dir: %s
+                  snapshot-dir: %s
+                  max-retained-snapshots: 3
+                """.formatted(tempDir.toString().replace("\\", "/"),
+                snapDir.toString().replace("\\", "/")), StandardCharsets.UTF_8);
+        TieringConfig cfg = TieringConfig.load(yaml);
+        assertThat(cfg.storage().snapshotDir()).isEqualTo(snapDir.toString().replace("\\", "/"));
+        assertThat(cfg.storage().maxRetainedSnapshots()).isEqualTo(3);
+
+        MemTable memTable = MemTable.create(new MemoryManager(16 * 1024 * 1024));
+        try (WALManager wal = new WALManager(new WALConfig(walDir, 1024 * 1024, WALConfig.FsyncPolicy.NO));
+             ColdStorageEngine cold = new ColdStorageEngine(ColdStorageEngine.Config.defaults(coldDir))) {
+            VectorIndexStore vectorStore = new VectorIndexStore(4);
+            VectorCollectionRegistry vecRegistry = VectorCollectionRegistry.ofDefault(vectorStore);
+            VectorMetricsRegistry vecMetrics = new VectorMetricsRegistry(vectorStore);
+            VectorIndexSyncStorageEngine syncStorage = new VectorIndexSyncStorageEngine(
+                    new TieringReadStorageEngine(new WALStorageEngine(wal, memTable), cold),
+                    vectorStore, vecMetrics);
+
+            PhysicalSnapshotCoordinator coordinator = new PhysicalSnapshotCoordinator(
+                    snapDir, 3, wal, memTable, cold, vecRegistry, vectorFile, vecMetrics);
+            try {
+                ServerInfoProvider info = new ServerInfoProvider(
+                        new MetricsRegistry(), new MemoryManager(16 * 1024 * 1024), syncStorage::size,
+                        6379, "6.4.0", null, null, null, coordinator, wal);
+                CommandRegistry registry = CommandRegistry.createDefaultWithRuntime(
+                        info::render, info.sections(), vecRegistry, null, vecMetrics,
+                        new AclPolicy(), RuntimeConfigBridge.standaloneDefaults(), null, coordinator);
+                CommandEngine engine = new CommandEngine(registry, syncStorage);
+
+                assertThat(engine.execute(cmd("SET", "k3-hot", "v3"))).isEqualTo(new RespSimpleString("OK"));
+                assertThat(engine.execute(cmd("VECTOR.ADD", "doc-default", "2", "1.0", "0.0")))
+                        .isEqualTo(new RespSimpleString("OK"));
+                assertThat(engine.execute(cmd("VECTOR.ADD", "COLLECTION", "catalog", "item-1", "2", "0.0", "1.0")))
+                        .isEqualTo(new RespSimpleString("OK"));
+
+                assertThat(engine.execute(cmd("BGSAVE")))
+                        .isEqualTo(new RespSimpleString("Background saving started"));
+                awaitBgsaveDone(coordinator);
+
+                ConsistentSnapshotManager snapMgr = coordinator.snapshotManager();
+                assertThat(snapMgr).isNotNull();
+                Path latest = snapMgr.latestSnapshotDir().orElseThrow();
+                SnapshotVerifier.VerificationResult vr = SnapshotVerifier.verify(latest);
+                assertThat(vr.valid()).as("errors=%s", vr.errors()).isTrue();
+                assertThat(vr.manifest().vectorCollections())
+                        .extracting(e -> e.name())
+                        .containsExactly("catalog", "default");
+                assertThat(Files.readAllBytes(walDir.resolve("checkpoint.bin")))
+                        .isEqualTo(Files.readAllBytes(latest.resolve("checkpoint.bin")));
+
+                String persistenceInfo = infoText(engine.execute(cmd("INFO", "persistence")));
+                assertThat(persistenceInfo)
+                        .contains("consistent_snapshot_id:" + vr.manifest().snapshotId() + "\r\n")
+                        .contains("consistent_snapshot_barrier_us:")
+                        .contains("consistent_snapshot_clear_epoch:0\r\n");
+            } finally {
+                coordinator.close();
+            }
+        } finally {
+            memTable.close();
         }
     }
 

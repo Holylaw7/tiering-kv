@@ -199,8 +199,12 @@ public final class Main {
         }
         java.util.concurrent.ScheduledExecutorService vectorCheckpointer = startVectorCheckpointer(
                 vectorStore, vectorDir, vectorCheckpointFile, config.vector().checkpointIntervalMillis());
+        VectorCollectionRegistry vectorRegistry = VectorCollectionRegistry.ofDefault(vectorStore);
+        vectorRegistry.configureCheckpoint(vectorDir);
         PhysicalSnapshotCoordinator snapshotCoordinator = new PhysicalSnapshotCoordinator(
-                walManager, memTable, cold, vectorStore, vectorCheckpointFile, observability.vector());
+                Path.of(config.storage().snapshotDir()),
+                config.storage().maxRetainedSnapshots(),
+                walManager, memTable, cold, vectorRegistry, vectorCheckpointFile, observability.vector());
         // 可观测性收敛（ADR-0355）：INFO 输出 Redis 兼容标准 section，
         // 供 Web 控制台解析真实运行态
         ServerInfoProvider serverInfo = new ServerInfoProvider(
@@ -230,8 +234,6 @@ public final class Main {
         SlowLog slowLog = new SlowLog(
                 config.observability().slowLogThresholdMicros(),
                 config.observability().slowLogMaxLen());
-        VectorCollectionRegistry vectorRegistry = VectorCollectionRegistry.ofDefault(vectorStore);
-        vectorRegistry.configureCheckpoint(vectorDir);
         CommandEngine commandEngine = new CommandEngine(
                 CommandRegistry.createDefaultWithRuntime(
                         serverInfo::render, Map.copyOf(infoSections),

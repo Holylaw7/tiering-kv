@@ -10,4 +10,8 @@ public final class Version {
     public long next() {
         return sequence.incrementAndGet();
     }
+
+    public long current() {
+        return sequence.get();
+    }
 }

@@ -292,6 +292,11 @@ public final class ServerInfoProvider {
             String safeErr = s.lastError().replace('\r', ' ').replace('\n', ' ');
             sb.append("rdb_last_bgsave_error:").append(safeErr).append("\r\n");
         }
+        if (s.lastSnapshotId() != null && !s.lastSnapshotId().isBlank()) {
+            sb.append("consistent_snapshot_id:").append(s.lastSnapshotId()).append("\r\n");
+        }
+        sb.append("consistent_snapshot_barrier_us:").append(s.lastBarrierMicros()).append("\r\n")
+                .append("consistent_snapshot_clear_epoch:").append(s.lastClearEpoch()).append("\r\n");
         if (walManager != null) {
             long batches = walManager.groupCommitBatches();
             long records = walManager.groupCommitRecords();
