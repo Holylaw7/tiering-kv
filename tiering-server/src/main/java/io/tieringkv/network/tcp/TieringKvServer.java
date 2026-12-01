@@ -50,6 +50,7 @@ public final class TieringKvServer implements AutoCloseable {
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
     private Channel serverChannel;
+    private volatile NettyTransportFactory.TransportResolution activeTransport;
 
     public TieringKvServer(ServerConfig config, CommandEngine engine) {
         this(config, engine, new MetricsRegistry());
@@ -81,27 +82,41 @@ public final class TieringKvServer implements AutoCloseable {
     }
 
     public void start() throws InterruptedException {
-        bossGroup = NettyTransportFactory.newBossGroup(1);
-        workerGroup = NettyTransportFactory.newWorkerGroup(0);
-        ServerBootstrap bootstrap = new ServerBootstrap()
-                .group(bossGroup, workerGroup)
-                .channel(NettyTransportFactory.serverChannelClass())
-                .option(ChannelOption.SO_REUSEADDR, true)
-                .option(ChannelOption.SO_BACKLOG, DEFAULT_BACKLOG)
-                .option(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
-                .childOption(ChannelOption.TCP_NODELAY, true)
-                .childOption(ChannelOption.SO_KEEPALIVE, true)
-                .childOption(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
-                .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, DEFAULT_WATER_MARK)
-                .childHandler(new ConnectionInitializer(
-                        engine,
-                        metrics,
-                        sslContextSupplier,
-                        activeChannels,
-                        activeConnections,
-                        runtimeOptions::maxClients,
-                        runtimeOptions::idleTimeoutSeconds));
-        serverChannel = bootstrap.bind(config.host(), config.port()).sync().channel();
+        NettyTransportFactory.ServerTransport transport = NettyTransportFactory.openServerTransport(1, 0);
+        activeTransport = transport.resolution();
+        bossGroup = transport.bossGroup();
+        workerGroup = transport.workerGroup();
+        try {
+            ServerBootstrap bootstrap = new ServerBootstrap()
+                    .group(bossGroup, workerGroup)
+                    .channel(transport.serverChannelClass())
+                    .option(ChannelOption.SO_REUSEADDR, true)
+                    .option(ChannelOption.SO_BACKLOG, DEFAULT_BACKLOG)
+                    .option(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
+                    .childOption(ChannelOption.TCP_NODELAY, true)
+                    .childOption(ChannelOption.SO_KEEPALIVE, true)
+                    .childOption(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
+                    .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, DEFAULT_WATER_MARK)
+                    .childHandler(new ConnectionInitializer(
+                            engine,
+                            metrics,
+                            sslContextSupplier,
+                            activeChannels,
+                            activeConnections,
+                            runtimeOptions::maxClients,
+                            runtimeOptions::idleTimeoutSeconds));
+            serverChannel = bootstrap.bind(config.host(), config.port()).sync().channel();
+        } catch (Throwable ex) {
+            if (bossGroup != null) {
+                bossGroup.shutdownGracefully();
+                bossGroup = null;
+            }
+            if (workerGroup != null) {
+                workerGroup.shutdownGracefully();
+                workerGroup = null;
+            }
+            throw ex;
+        }
     }
 
     private void applyIdleTimeoutToActiveChannels(int seconds) {
@@ -154,7 +169,13 @@ public final class TieringKvServer implements AutoCloseable {
     }
 
     public String transportName() {
-        return NettyTransportFactory.transportName();
+        NettyTransportFactory.TransportResolution current = activeTransport;
+        return current != null ? current.activeName() : NettyTransportFactory.transportName();
+    }
+
+    public NettyTransportFactory.TransportResolution transportResolution() {
+        NettyTransportFactory.TransportResolution current = activeTransport;
+        return current != null ? current : NettyTransportFactory.resolve();
     }
 
     public int activeConnections() {

@@ -3,6 +3,7 @@ package io.tieringkv.observability;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.monitor.MetricsRegistry;
+import io.tieringkv.network.tcp.NettyTransportFactory;
 import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.memory.MemoryManager;
@@ -171,19 +172,27 @@ public final class ServerInfoProvider {
 
     private String server() {
         long uptime = uptimeSeconds();
-        return "# Server\r\n"
-                + "redis_version:" + version + "\r\n"
-                + "tieringkv_version:" + version + "\r\n"
-                + "redis_mode:standalone\r\n"
-                + "os:" + System.getProperty("os.name", "unknown") + "\r\n"
-                + "arch_bits:" + System.getProperty("os.arch", "unknown") + "\r\n"
-                + "process_id:" + ProcessHandle.current().pid() + "\r\n"
-                + "run_id:" + runId + "\r\n"
-                + "tcp_port:" + port + "\r\n"
-                + "uptime_in_seconds:" + uptime + "\r\n"
-                + "uptime_in_days:" + (uptime / 86_400) + "\r\n"
-                + "jdk_version:" + System.getProperty("java.version", "unknown")
-                + "\r\n";
+        NettyTransportFactory.TransportResolution transport = NettyTransportFactory.resolve();
+        StringBuilder sb = new StringBuilder(384);
+        sb.append("# Server\r\n")
+                .append("redis_version:").append(version).append("\r\n")
+                .append("tieringkv_version:").append(version).append("\r\n")
+                .append("redis_mode:standalone\r\n")
+                .append("os:").append(System.getProperty("os.name", "unknown")).append("\r\n")
+                .append("arch_bits:").append(System.getProperty("os.arch", "unknown")).append("\r\n")
+                .append("process_id:").append(ProcessHandle.current().pid()).append("\r\n")
+                .append("run_id:").append(runId).append("\r\n")
+                .append("tcp_port:").append(port).append("\r\n")
+                .append("io_transport:").append(transport.activeName()).append("\r\n")
+                .append("io_transport_requested:").append(transport.requestedMode()).append("\r\n")
+                .append("io_transport_degraded:").append(transport.degraded() ? 1 : 0).append("\r\n");
+        if (transport.degraded() && transport.fallbackReason() != null) {
+            sb.append("io_transport_fallback_reason:").append(transport.fallbackReason()).append("\r\n");
+        }
+        sb.append("uptime_in_seconds:").append(uptime).append("\r\n")
+                .append("uptime_in_days:").append(uptime / 86_400).append("\r\n")
+                .append("jdk_version:").append(System.getProperty("java.version", "unknown")).append("\r\n");
+        return sb.toString();
     }
 
     private String clients() {
