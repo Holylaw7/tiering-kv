@@ -135,6 +135,7 @@ public final class S3ArchiveStore implements ArchiveStore {
         this.config = Objects.requireNonNull(config, "config");
         this.baseEndpoint = parseBaseEndpoint(config.endpoint());
         this.httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(config.connectTimeout())
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
