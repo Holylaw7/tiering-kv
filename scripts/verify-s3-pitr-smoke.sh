@@ -112,8 +112,12 @@ observability:
 YAML
 chmod -R a+rX "${WORK_DIR}/cfg"
 
+HOST_UID_GID="$(id -u):$(id -g)"
+
 echo "=== [1/6] Starting ephemeral S3-archiving tiering-kv (${CORE_IMAGE}) on network ${NETWORK_NAME} ==="
 docker run -d --name "${SRC_CONTAINER}" \
+  -u "${HOST_UID_GID}" \
+  -w /tmp \
   --network "${NETWORK_NAME}" \
   -p 16379:6379 \
   -e "TIERING_ARCHIVE_S3_ACCESS_KEY=${S3_ACCESS_KEY}" \
@@ -121,7 +125,7 @@ docker run -d --name "${SRC_CONTAINER}" \
   -v "${WORK_DIR}:/work" \
   --entrypoint java \
   "${CORE_IMAGE}" \
-  -Xmx512m -cp /app/tiering-kv.jar io.tieringkv.Main --config /work/cfg/src.yaml >/dev/null
+  -Duser.home=/tmp -Xmx512m -cp /app/tiering-kv.jar io.tieringkv.Main --config /work/cfg/src.yaml >/dev/null
 
 wait_resp_ready() {
   local port="$1"
@@ -290,13 +294,15 @@ test ! -e "${WORK_DIR}/src-data"
 echo "=== [4/6] Running offline PitrRestoreCli purely against real RustFS (--dry-run, T1=${T1_MS}, LATEST) ==="
 run_pitr_cli() {
   docker run --rm \
+    -u "${HOST_UID_GID}" \
+    -w /tmp \
     --network "${NETWORK_NAME}" \
     -e "TIERING_ARCHIVE_S3_ACCESS_KEY=${S3_ACCESS_KEY}" \
     -e "TIERING_ARCHIVE_S3_SECRET_KEY=${S3_SECRET_KEY}" \
     -v "${WORK_DIR}:/work" \
     --entrypoint java \
     "${CORE_IMAGE}" \
-    -Xmx512m -cp /app/tiering-kv.jar io.tieringkv.storage.pitr.PitrRestoreCli "$@"
+    -Duser.home=/tmp -DLOG_LEVEL=ERROR -Xmx512m -cp /app/tiering-kv.jar io.tieringkv.storage.pitr.PitrRestoreCli "$@"
 }
 
 dry_json="$(run_pitr_cli \
@@ -308,7 +314,7 @@ dry_json="$(run_pitr_cli \
   --target-ts "${T1_MS}" \
   --dry-run)"
 echo "CLI --dry-run -> ${dry_json}"
-python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["valid"] is True and p["snapshotSource"]=="ARCHIVE", p' "${dry_json}"
+python3 -c 'import json,sys; s=sys.argv[1]; p=json.loads(s[s.index("{"):]); assert p["valid"] is True and p["snapshotSource"]=="ARCHIVE", p' "${dry_json}"
 
 t1_report="$(run_pitr_cli \
   --archive-type s3 \
@@ -320,6 +326,7 @@ t1_report="$(run_pitr_cli \
   --target-dir /work/restore/t1)"
 echo "CLI T1 restore report -> ${t1_report}"
 test -f "${WORK_DIR}/restore/t1/pitr-recovery-report.json"
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1], encoding="utf-8")); assert r["clearBarriersCrossed"] == 0, r' "${WORK_DIR}/restore/t1/pitr-recovery-report.json"
 
 latest_report="$(run_pitr_cli \
   --archive-type s3 \
@@ -331,24 +338,28 @@ latest_report="$(run_pitr_cli \
   --target-dir /work/restore/latest)"
 echo "CLI LATEST restore report -> ${latest_report}"
 test -f "${WORK_DIR}/restore/latest/pitr-recovery-report.json"
-python3 -c 'import json,sys; r=json.loads(sys.argv[1]); assert r["clearBarriersCrossed"] == 1, r' "${latest_report}"
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1], encoding="utf-8")); assert r["clearBarriersCrossed"] == 1, r' "${WORK_DIR}/restore/latest/pitr-recovery-report.json"
 
 echo "=== [5/6] Booting fresh tiering-kv containers on T1 and LATEST restored isolated dirs ==="
 docker run -d --name "${T1_CONTAINER}" \
+  -u "${HOST_UID_GID}" \
+  -w /tmp \
   --network "${NETWORK_NAME}" \
   -p 16380:6379 \
   -v "${WORK_DIR}:/work" \
   --entrypoint java \
   "${CORE_IMAGE}" \
-  -Xmx512m -cp /app/tiering-kv.jar io.tieringkv.Main --config /work/cfg/restore-t1.yaml >/dev/null
+  -Duser.home=/tmp -Xmx512m -cp /app/tiering-kv.jar io.tieringkv.Main --config /work/cfg/restore-t1.yaml >/dev/null
 
 docker run -d --name "${LATEST_CONTAINER}" \
+  -u "${HOST_UID_GID}" \
+  -w /tmp \
   --network "${NETWORK_NAME}" \
   -p 16381:6379 \
   -v "${WORK_DIR}:/work" \
   --entrypoint java \
   "${CORE_IMAGE}" \
-  -Xmx512m -cp /app/tiering-kv.jar io.tieringkv.Main --config /work/cfg/restore-latest.yaml >/dev/null
+  -Duser.home=/tmp -Xmx512m -cp /app/tiering-kv.jar io.tieringkv.Main --config /work/cfg/restore-latest.yaml >/dev/null
 
 wait_resp_ready 16380 "${T1_CONTAINER}"
 wait_resp_ready 16381 "${LATEST_CONTAINER}"
