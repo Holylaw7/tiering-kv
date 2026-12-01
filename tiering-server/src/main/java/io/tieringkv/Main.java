@@ -316,7 +316,14 @@ public final class Main {
                 server, metrics, walManager, memTable, config.tiering().drainTimeoutMillis(),
                 managementHttp, snapshotCoordinator, walArchiver, vectorCloser, executor, tiering, cold, walManager);
         server.start();
-        log.info("Tiering-KV listening on {}", server.boundPort());
+        io.tieringkv.network.tcp.NettyTransportFactory.TransportResolution transport = server.transportResolution();
+        if (transport.degraded()) {
+            log.info("Tiering-KV listening on {} (io_transport={}, requested={}, degraded=true, reason={})",
+                    server.boundPort(), transport.activeName(), transport.requestedMode(), transport.fallbackReason());
+        } else {
+            log.info("Tiering-KV listening on {} (io_transport={}, requested={})",
+                    server.boundPort(), transport.activeName(), transport.requestedMode());
+        }
         Runtime.getRuntime().addShutdownHook(new Thread(shutdownManager::shutdown));
         server.awaitTermination();
     }
