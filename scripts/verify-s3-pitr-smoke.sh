@@ -37,6 +37,18 @@ mkdir -p "${WORK_DIR}/src-data" "${WORK_DIR}/restore" "${WORK_DIR}/cfg"
 chmod -R 777 "${WORK_DIR}"
 
 cleanup() {
+  local rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "=== Diagnostics on failure (exit=${rc}) ===" >&2
+    for cname in "${SRC_CONTAINER}" "${T1_CONTAINER}" "${LATEST_CONTAINER}"; do
+      if docker ps -a --format '{{.Names}}' | grep -qx "${cname}"; then
+        echo "--- docker logs ${cname} (last 120 lines) ---" >&2
+        docker logs --tail=120 "${cname}" >&2 || true
+      fi
+    done
+    echo "--- docker logs ${S3_CONTAINER} (last 60 lines) ---" >&2
+    docker logs --tail=60 "${S3_CONTAINER}" >&2 || true
+  fi
   docker rm -f "${SRC_CONTAINER}" "${T1_CONTAINER}" "${LATEST_CONTAINER}" >/dev/null 2>&1 || true
   rm -rf "${WORK_DIR}" >/dev/null 2>&1 || true
 }
@@ -217,28 +229,52 @@ try:
     assert resp_cmd(s, "FLUSHALL") == "OK"
     for i in range(4):
         assert resp_cmd(s, "SET", f"pitr:latest:{i}", f"latest-val-{i}") == "OK"
-    t_after_latest = int(time.time() * 1000)
 
-    # Wait for WalArchiver (timeout-seconds=2) to seal & archive all WAL shards to RustFS
+    # Write post-LATEST sentinel keys across both WAL shards with timestamp >= t_sentinel
+    # so once WalArchiver seals & uploads them we know all pitr:latest:* writes are safely in RustFS.
+    time.sleep(0.05)
+    t_sentinel = int(time.time() * 1000)
+    for i in range(8):
+        assert resp_cmd(s, "SET", f"pitr:sentinel:{i}", f"done-{i}") == "OK"
+
+    # Wait for WalArchiver (timeout-seconds=2, poll=500ms) to seal & archive all WAL shards to RustFS
     ready = False
-    for _ in range(40):
+    last_diag = {}
+    for _ in range(60):
+        info = parse_info(resp_cmd(s, "INFO", "persistence"))
         win = json.loads(resp_cmd(s, "PITR.WINDOW"))
         plan_t1 = json.loads(resp_cmd(s, "PITR.PLAN", str(t1_ms)))
         plan_latest = json.loads(resp_cmd(s, "PITR.PLAN", "LATEST"))
+        last_diag = {
+            "info_archive": {k: v for k, v in info.items() if "archive" in k or "snapshot" in k},
+            "win": win,
+            "plan_t1": plan_t1,
+            "plan_latest": plan_latest,
+            "t1_ms": t1_ms,
+            "t_sentinel": t_sentinel,
+        }
         if (
             win.get("archiveBackend") == "s3"
-            and win.get("latestTimestampMillis", 0) >= t_after_latest
+            and win.get("latestTimestampMillis", 0) >= t_sentinel
             and plan_t1.get("valid") is True
             and plan_latest.get("valid") is True
             and plan_latest.get("clearBarriersCrossed", 0) >= 1
         ):
-            print(f"PITR.WINDOW -> backend={win['archiveBackend']} snaps={len(win['snapshots'])}", file=sys.stderr)
+            # Allow one extra archiveTimeout cycle so both shards finish sealing any staggered tail writes
+            time.sleep(2.6)
+            win = json.loads(resp_cmd(s, "PITR.WINDOW"))
+            plan_t1 = json.loads(resp_cmd(s, "PITR.PLAN", str(t1_ms)))
+            plan_latest = json.loads(resp_cmd(s, "PITR.PLAN", "LATEST"))
+            print(f"PITR.WINDOW -> backend={win['archiveBackend']} snaps={len(win['snapshots'])} latestTs={win['latestTimestampMillis']}", file=sys.stderr)
             print(f"PITR.PLAN(T1) -> valid={plan_t1['valid']} segs={plan_t1['segmentsToReplay']} barriers={plan_t1['clearBarriersCrossed']}", file=sys.stderr)
             print(f"PITR.PLAN(LATEST) -> valid={plan_latest['valid']} segs={plan_latest['segmentsToReplay']} barriers={plan_latest['clearBarriersCrossed']}", file=sys.stderr)
-            assert plan_t1.get("clearBarriersCrossed") == 0, plan_t1
+            assert plan_t1.get("valid") is True and plan_t1.get("clearBarriersCrossed") == 0, plan_t1
+            assert plan_latest.get("valid") is True and plan_latest.get("clearBarriersCrossed", 0) >= 1, plan_latest
             ready = True
             break
         time.sleep(0.5)
+    if not ready:
+        print("TIMEOUT DIAGNOSTICS: " + json.dumps(last_diag), file=sys.stderr)
     assert ready, "Timed out waiting for RustFS WAL archive & PITR.PLAN readiness"
     print(t1_ms)
 finally:
@@ -272,8 +308,7 @@ dry_json="$(run_pitr_cli \
   --target-ts "${T1_MS}" \
   --dry-run)"
 echo "CLI --dry-run -> ${dry_json}"
-grep -q '"valid":true' <<< "${dry_json}"
-grep -q '"snapshotSource":"ARCHIVE"' <<< "${dry_json}"
+python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["valid"] is True and p["snapshotSource"]=="ARCHIVE", p' "${dry_json}"
 
 t1_report="$(run_pitr_cli \
   --archive-type s3 \
@@ -296,7 +331,7 @@ latest_report="$(run_pitr_cli \
   --target-dir /work/restore/latest)"
 echo "CLI LATEST restore report -> ${latest_report}"
 test -f "${WORK_DIR}/restore/latest/pitr-recovery-report.json"
-grep -q '"clearBarriersCrossed": 1' <<< "${latest_report}"
+python3 -c 'import json,sys; r=json.loads(sys.argv[1]); assert r["clearBarriersCrossed"] == 1, r' "${latest_report}"
 
 echo "=== [5/6] Booting fresh tiering-kv containers on T1 and LATEST restored isolated dirs ==="
 docker run -d --name "${T1_CONTAINER}" \
@@ -338,19 +373,23 @@ def get_key(port, key):
     finally:
         s.close()
 
-# T1 instance (before FLUSHALL): base + t1 keys present, latest keys absent
+# T1 instance (before FLUSHALL): base + t1 keys present, latest & sentinel keys absent
 for i in range(6):
     assert get_key(16380, f"pitr:base:{i}") == f"base-val-{i}", f"T1 base:{i} mismatch"
 for i in range(4):
     assert get_key(16380, f"pitr:t1:{i}") == f"t1-val-{i}", f"T1 t1:{i} mismatch"
     assert get_key(16380, f"pitr:latest:{i}") is None, f"T1 latest:{i} must be nil"
+for i in range(8):
+    assert get_key(16380, f"pitr:sentinel:{i}") is None, f"T1 sentinel:{i} must be nil"
 
-# LATEST instance (after FLUSHALL): base + t1 keys gone, latest keys present
+# LATEST instance (after FLUSHALL): base + t1 keys gone, latest & sentinel keys present
 for i in range(6):
     assert get_key(16381, f"pitr:base:{i}") is None, f"LATEST base:{i} must be nil"
 for i in range(4):
     assert get_key(16381, f"pitr:t1:{i}") is None, f"LATEST t1:{i} must be nil"
     assert get_key(16381, f"pitr:latest:{i}") == f"latest-val-{i}", f"LATEST latest:{i} mismatch"
+for i in range(8):
+    assert get_key(16381, f"pitr:sentinel:{i}") == f"done-{i}", f"LATEST sentinel:{i} mismatch"
 
 print("Real RustFS S3 PITR E2E Smoke PASSED (T1 & LATEST 100% verified!)")
 PY
