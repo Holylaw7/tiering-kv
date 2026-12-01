@@ -220,10 +220,10 @@ public final class ConsistentSnapshotManager {
             String snapshotId = String.format(Locale.ROOT, "%s%013d-%06d",
                     SnapshotManifest.SNAPSHOT_PREFIX, createdAtMillis, seq);
 
-            // Phase 1: 微秒级写屏障捕获跨层一致逻辑切面（严禁任何磁盘 I/O）
-            long barrierStartNanos = System.nanoTime();
-            CapturedCut cut = captureConsistentCut();
-            long barrierDurationMicros = Math.max(0L, (System.nanoTime() - barrierStartNanos) / 1_000L);
+            // Phase 1: 微秒级写屏障捕获跨层一致逻辑切面（严禁任何磁盘 I/O；仅统计 L3 实际阻塞热写耗时）
+            TimedCut timedCut = captureConsistentCut();
+            CapturedCut cut = timedCut.cut();
+            long barrierDurationMicros = timedCut.barrierHoldMicros();
             long effectiveClearEpoch = resolveClearEpoch(cut);
 
             Path tmpDir = snapshotRootDir.resolve(SnapshotManifest.TMP_PREFIX + snapshotId + "-" + UUID.randomUUID());
@@ -393,11 +393,16 @@ public final class ConsistentSnapshotManager {
         }
     }
 
-    private CapturedCut captureConsistentCut() throws IOException {
+    private TimedCut captureConsistentCut() throws IOException {
         if (wal != null) {
-            return wal.runUnderConsistentCutBarrier(this::captureSubsystemsInBarrier);
+            WALManager.ConsistentCutResult<CapturedCut> timed =
+                    wal.runUnderConsistentCutBarrierTimed(this::captureSubsystemsInBarrier);
+            return new TimedCut(timed.value(), timed.barrierHoldMicros());
         }
-        return captureSubsystemsInBarrier(null);
+        long startNanos = System.nanoTime();
+        CapturedCut cut = captureSubsystemsInBarrier(null);
+        long holdMicros = Math.max(0L, (System.nanoTime() - startNanos) / 1_000L);
+        return new TimedCut(cut, holdMicros);
     }
 
     private CapturedCut captureSubsystemsInBarrier(WALManager.WalCutState walState) {
@@ -686,6 +691,9 @@ public final class ConsistentSnapshotManager {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private record TimedCut(CapturedCut cut, long barrierHoldMicros) {
     }
 
     private record CapturedCut(

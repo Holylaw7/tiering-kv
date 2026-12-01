@@ -28,6 +28,12 @@ wal:
   io-mode: auto        # auto | nio | direct（auto 走预分配+fdatasync 最优均衡；direct 启用 Linux O_DIRECT 4KB 对齐写）
   preallocate: true    # 预分配段文件以消除追加写变更 inode.i_size 引发的元数据刷盘
   batch-max-entries: 64
+  # Wave 4 K3-2 WAL 连续归档配置（ADR-0377，默认关闭；显式开启后按 S3 不可变对象语义归档已封口段）
+  archive:
+    enabled: false
+    # local-dir: ./data/archive
+    # poll-interval-ms: 5000
+    # timeout-seconds: 60
 
 cache:
   block-size: 1024

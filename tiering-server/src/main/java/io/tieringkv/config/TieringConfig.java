@@ -1,5 +1,6 @@
 package io.tieringkv.config;
 
+import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
 import io.tieringkv.storage.wal.WALConfig;
 import org.yaml.snakeyaml.Yaml;
@@ -87,9 +88,34 @@ public record TieringConfig(
             int shardCount,
             String ioMode,
             boolean preallocate,
-            int batchMaxEntries) {
+            int batchMaxEntries,
+            Archive archive) {
+
         public Wal(String fsyncPolicy, long maxSegmentBytes) {
-            this(fsyncPolicy, maxSegmentBytes, 16, "auto", true, 64);
+            this(fsyncPolicy, maxSegmentBytes, 16, "auto", true, 64, Archive.disabled());
+        }
+
+        public Wal(
+                String fsyncPolicy,
+                long maxSegmentBytes,
+                int shardCount,
+                String ioMode,
+                boolean preallocate,
+                int batchMaxEntries) {
+            this(fsyncPolicy, maxSegmentBytes, shardCount, ioMode, preallocate, batchMaxEntries, Archive.disabled());
+        }
+
+        /** WAL 连续归档配置（Wave 4 K3-2，ADR-0377）：默认关闭，显式开启后归档已封口段。 */
+        public record Archive(
+                boolean enabled,
+                String localDir,
+                long pollIntervalMillis,
+                long timeoutSeconds) {
+            public static Archive disabled() {
+                return new Archive(false, null,
+                        WalArchiver.DEFAULT_POLL_INTERVAL_MILLIS,
+                        WalArchiver.DEFAULT_ARCHIVE_TIMEOUT_SECONDS);
+            }
         }
     }
 
@@ -234,6 +260,14 @@ public record TieringConfig(
         if (wal.batchMaxEntries() < 1) {
             throw new IllegalArgumentException("wal.batch-max-entries must be >= 1");
         }
+        if (wal.archive() != null && wal.archive().enabled()) {
+            if (wal.archive().localDir() == null || wal.archive().localDir().isBlank()) {
+                throw new IllegalArgumentException("wal.archive.local-dir required when wal.archive.enabled=true");
+            }
+            if (wal.archive().pollIntervalMillis() < 100L) {
+                throw new IllegalArgumentException("wal.archive.poll-interval-ms must be >= 100");
+            }
+        }
         if (tiering.lowWatermark() <= 0
                 || tiering.lowWatermark() >= tiering.highWatermark()
                 || tiering.highWatermark() >= tiering.criticalWatermark()
@@ -302,6 +336,15 @@ public record TieringConfig(
                     num(vector.get("max-level"), base.vector().maxLevel()),
                     num(vector.get("checkpoint-interval-ms"), base.vector().checkpointIntervalMillis()));
 
+            Map<String, Object> walArchive = map(wal.get("archive"));
+            boolean archiveEnabled = bool(walArchive.get("enabled"), base.wal().archive().enabled());
+            Wal.Archive resolvedArchive = new Wal.Archive(
+                    archiveEnabled,
+                    str(walArchive.get("local-dir"),
+                            archiveEnabled ? Path.of(dataDir, "archive").toString() : null),
+                    num(walArchive.get("poll-interval-ms"), base.wal().archive().pollIntervalMillis()),
+                    num(walArchive.get("timeout-seconds"), base.wal().archive().timeoutSeconds()));
+
             return new TieringConfig(
                     new Server(
                             str(server.get("host"), base.server().host()),
@@ -324,7 +367,8 @@ public record TieringConfig(
                             num(wal.get("shards"), base.wal().shardCount()),
                             str(wal.get("io-mode"), base.wal().ioMode()),
                             bool(wal.get("preallocate"), base.wal().preallocate()),
-                            num(wal.get("batch-max-entries"), base.wal().batchMaxEntries())),
+                            num(wal.get("batch-max-entries"), base.wal().batchMaxEntries()),
+                            resolvedArchive),
                     new Cache(num(cache.get("block-size"), base.cache().blockCacheCapacity()),
                             num(cache.get("hotkey-window-ms"), base.cache().hotKeyWindowMillis()),
                             num(cache.get("hotkey-threshold"), base.cache().hotKeyThreshold()),

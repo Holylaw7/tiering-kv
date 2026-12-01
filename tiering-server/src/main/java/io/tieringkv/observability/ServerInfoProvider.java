@@ -3,6 +3,7 @@ package io.tieringkv.observability;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.monitor.MetricsRegistry;
+import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.memory.MemoryManager;
 import io.tieringkv.storage.tiering.StorageMetrics;
 import io.tieringkv.storage.wal.WALManager;
@@ -37,6 +38,7 @@ public final class ServerInfoProvider {
     private final Runnable refreshGauges;
     private final PhysicalSnapshotCoordinator snapshotCoordinator;
     private final WALManager walManager;
+    private final WalArchiver walArchiver;
 
     public ServerInfoProvider(MetricsRegistry metrics,
                               MemoryManager memory,
@@ -86,6 +88,22 @@ public final class ServerInfoProvider {
                               Runnable refreshGauges,
                               PhysicalSnapshotCoordinator snapshotCoordinator,
                               WALManager walManager) {
+        this(metrics, memory, keyCount, port, version, storageMetrics, cacheStats,
+                refreshGauges, snapshotCoordinator, walManager, null);
+    }
+
+    /** Wave 4 K3-2 完整构造（ADR-0377）：在 `# Persistence` 中附加 WAL 连续归档状态。 */
+    public ServerInfoProvider(MetricsRegistry metrics,
+                              MemoryManager memory,
+                              Supplier<Long> keyCount,
+                              int port,
+                              String version,
+                              StorageMetrics storageMetrics,
+                              Supplier<CacheStatistics.Snapshot> cacheStats,
+                              Runnable refreshGauges,
+                              PhysicalSnapshotCoordinator snapshotCoordinator,
+                              WALManager walManager,
+                              WalArchiver walArchiver) {
         if (metrics == null) {
             throw new IllegalArgumentException("metrics required");
         }
@@ -102,6 +120,7 @@ public final class ServerInfoProvider {
         this.refreshGauges = refreshGauges;
         this.snapshotCoordinator = snapshotCoordinator;
         this.walManager = walManager;
+        this.walArchiver = walArchiver;
     }
 
     /** 单个 section 的提供者（INFO &lt;section&gt; 使用）。 */
@@ -313,6 +332,23 @@ public final class ServerInfoProvider {
                     .append("wal_fsync_max_ms:")
                     .append(String.format(Locale.ROOT, "%.3f", walManager.maxFsyncNanos() / 1_000_000.0))
                     .append("\r\n");
+        }
+        if (walArchiver != null) {
+            WalArchiver.StatusSnapshot ar = walArchiver.status();
+            sb.append("wal_archive_enabled:1\r\n")
+                    .append("wal_archive_running:").append(ar.running() ? 1 : 0).append("\r\n")
+                    .append("wal_archive_segments_total:").append(ar.totalArchivedSegments()).append("\r\n")
+                    .append("wal_archive_bytes_total:").append(ar.totalArchivedBytes()).append("\r\n")
+                    .append("wal_archive_failed_total:").append(ar.failedAttempts()).append("\r\n")
+                    .append("wal_archive_last_time:").append(ar.lastArchiveEpochSeconds()).append("\r\n")
+                    .append("wal_archive_min_sequence:").append(ar.minArchivedSequence()).append("\r\n");
+            if (ar.lastError() != null && !ar.lastError().isBlank()) {
+                sb.append("wal_archive_last_error:")
+                        .append(ar.lastError().replace('\r', ' ').replace('\n', ' '))
+                        .append("\r\n");
+            }
+        } else {
+            sb.append("wal_archive_enabled:0\r\n");
         }
         return sb.toString();
     }

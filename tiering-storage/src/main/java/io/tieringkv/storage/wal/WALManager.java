@@ -53,12 +53,15 @@ public final class WALManager implements AutoCloseable {
     private final AtomicLong nextClearEpochFloor = new AtomicLong(0L);
     private volatile WALConfig.FsyncPolicy activeFsyncPolicy;
     private volatile boolean closed;
+    private volatile boolean archiveGuardEnabled;
+    private final long[] archivedSequences;
     /** EVERY_SEC 的后台落盘器（TD-103）：逐分片独立刷盘，互不阻塞。 */
     private ScheduledExecutorService flusher;
 
     public WALManager(WALConfig config) throws IOException {
         this.config = config;
         this.shardCount = config.shardCount();
+        this.archivedSequences = new long[this.shardCount];
         this.activeFsyncPolicy = config.fsyncPolicy();
         Files.createDirectories(config.directory());
         long persistedEpoch = readClearEpochFile(config.directory());
@@ -125,6 +128,9 @@ public final class WALManager implements AutoCloseable {
                             policy, 1, shardCfg.ioMode(), shardCfg.preallocateSegments());
                 }
                 created[i] = new WALShard(i, shardCfg);
+                if (archiveGuardEnabled) {
+                    created[i].enableArchiveGuard(archivedSequences[i]);
+                }
             }
             this.shards = created;
             initFailed = false;
@@ -369,6 +375,81 @@ public final class WALManager implements AutoCloseable {
         return ensureShardsOpen()[0].position();
     }
 
+    /**
+     * 启用 WAL 归档安全水位守卫（ADR-0377）：阻止 {@code pruneSegmentsBefore} 抢删任何尚未落入 ArchiveStore 的封闭段。
+     */
+    public void enableArchiveGuard(long[] initialArchivedPerShard) {
+        synchronized (shardsLifecycleLock) {
+            this.archiveGuardEnabled = true;
+            if (initialArchivedPerShard != null) {
+                int len = Math.min(shardCount, initialArchivedPerShard.length);
+                for (int i = 0; i < len; i++) {
+                    archivedSequences[i] = Math.max(archivedSequences[i], initialArchivedPerShard[i]);
+                }
+            }
+            WALShard[] current = this.shards;
+            if (current != null) {
+                for (int i = 0; i < current.length; i++) {
+                    current[i].enableArchiveGuard(archivedSequences[i]);
+                }
+            }
+        }
+    }
+
+    /** 推进指定分片的已持久归档段序号水位，并允许安全补清先前被守卫延后的旧段。 */
+    public void markShardArchived(int shardId, long sequence) {
+        validateShardId(shardId);
+        synchronized (shardsLifecycleLock) {
+            archivedSequences[shardId] = Math.max(archivedSequences[shardId], sequence);
+            WALShard[] current = this.shards;
+            if (current != null) {
+                current[shardId].markArchivedSequence(sequence);
+            }
+        }
+    }
+
+    public long archivedSequence(int shardId) {
+        validateShardId(shardId);
+        WALShard[] current = this.shards;
+        if (current != null) {
+            return current[shardId].archivedThroughSequence();
+        }
+        synchronized (shardsLifecycleLock) {
+            return archivedSequences[shardId];
+        }
+    }
+
+    /** 返回指定分片当前严格早于活跃段号的全部已封口不可变段序号（升序）。 */
+    public List<Long> listSealedSegments(int shardId) throws IOException {
+        validateShardId(shardId);
+        return ensureShardsOpen()[shardId].listSealedSegmentSequences();
+    }
+
+    public Path shardSegmentPath(int shardId, long sequence) {
+        validateShardId(shardId);
+        return ensureShardsOpen()[shardId].segmentPath(sequence);
+    }
+
+    public Path shardDirectory(int shardId) {
+        validateShardId(shardId);
+        return ensureShardsOpen()[shardId].shardDirectory();
+    }
+
+    /** 封口指定分片当前活跃段以供归档（includeEmpty=false 时仅滚动非空活跃段）。 */
+    public boolean rotateShardForArchive(int shardId, boolean includeEmpty) {
+        validateShardId(shardId);
+        if (closed) {
+            return false;
+        }
+        return ensureShardsOpen()[shardId].rotateForArchive(includeEmpty);
+    }
+
+    private void validateShardId(int shardId) {
+        if (shardId < 0 || shardId >= shardCount) {
+            throw new IllegalArgumentException("invalid shardId " + shardId + " for shardCount=" + shardCount);
+        }
+    }
+
     /** 返回全部分片当前写位置向量。 */
     public List<WALPosition> shardPositions() {
         WALShard[] current = ensureShardsOpen();
@@ -485,11 +566,21 @@ public final class WALManager implements AutoCloseable {
         }
     }
 
+    /** 带精确写屏障持锁耗时（微秒，仅计 L3[0..255] 热写阻塞区间）的切面捕获结果。 */
+    public record ConsistentCutResult<T>(T value, long barrierHoldMicros) {
+    }
+
     /**
      * 在严格无环锁序（{@code L1.W -> L2 -> L3[0..255]}）内采集分片 WAL 精确位点与 {@code clearEpoch}，
      * 并原子执行调用方的内存切面捕获动作（MemTable COW / Cold Pin / Vector COW）。
      */
     public <T> T runUnderConsistentCutBarrier(ConsistentCutAction<T> action) throws IOException {
+        return runUnderConsistentCutBarrierTimed(action).value();
+    }
+
+    /** 同 {@link #runUnderConsistentCutBarrier}，同时返回精确的 {@code L3[0..255]} 热写阻塞持锁微秒数。 */
+    public <T> ConsistentCutResult<T> runUnderConsistentCutBarrierTimed(ConsistentCutAction<T> action)
+            throws IOException {
         if (action == null) {
             throw new IllegalArgumentException("action required");
         }
@@ -497,6 +588,8 @@ public final class WALManager implements AutoCloseable {
         try {
             synchronized (checkpointLock) {
                 int locked = 0;
+                long writeBarrierStartNanos = System.nanoTime();
+                T result;
                 try {
                     for (int i = 0; i < keyLocks.length; i++) {
                         lockKeyStripe(i);
@@ -511,12 +604,14 @@ public final class WALManager implements AutoCloseable {
                             committedClearEpoch.get(),
                             shardCount,
                             positions);
-                    return action.capture(walState);
+                    result = action.capture(walState);
                 } finally {
                     for (int i = locked - 1; i >= 0; i--) {
                         unlockKeyStripe(i);
                     }
                 }
+                long holdMicros = Math.max(0L, (System.nanoTime() - writeBarrierStartNanos) / 1_000L);
+                return new ConsistentCutResult<>(result, holdMicros);
             }
         } finally {
             backgroundTierLock.writeLock().unlock();
@@ -619,7 +714,7 @@ public final class WALManager implements AutoCloseable {
         return 0L;
     }
 
-    static void writeClearEpochFile(Path directory, long epoch) throws IOException {
+    public static void writeClearEpochFile(Path directory, long epoch) throws IOException {
         Files.createDirectories(directory);
         Path tmp = directory.resolve(CLEAR_EPOCH_FILE + ".tmp");
         byte[] bytes = ("clearEpoch=" + epoch + "\n").getBytes(StandardCharsets.UTF_8);

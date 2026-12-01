@@ -5,6 +5,7 @@ import io.tieringkv.storage.WriteOp;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -53,6 +54,10 @@ final class WALShard implements AutoCloseable {
     private long lastInlineSyncCheckMillis;
     private ByteBuffer largeBuffer = ByteBuffer.allocateDirect(INITIAL_LARGE_BUF_BYTES).order(ByteOrder.BIG_ENDIAN);
     private volatile boolean closed;
+    /** 归档安全水位守卫（ADR-0377）：启用后 pruneSegmentsBefore 严禁删除尚未归档的封闭 WAL 段。 */
+    private volatile boolean archiveGuardEnabled;
+    private final AtomicLong archivedThroughSequence = new AtomicLong();
+    private final AtomicLong pendingPruneFloor = new AtomicLong();
 
     WALShard(int shardId, WALConfig shardConfig) throws IOException {
         this.shardId = shardId;
@@ -547,17 +552,125 @@ final class WALShard implements AutoCloseable {
         }
     }
 
-    /** 安全删除严格早于 {@code keepFromSequence} 的历史封闭段文件（永不删含屏障的段）。 */
+    /**
+     * 安全删除严格早于 {@code keepFromSequence} 的历史封闭段文件（永不删含屏障的段；
+     * 启用 WAL 归档时强制钳制在 {@code archivedThroughSequence + 1}，防止 FLUSHALL 抢删未归档段，ADR-0377）。
+     */
     int pruneSegmentsBefore(long keepFromSequence) {
         shardLock.lock();
         try {
             if (closed) {
                 return 0;
             }
+            pendingPruneFloor.accumulateAndGet(keepFromSequence, Math::max);
+            long effectiveKeep = keepFromSequence;
+            if (archiveGuardEnabled) {
+                effectiveKeep = Math.min(keepFromSequence, archivedThroughSequence.get() + 1L);
+            }
+            if (effectiveKeep <= 1L) {
+                return 0;
+            }
             try {
-                return segments.deleteSegmentsBefore(keepFromSequence);
+                return segments.deleteSegmentsBefore(effectiveKeep);
             } catch (IOException ignored) {
                 return 0;
+            }
+        } finally {
+            shardLock.unlock();
+        }
+    }
+
+    /** 启用归档安全水位守卫并登记已持久归档的起始序号（ADR-0377）。 */
+    void enableArchiveGuard(long initialArchivedSequence) {
+        shardLock.lock();
+        try {
+            this.archiveGuardEnabled = true;
+            if (initialArchivedSequence > 0L) {
+                this.archivedThroughSequence.accumulateAndGet(initialArchivedSequence, Math::max);
+            }
+        } finally {
+            shardLock.unlock();
+        }
+    }
+
+    /** 推进本分片已归档水位，并在存在先前因守卫延迟的裁剪请求时安全补清已归档旧段。 */
+    void markArchivedSequence(long sequence) {
+        shardLock.lock();
+        try {
+            if (sequence > 0L) {
+                archivedThroughSequence.accumulateAndGet(sequence, Math::max);
+            }
+            if (!closed && archiveGuardEnabled) {
+                long floor = pendingPruneFloor.get();
+                if (floor > 1L) {
+                    long effectiveKeep = Math.min(floor, archivedThroughSequence.get() + 1L);
+                    if (effectiveKeep > 1L) {
+                        try {
+                            segments.deleteSegmentsBefore(effectiveKeep);
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+            }
+        } finally {
+            shardLock.unlock();
+        }
+    }
+
+    long archivedThroughSequence() {
+        return archivedThroughSequence.get();
+    }
+
+    Path shardDirectory() {
+        return config.directory();
+    }
+
+    Path segmentPath(long sequence) {
+        return segments.segmentPath(sequence);
+    }
+
+    /** 列举当前严格早于活跃段序号的全部已封口不可变段序号（升序）。 */
+    List<Long> listSealedSegmentSequences() throws IOException {
+        shardLock.lock();
+        try {
+            if (closed) {
+                return List.of();
+            }
+            long activeSeq = writer.currentSequence();
+            List<Long> all = segments.listSegments();
+            List<Long> sealed = new ArrayList<>(all.size());
+            for (Long seq : all) {
+                if (seq < activeSeq) {
+                    sealed.add(seq);
+                }
+            }
+            return List.copyOf(sealed);
+        } finally {
+            shardLock.unlock();
+        }
+    }
+
+    /**
+     * 供归档器按 RPO 或显式命令封口活跃段：先冲刷 stageBuffer，再按需滚动创建下一段。
+     *
+     * @param includeEmpty 为 false 时仅在当前活跃段已有有效写入字节时滚动
+     * @return 是否实际发生了段滚动
+     */
+    boolean rotateForArchive(boolean includeEmpty) {
+        shardLock.lock();
+        try {
+            if (closed) {
+                return false;
+            }
+            try {
+                flushStageBufferLocked(false);
+                if (!includeEmpty && writer.currentSize() <= 0L) {
+                    return false;
+                }
+                writer.rotateIfNeeded(0L);
+                return true;
+            } catch (IOException e) {
+                throw new WalWriteException("WAL archive rotate failed", e);
             }
         } finally {
             shardLock.unlock();
