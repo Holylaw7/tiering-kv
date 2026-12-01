@@ -126,6 +126,10 @@ console:
     token-path: ${CONSOLE_K8S_TOKEN_PATH:/var/run/secrets/kubernetes.io/serviceaccount/token}
     ca-cert-path: ${CONSOLE_K8S_CA_CERT_PATH:/var/run/secrets/kubernetes.io/serviceaccount/ca.crt}
     bearer-token: ${CONSOLE_K8S_BEARER_TOKEN:}
+    fanout-timeout-ms: ${CONSOLE_K8S_FANOUT_TIMEOUT_MS:4000}
+    allow-insecure-http: ${CONSOLE_K8S_ALLOW_INSECURE_HTTP:false}
+    allow-loopback: ${CONSOLE_K8S_ALLOW_LOOPBACK:false}
+    allowed-api-cidrs: ${CONSOLE_K8S_ALLOWED_API_CIDRS:}
   stream:
     # SSE 实时推送配置（Wave 4 U1-b / ADR-0375，false 时前端自动降级为轮询）
     enabled: ${CONSOLE_STREAM_ENABLED:true}

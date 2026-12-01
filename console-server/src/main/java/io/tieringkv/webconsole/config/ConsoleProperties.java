@@ -455,7 +455,7 @@ public class ConsoleProperties {
         public void setMaxSize(int maxSize) { this.maxSize = maxSize; }
     }
 
-    /** Kubernetes Operator 无依赖 REST 桥接配置（v6.2.0 C2，纯 JDK HttpClient）。 */
+    /** Kubernetes Operator 无依赖 REST 桥接与多集群联邦配置（v6.2.0 C2 + Wave 4 U2，纯 JDK HttpClient）。 */
     public static class Kubernetes {
         private boolean enabled = false;
         private String apiServer = "https://kubernetes.default.svc";
@@ -465,6 +465,14 @@ public class ConsoleProperties {
         private String bearerToken;
         private int connectTimeoutMs = 3000;
         private int requestTimeoutMs = 8000;
+        /** 联邦聚合列表单目标最大扇出超时（毫秒），默认 4000ms，防慢目标拖垮健康集群。 */
+        private int fanoutTimeoutMs = 4000;
+        /** 是否允许联邦目标使用非 TLS 的 http:// 协议（默认 false，仅开发测试显式开启）。 */
+        private boolean allowInsecureHttp = false;
+        /** 是否允许联邦目标解析到本机环回地址（默认 false，仅本机单测显式开启）。 */
+        private boolean allowLoopback = false;
+        /** 可选允许接入的 K8s API Server IP/CIDR/主机名白名单（默认空：放行 RFC1918 VPC 私网与公网，硬拦截云元数据与环回）。 */
+        private List<String> allowedApiCidrs = new ArrayList<>();
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -482,6 +490,17 @@ public class ConsoleProperties {
         public void setConnectTimeoutMs(int connectTimeoutMs) { this.connectTimeoutMs = connectTimeoutMs; }
         public int getRequestTimeoutMs() { return requestTimeoutMs; }
         public void setRequestTimeoutMs(int requestTimeoutMs) { this.requestTimeoutMs = requestTimeoutMs; }
+        public int getFanoutTimeoutMs() { return fanoutTimeoutMs; }
+        public void setFanoutTimeoutMs(int fanoutTimeoutMs) { this.fanoutTimeoutMs = fanoutTimeoutMs; }
+        public boolean isAllowInsecureHttp() { return allowInsecureHttp; }
+        public void setAllowInsecureHttp(boolean allowInsecureHttp) { this.allowInsecureHttp = allowInsecureHttp; }
+        public boolean isAllowLoopback() { return allowLoopback; }
+        public void setAllowLoopback(boolean allowLoopback) { this.allowLoopback = allowLoopback; }
+        public List<String> getAllowedApiCidrs() { return allowedApiCidrs; }
+        public void setAllowedApiCidrs(List<String> allowedApiCidrs) {
+            this.allowedApiCidrs = allowedApiCidrs == null
+                    ? new ArrayList<>() : new ArrayList<>(allowedApiCidrs);
+        }
     }
 
     /** SSE 实时推送配置（Wave 4 U1-b / ADR-0375）。 */

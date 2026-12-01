@@ -65,9 +65,10 @@ class PitrApiTest {
                 .locations("classpath:db/migration")
                 .load();
         var pending = flyway.info().pending();
-        assertThat(pending).hasSize(14);
-        assertThat(pending[pending.length - 1].getVersion().getVersion()).isEqualTo("14");
-        assertThat(pending[pending.length - 1].getScript()).isEqualTo("V14__pitr_recovery_plans.sql");
+        assertThat(pending.length).isGreaterThanOrEqualTo(14);
+        assertThat(pending[12].getVersion().getVersion()).isEqualTo("13");
+        assertThat(pending[13].getVersion().getVersion()).isEqualTo("14");
+        assertThat(pending[13].getScript()).isEqualTo("V14__pitr_recovery_plans.sql");
 
         String sql = new String(
                 getClass().getClassLoader().getResourceAsStream("db/migration/V14__pitr_recovery_plans.sql")

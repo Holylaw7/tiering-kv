@@ -651,19 +651,90 @@ export interface K8sClusterSummary {
   backupScheduleCron?: string
   message?: string
   createdAt?: string
+  targetKey?: string
+  targetName?: string
+  region?: string
+  environment?: string
+}
+
+export interface K8sTargetStatusView {
+  targetKey: string
+  displayName: string
+  region?: string
+  environment?: string
+  namespace: string
+  source: 'DB' | 'ENV' | string
+  reachable: boolean
+  latencyMs: number
+  clusterCount: number
+  error?: string
 }
 
 export interface K8sClusterListView {
   enabled: boolean
-  namespace: string
-  apiServer: string
+  namespace?: string
+  apiServer?: string
   message?: string
   clusters: K8sClusterSummary[]
+  targetStatuses?: K8sTargetStatusView[]
 }
 
 export interface K8sBackupTriggerResult {
+  targetKey?: string
   clusterName: string
   namespace: string
   requestId: string
   message: string
+}
+
+export interface K8sTargetView {
+  id?: number
+  targetKey: string
+  displayName: string
+  region?: string
+  environment: string
+  apiServer: string
+  namespace: string
+  enabled: boolean
+  hasToken: boolean
+  hasCustomCa: boolean
+  source: 'DB' | 'ENV' | string
+  readOnly: boolean
+  createdBy?: string
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface K8sTargetCreateRequest {
+  targetKey: string
+  displayName: string
+  region?: string
+  environment?: string
+  apiServer: string
+  namespace: string
+  bearerToken: string
+  caCertPem?: string
+  enabled?: boolean
+}
+
+export interface K8sTargetUpdateRequest {
+  displayName: string
+  region?: string
+  environment?: string
+  apiServer: string
+  namespace: string
+  bearerToken?: string
+  caCertPem?: string
+  clearCaCert?: boolean
+  enabled?: boolean
+}
+
+export interface K8sTargetTestResult {
+  targetKey: string
+  displayName: string
+  reachable: boolean
+  latencyMs: number
+  clusterCount: number
+  httpStatus?: number
+  error?: string
 }

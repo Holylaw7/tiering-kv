@@ -500,6 +500,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cluster/k8s/targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["listK8sTargets"];
+        put?: never;
+        post: operations["createK8sTarget"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/k8s/targets/{targetKey}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["updateK8sTarget"];
+        post?: never;
+        delete: operations["deleteK8sTarget"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/k8s/targets/{targetKey}/clusters/{name}/backup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["triggerTargetBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/k8s/targets/{targetKey}/clusters/{name}/scale": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["scaleTargetCluster"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/k8s/targets/{targetKey}/clusters/{name}/upgrade": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["upgradeTargetCluster"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/k8s/targets/{targetKey}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["testK8sTarget"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cluster/topology": {
         parameters: {
             query?: never;
@@ -1367,6 +1463,18 @@ export interface components {
             data?: components["schemas"]["K8sClusterSummary"];
             message?: string;
         };
+        ApiResponseK8sTargetTestResult: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["K8sTargetTestResult"];
+            message?: string;
+        };
+        ApiResponseK8sTargetView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["K8sTargetView"];
+            message?: string;
+        };
         ApiResponseKeyDetail: {
             /** Format: int32 */
             code?: number;
@@ -1413,6 +1521,12 @@ export interface components {
             /** Format: int32 */
             code?: number;
             data?: components["schemas"]["InstanceView"][];
+            message?: string;
+        };
+        ApiResponseListK8sTargetView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["K8sTargetView"][];
             message?: string;
         };
         ApiResponseListPitrPlanView: {
@@ -1843,6 +1957,7 @@ export interface components {
             message?: string;
             namespace?: string;
             requestId?: string;
+            targetKey?: string;
         };
         K8sClusterListView: {
             apiServer?: string;
@@ -1850,10 +1965,12 @@ export interface components {
             enabled?: boolean;
             message?: string;
             namespace?: string;
+            targetStatuses?: components["schemas"]["K8sTargetStatusView"][];
         };
         K8sClusterSummary: {
             backupScheduleCron?: string;
             createdAt?: string;
+            environment?: string;
             /** Format: int32 */
             gatewayReplicas?: number;
             /** Format: int64 */
@@ -1877,9 +1994,12 @@ export interface components {
             readyMetadata?: number;
             /** Format: int32 */
             readyStorage?: number;
+            region?: string;
             regionIds?: string[];
             /** Format: int32 */
             storageReplicas?: number;
+            targetKey?: string;
+            targetName?: string;
         };
         K8sScaleRequest: {
             /** Format: int32 */
@@ -1888,6 +2008,74 @@ export interface components {
             metadataReplicas?: number;
             /** Format: int32 */
             storageReplicas?: number;
+        };
+        K8sTargetCreateRequest: {
+            apiServer: string;
+            bearerToken: string;
+            caCertPem?: string;
+            displayName: string;
+            enabled?: boolean;
+            environment?: string;
+            namespace: string;
+            region?: string;
+            targetKey: string;
+        };
+        K8sTargetStatusView: {
+            /** Format: int32 */
+            clusterCount?: number;
+            displayName?: string;
+            environment?: string;
+            error?: string;
+            /** Format: int64 */
+            latencyMs?: number;
+            namespace?: string;
+            reachable?: boolean;
+            region?: string;
+            source?: string;
+            targetKey?: string;
+        };
+        K8sTargetTestResult: {
+            /** Format: int32 */
+            clusterCount?: number;
+            displayName?: string;
+            error?: string;
+            /** Format: int32 */
+            httpStatus?: number;
+            /** Format: int64 */
+            latencyMs?: number;
+            reachable?: boolean;
+            targetKey?: string;
+        };
+        K8sTargetUpdateRequest: {
+            apiServer: string;
+            bearerToken?: string;
+            caCertPem?: string;
+            clearCaCert?: boolean;
+            displayName: string;
+            enabled?: boolean;
+            environment?: string;
+            namespace: string;
+            region?: string;
+        };
+        K8sTargetView: {
+            apiServer?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            createdBy?: string;
+            displayName?: string;
+            enabled?: boolean;
+            environment?: string;
+            hasCustomCa?: boolean;
+            hasToken?: boolean;
+            /** Format: int64 */
+            id?: number;
+            namespace?: string;
+            readOnly?: boolean;
+            region?: string;
+            source?: string;
+            targetKey?: string;
+            /** Format: date-time */
+            updatedAt?: string;
         };
         K8sUpgradeRequest: {
             image: string;
@@ -3419,7 +3607,9 @@ export interface operations {
     };
     k8sClusters: {
         parameters: {
-            query?: never;
+            query?: {
+                targetKey?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3439,7 +3629,9 @@ export interface operations {
     };
     triggerBackup: {
         parameters: {
-            query?: never;
+            query?: {
+                targetKey?: string;
+            };
             header?: never;
             path: {
                 name: string;
@@ -3461,7 +3653,9 @@ export interface operations {
     };
     scaleCluster: {
         parameters: {
-            query?: never;
+            query?: {
+                targetKey?: string;
+            };
             header?: never;
             path: {
                 name: string;
@@ -3487,7 +3681,9 @@ export interface operations {
     };
     upgradeCluster: {
         parameters: {
-            query?: never;
+            query?: {
+                targetKey?: string;
+            };
             header?: never;
             path: {
                 name: string;
@@ -3507,6 +3703,197 @@ export interface operations {
                 };
                 content: {
                     "*/*": components["schemas"]["ApiResponseK8sClusterSummary"];
+                };
+            };
+        };
+    };
+    listK8sTargets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseListK8sTargetView"];
+                };
+            };
+        };
+    };
+    createK8sTarget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["K8sTargetCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseK8sTargetView"];
+                };
+            };
+        };
+    };
+    updateK8sTarget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                targetKey: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["K8sTargetUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseK8sTargetView"];
+                };
+            };
+        };
+    };
+    deleteK8sTarget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                targetKey: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseVoid"];
+                };
+            };
+        };
+    };
+    triggerTargetBackup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                targetKey: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseK8sBackupTriggerResult"];
+                };
+            };
+        };
+    };
+    scaleTargetCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                targetKey: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["K8sScaleRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseK8sClusterSummary"];
+                };
+            };
+        };
+    };
+    upgradeTargetCluster: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                targetKey: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["K8sUpgradeRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseK8sClusterSummary"];
+                };
+            };
+        };
+    };
+    testK8sTarget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                targetKey: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseK8sTargetTestResult"];
                 };
             };
         };

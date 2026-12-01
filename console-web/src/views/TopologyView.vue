@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Finished, Refresh, Setting, Upload } from '@element-plus/icons-vue'
+import { Refresh } from '@element-plus/icons-vue'
 import type { EChartsOption } from 'echarts'
 import { clusterApi } from '@/api'
 import type {
   ClusterTopologyView,
   K8sClusterListView,
-  K8sClusterSummary
+  K8sClusterSummary,
+  K8sTargetCreateRequest,
+  K8sTargetUpdateRequest,
+  K8sTargetView
 } from '@/api/types'
 import { useInstanceStore } from '@/stores/instance'
 import { useAuthStore } from '@/stores/auth'
@@ -20,9 +23,10 @@ import {
 } from '@/utils/chartTheme'
 import ChartPanel from '@/components/ChartPanel.vue'
 import EmptyState from '@/components/EmptyState.vue'
-import PageToolbar from '@/components/PageToolbar.vue'
 import StatCard from '@/components/StatCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
+import K8sFederationPanel from '@/components/topology/K8sFederationPanel.vue'
+import K8sTargetDialog from '@/components/topology/K8sTargetDialog.vue'
 
 const store = useInstanceStore()
 const auth = useAuthStore()
@@ -31,11 +35,20 @@ const loading = ref(false)
 const topology = ref<ClusterTopologyView | null>(null)
 const topologyError = ref('')
 const k8sView = ref<K8sClusterListView | null>(null)
+const k8sTargets = ref<K8sTargetView[]>([])
+const selectedTargetKey = ref('')
+
+// K8s 联邦目标管理对话框
+const targetDialogVisible = ref(false)
+const editingTarget = ref<K8sTargetView | null>(null)
+const targetSaving = ref(false)
+const testingTargetKey = ref<string | null>(null)
 
 // K8s 扩容与滚动升级对话框（ref 避免 Volar 3.3 reactive 收窄退化）
 const scaleDialogVisible = ref(false)
 const scaleSaving = ref(false)
 const scaleForm = ref({
+  targetKey: '',
   name: '',
   storageReplicas: 3,
   gatewayReplicas: 1,
@@ -45,6 +58,7 @@ const scaleForm = ref({
 const upgradeDialogVisible = ref(false)
 const upgradeSaving = ref(false)
 const upgradeForm = ref({
+  targetKey: '',
   name: '',
   image: ''
 })
@@ -142,11 +156,27 @@ const lastSaveText = computed(() => {
   return new Date(p.lastSaveTime * 1000).toLocaleString('zh-CN', { hour12: false })
 })
 
+const federationHint = computed(() => {
+  if (!k8sView.value?.enabled) return '纯 JDK HttpClient · 零外部依赖'
+  const statuses = k8sView.value.targetStatuses ?? []
+  if (statuses.length > 1) {
+    const ok = statuses.filter((s) => s.reachable).length
+    return `${ok}/${statuses.length} 目标在线`
+  }
+  return `命名空间 ${k8sView.value.namespace || 'tiering-kv'}`
+})
+
 async function load() {
   loading.value = true
   topologyError.value = ''
   try {
     const tasks: Array<Promise<void>> = [
+      clusterApi.k8sTargets().then((res) => {
+        k8sTargets.value = res
+        if (selectedTargetKey.value && !res.some((t) => t.targetKey === selectedTargetKey.value)) {
+          selectedTargetKey.value = ''
+        }
+      }),
       clusterApi.k8sClusters().then((res) => {
         k8sView.value = res
       })
@@ -172,8 +202,71 @@ async function load() {
   }
 }
 
+function openCreateTarget() {
+  editingTarget.value = null
+  targetDialogVisible.value = true
+}
+
+function openEditTarget(target: K8sTargetView) {
+  editingTarget.value = target
+  targetDialogVisible.value = true
+}
+
+async function handleCreateTarget(payload: K8sTargetCreateRequest) {
+  targetSaving.value = true
+  try {
+    await clusterApi.createK8sTarget(payload)
+    ElMessage.success(`已接入联邦目标「${payload.displayName}」`)
+    targetDialogVisible.value = false
+    await load()
+  } finally {
+    targetSaving.value = false
+  }
+}
+
+async function handleUpdateTarget(targetKey: string, payload: K8sTargetUpdateRequest) {
+  targetSaving.value = true
+  try {
+    await clusterApi.updateK8sTarget(targetKey, payload)
+    ElMessage.success(`已更新联邦目标「${targetKey}」并重建客户端缓存`)
+    targetDialogVisible.value = false
+    await load()
+  } finally {
+    targetSaving.value = false
+  }
+}
+
+async function handleDeleteTarget(target: K8sTargetView) {
+  await ElMessageBox.confirm(
+    `确认删除联邦目标「${target.displayName} (${target.targetKey})」？删除后将立即清理其客户端缓存，不影响远端 K8s 集群运行。`,
+    '删除联邦目标',
+    { type: 'warning' }
+  )
+  await clusterApi.deleteK8sTarget(target.targetKey)
+  ElMessage.success(`已移除联邦目标 ${target.targetKey}`)
+  if (selectedTargetKey.value === target.targetKey) {
+    selectedTargetKey.value = ''
+  }
+  await load()
+}
+
+async function handleTestTarget(targetKey: string) {
+  testingTargetKey.value = targetKey
+  try {
+    const res = await clusterApi.testK8sTarget(targetKey)
+    if (res.reachable) {
+      ElMessage.success(`目标 ${res.displayName} 连通正常（${res.latencyMs}ms，发现 ${res.clusterCount} 套集群）`)
+    } else {
+      ElMessage.error(`目标 ${res.displayName} 探测失败：${res.error || '不可达'}`)
+    }
+  } finally {
+    testingTargetKey.value = null
+  }
+}
+
 function openScale(row: K8sClusterSummary) {
   scaleForm.value = {
+    targetKey: row.targetKey || '',
     name: row.name,
     storageReplicas: row.storageReplicas,
     gatewayReplicas: row.gatewayReplicas,
@@ -185,11 +278,15 @@ function openScale(row: K8sClusterSummary) {
 async function submitScale() {
   scaleSaving.value = true
   try {
-    await clusterApi.scaleK8sCluster(scaleForm.value.name, {
-      storageReplicas: scaleForm.value.storageReplicas,
-      gatewayReplicas: scaleForm.value.gatewayReplicas,
-      metadataReplicas: scaleForm.value.metadataReplicas
-    })
+    await clusterApi.scaleK8sCluster(
+      scaleForm.value.name,
+      {
+        storageReplicas: scaleForm.value.storageReplicas,
+        gatewayReplicas: scaleForm.value.gatewayReplicas,
+        metadataReplicas: scaleForm.value.metadataReplicas
+      },
+      scaleForm.value.targetKey || undefined
+    )
     ElMessage.success(`已下发 ${scaleForm.value.name} 在线扩缩容指令，Operator 正在协调`)
     scaleDialogVisible.value = false
     await load()
@@ -200,6 +297,7 @@ async function submitScale() {
 
 function openUpgrade(row: K8sClusterSummary) {
   upgradeForm.value = {
+    targetKey: row.targetKey || '',
     name: row.name,
     image: row.image || ''
   }
@@ -213,7 +311,11 @@ async function submitUpgrade() {
   }
   upgradeSaving.value = true
   try {
-    await clusterApi.upgradeK8sCluster(upgradeForm.value.name, upgradeForm.value.image.trim())
+    await clusterApi.upgradeK8sCluster(
+      upgradeForm.value.name,
+      upgradeForm.value.image.trim(),
+      upgradeForm.value.targetKey || undefined
+    )
     ElMessage.success(`已触发 ${upgradeForm.value.name} 镜像滚动升级`)
     upgradeDialogVisible.value = false
     await load()
@@ -223,14 +325,16 @@ async function submitUpgrade() {
 }
 
 async function triggerK8sBackup(row: K8sClusterSummary) {
+  const targetLabel = row.targetName || row.targetKey || 'default'
   await ElMessageBox.confirm(
-    `确认为集群「${row.name}」通过 Operator CR 注解触发按需备份 Job？`,
+    `确认为目标「${targetLabel}」中的集群「${row.name}」通过 Operator CR 注解触发按需备份 Job？`,
     '触发按需备份',
     { type: 'info' }
   )
-  backingUpCluster.value = row.name
+  const key = `${row.targetKey || 'default'}:${row.name}`
+  backingUpCluster.value = key
   try {
-    const res = await clusterApi.backupK8sCluster(row.name)
+    const res = await clusterApi.backupK8sCluster(row.name, row.targetKey || undefined)
     ElMessage.success(res.message)
     await load()
   } finally {
@@ -286,10 +390,10 @@ onMounted(load)
         :hint="topology?.persistence ? `最近快照：${lastSaveText}` : '实时 Keyspace 聚合'"
       />
       <StatCard
-        label="K8s Operator 桥接"
+        label="K8s 多集群联邦"
         :value="k8sView?.enabled ? `${k8sView.clusters.length} 套集群` : '未接入'"
         :tone="k8sView?.enabled ? 'success' : 'default'"
-        :hint="k8sView?.enabled ? `命名空间 ${k8sView.namespace}` : '纯 JDK HttpClient · 零外部依赖'"
+        :hint="federationHint"
       />
     </div>
 
@@ -370,93 +474,31 @@ onMounted(load)
       </div>
     </section>
 
-    <section class="panel">
-      <PageToolbar
-        :meta="
-          k8sView?.enabled
-            ? `Kubernetes Operator 托管集群（命名空间 ${k8sView.namespace} · tieringkv.io/v1）`
-            : 'Kubernetes Operator 桥接（纯 JDK HttpClient 直连，未启用时自动降级）'
-        "
-      >
-        <StatusBadge
-          :label="k8sView?.enabled ? 'K8s 已接入' : '未启用桥接'"
-          :tone="k8sView?.enabled ? 'success' : 'neutral'"
-          dot
-        />
-      </PageToolbar>
+    <K8sFederationPanel
+      :k8s-view="k8sView"
+      :targets="k8sTargets"
+      :selected-target-key="selectedTargetKey"
+      :is-admin="auth.isAdmin"
+      :can-operate="auth.canOperate"
+      :backing-up-cluster="backingUpCluster"
+      :testing-target-key="testingTargetKey"
+      @select-target="selectedTargetKey = $event"
+      @open-create-target="openCreateTarget"
+      @open-edit-target="openEditTarget"
+      @delete-target="handleDeleteTarget"
+      @test-target="handleTestTarget"
+      @scale="openScale"
+      @upgrade="openUpgrade"
+      @backup="triggerK8sBackup"
+    />
 
-      <div v-if="k8sView && !k8sView.enabled" class="k8s-disabled">
-        <el-alert
-          type="info"
-          show-icon
-          :closable="false"
-          :title="k8sView.message || '当前控制面未开启 Kubernetes Operator 桥接'"
-          description="部署在 Kubernetes 中时，配置环境变量 CONSOLE_K8S_ENABLED=true 并为控制台 Pod 绑定 TieringKVCluster RBAC 权限，即可在页面直接完成扩缩容、镜像滚动升级与按需备份。"
-        />
-      </div>
-
-      <el-table v-else :data="k8sView?.clusters ?? []" size="small">
-        <template #empty>
-          <EmptyState title="当前命名空间暂无 TieringKVCluster CR" description="可使用 kubectl apply -f deploy/operator/kind-cluster-sample.yaml 创建集群。" />
-        </template>
-        <el-table-column prop="name" label="集群名称" min-width="130" show-overflow-tooltip>
-          <template #default="{ row }"><span class="mono name-strong">{{ row.name }}</span></template>
-        </el-table-column>
-        <el-table-column label="状态" width="110">
-          <template #default="{ row }">
-            <StatusBadge
-              :label="row.phase"
-              :tone="row.phase === 'READY' ? 'success' : row.phase === 'FAILED' ? 'danger' : 'warn'"
-              dot
-              mono
-            />
-          </template>
-        </el-table-column>
-        <el-table-column label="副本就绪 (Meta / Storage / GW)" width="204">
-          <template #default="{ row }">
-            <span class="mono num">
-              {{ row.readyMetadata }}/{{ row.metadataReplicas }} ·
-              {{ row.readyStorage }}/{{ row.storageReplicas }} ·
-              {{ row.readyGateway }}/{{ row.gatewayReplicas }}
-            </span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="image" label="运行镜像" min-width="210" show-overflow-tooltip>
-          <template #default="{ row }"><span class="mono muted">{{ row.image || '—' }}</span></template>
-        </el-table-column>
-        <el-table-column label="最近备份" width="150">
-          <template #default="{ row }">
-            <StatusBadge
-              v-if="row.lastBackupStatus"
-              :label="row.lastBackupStatus"
-              :tone="row.lastBackupStatus === 'SUCCEEDED' ? 'success' : 'warn'"
-              mono
-            />
-            <span v-else class="muted">—</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="云原生操作" width="240" align="right">
-          <template #default="{ row }">
-            <el-button v-if="auth.isAdmin" link type="primary" size="small" @click="openScale(row as K8sClusterSummary)">
-              <el-icon><Setting /></el-icon> 扩缩容
-            </el-button>
-            <el-button v-if="auth.isAdmin" link type="warning" size="small" @click="openUpgrade(row as K8sClusterSummary)">
-              <el-icon><Upload /></el-icon> 滚动升级
-            </el-button>
-            <el-button
-              v-if="auth.canOperate"
-              link
-              type="primary"
-              size="small"
-              :loading="backingUpCluster === row.name"
-              @click="triggerK8sBackup(row as K8sClusterSummary)"
-            >
-              <el-icon><Finished /></el-icon> 按需备份
-            </el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </section>
+    <K8sTargetDialog
+      v-model="targetDialogVisible"
+      :editing-target="editingTarget"
+      :saving="targetSaving"
+      @create="handleCreateTarget"
+      @update="handleUpdateTarget"
+    />
 
     <el-dialog v-model="scaleDialogVisible" :title="`在线扩缩容：${scaleForm.name}`" width="440px" append-to-body>
       <el-form label-width="116px" @submit.prevent>
