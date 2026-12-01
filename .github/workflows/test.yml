@@ -507,6 +507,8 @@ jobs:
           E2E_BASE_URL: http://127.0.0.1:8081
           E2E_S3_MODE: "true"
         run: npx playwright test e2e/backups-s3-storage.spec.ts
+      - name: Run real RustFS S3 PITR E2E smoke (Wave 4 K3-3)
+        run: bash scripts/verify-s3-pitr-smoke.sh
       - name: Dump compose logs on failure
         if: failure()
         working-directory: deploy/console
