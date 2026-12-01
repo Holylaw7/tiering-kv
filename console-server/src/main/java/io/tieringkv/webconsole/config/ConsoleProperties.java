@@ -410,6 +410,8 @@ public class ConsoleProperties {
         private boolean blockPrivateWebhookUrls = true;
         /** 私有化部署显式放行的 Webhook 目标 IP、CIDR 或主机名白名单。 */
         private List<String> webhookAllowedCidrs = new ArrayList<>();
+        /** JWT 用户活跃状态短期缓存配置（Wave 4 S5，纯 JDK 有界堆内缓存）。 */
+        private final JwtCache jwtCache = new JwtCache();
 
         public String getEncryptionKey() { return encryptionKey; }
         public void setEncryptionKey(String encryptionKey) { this.encryptionKey = encryptionKey; }
@@ -432,6 +434,20 @@ public class ConsoleProperties {
             this.webhookAllowedCidrs = webhookAllowedCidrs == null
                     ? new ArrayList<>() : new ArrayList<>(webhookAllowedCidrs);
         }
+        public JwtCache getJwtCache() { return jwtCache; }
+    }
+
+    /** JWT 认证用户状态短期缓存配置（Wave 4 S5 / ADR-0374）。 */
+    public static class JwtCache {
+        /** 缓存生存时间（毫秒），默认 5000ms；<= 0 时关闭缓存直接回库校验。 */
+        private long ttlMs = 5_000L;
+        /** 缓存最大条目上限，防止堆内存无界增长。 */
+        private int maxSize = 4_096;
+
+        public long getTtlMs() { return ttlMs; }
+        public void setTtlMs(long ttlMs) { this.ttlMs = ttlMs; }
+        public int getMaxSize() { return maxSize; }
+        public void setMaxSize(int maxSize) { this.maxSize = maxSize; }
     }
 
     /** Kubernetes Operator 无依赖 REST 桥接配置（v6.2.0 C2，纯 JDK HttpClient）。 */

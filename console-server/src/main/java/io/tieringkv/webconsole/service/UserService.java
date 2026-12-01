@@ -6,9 +6,11 @@ import io.tieringkv.webconsole.domain.Role;
 import io.tieringkv.webconsole.domain.User;
 import io.tieringkv.webconsole.repository.UserRepository;
 import io.tieringkv.webconsole.security.SecurityUtils;
+import io.tieringkv.webconsole.security.UserAuthStateCache;
 import io.tieringkv.webconsole.web.dto.UserCreateRequest;
 import io.tieringkv.webconsole.web.dto.UserUpdateRequest;
 import io.tieringkv.webconsole.web.dto.UserView;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -24,12 +26,18 @@ public class UserService {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final AuditService auditService;
+    private UserAuthStateCache authStateCache;
 
     public UserService(UserRepository userRepository, PasswordEncoder passwordEncoder,
                        AuditService auditService) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.auditService = auditService;
+    }
+
+    @Autowired(required = false)
+    void setAuthStateCache(UserAuthStateCache authStateCache) {
+        this.authStateCache = authStateCache;
     }
 
     public PageResult<UserView> page(String keyword, int page, int size) {
@@ -95,6 +103,7 @@ public class UserService {
             user.bumpTokenVersion();
         }
         userRepository.save(user);
+        evictAuthCache(user.getId());
         auditService.record("USER_UPDATE", user.getUsername(),
                 "role=" + user.getRole() + ",status=" + user.getStatus()
                         + (revokeToken ? ",tokenRevoked=true" : ""), true);
@@ -107,6 +116,7 @@ public class UserService {
         user.setPassword(passwordEncoder.encode(rawPassword));
         user.bumpTokenVersion();
         userRepository.save(user);
+        evictAuthCache(user.getId());
         auditService.record("USER_PASSWORD_RESET", user.getUsername(), "tokenRevoked=true", true);
     }
 
@@ -118,7 +128,14 @@ public class UserService {
         }
         guardLastAdmin(user, null);
         userRepository.delete(user);
+        evictAuthCache(user.getId());
         auditService.record("USER_DELETE", user.getUsername(), null, true);
+    }
+
+    private void evictAuthCache(Long userId) {
+        if (authStateCache != null) {
+            authStateCache.evictAfterCommit(userId);
+        }
     }
 
     private User find(Long id) {
