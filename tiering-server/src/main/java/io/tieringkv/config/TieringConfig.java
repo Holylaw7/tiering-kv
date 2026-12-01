@@ -1,5 +1,6 @@
 package io.tieringkv.config;
 
+import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
 import io.tieringkv.storage.wal.WALConfig;
 import org.yaml.snakeyaml.Yaml;
 
@@ -148,7 +149,21 @@ public record TieringConfig(
     public record Txn(long ttlSeconds, long maxDurationSeconds) {
     }
 
-    public record Storage(String dataDir, String walDir, String coldDir, String migrationDir) {
+    public record Storage(
+            String dataDir,
+            String walDir,
+            String coldDir,
+            String migrationDir,
+            String snapshotDir,
+            int maxRetainedSnapshots) {
+
+        public Storage(String dataDir, String walDir, String coldDir, String migrationDir) {
+            this(dataDir, walDir, coldDir, migrationDir,
+                    Path.of((dataDir == null || dataDir.isBlank()) ? "./data" : dataDir)
+                            .resolve("snapshots").toString(),
+                    ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS);
+        }
+
         public static Storage defaults() {
             return ofDataDir("./data");
         }
@@ -160,7 +175,9 @@ public record TieringConfig(
                     base,
                     root.resolve("wal").toString(),
                     root.resolve("cold").toString(),
-                    root.resolve("migration").toString());
+                    root.resolve("migration").toString(),
+                    root.resolve("snapshots").toString(),
+                    ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS);
         }
     }
 
@@ -277,7 +294,9 @@ public record TieringConfig(
                     dataDir,
                     str(storage.get("wal-dir"), defaultPaths.walDir()),
                     str(storage.get("cold-dir"), defaultPaths.coldDir()),
-                    str(storage.get("migration-dir"), defaultPaths.migrationDir()));
+                    str(storage.get("migration-dir"), defaultPaths.migrationDir()),
+                    str(storage.get("snapshot-dir"), defaultPaths.snapshotDir()),
+                    num(storage.get("max-retained-snapshots"), defaultPaths.maxRetainedSnapshots()));
             Vector resolvedVector = new Vector(
                     str(vector.get("index-dir"), Path.of(dataDir, "vector").toString()),
                     num(vector.get("max-level"), base.vector().maxLevel()),

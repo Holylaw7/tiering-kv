@@ -421,6 +421,14 @@ public final class WALManager implements AutoCloseable {
         }
     }
 
+    public WALConfig config() {
+        return config;
+    }
+
+    public Path directory() {
+        return config.directory();
+    }
+
     /**
      * 独占清空屏障（严格遵循 7 层无环锁序 L1.writeLock -> L2(checkpointLock) -> L3(keyLocks[0..255])）：
      * 全部三层锁均支持可重入，供 TieringReadStorageEngine 与 WALStorageEngine 共用同一屏障。
@@ -436,6 +444,74 @@ public final class WALManager implements AutoCloseable {
                         locked++;
                     }
                     action.run();
+                } finally {
+                    for (int i = locked - 1; i >= 0; i--) {
+                        unlockKeyStripe(i);
+                    }
+                }
+            }
+        } finally {
+            backgroundTierLock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * 真一致物理快照切面状态（ADR-0376）：在 {@code L1.W -> L2 -> L3[0..255]} 微秒级屏障内采集。
+     */
+    public record WalCutState(
+            long clearEpoch,
+            int shardCount,
+            List<WALPosition> shardPositions) {
+        public WalCutState {
+            shardPositions = List.copyOf(shardPositions);
+        }
+    }
+
+    /** 在一致切面屏障内执行的纯内存捕获动作（严禁磁盘 I/O 与全表遍历）。 */
+    @FunctionalInterface
+    public interface ConsistentCutAction<T> {
+        T capture(WalCutState walState) throws IOException;
+    }
+
+    /** 仅持 L2(checkpointLock) 串行执行动作（供快照兼容刷新 checkpoint.bin / META 与 FlushManager / CLEAR_ALL 互斥）。 */
+    @FunctionalInterface
+    public interface IoAction {
+        void run() throws IOException;
+    }
+
+    public void runUnderCheckpointLock(IoAction action) throws IOException {
+        synchronized (checkpointLock) {
+            action.run();
+        }
+    }
+
+    /**
+     * 在严格无环锁序（{@code L1.W -> L2 -> L3[0..255]}）内采集分片 WAL 精确位点与 {@code clearEpoch}，
+     * 并原子执行调用方的内存切面捕获动作（MemTable COW / Cold Pin / Vector COW）。
+     */
+    public <T> T runUnderConsistentCutBarrier(ConsistentCutAction<T> action) throws IOException {
+        if (action == null) {
+            throw new IllegalArgumentException("action required");
+        }
+        backgroundTierLock.writeLock().lock();
+        try {
+            synchronized (checkpointLock) {
+                int locked = 0;
+                try {
+                    for (int i = 0; i < keyLocks.length; i++) {
+                        lockKeyStripe(i);
+                        locked++;
+                    }
+                    WALShard[] current = ensureShardsOpen();
+                    List<WALPosition> positions = new ArrayList<>(current.length);
+                    for (WALShard shard : current) {
+                        positions.add(shard.safeCheckpointPosition());
+                    }
+                    WalCutState walState = new WalCutState(
+                            committedClearEpoch.get(),
+                            shardCount,
+                            positions);
+                    return action.capture(walState);
                 } finally {
                     for (int i = locked - 1; i >= 0; i--) {
                         unlockKeyStripe(i);

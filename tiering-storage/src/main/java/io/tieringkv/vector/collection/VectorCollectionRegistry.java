@@ -8,14 +8,18 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 向量多集合命名空间（ADR-0338）：collection → VectorIndexStore，
@@ -34,6 +38,8 @@ public final class VectorCollectionRegistry implements AutoCloseable {
     private final Map<String, VectorIndexStore> collections =
             new ConcurrentHashMap<>();
     private final Set<String> dirty = ConcurrentHashMap.newKeySet();
+    /** 轻量集合管理锁（ADR-0376）：保护多集合增删与 Phase 1 快照切面互斥，锁序位于 L4 之后且绝不反向回调存储层。 */
+    private final Object registryLock = new Object();
     private volatile Path checkpointDir;
     private volatile ScheduledExecutorService scheduler;
 
@@ -58,8 +64,11 @@ public final class VectorCollectionRegistry implements AutoCloseable {
     }
 
     public VectorIndexStore collection(String name) {
-        return collections.computeIfAbsent(normalize(name),
-                ignored -> new VectorIndexStore(defaultMaxLevel));
+        String normalized = normalize(name);
+        synchronized (registryLock) {
+            return collections.computeIfAbsent(normalized,
+                    ignored -> new VectorIndexStore(defaultMaxLevel));
+        }
     }
 
     /** 非创建读取：缺失返回 null（搜索空集合/错误判定）。 */
@@ -72,9 +81,12 @@ public final class VectorCollectionRegistry implements AutoCloseable {
     }
 
     public boolean drop(String name) {
-        boolean removed = collections.remove(normalize(name)) != null;
-        dirty.remove(normalize(name));
-        return removed;
+        String normalized = normalize(name);
+        synchronized (registryLock) {
+            boolean removed = collections.remove(normalized) != null;
+            dirty.remove(normalized);
+            return removed;
+        }
     }
 
     /** 集合名（字典序，含 default）。 */
@@ -106,19 +118,78 @@ public final class VectorCollectionRegistry implements AutoCloseable {
 
     public void put(String collection, Embedding embedding) {
         String name = normalize(collection);
-        collection(name).put(embedding);
-        dirty.add(name);
+        synchronized (registryLock) {
+            collections.computeIfAbsent(name, ignored -> new VectorIndexStore(defaultMaxLevel))
+                    .put(embedding);
+            dirty.add(name);
+        }
     }
 
     public boolean delete(String collection, String id) {
         String name = normalize(collection);
-        VectorIndexStore store = collections.get(name);
-        if (store == null) {
-            return false;
+        synchronized (registryLock) {
+            VectorIndexStore store = collections.get(name);
+            if (store == null) {
+                return false;
+            }
+            boolean removed = store.delete(id);
+            dirty.add(name);
+            return removed;
         }
-        boolean removed = store.delete(id);
-        dirty.add(name);
-        return removed;
+    }
+
+    /**
+     * 在轻量集合管理锁下以 O(集合数) 纯内存开销捕获全部向量集合的 COW 切面（ADR-0376）：
+     * 防止 Phase 1 切面遍历集合表期间与并发 {@code VECTOR.ADD / DROP} 竞态；
+     * 释放锁后由后台线程无阻塞物化各集合 {@code .tvif}。
+     */
+    public RegistrySnapshotSession beginSnapshot() {
+        synchronized (registryLock) {
+            Map<String, VectorIndexStore.VectorSnapshotSession> sessions = new TreeMap<>();
+            try {
+                for (Map.Entry<String, VectorIndexStore> entry : collections.entrySet()) {
+                    sessions.put(entry.getKey(), entry.getValue().beginSnapshot());
+                }
+            } catch (RuntimeException ex) {
+                for (VectorIndexStore.VectorSnapshotSession opened : sessions.values()) {
+                    opened.close();
+                }
+                throw ex;
+            }
+            return new RegistrySnapshotSession(sessions);
+        }
+    }
+
+    /** 多集合向量 COW 一致快照会话（ADR-0376）。 */
+    public static final class RegistrySnapshotSession implements AutoCloseable {
+
+        private final Map<String, VectorIndexStore.VectorSnapshotSession> sessions;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private RegistrySnapshotSession(Map<String, VectorIndexStore.VectorSnapshotSession> sessions) {
+            this.sessions = Map.copyOf(sessions);
+        }
+
+        /** 按集合名字典序在屏障外无阻塞物化全部集合向量快照。 */
+        public Map<String, VectorIndexFile.IndexData> materializeAll() {
+            if (closed.get()) {
+                throw new IllegalStateException("vector registry snapshot session already closed");
+            }
+            Map<String, VectorIndexFile.IndexData> result = new LinkedHashMap<>();
+            for (String name : new TreeSet<>(sessions.keySet())) {
+                result.put(name, sessions.get(name).materialize());
+            }
+            return Collections.unmodifiableMap(result);
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                for (VectorIndexStore.VectorSnapshotSession session : sessions.values()) {
+                    session.close();
+                }
+            }
+        }
     }
 
     public void configureCheckpoint(Path directory) {

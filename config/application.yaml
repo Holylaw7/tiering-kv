@@ -45,6 +45,8 @@ storage:
   # wal-dir: ./data/wal
   # cold-dir: ./data/cold
   # migration-dir: ./data/migration
+  # snapshot-dir: ./data/snapshots
+  # max-retained-snapshots: 5   # 默认保留最近 5 份真一致物理快照；<=0 表示不自动清理（ADR-0376）
 
 vector:
   # index-dir: ./data/vector
