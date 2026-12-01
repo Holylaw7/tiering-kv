@@ -1,5 +1,6 @@
 package io.tieringkv.webconsole.web;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import io.tieringkv.webconsole.domain.Role;
 import io.tieringkv.webconsole.domain.User;
 import io.tieringkv.webconsole.repository.UserRepository;
@@ -15,6 +16,8 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.ObjectMapper;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -41,6 +44,9 @@ class TokenRevocationApiTest {
 
     @Autowired
     private PasswordEncoder passwordEncoder;
+
+    @Autowired
+    private MeterRegistry meterRegistry;
 
     private String adminToken;
 
@@ -152,5 +158,38 @@ class TokenRevocationApiTest {
     void anonymousLogoutIsRejected() throws Exception {
         mockMvc.perform(post("/api/v1/auth/logout"))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void warmJwtCacheHitsOnRepeatedRequestsAndImmediatelyEvictsOnUserDelete() throws Exception {
+        User target = ensureActiveUser("revoke_cached_del", "delpass12", Role.VIEWER);
+        String token = login("revoke_cached_del", "delpass12");
+
+        double hitsBefore = meterCount("hit");
+        double evictsBefore = meterCount("evict");
+
+        // 连续 5 次受保护请求应至少命中 4 次 JWT 短缓存
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + token))
+                    .andExpect(status().isOk());
+        }
+        assertThat(meterCount("hit") - hitsBefore).isGreaterThanOrEqualTo(4.0);
+
+        // 管理员删除该账号后，事务提交触发本副本立即驱逐，热缓存中的令牌即刻返回 401
+        mockMvc.perform(delete("/api/v1/users/" + target.getId())
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isOk());
+        assertThat(meterCount("evict")).isGreaterThan(evictsBefore);
+
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + token))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value(40100));
+    }
+
+    private double meterCount(String result) {
+        var counter = meterRegistry.find("tieringkv_console_jwt_cache_requests_total")
+                .tag("result", result)
+                .counter();
+        return counter == null ? 0.0 : counter.count();
     }
 }

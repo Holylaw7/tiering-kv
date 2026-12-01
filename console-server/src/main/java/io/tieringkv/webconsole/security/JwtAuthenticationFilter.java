@@ -30,15 +30,23 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private final JwtService jwtService;
     private final UserRepository userRepository;
+    private final UserAuthStateCache authStateCache;
 
     public JwtAuthenticationFilter(JwtService jwtService) {
-        this(jwtService, null);
+        this(jwtService, null, null);
+    }
+
+    public JwtAuthenticationFilter(JwtService jwtService, UserRepository userRepository) {
+        this(jwtService, userRepository, null);
     }
 
     @Autowired
-    public JwtAuthenticationFilter(JwtService jwtService, UserRepository userRepository) {
+    public JwtAuthenticationFilter(JwtService jwtService,
+                                   UserRepository userRepository,
+                                   UserAuthStateCache authStateCache) {
         this.jwtService = jwtService;
         this.userRepository = userRepository;
+        this.authStateCache = authStateCache;
     }
 
     @Override
@@ -65,10 +73,19 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         if (userRepository == null) {
             return Optional.of(candidate);
         }
+        if (authStateCache != null) {
+            return authStateCache.getOrLoad(
+                            candidate.id(),
+                            candidate.tokenVersion(),
+                            id -> userRepository.findById(id).map(UserAuthStateCache.AuthState::from))
+                    .filter(state -> state.status() == 1)
+                    .filter(state -> state.tokenVersion() == candidate.tokenVersion())
+                    .map(UserAuthStateCache.AuthState::toPrincipal);
+        }
         return userRepository.findById(candidate.id())
                 .filter(user -> user.getStatus() == 1)
                 .filter(user -> user.getTokenVersion() == candidate.tokenVersion())
-                .map(user -> toLivePrincipal(user));
+                .map(JwtAuthenticationFilter::toLivePrincipal);
     }
 
     private static UserPrincipal toLivePrincipal(User user) {

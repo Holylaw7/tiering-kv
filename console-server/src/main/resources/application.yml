@@ -111,6 +111,10 @@ console:
     block-private-webhook-urls: ${CONSOLE_WEBHOOK_BLOCK_PRIVATE_URLS:true}
     # 私有化部署放行的内网 Webhook 目标 IP/CIDR/主机名白名单（逗号分隔）
     webhook-allowed-cidrs: ${CONSOLE_WEBHOOK_ALLOWED_CIDRS:}
+    # JWT 用户状态短期缓存（Wave 4 S5 / ADR-0374，ttl-ms <= 0 一键回退直查数据库）
+    jwt-cache:
+      ttl-ms: ${CONSOLE_JWT_CACHE_TTL_MS:5000}
+      max-size: ${CONSOLE_JWT_CACHE_MAX_SIZE:4096}
   terminal:
     # 危险命令黑名单（逗号分隔，命中直接拒绝）
     blocked-commands: ${CONSOLE_BLOCKED_COMMANDS:FLUSHALL,FLUSHDB,SHUTDOWN,DEBUG}
