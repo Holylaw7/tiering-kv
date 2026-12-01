@@ -50,6 +50,8 @@ declare module 'vue' {
     EmptyState: typeof import('./components/EmptyState.vue')['default']
     InstanceSummaryStrip: typeof import('./components/dashboard/InstanceSummaryStrip.vue')['default']
     JsonTab: typeof import('./components/multimodel/JsonTab.vue')['default']
+    K8sFederationPanel: typeof import('./components/topology/K8sFederationPanel.vue')['default']
+    K8sTargetDialog: typeof import('./components/topology/K8sTargetDialog.vue')['default']
     PageToolbar: typeof import('./components/PageToolbar.vue')['default']
     PitrPlanDialog: typeof import('./components/backups/PitrPlanDialog.vue')['default']
     PitrRecoveryPanel: typeof import('./components/backups/PitrRecoveryPanel.vue')['default']

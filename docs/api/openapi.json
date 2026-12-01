@@ -483,6 +483,36 @@
         },
         "type" : "object"
       },
+      "ApiResponseK8sTargetTestResult" : {
+        "properties" : {
+          "code" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/K8sTargetTestResult"
+          },
+          "message" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "ApiResponseK8sTargetView" : {
+        "properties" : {
+          "code" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/K8sTargetView"
+          },
+          "message" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
       "ApiResponseKeyDetail" : {
         "properties" : {
           "code" : {
@@ -609,6 +639,24 @@
           "data" : {
             "items" : {
               "$ref" : "#/components/schemas/InstanceView"
+            },
+            "type" : "array"
+          },
+          "message" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "ApiResponseListK8sTargetView" : {
+        "properties" : {
+          "code" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "data" : {
+            "items" : {
+              "$ref" : "#/components/schemas/K8sTargetView"
             },
             "type" : "array"
           },
@@ -1725,6 +1773,9 @@
           },
           "requestId" : {
             "type" : "string"
+          },
+          "targetKey" : {
+            "type" : "string"
           }
         },
         "type" : "object"
@@ -1748,6 +1799,12 @@
           },
           "namespace" : {
             "type" : "string"
+          },
+          "targetStatuses" : {
+            "items" : {
+              "$ref" : "#/components/schemas/K8sTargetStatusView"
+            },
+            "type" : "array"
           }
         },
         "type" : "object"
@@ -1758,6 +1815,9 @@
             "type" : "string"
           },
           "createdAt" : {
+            "type" : "string"
+          },
+          "environment" : {
             "type" : "string"
           },
           "gatewayReplicas" : {
@@ -1815,6 +1875,9 @@
             "format" : "int32",
             "type" : "integer"
           },
+          "region" : {
+            "type" : "string"
+          },
           "regionIds" : {
             "items" : {
               "type" : "string"
@@ -1824,6 +1887,12 @@
           "storageReplicas" : {
             "format" : "int32",
             "type" : "integer"
+          },
+          "targetKey" : {
+            "type" : "string"
+          },
+          "targetName" : {
+            "type" : "string"
           }
         },
         "type" : "object"
@@ -1847,6 +1916,221 @@
             "maximum" : 32,
             "minimum" : 1,
             "type" : "integer"
+          }
+        },
+        "type" : "object"
+      },
+      "K8sTargetCreateRequest" : {
+        "properties" : {
+          "apiServer" : {
+            "maxLength" : 512,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "bearerToken" : {
+            "maxLength" : 8192,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "caCertPem" : {
+            "maxLength" : 65536,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "displayName" : {
+            "maxLength" : 128,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "enabled" : {
+            "type" : "boolean"
+          },
+          "environment" : {
+            "maxLength" : 32,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "namespace" : {
+            "maxLength" : 63,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "region" : {
+            "maxLength" : 64,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "targetKey" : {
+            "maxLength" : 64,
+            "minLength" : 0,
+            "type" : "string"
+          }
+        },
+        "required" : [ "apiServer", "bearerToken", "displayName", "namespace", "targetKey" ],
+        "type" : "object"
+      },
+      "K8sTargetStatusView" : {
+        "properties" : {
+          "clusterCount" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "displayName" : {
+            "type" : "string"
+          },
+          "environment" : {
+            "type" : "string"
+          },
+          "error" : {
+            "type" : "string"
+          },
+          "latencyMs" : {
+            "format" : "int64",
+            "type" : "integer"
+          },
+          "namespace" : {
+            "type" : "string"
+          },
+          "reachable" : {
+            "type" : "boolean"
+          },
+          "region" : {
+            "type" : "string"
+          },
+          "source" : {
+            "type" : "string"
+          },
+          "targetKey" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "K8sTargetTestResult" : {
+        "properties" : {
+          "clusterCount" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "displayName" : {
+            "type" : "string"
+          },
+          "error" : {
+            "type" : "string"
+          },
+          "httpStatus" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "latencyMs" : {
+            "format" : "int64",
+            "type" : "integer"
+          },
+          "reachable" : {
+            "type" : "boolean"
+          },
+          "targetKey" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "K8sTargetUpdateRequest" : {
+        "properties" : {
+          "apiServer" : {
+            "maxLength" : 512,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "bearerToken" : {
+            "maxLength" : 8192,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "caCertPem" : {
+            "maxLength" : 65536,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "clearCaCert" : {
+            "type" : "boolean"
+          },
+          "displayName" : {
+            "maxLength" : 128,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "enabled" : {
+            "type" : "boolean"
+          },
+          "environment" : {
+            "maxLength" : 32,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "namespace" : {
+            "maxLength" : 63,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "region" : {
+            "maxLength" : 64,
+            "minLength" : 0,
+            "type" : "string"
+          }
+        },
+        "required" : [ "apiServer", "displayName", "namespace" ],
+        "type" : "object"
+      },
+      "K8sTargetView" : {
+        "properties" : {
+          "apiServer" : {
+            "type" : "string"
+          },
+          "createdAt" : {
+            "format" : "date-time",
+            "type" : "string"
+          },
+          "createdBy" : {
+            "type" : "string"
+          },
+          "displayName" : {
+            "type" : "string"
+          },
+          "enabled" : {
+            "type" : "boolean"
+          },
+          "environment" : {
+            "type" : "string"
+          },
+          "hasCustomCa" : {
+            "type" : "boolean"
+          },
+          "hasToken" : {
+            "type" : "boolean"
+          },
+          "id" : {
+            "format" : "int64",
+            "type" : "integer"
+          },
+          "namespace" : {
+            "type" : "string"
+          },
+          "readOnly" : {
+            "type" : "boolean"
+          },
+          "region" : {
+            "type" : "string"
+          },
+          "source" : {
+            "type" : "string"
+          },
+          "targetKey" : {
+            "type" : "string"
+          },
+          "updatedAt" : {
+            "format" : "date-time",
+            "type" : "string"
           }
         },
         "type" : "object"
@@ -4701,6 +4985,14 @@
     "/api/v1/cluster/k8s/clusters" : {
       "get" : {
         "operationId" : "k8sClusters",
+        "parameters" : [ {
+          "in" : "query",
+          "name" : "targetKey",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
         "responses" : {
           "200" : {
             "content" : {
@@ -4723,6 +5015,13 @@
           "in" : "path",
           "name" : "name",
           "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "targetKey",
+          "required" : false,
           "schema" : {
             "type" : "string"
           }
@@ -4749,6 +5048,13 @@
           "in" : "path",
           "name" : "name",
           "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "targetKey",
+          "required" : false,
           "schema" : {
             "type" : "string"
           }
@@ -4788,6 +5094,13 @@
           "schema" : {
             "type" : "string"
           }
+        }, {
+          "in" : "query",
+          "name" : "targetKey",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
         } ],
         "requestBody" : {
           "content" : {
@@ -4805,6 +5118,255 @@
               "*/*" : {
                 "schema" : {
                   "$ref" : "#/components/schemas/ApiResponseK8sClusterSummary"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "cluster-controller" ]
+      }
+    },
+    "/api/v1/cluster/k8s/targets" : {
+      "get" : {
+        "operationId" : "listK8sTargets",
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseListK8sTargetView"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "cluster-controller" ]
+      },
+      "post" : {
+        "operationId" : "createK8sTarget",
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "$ref" : "#/components/schemas/K8sTargetCreateRequest"
+              }
+            }
+          },
+          "required" : true
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseK8sTargetView"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "cluster-controller" ]
+      }
+    },
+    "/api/v1/cluster/k8s/targets/{targetKey}" : {
+      "delete" : {
+        "operationId" : "deleteK8sTarget",
+        "parameters" : [ {
+          "in" : "path",
+          "name" : "targetKey",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseVoid"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "cluster-controller" ]
+      },
+      "put" : {
+        "operationId" : "updateK8sTarget",
+        "parameters" : [ {
+          "in" : "path",
+          "name" : "targetKey",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "$ref" : "#/components/schemas/K8sTargetUpdateRequest"
+              }
+            }
+          },
+          "required" : true
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseK8sTargetView"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "cluster-controller" ]
+      }
+    },
+    "/api/v1/cluster/k8s/targets/{targetKey}/clusters/{name}/backup" : {
+      "post" : {
+        "operationId" : "triggerTargetBackup",
+        "parameters" : [ {
+          "in" : "path",
+          "name" : "targetKey",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "path",
+          "name" : "name",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseK8sBackupTriggerResult"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "cluster-controller" ]
+      }
+    },
+    "/api/v1/cluster/k8s/targets/{targetKey}/clusters/{name}/scale" : {
+      "post" : {
+        "operationId" : "scaleTargetCluster",
+        "parameters" : [ {
+          "in" : "path",
+          "name" : "targetKey",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "path",
+          "name" : "name",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "$ref" : "#/components/schemas/K8sScaleRequest"
+              }
+            }
+          },
+          "required" : true
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseK8sClusterSummary"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "cluster-controller" ]
+      }
+    },
+    "/api/v1/cluster/k8s/targets/{targetKey}/clusters/{name}/upgrade" : {
+      "post" : {
+        "operationId" : "upgradeTargetCluster",
+        "parameters" : [ {
+          "in" : "path",
+          "name" : "targetKey",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "path",
+          "name" : "name",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "$ref" : "#/components/schemas/K8sUpgradeRequest"
+              }
+            }
+          },
+          "required" : true
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseK8sClusterSummary"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "cluster-controller" ]
+      }
+    },
+    "/api/v1/cluster/k8s/targets/{targetKey}/test" : {
+      "post" : {
+        "operationId" : "testK8sTarget",
+        "parameters" : [ {
+          "in" : "path",
+          "name" : "targetKey",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseK8sTargetTestResult"
                 }
               }
             },
