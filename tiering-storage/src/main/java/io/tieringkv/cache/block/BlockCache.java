@@ -53,7 +53,7 @@ public final class BlockCache {
         return Math.max(1, Integer.highestOneBit(target));
     }
 
-    /** 命中返回缓冲副本（position 0）；未命中返回 null。 */
+    /** 命中返回独立堆内缓冲副本（position 0，与池化堆外内存隔离，防并发淘汰 UAF）；未命中返回 null。 */
     public ByteBuffer get(CacheKey key) {
         return shardFor(key).get(key);
     }
@@ -141,7 +141,13 @@ public final class BlockCache {
                 node.freq++;
             }
             statistics.hit();
-            return node.buffer.duplicate();
+            // v6.5.1 P0-10：在分片锁内拷贝为独立堆内数组再释放锁，彻底杜绝池回收/淘汰导致的堆外 UAF
+            ByteBuffer src = node.buffer;
+            int pos = src.position();
+            int len = src.remaining();
+            byte[] copy = new byte[len];
+            src.get(pos, copy, 0, len);
+            return ByteBuffer.wrap(copy);
         }
 
         synchronized void put(CacheKey key, ByteBuffer data) {

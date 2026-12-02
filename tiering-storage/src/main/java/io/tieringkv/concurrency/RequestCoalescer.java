@@ -24,9 +24,10 @@ public final class RequestCoalescer {
             byte[] value = loader.get();
             created.complete(value);
             return value;
-        } catch (RuntimeException e) {
-            created.completeExceptionally(e);
-            throw e;
+        } catch (Throwable t) {
+            // v6.5.1 P1-08：捕获 Throwable（含 Error），避免跟随线程在 existing.join() 上永久挂死
+            created.completeExceptionally(t);
+            throw t;
         } finally {
             inFlight.remove(key, created);
         }

@@ -73,6 +73,7 @@ public class ProductionConfigGuard implements InitializingBean {
         checkAdmin(out);
         checkEncryptionKey(out);
         checkWebhookSsrf(out);
+        checkKubernetesSecurity(out);
         checkSpringDoc(out);
         checkBackupStorage(out);
         if (out.stream().noneMatch(f -> "FATAL".equals(f.level()))) {
@@ -202,6 +203,22 @@ public class ProductionConfigGuard implements InitializingBean {
             return isIpv6 ? prefixLen <= 32 : prefixLen <= 12;
         } catch (NumberFormatException ex) {
             return false;
+        }
+    }
+
+    private void checkKubernetesSecurity(List<Finding> out) {
+        ConsoleProperties.Kubernetes k8s = properties.getKubernetes();
+        if (k8s == null) {
+            return;
+        }
+        // v6.5.1 P0-17：生产环境严禁开启 K8s 开发/测试放宽开关
+        if (k8s.isAllowInsecureHttp()) {
+            out.add(new Finding("FATAL", "console.kubernetes.allow-insecure-http",
+                    "生产环境禁止允许明文 http:// 连接 Kubernetes API Server（请关闭 CONSOLE_K8S_ALLOW_INSECURE_HTTP）"));
+        }
+        if (k8s.isAllowLoopback()) {
+            out.add(new Finding("FATAL", "console.kubernetes.allow-loopback",
+                    "生产环境禁止放行 Kubernetes API Server 环回地址（请关闭 CONSOLE_K8S_ALLOW_LOOPBACK）"));
         }
     }
 

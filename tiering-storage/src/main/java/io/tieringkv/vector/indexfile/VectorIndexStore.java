@@ -35,14 +35,27 @@ public final class VectorIndexStore {
     }
 
     public void put(Embedding embedding) {
+        if (embedding == null) {
+            throw new IllegalArgumentException("embedding required");
+        }
+        int incomingDim = embedding.values().length;
+        if (incomingDim <= 0) {
+            throw new IllegalArgumentException("vector dimension must be positive");
+        }
         synchronized (snapshotLock) {
+            // v6.5.1 P0-13：入库前强校验维度一致性，防止同集合混维破坏 HNSW 检索与快照落盘
+            int currentDim = this.dim;
+            if (currentDim > 0 && store.size() > 0 && incomingDim != currentDim) {
+                throw new IllegalArgumentException(
+                        "vector dimension mismatch: expected " + currentDim + ", got " + incomingDim);
+            }
             VectorSnapshotSession snap = activeSnapshot;
             if (snap != null) {
                 snap.recordPreImage(embedding.id(), store.get(embedding.id()));
             }
             store.put(embedding);
-            if (dim == 0 && embedding.values().length > 0) {
-                dim = embedding.values().length;
+            if (this.dim == 0 || store.size() == 1) {
+                this.dim = incomingDim;
             }
         }
     }
@@ -53,7 +66,11 @@ public final class VectorIndexStore {
             if (snap != null) {
                 snap.recordPreImage(id, store.get(id));
             }
-            return store.delete(id);
+            boolean removed = store.delete(id);
+            if (removed && store.size() == 0) {
+                this.dim = 0;
+            }
+            return removed;
         }
     }
 
@@ -66,6 +83,7 @@ public final class VectorIndexStore {
                 }
             }
             store.clear();
+            this.dim = 0;
         }
     }
 

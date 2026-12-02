@@ -71,17 +71,21 @@ public final class VectorCommand implements Command {
 
     @Override
     public RespValue execute(List<byte[]> args, StorageEngine storage) {
-        return switch (name) {
-            case "vector.add" -> add(args);
-            case "vector.search" -> search(args);
-            case "vector.del" -> del(args);
-            case "vector.len" -> len(args);
-            case "vector.list" -> list(args);
-            case "vector.drop" -> drop(args);
-            case "vector.checkpoint" -> checkpoint(args);
-            default -> new RespError(
-                    "ERR unknown vector subcommand '" + name + "'");
-        };
+        try {
+            return switch (name) {
+                case "vector.add" -> add(args);
+                case "vector.search" -> search(args);
+                case "vector.del" -> del(args);
+                case "vector.len" -> len(args);
+                case "vector.list" -> list(args);
+                case "vector.drop" -> drop(args);
+                case "vector.checkpoint" -> checkpoint(args);
+                default -> new RespError(
+                        "ERR unknown vector subcommand '" + name + "'");
+            };
+        } catch (IllegalArgumentException e) {
+            return new RespError("ERR " + e.getMessage());
+        }
     }
 
     private RespValue add(List<byte[]> args) {

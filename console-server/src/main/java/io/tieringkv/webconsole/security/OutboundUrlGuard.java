@@ -118,6 +118,7 @@ public class OutboundUrlGuard {
 
     private static final String[] BLOCKED_IPV6_CIDRS = {
             "::/96",              // Unspecified + ::1 + IPv4-compatible IPv6 (::a.b.c.d)
+            "::ffff:0:0:0/96",    // RFC 2765 IPv4-translated IPv6 (::ffff:0:a.b.c.d, v6.5.1 P0-17)
             "64:ff9b::/96",       // NAT64 well-known prefix (RFC 6052)
             "64:ff9b:1::/48",     // NAT64 local-use prefix (RFC 8215)
             "100::/64",           // Discard-Only (RFC 6666)
@@ -411,8 +412,12 @@ public class OutboundUrlGuard {
             return false;
         }
         if (raw.length == 16) {
-            // 防止 NAT64 / 6to4 / IPv4-compatible IPv6 隧道在主机名白名单下绕过云元数据拦截
-            return matchesCidr(raw, "::/96")
+            // 防止 AWS IPv6 IMDS / Link-Local / NAT64 / 6to4 / Teredo / IPv4-compatible / IPv4-translated
+            // 在主机名白名单下绕过云元数据拦截（v6.5.1 P0-17）
+            return matchesCidr(raw, "fd00:ec2::254/128")
+                    || matchesCidr(raw, "fe80::/10")
+                    || matchesCidr(raw, "::/96")
+                    || matchesCidr(raw, "::ffff:0:0:0/96")
                     || matchesCidr(raw, "64:ff9b::/96")
                     || matchesCidr(raw, "64:ff9b:1::/48")
                     || matchesCidr(raw, "2002::/16")

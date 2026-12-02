@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
@@ -54,6 +55,10 @@ public class UserAuthStateCache {
     private final int maxSize;
     private final LongSupplier nanoTimeSource;
     private final ConcurrentHashMap<Long, CacheEntry> entries = new ConcurrentHashMap<>();
+    /** 单用户单调失效版本号（v6.5.1 P1-16）：防止并发 loadAndStore 在 evict/evictAfterCommit 之后写回已吊销旧状态。 */
+    private final ConcurrentHashMap<Long, AtomicLong> generations = new ConcurrentHashMap<>();
+    private final AtomicLong clearGeneration = new AtomicLong(0L);
+    private final Object generationPruneLock = new Object();
     private volatile ConsoleMetricsBinder metricsBinder;
 
     @Autowired
@@ -111,18 +116,22 @@ public class UserAuthStateCache {
         return loadAndStore(userId, loader);
     }
 
-    /** 立即驱逐指定用户缓存条目。 */
+    /** 立即驱逐指定用户缓存条目并原子递增该用户失效版本号（v6.5.1 P1-16）。 */
     public void evict(Long userId) {
         if (userId == null) {
             return;
         }
-        entries.remove(userId);
+        entries.compute(userId, (k, existing) -> {
+            advanceUserGeneration(k);
+            return null;
+        });
+        pruneGenerationsIfNeeded();
         recordMetric("evict");
     }
 
     /**
      * 在当前 Spring 事务提交后驱逐指定用户缓存；若当前无活跃事务则立即驱逐。
-     * 避免事务回滚导致误驱逐，也避免提交前并发读回填旧值。
+     * 避免事务回滚导致误驱逐，也通过失效版本号杜绝提交前并发读回填旧值。
      */
     public void evictAfterCommit(Long userId) {
         if (userId == null) {
@@ -141,7 +150,9 @@ public class UserAuthStateCache {
     }
 
     public void clear() {
+        clearGeneration.incrementAndGet();
         entries.clear();
+        clearGeneration.incrementAndGet();
     }
 
     public int size() {
@@ -149,13 +160,54 @@ public class UserAuthStateCache {
     }
 
     private Optional<AuthState> loadAndStore(Long userId, Function<Long, Optional<AuthState>> loader) {
+        long clearGenBefore = clearGeneration.get();
+        long userGenBefore = currentUserGeneration(userId);
         Optional<AuthState> loaded = loader.apply(userId);
+        if (clearGeneration.get() != clearGenBefore || currentUserGeneration(userId) != userGenBefore) {
+            return loaded;
+        }
         long now = nanoTimeSource.getAsLong();
         if (entries.size() >= maxSize && !entries.containsKey(userId)) {
             evictForCapacity(now);
         }
-        entries.put(userId, new CacheEntry(loaded.orElse(null), now + ttlNanos));
+        AuthState incoming = loaded.orElse(null);
+        entries.compute(userId, (k, existing) -> {
+            // 与 evict(userId) 共享同一键桶锁：若查询期间版本号已推进，则放弃落盘防止旧状态复活
+            if (clearGeneration.get() != clearGenBefore || currentUserGeneration(k) != userGenBefore) {
+                return existing;
+            }
+            if (existing != null && !isExpired(existing, now)
+                    && existing.state() != null && incoming != null
+                    && existing.state().tokenVersion() > incoming.tokenVersion()) {
+                return existing;
+            }
+            return new CacheEntry(incoming, now + ttlNanos);
+        });
         return loaded;
+    }
+
+    private long currentUserGeneration(Long userId) {
+        AtomicLong counter = generations.get(userId);
+        return counter == null ? 0L : counter.get();
+    }
+
+    private void advanceUserGeneration(Long userId) {
+        generations.computeIfAbsent(userId, ignored -> new AtomicLong(0L)).incrementAndGet();
+    }
+
+    private void pruneGenerationsIfNeeded() {
+        int limit = Math.max(maxSize * 4, 16_384);
+        if (generations.size() <= limit) {
+            return;
+        }
+        synchronized (generationPruneLock) {
+            if (generations.size() <= limit) {
+                return;
+            }
+            clearGeneration.incrementAndGet();
+            generations.clear();
+            clearGeneration.incrementAndGet();
+        }
     }
 
     private void evictForCapacity(long now) {
