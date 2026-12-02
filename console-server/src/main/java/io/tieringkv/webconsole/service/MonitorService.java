@@ -346,8 +346,12 @@ public class MonitorService {
         if (version != null) {
             instance.setVersion(version);
         }
-        instanceRepository.save(instance);
-        lastPersistedAt.put(instance.getId(), System.currentTimeMillis());
+        int updated = instanceRepository.updateProbeStatus(instance.getId(), status, version, now);
+        if (updated > 0) {
+            lastPersistedAt.put(instance.getId(), System.currentTimeMillis());
+        } else {
+            lastPersistedAt.remove(instance.getId());
+        }
     }
 
     private static long parseLong(String raw) {

@@ -3714,6 +3714,8 @@
         "properties" : {
           "email" : {
             "format" : "email",
+            "maxLength" : 128,
+            "minLength" : 0,
             "type" : "string"
           },
           "nickname" : {
@@ -3743,6 +3745,8 @@
         "properties" : {
           "email" : {
             "format" : "email",
+            "maxLength" : 128,
+            "minLength" : 0,
             "type" : "string"
           },
           "nickname" : {

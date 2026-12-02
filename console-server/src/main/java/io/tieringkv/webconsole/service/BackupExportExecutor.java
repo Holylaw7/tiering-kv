@@ -74,16 +74,18 @@ public class BackupExportExecutor {
     private record WriteSnapshotResult(long keyCount, String sha256) {
     }
 
-    /** 执行单条逻辑备份导出任务并落库终态。 */
+    /** 执行单条逻辑备份导出任务并落库终态（v6.5.2 P1-23：require 纳入 try/finally 杜绝容量预留泄漏）。 */
     public void runExport(Long recordId) {
         BackupRecord record = repository.findById(recordId).orElse(null);
         if (record == null) {
             return;
         }
-        DbInstance instance = instanceService.require(record.getInstanceId());
         String fileName = record.getFileName();
         long written = 0;
+        String instanceLabel = "#" + record.getInstanceId();
         try {
+            DbInstance instance = instanceService.require(record.getInstanceId());
+            instanceLabel = instance.getName();
             WriteSnapshotResult snapshotResult = writeSnapshot(instance, record, fileName);
             long keys = snapshotResult.keyCount();
             written = storageBackend.publish(fileName);
@@ -96,11 +98,11 @@ public class BackupExportExecutor {
             record.setStatus(BackupStatus.SUCCESS);
             record.setMessage("导出 " + keys + " 个键");
         } catch (IOException | RuntimeException ex) {
-            // 磁盘写满、只读、进程级异常：临时文件必须清掉，记录必须失败
+            // 磁盘写满、只读、实例已被删除或进程级异常：临时文件必须清掉，记录必须失败，配额必释放
             storageBackend.deleteTempQuietly(fileName);
             record.setStatus(BackupStatus.FAILED);
             record.setMessage(BackupSnapshotSupport.truncate(ex.getMessage()));
-            log.error("备份失败 instance={}", instance.getName(), ex);
+            log.error("备份失败 instance={}", instanceLabel, ex);
         } finally {
             capacityService.release(recordId, written);
         }

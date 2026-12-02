@@ -22,6 +22,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * 备份保留策略与安全删除（ADR-0367）。
@@ -128,12 +129,9 @@ public class BackupRetentionService {
         }
     }
 
-    /** 执行一次清理；同一进程内串行执行，避免定时任务与手工触发重叠。 */
+    /** 执行一次清理；同一进程内串行执行，存储 I/O 全程在数据库事务外运行（v6.5.2 P1-22）。 */
     public PurgeReport purge() {
         synchronized (lock) {
-            if (transactionTemplate != null) {
-                return transactionTemplate.execute(status -> doPurge());
-            }
             return doPurge();
         }
     }
@@ -144,10 +142,6 @@ public class BackupRetentionService {
      */
     public int purgeInstance(Long instanceId, int keepCount) {
         synchronized (lock) {
-            if (transactionTemplate != null) {
-                Integer removed = transactionTemplate.execute(status -> doPurgeInstance(instanceId, keepCount));
-                return removed == null ? 0 : removed;
-            }
             return doPurgeInstance(instanceId, keepCount);
         }
     }
@@ -181,7 +175,7 @@ public class BackupRetentionService {
 
         LocalDateTime staleBefore = started.minusMinutes(
                 properties.getBackup().getRetention().getClaimTimeoutMinutes());
-        repository.releaseStaleClaims(staleBefore);
+        runInTx(() -> repository.releaseStaleClaims(staleBefore));
 
         for (DbInstance instance : instanceRepository.findAll()) {
             instances++;
@@ -259,9 +253,9 @@ public class BackupRetentionService {
 
     private enum Outcome { DELETED, SKIPPED, FAILED }
 
-    /** 认领 → 删文件 → 删记录；认领失败说明别人在处理，跳过。 */
+    /** 认领（短事务） → 删文件（无事务） → 删记录（短事务）；认领失败说明别人在处理，跳过。 */
     private Outcome retire(BackupRecord record, LocalDateTime staleBefore) {
-        int claimed = repository.claimDeletion(record.getId(), LocalDateTime.now());
+        int claimed = supplyInTx(() -> repository.claimDeletion(record.getId(), LocalDateTime.now()));
         if (claimed == 0) {
             // 可能是别人刚认领，也可能是状态已变化（RUNNING/RESTORING）
             return Outcome.SKIPPED;
@@ -280,10 +274,12 @@ public class BackupRetentionService {
             return Outcome.FAILED;
         }
         try {
-            // 幂等：另一个实例可能已经删掉了这条记录
-            if (repository.existsById(record.getId())) {
-                repository.delete(record);
-            }
+            // 幂等：另一个实例可能已经删掉了这条记录；独立短事务删除记录，避免长事务包裹 S3 I/O
+            runInTx(() -> {
+                if (repository.existsById(record.getId())) {
+                    repository.delete(record);
+                }
+            });
             return Outcome.DELETED;
         } catch (RuntimeException ex) {
             log.warn("删除备份记录失败，下轮重试：{}", record.getId(), ex);
@@ -319,12 +315,8 @@ public class BackupRetentionService {
         return removed;
     }
 
-    /** 手工删除单个备份：走同一套保护与认领协议。 */
+    /** 手工删除单个备份：走同一套短事务认领协议，存储删除失败必须显式向上抛错而非静默 200（v6.5.2 P1-22）。 */
     public void delete(Long recordId) {
-        if (transactionTemplate != null) {
-            transactionTemplate.executeWithoutResult(status -> doDelete(recordId));
-            return;
-        }
         doDelete(recordId);
     }
 
@@ -337,15 +329,28 @@ public class BackupRetentionService {
         if (record.getRestoreStatus() == io.tieringkv.webconsole.domain.RestoreStatus.RESTORING) {
             throw BusinessException.conflict("该备份正在被恢复，不能删除");
         }
-        int claimed = repository.claimDeletion(recordId, LocalDateTime.now());
+        int claimed = supplyInTx(() -> repository.claimDeletion(recordId, LocalDateTime.now()));
         if (claimed == 0) {
-            // 失败记录也允许删除：直接走删除收尾（无认领语义）
-            if (record.getStatus() == BackupStatus.FAILED) {
-                finishRetire(record);
-                return;
-            }
             throw BusinessException.conflict("该备份正在被删除或状态已变化，请稍后重试");
         }
-        finishRetire(record);
+        Outcome outcome = finishRetire(record);
+        if (outcome == Outcome.FAILED) {
+            throw BusinessException.upstream("删除备份物理文件或记录失败，请检查存储状态后重试");
+        }
+    }
+
+    private void runInTx(Runnable action) {
+        if (transactionTemplate != null) {
+            transactionTemplate.executeWithoutResult(status -> action.run());
+        } else {
+            action.run();
+        }
+    }
+
+    private <T> T supplyInTx(Supplier<T> supplier) {
+        if (transactionTemplate != null) {
+            return transactionTemplate.execute(status -> supplier.get());
+        }
+        return supplier.get();
     }
 }

@@ -20,8 +20,11 @@ import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 按 {@code targetKey} 隔离的纯 JDK 21 {@link HttpClient} + {@link SSLContext} 缓存（Wave 4 U2，ADR-0380）：
@@ -60,12 +63,21 @@ public class K8sTargetClientCache {
         }
     }
 
-    /** 按 targetKey 与配置指纹获取或重建隔离的 {@link HttpClient}。 */
+    /** 按 targetKey 与配置指纹原子获取或重建隔离的 {@link HttpClient}（v6.5.2 P1-21）。 */
     public HttpClient getOrCreate(String targetKey,
                                   String apiServer,
                                   String caCertPem,
                                   Path caCertPath,
                                   int connectTimeoutMs) {
+        return getOrCreateEntry(targetKey, apiServer, caCertPem, caCertPath, connectTimeoutMs).client();
+    }
+
+    /** 获取或重建缓存的 {@link SSLContext} 与 {@link HttpClient} 条目，供 IP-Pinned 客户端复用自定义 CA。 */
+    public CachedClientEntry getOrCreateEntry(String targetKey,
+                                              String apiServer,
+                                              String caCertPem,
+                                              Path caCertPath,
+                                              int connectTimeoutMs) {
         Objects.requireNonNull(targetKey, "targetKey");
         int safeTimeout = Math.max(1000, connectTimeoutMs);
         byte[] caBytes = resolveCaBytes(apiServer, caCertPem, caCertPath);
@@ -73,27 +85,57 @@ public class K8sTargetClientCache {
 
         CachedClient existing = cache.get(targetKey);
         if (existing != null && existing.fingerprint().equals(fingerprint)) {
-            return existing.client();
+            return new CachedClientEntry(existing.client(), existing.sslContext());
         }
 
-        HttpClient created = buildClient(safeTimeout, caBytes);
-        CachedClient next = new CachedClient(fingerprint, created);
-        CachedClient previous = cache.put(targetKey, next);
-        if (previous != null && previous.client() != created) {
-            closeQuietly(previous.client());
+        AtomicReference<HttpClient> displaced = new AtomicReference<>();
+        CachedClient resolved = cache.compute(targetKey, (k, current) -> {
+            if (current != null && current.fingerprint().equals(fingerprint)) {
+                return current;
+            }
+            if (current != null) {
+                displaced.set(current.client());
+            }
+            SSLContext ssl = (caBytes != null && caBytes.length > 0) ? buildSslContext(caBytes) : null;
+            HttpClient created = buildClient(safeTimeout, ssl);
+            return new CachedClient(fingerprint, created, ssl);
+        });
+        if (displaced.get() != null && displaced.get() != resolved.client()) {
+            shutdownNonBlocking(displaced.get());
         }
-        return created;
+        return new CachedClientEntry(resolved.client(), resolved.sslContext());
     }
 
-    /** 立刻驱逐并关闭指定目标的缓存 {@link HttpClient}（目标更新/禁用/删除时调用）。 */
+    /** 非阻塞驱逐并关闭指定目标的缓存 {@link HttpClient}（目标更新/禁用/删除时调用）。 */
     public void evict(String targetKey) {
         if (targetKey == null) {
             return;
         }
         CachedClient removed = cache.remove(targetKey);
         if (removed != null) {
-            closeQuietly(removed.client());
+            shutdownNonBlocking(removed.client());
         }
+    }
+
+    /** HA 跨副本对账：清理已被对端副本删除或禁用的联邦目标客户端，防止 JDK HttpClient 线程泄漏。 */
+    public int retainOnly(Set<String> activeKeys) {
+        if (activeKeys == null) {
+            return 0;
+        }
+        int evicted = 0;
+        for (String key : List.copyOf(cache.keySet())) {
+            if ("default".equals(key)) {
+                continue;
+            }
+            if (!activeKeys.contains(key)) {
+                CachedClient removed = cache.remove(key);
+                if (removed != null) {
+                    shutdownNonBlocking(removed.client());
+                    evicted++;
+                }
+            }
+        }
+        return evicted;
     }
 
     public boolean contains(String targetKey) {
@@ -106,7 +148,7 @@ public class K8sTargetClientCache {
 
     @PreDestroy
     public void closeAll() {
-        for (String key : cache.keySet()) {
+        for (String key : List.copyOf(cache.keySet())) {
             evict(key);
         }
     }
@@ -128,12 +170,12 @@ public class K8sTargetClientCache {
         return null;
     }
 
-    private static HttpClient buildClient(int connectTimeoutMs, byte[] caBytes) {
+    private static HttpClient buildClient(int connectTimeoutMs, SSLContext sslContext) {
         HttpClient.Builder builder = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(connectTimeoutMs))
                 .followRedirects(HttpClient.Redirect.NEVER);
-        if (caBytes != null && caBytes.length > 0) {
-            builder.sslContext(buildSslContext(caBytes));
+        if (sslContext != null) {
+            builder.sslContext(sslContext);
         }
         return builder.build();
     }
@@ -176,15 +218,19 @@ public class K8sTargetClientCache {
         }
     }
 
-    private static void closeQuietly(HttpClient client) {
+    private static void shutdownNonBlocking(HttpClient client) {
         if (client != null) {
             try {
-                client.close();
+                // 使用非阻塞 shutdownNow() 避免在调用方线程或数据库事务回调中阻塞等待飞行中请求
+                client.shutdownNow();
             } catch (Exception ignored) {
             }
         }
     }
 
-    private record CachedClient(String fingerprint, HttpClient client) {
+    public record CachedClientEntry(HttpClient client, SSLContext sslContext) {
+    }
+
+    private record CachedClient(String fingerprint, HttpClient client, SSLContext sslContext) {
     }
 }

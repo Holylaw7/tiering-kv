@@ -33,6 +33,7 @@ public class TerminalController {
     }
 
     @GetMapping("/history")
+    @PreAuthorize("hasAnyRole('ADMIN','OPS')")
     public ApiResponse<PageResult<TerminalHistory>> history(
             @RequestParam(defaultValue = "1") int page,
             @RequestParam(defaultValue = "20") int size) {

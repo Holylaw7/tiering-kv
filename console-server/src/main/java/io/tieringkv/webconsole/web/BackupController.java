@@ -2,9 +2,11 @@ package io.tieringkv.webconsole.web;
 
 import io.tieringkv.webconsole.common.ApiResponse;
 import io.tieringkv.webconsole.domain.BackupRecord;
+import io.tieringkv.webconsole.service.AuditService;
 import io.tieringkv.webconsole.service.BackupCapacityService;
 import io.tieringkv.webconsole.service.BackupRetentionService;
 import io.tieringkv.webconsole.service.BackupService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
@@ -30,12 +32,18 @@ public class BackupController {
     private final BackupService backupService;
     private final BackupRetentionService retentionService;
     private final BackupCapacityService capacityService;
+    private AuditService auditService;
 
     public BackupController(BackupService backupService, BackupRetentionService retentionService,
                             BackupCapacityService capacityService) {
         this.backupService = backupService;
         this.retentionService = retentionService;
         this.capacityService = capacityService;
+    }
+
+    @Autowired(required = false)
+    void setAuditService(AuditService auditService) {
+        this.auditService = auditService;
     }
 
     @GetMapping
@@ -83,11 +91,18 @@ public class BackupController {
                 .body(new InputStreamResource(stream.inputStream()));
     }
 
-    /** 手工触发一次保留清理（ADR-0367）。 */
+    /** 手工触发一次保留清理（ADR-0367 + v6.5.2 P2 审计留痕）。 */
     @PostMapping("/purge")
     @PreAuthorize("hasRole('ADMIN')")
     public ApiResponse<BackupRetentionService.PurgeReport> purge() {
-        return ApiResponse.ok(retentionService.purge());
+        BackupRetentionService.PurgeReport report = retentionService.purge();
+        if (auditService != null) {
+            auditService.record("BACKUP_PURGE", "retention",
+                    "deleted=" + report.deleted() + ",failed=" + report.failed()
+                            + ",orphans=" + report.orphanRemoved(),
+                    report.failed() == 0);
+        }
+        return ApiResponse.ok(report);
     }
 
     /** 磁盘容量视图（ADR-0369）。 */
@@ -107,8 +122,18 @@ public class BackupController {
     @DeleteMapping("/{id}")
     @PreAuthorize("hasAnyRole('ADMIN','OPS')")
     public ApiResponse<Void> delete(@PathVariable Long id) {
-        retentionService.delete(id);
-        return ApiResponse.ok();
+        try {
+            retentionService.delete(id);
+            if (auditService != null) {
+                auditService.record("BACKUP_DELETE", "backup#" + id, "deleted", true);
+            }
+            return ApiResponse.ok();
+        } catch (RuntimeException ex) {
+            if (auditService != null) {
+                auditService.record("BACKUP_DELETE", "backup#" + id, ex.getMessage(), false);
+            }
+            throw ex;
+        }
     }
 
     /** 手工触发数据面物理快照 BGSAVE（N1-B）。 */

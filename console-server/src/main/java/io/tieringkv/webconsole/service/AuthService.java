@@ -29,6 +29,7 @@ public class AuthService {
     private final AuditService auditService;
     private final LoginAttemptGuard attemptGuard;
     private UserAuthStateCache authStateCache;
+    private DashboardSseHub sseHub;
 
     public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder,
                        JwtService jwtService, AuditService auditService,
@@ -43,6 +44,11 @@ public class AuthService {
     @Autowired(required = false)
     void setAuthStateCache(UserAuthStateCache authStateCache) {
         this.authStateCache = authStateCache;
+    }
+
+    @Autowired(required = false)
+    void setSseHub(DashboardSseHub sseHub) {
+        this.sseHub = sseHub;
     }
 
     @Transactional
@@ -107,6 +113,7 @@ public class AuthService {
         user.bumpTokenVersion();
         userRepository.save(user);
         evictAuthCache(user.getId());
+        disconnectSse(user.getId(), "password_changed");
         attemptGuard.recordSuccess(user.getUsername());
         auditService.record("PASSWORD_CHANGE", user.getUsername(), "自助修改并吊销旧令牌", true);
     }
@@ -120,12 +127,19 @@ public class AuthService {
         user.bumpTokenVersion();
         userRepository.save(user);
         evictAuthCache(user.getId());
+        disconnectSse(user.getId(), "logout");
         auditService.record("LOGOUT", user.getUsername(), "主动登出并吊销令牌", true);
     }
 
     private void evictAuthCache(Long userId) {
         if (authStateCache != null) {
             authStateCache.evictAfterCommit(userId);
+        }
+    }
+
+    private void disconnectSse(Long userId, String reason) {
+        if (sseHub != null) {
+            sseHub.disconnectUserAfterCommit(userId, reason);
         }
     }
 

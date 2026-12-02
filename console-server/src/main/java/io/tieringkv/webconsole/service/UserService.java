@@ -27,6 +27,7 @@ public class UserService {
     private final PasswordEncoder passwordEncoder;
     private final AuditService auditService;
     private UserAuthStateCache authStateCache;
+    private DashboardSseHub sseHub;
 
     public UserService(UserRepository userRepository, PasswordEncoder passwordEncoder,
                        AuditService auditService) {
@@ -38,6 +39,11 @@ public class UserService {
     @Autowired(required = false)
     void setAuthStateCache(UserAuthStateCache authStateCache) {
         this.authStateCache = authStateCache;
+    }
+
+    @Autowired(required = false)
+    void setSseHub(DashboardSseHub sseHub) {
+        this.sseHub = sseHub;
     }
 
     public PageResult<UserView> page(String keyword, int page, int size) {
@@ -104,6 +110,9 @@ public class UserService {
         }
         userRepository.save(user);
         evictAuthCache(user.getId());
+        if (revokeToken) {
+            disconnectSse(user.getId(), "user_revoked");
+        }
         auditService.record("USER_UPDATE", user.getUsername(),
                 "role=" + user.getRole() + ",status=" + user.getStatus()
                         + (revokeToken ? ",tokenRevoked=true" : ""), true);
@@ -117,6 +126,7 @@ public class UserService {
         user.bumpTokenVersion();
         userRepository.save(user);
         evictAuthCache(user.getId());
+        disconnectSse(user.getId(), "password_reset");
         auditService.record("USER_PASSWORD_RESET", user.getUsername(), "tokenRevoked=true", true);
     }
 
@@ -129,12 +139,19 @@ public class UserService {
         guardLastAdmin(user, null);
         userRepository.delete(user);
         evictAuthCache(user.getId());
+        disconnectSse(user.getId(), "user_deleted");
         auditService.record("USER_DELETE", user.getUsername(), null, true);
     }
 
     private void evictAuthCache(Long userId) {
         if (authStateCache != null) {
             authStateCache.evictAfterCommit(userId);
+        }
+    }
+
+    private void disconnectSse(Long userId, String reason) {
+        if (sseHub != null) {
+            sseHub.disconnectUserAfterCommit(userId, reason);
         }
     }
 

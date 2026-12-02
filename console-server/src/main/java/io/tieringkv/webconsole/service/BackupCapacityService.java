@@ -12,8 +12,12 @@ import io.tieringkv.webconsole.repository.BackupReservationRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.IOException;
 import java.time.LocalDateTime;
@@ -41,6 +45,7 @@ public class BackupCapacityService {
     private final BackupRecordRepository recordRepository;
     private final ConsoleProperties properties;
     private final BackupStorageBackend storageBackend;
+    private volatile TransactionTemplate requiresNewTx;
 
     public BackupCapacityService(BackupReservationRepository reservationRepository,
                                  BackupCapacityRepository capacityRepository,
@@ -63,6 +68,15 @@ public class BackupCapacityService {
         this.storageBackend = storageBackend;
     }
 
+    @Autowired(required = false)
+    void setTransactionManager(PlatformTransactionManager transactionManager) {
+        if (transactionManager != null) {
+            TransactionTemplate tpl = new TransactionTemplate(transactionManager);
+            tpl.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.requiresNewTx = tpl;
+        }
+    }
+
     public record CapacityView(long usableBytes, long reservedBytes, long minFreeBytes,
                                long estimateFloorBytes, int activeReservations, String storageKey) {
     }
@@ -75,6 +89,25 @@ public class BackupCapacityService {
                 reservationRepository.findByStatusAndExpiresAtBefore("RESERVED",
                         LocalDateTime.now().plusYears(100)).size(),
                 storageBackend.storageKey());
+    }
+
+    private void ensureAnchorExists(String key) {
+        TransactionTemplate tx = this.requiresNewTx;
+        if (tx == null || capacityRepository.findById(key).isPresent()) {
+            return;
+        }
+        try {
+            tx.executeWithoutResult(status -> {
+                if (capacityRepository.findById(key).isEmpty()) {
+                    BackupCapacity created = new BackupCapacity();
+                    created.setStorageKey(key);
+                    created.setUpdatedAt(LocalDateTime.now());
+                    capacityRepository.saveAndFlush(created);
+                }
+            });
+        } catch (DataIntegrityViolationException ignored) {
+            // 并发冷启动下已有其他线程率先插入锚点行，后续 lockByKey 将走记录锁安全串行
+        }
     }
 
     private long usableBytes() {
@@ -94,6 +127,8 @@ public class BackupCapacityService {
         String key = storageBackend.storageKey();
 
         reservationRepository.expireStale(LocalDateTime.now());
+        // 冷启动空表先以独立短事务预建锚点行，避免多并发 SELECT ... FOR UPDATE 触发 InnoDB gap-lock 死锁或唯一键 500（v6.5.2 P1-23）
+        ensureAnchorExists(key);
 
         BackupCapacity anchor = capacityRepository.lockByKey(key).orElseGet(() -> {
             BackupCapacity created = new BackupCapacity();

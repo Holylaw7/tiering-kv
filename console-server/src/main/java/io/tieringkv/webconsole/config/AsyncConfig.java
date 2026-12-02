@@ -17,7 +17,8 @@ public class AsyncConfig {
         executor.setMaxPoolSize(4);
         executor.setQueueCapacity(50);
         executor.setThreadNamePrefix("backup-");
-        executor.setRejectedExecutionHandler(new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+        // 严禁使用 CallerRunsPolicy：队列满时必须显式拒单（429），绝不劫持 Tomcat HTTP 线程同步跑数分钟备份（v6.5.2 P1-23）
+        executor.setRejectedExecutionHandler(new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
         executor.initialize();
         return executor;
     }

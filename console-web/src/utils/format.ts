@@ -47,3 +47,19 @@ export function shortTime(raw?: string): string {
   if (!raw) return '—'
   return raw.length > 19 ? raw.slice(11, 19) : raw
 }
+
+/**
+ * 将慢查询日志条目的 command 与 args 拼接为可直接带入终端的完整命令（v6.5.2 P1-12）：
+ * 后端 SLOWLOG GET 的 args[0] 已包含命令名，避免拼出 "GET GET foo"。
+ */
+export function formatSlowLogCommand(command: string, args: string[] = []): string {
+  const parts = args.filter(Boolean)
+  const cmd = (command ?? '').trim()
+  if (parts.length > 0) {
+    if (!cmd || parts[0].toUpperCase() === cmd.toUpperCase()) {
+      return parts.join(' ')
+    }
+    return [cmd, ...parts].join(' ')
+  }
+  return cmd
+}
