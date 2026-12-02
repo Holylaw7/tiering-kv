@@ -20,6 +20,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * 向量多集合命名空间（ADR-0338）：collection → VectorIndexStore，
@@ -33,6 +34,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class VectorCollectionRegistry implements AutoCloseable {
 
     public static final String DEFAULT_COLLECTION = "default";
+    /** 集合名白名单正则（v6.5.1 P0-13）：仅允许安全文件名字符，严禁路径分隔符、控制字符及 ".."。 */
+    private static final Pattern SAFE_COLLECTION_NAME = Pattern.compile("^[a-zA-Z0-9._-]{1,64}$");
 
     private final int defaultMaxLevel;
     private final Map<String, VectorIndexStore> collections =
@@ -118,9 +121,18 @@ public final class VectorCollectionRegistry implements AutoCloseable {
 
     public void put(String collection, Embedding embedding) {
         String name = normalize(collection);
+        if (embedding == null || embedding.values().length == 0) {
+            throw new IllegalArgumentException("embedding with positive dimension required");
+        }
         synchronized (registryLock) {
-            collections.computeIfAbsent(name, ignored -> new VectorIndexStore(defaultMaxLevel))
-                    .put(embedding);
+            VectorIndexStore existing = collections.get(name);
+            if (existing != null) {
+                existing.put(embedding);
+            } else {
+                VectorIndexStore created = new VectorIndexStore(defaultMaxLevel);
+                created.put(embedding);
+                collections.put(name, created);
+            }
             dirty.add(name);
         }
     }
@@ -212,7 +224,12 @@ public final class VectorCollectionRegistry implements AutoCloseable {
             throw new IOException("checkpoint dir not configured");
         }
         Files.createDirectories(target);
-        VectorIndexFile.write(target.resolve(name + ".tvif"),
+        Path normalizedDir = target.toAbsolutePath().normalize();
+        Path outputFile = normalizedDir.resolve(name + ".tvif").normalize();
+        if (!outputFile.startsWith(normalizedDir)) {
+            throw new IOException("unsafe checkpoint path for collection: " + name);
+        }
+        VectorIndexFile.write(outputFile,
                 new VectorIndexFile.IndexData(store.maxLevel(),
                         store.dim(), store.snapshot()));
         dirty.remove(name);
@@ -244,6 +261,9 @@ public final class VectorCollectionRegistry implements AutoCloseable {
                 String fileName = file.getFileName().toString();
                 String name = fileName.substring(0,
                         fileName.length() - ".tvif".length());
+                if (!isSafeCollectionName(name)) {
+                    continue;
+                }
                 registry.collections.put(name,
                         VectorIndexStore.load(file));
             }
@@ -271,7 +291,7 @@ public final class VectorCollectionRegistry implements AutoCloseable {
             for (Path file : files) {
                 String fileName = file.getFileName().toString();
                 String name = fileName.substring(0, fileName.length() - ".tvif".length());
-                if (name.isBlank() || DEFAULT_COLLECTION.equals(name)) {
+                if (!isSafeCollectionName(name) || DEFAULT_COLLECTION.equals(name)) {
                     continue;
                 }
                 VectorIndexStore store = VectorIndexStore.load(file);
@@ -327,10 +347,22 @@ public final class VectorCollectionRegistry implements AutoCloseable {
         }
     }
 
+    private static boolean isSafeCollectionName(String name) {
+        return name != null
+                && !name.isBlank()
+                && SAFE_COLLECTION_NAME.matcher(name).matches()
+                && !".".equals(name)
+                && !name.contains("..");
+    }
+
     private static String normalize(String name) {
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException(
                     "collection name required");
+        }
+        if (!isSafeCollectionName(name)) {
+            throw new IllegalArgumentException(
+                    "invalid collection name: must match ^[a-zA-Z0-9._-]{1,64}$ and must not contain '..'");
         }
         return name;
     }

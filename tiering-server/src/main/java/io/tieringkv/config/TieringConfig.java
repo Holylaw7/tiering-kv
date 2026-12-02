@@ -346,141 +346,217 @@ public record TieringConfig(
         }
     }
 
+    /**
+     * 可选路径加载（用于未显式传入 {@code --config} 时的默认路径探测，v6.5.1 P0-12）：
+     * 仅在默认文件不存在时回退 {@link #defaults()}（并尊重 {@code TIERING_PASSWORD} 环境变量）；
+     * 一旦文件存在，则走严格 Fail-Closed 加载路径。
+     */
+    public static TieringConfig loadOptional(Path defaultPath) {
+        if (defaultPath == null || !Files.exists(defaultPath)) {
+            return defaultsWithEnv();
+        }
+        return load(defaultPath);
+    }
+
+    private static TieringConfig defaultsWithEnv() {
+        TieringConfig base = defaults();
+        String envPass = System.getenv("TIERING_PASSWORD");
+        if (envPass == null || envPass.isBlank()) {
+            return base;
+        }
+        Server srv = base.server();
+        return new TieringConfig(
+                new Server(srv.host(), srv.port(), srv.maxClients(), srv.timeoutSeconds(), envPass, srv.tls()),
+                base.workers(), base.memory(), base.wal(), base.cache(),
+                base.tiering(), base.gc(), base.txn(), base.storage(), base.vector(), base.observability());
+    }
+
+    /**
+     * 加载显式指定的配置文件（v6.5.1 P0-12 Fail-Closed）：
+     * <ul>
+     *   <li>仅当 {@code path == null} 时回退 {@link #defaults()}（尊重 {@code TIERING_PASSWORD}）；</li>
+     *   <li>只要显式传入路径且文件不存在、不可读、非普通文件或 YAML 语法/类型错误，立即抛异常拒绝启动，绝不静默降级为无口令默认配置。</li>
+     * </ul>
+     */
     @SuppressWarnings("unchecked")
     public static TieringConfig load(Path path) {
-        if (!Files.exists(path)) {
-            return defaults();
+        if (path == null) {
+            return defaultsWithEnv();
         }
+        if (!Files.exists(path) || !Files.isRegularFile(path) || !Files.isReadable(path)) {
+            throw new IllegalStateException(
+                    "failed to load configuration file '" + path + "': file does not exist or is not readable");
+        }
+        String rawYaml;
         try {
-            Map<String, Object> root = new Yaml().load(Files.readString(path));
-            TieringConfig base = defaults();
-            if (root == null) {
-                return base;
-            }
-            Map<String, Object> server = map(root.get("server"));
-            Map<String, Object> serverTls = map(server.get("tls"));
-            Map<String, Object> workers = map(root.get("worker"));
-            Map<String, Object> memory = map(root.get("memory"));
-            Map<String, Object> wal = map(root.get("wal"));
-            Map<String, Object> cache = map(root.get("cache"));
-            Map<String, Object> tiering = map(root.get("tiering"));
-            Map<String, Object> gc = map(root.get("gc"));
-            Map<String, Object> txn = map(root.get("txn"));
-            Map<String, Object> storage = map(root.get("storage"));
-            Map<String, Object> vector = map(root.get("vector"));
-            Map<String, Object> obs = map(root.get("observability"));
-
-            String password = str(server.get("password"), null);
-            if (password == null || password.isBlank()) {
-                String envPass = System.getenv("TIERING_PASSWORD");
-                if (envPass != null && !envPass.isBlank()) {
-                    password = envPass;
-                }
-            }
-
-            String dataDir = str(storage.get("data-dir"), base.storage().dataDir());
-            Storage defaultPaths = Storage.ofDataDir(dataDir);
-            Storage resolvedStorage = new Storage(
-                    dataDir,
-                    str(storage.get("wal-dir"), defaultPaths.walDir()),
-                    str(storage.get("cold-dir"), defaultPaths.coldDir()),
-                    str(storage.get("migration-dir"), defaultPaths.migrationDir()),
-                    str(storage.get("snapshot-dir"), defaultPaths.snapshotDir()),
-                    num(storage.get("max-retained-snapshots"), defaultPaths.maxRetainedSnapshots()));
-            Vector resolvedVector = new Vector(
-                    str(vector.get("index-dir"), Path.of(dataDir, "vector").toString()),
-                    num(vector.get("max-level"), base.vector().maxLevel()),
-                    num(vector.get("checkpoint-interval-ms"), base.vector().checkpointIntervalMillis()));
-
-            Map<String, Object> walArchive = map(wal.get("archive"));
-            boolean archiveEnabled = bool(walArchive.get("enabled"), base.wal().archive().enabled());
-            String archiveBackend = str(walArchive.get("backend"), "local").trim().toLowerCase(Locale.ROOT);
-            boolean archiveSnapshots = bool(walArchive.get("archive-snapshots"), true);
-            Map<String, Object> archiveS3Map = map(walArchive.get("s3"));
-            String s3AccessKey = str(archiveS3Map.get("access-key"), null);
-            if (s3AccessKey == null || s3AccessKey.isBlank()) {
-                s3AccessKey = System.getenv("TIERING_ARCHIVE_S3_ACCESS_KEY");
-            }
-            String s3SecretKey = str(archiveS3Map.get("secret-key"), null);
-            if (s3SecretKey == null || s3SecretKey.isBlank()) {
-                s3SecretKey = System.getenv("TIERING_ARCHIVE_S3_SECRET_KEY");
-            }
-            Wal.Archive.S3 resolvedS3 = new Wal.Archive.S3(
-                    str(archiveS3Map.get("endpoint"), null),
-                    str(archiveS3Map.get("region"), "us-east-1"),
-                    str(archiveS3Map.get("bucket"), null),
-                    str(archiveS3Map.get("prefix"), ""),
-                    s3AccessKey,
-                    s3SecretKey,
-                    bool(archiveS3Map.get("path-style"), true),
-                    bool(archiveS3Map.get("auto-create-bucket"), true));
-            Wal.Archive resolvedArchive = new Wal.Archive(
-                    archiveEnabled,
-                    archiveBackend,
-                    str(walArchive.get("local-dir"),
-                            archiveEnabled && "local".equals(archiveBackend)
-                                    ? Path.of(dataDir, "archive").toString()
-                                    : null),
-                    num(walArchive.get("poll-interval-ms"), base.wal().archive().pollIntervalMillis()),
-                    num(walArchive.get("timeout-seconds"), base.wal().archive().timeoutSeconds()),
-                    archiveSnapshots,
-                    resolvedS3);
-
-            return new TieringConfig(
-                    new Server(
-                            str(server.get("host"), base.server().host()),
-                            num(server.get("port"), base.server().port()),
-                            num(server.get("max-clients"), base.server().maxClients()),
-                            num(server.get("timeout-seconds"), base.server().timeoutSeconds()),
-                            password,
-                            new Server.Tls(
-                                    bool(serverTls.get("enabled"), base.server().tls().enabled()),
-                                    str(serverTls.get("cert-path"), base.server().tls().certPath()),
-                                    str(serverTls.get("key-path"), base.server().tls().keyPath()),
-                                    str(serverTls.get("ca-path"), base.server().tls().caPath()),
-                                    bool(serverTls.get("require-client-auth"), base.server().tls().requireClientAuth()))),
-                    new Workers(num(workers.get("shard-count"), base.workers().shardCount()),
-                            num(workers.get("flush-workers"), base.workers().flushWorkers()),
-                            num(workers.get("migration-workers"), base.workers().migrationWorkers())),
-                    new Memory(num(memory.get("limit"), base.memory().maxBytes())),
-                    new Wal(str(wal.get("fsync-policy"), base.wal().fsyncPolicy()),
-                            num(wal.get("max-segment-bytes"), base.wal().maxSegmentBytes()),
-                            num(wal.get("shards"), base.wal().shardCount()),
-                            str(wal.get("io-mode"), base.wal().ioMode()),
-                            bool(wal.get("preallocate"), base.wal().preallocate()),
-                            num(wal.get("batch-max-entries"), base.wal().batchMaxEntries()),
-                            resolvedArchive),
-                    new Cache(num(cache.get("block-size"), base.cache().blockCacheCapacity()),
-                            num(cache.get("hotkey-window-ms"), base.cache().hotKeyWindowMillis()),
-                            num(cache.get("hotkey-threshold"), base.cache().hotKeyThreshold()),
-                            num(cache.get("max-hot-keys"), base.cache().maxHotKeys()),
-                            num(cache.get("hotkey-cache-ttl-ms"), base.cache().hotKeyCacheTtlMillis()),
-                            num(cache.get("eviction-decay-interval-ms"), base.cache().evictionDecayIntervalMillis()),
-                            num(cache.get("max-evictions-per-cycle"), base.cache().maxEvictionsPerCycle()),
-                            str(cache.get("eviction-policy"), base.cache().evictionPolicy()),
-                            num(cache.get("eviction-samples"), base.cache().evictionSamples())),
-                    new Tiering(dbl(tiering.get("low-watermark"), base.tiering().lowWatermark()),
-                            dbl(tiering.get("high-watermark"), base.tiering().highWatermark()),
-                            dbl(tiering.get("critical-watermark"), base.tiering().criticalWatermark()),
-                            num(tiering.get("backpressure-timeout-ms"), base.tiering().backpressureTimeoutMillis()),
-                            num(tiering.get("drain-timeout-ms"), base.tiering().drainTimeoutMillis()),
-                            num(tiering.get("max-entry-count"), base.tiering().maxEntryCount()),
-                            num(tiering.get("warning-queue-tasks"), base.tiering().warningQueueTasks()),
-                            num(tiering.get("critical-queue-tasks"), base.tiering().criticalQueueTasks())),
-                    new Gc(num(gc.get("batch-size"), base.gc().batchSize()),
-                            num(gc.get("worker-count"), base.gc().workerCount()),
-                            num(gc.get("max-memory"), base.gc().maxMemoryBytes())),
-                    new Txn(num(txn.get("ttl-seconds"), base.txn().ttlSeconds()),
-                            num(txn.get("max-duration-seconds"), base.txn().maxDurationSeconds())),
-                    resolvedStorage,
-                    resolvedVector,
-                    new Observability(
-                            num(obs.get("management-port"), base.observability().managementPort()),
-                            num(obs.get("slowlog-threshold-micros"), base.observability().slowLogThresholdMicros()),
-                            num(obs.get("slowlog-max-len"), base.observability().slowLogMaxLen())));
-        } catch (IOException | RuntimeException e) {
-            return defaults();
+            rawYaml = Files.readString(path);
+        } catch (IOException e) {
+            throw new IllegalStateException(
+                    "failed to read configuration file '" + path + "': " + e.getMessage(), e);
         }
+        Object parsed;
+        try {
+            parsed = new Yaml().load(rawYaml);
+        } catch (RuntimeException e) {
+            throw new IllegalArgumentException(
+                    "failed to parse YAML configuration '" + path + "': " + e.getMessage(), e);
+        }
+        TieringConfig base = defaults();
+        if (parsed == null) {
+            return defaultsWithEnv();
+        }
+        if (!(parsed instanceof Map<?, ?> rawMap)) {
+            throw new IllegalArgumentException(
+                    "invalid YAML configuration '" + path + "': expected top-level mapping");
+        }
+        Map<String, Object> root = (Map<String, Object>) rawMap;
+        Map<String, Object> server = map(root.get("server"), "server");
+        Map<String, Object> serverTls = map(server.get("tls"), "server.tls");
+        Map<String, Object> workers = map(root.get("worker"), "worker");
+        Map<String, Object> memory = map(root.get("memory"), "memory");
+        Map<String, Object> wal = map(root.get("wal"), "wal");
+        Map<String, Object> cache = map(root.get("cache"), "cache");
+        Map<String, Object> tiering = map(root.get("tiering"), "tiering");
+        Map<String, Object> gc = map(root.get("gc"), "gc");
+        Map<String, Object> txn = map(root.get("txn"), "txn");
+        Map<String, Object> storage = map(root.get("storage"), "storage");
+        Map<String, Object> vector = map(root.get("vector"), "vector");
+        Map<String, Object> obs = map(root.get("observability"), "observability");
+
+        String password = str(server.get("password"), null);
+        if (password == null || password.isBlank()) {
+            String envPass = System.getenv("TIERING_PASSWORD");
+            if (envPass != null && !envPass.isBlank()) {
+                password = envPass;
+            }
+        }
+
+        String dataDir = str(storage.get("data-dir"), base.storage().dataDir());
+        Storage defaultPaths = Storage.ofDataDir(dataDir);
+        Storage resolvedStorage = new Storage(
+                dataDir,
+                str(storage.get("wal-dir"), defaultPaths.walDir()),
+                str(storage.get("cold-dir"), defaultPaths.coldDir()),
+                str(storage.get("migration-dir"), defaultPaths.migrationDir()),
+                str(storage.get("snapshot-dir"), defaultPaths.snapshotDir()),
+                num(storage.get("max-retained-snapshots"), defaultPaths.maxRetainedSnapshots(),
+                        "storage.max-retained-snapshots"));
+        Vector resolvedVector = new Vector(
+                str(vector.get("index-dir"), Path.of(dataDir, "vector").toString()),
+                num(vector.get("max-level"), base.vector().maxLevel(), "vector.max-level"),
+                num(vector.get("checkpoint-interval-ms"), base.vector().checkpointIntervalMillis(),
+                        "vector.checkpoint-interval-ms"));
+
+        Map<String, Object> walArchive = map(wal.get("archive"), "wal.archive");
+        boolean archiveEnabled = bool(walArchive.get("enabled"), base.wal().archive().enabled(),
+                "wal.archive.enabled");
+        String archiveBackend = str(walArchive.get("backend"), "local").trim().toLowerCase(Locale.ROOT);
+        boolean archiveSnapshots = bool(walArchive.get("archive-snapshots"), true,
+                "wal.archive.archive-snapshots");
+        Map<String, Object> archiveS3Map = map(walArchive.get("s3"), "wal.archive.s3");
+        String s3AccessKey = str(archiveS3Map.get("access-key"), null);
+        if (s3AccessKey == null || s3AccessKey.isBlank()) {
+            s3AccessKey = System.getenv("TIERING_ARCHIVE_S3_ACCESS_KEY");
+        }
+        String s3SecretKey = str(archiveS3Map.get("secret-key"), null);
+        if (s3SecretKey == null || s3SecretKey.isBlank()) {
+            s3SecretKey = System.getenv("TIERING_ARCHIVE_S3_SECRET_KEY");
+        }
+        Wal.Archive.S3 resolvedS3 = new Wal.Archive.S3(
+                str(archiveS3Map.get("endpoint"), null),
+                str(archiveS3Map.get("region"), "us-east-1"),
+                str(archiveS3Map.get("bucket"), null),
+                str(archiveS3Map.get("prefix"), ""),
+                s3AccessKey,
+                s3SecretKey,
+                bool(archiveS3Map.get("path-style"), true, "wal.archive.s3.path-style"),
+                bool(archiveS3Map.get("auto-create-bucket"), true, "wal.archive.s3.auto-create-bucket"));
+        Wal.Archive resolvedArchive = new Wal.Archive(
+                archiveEnabled,
+                archiveBackend,
+                str(walArchive.get("local-dir"),
+                        archiveEnabled && "local".equals(archiveBackend)
+                                ? Path.of(dataDir, "archive").toString()
+                                : null),
+                num(walArchive.get("poll-interval-ms"), base.wal().archive().pollIntervalMillis(),
+                        "wal.archive.poll-interval-ms"),
+                num(walArchive.get("timeout-seconds"), base.wal().archive().timeoutSeconds(),
+                        "wal.archive.timeout-seconds"),
+                archiveSnapshots,
+                resolvedS3);
+
+        return new TieringConfig(
+                new Server(
+                        str(server.get("host"), base.server().host()),
+                        num(server.get("port"), base.server().port(), "server.port"),
+                        num(server.get("max-clients"), base.server().maxClients(), "server.max-clients"),
+                        num(server.get("timeout-seconds"), base.server().timeoutSeconds(), "server.timeout-seconds"),
+                        password,
+                        new Server.Tls(
+                                bool(serverTls.get("enabled"), base.server().tls().enabled(), "server.tls.enabled"),
+                                str(serverTls.get("cert-path"), base.server().tls().certPath()),
+                                str(serverTls.get("key-path"), base.server().tls().keyPath()),
+                                str(serverTls.get("ca-path"), base.server().tls().caPath()),
+                                bool(serverTls.get("require-client-auth"), base.server().tls().requireClientAuth(),
+                                        "server.tls.require-client-auth"))),
+                new Workers(num(workers.get("shard-count"), base.workers().shardCount(), "worker.shard-count"),
+                        num(workers.get("flush-workers"), base.workers().flushWorkers(), "worker.flush-workers"),
+                        num(workers.get("migration-workers"), base.workers().migrationWorkers(),
+                                "worker.migration-workers")),
+                new Memory(num(memory.get("limit"), base.memory().maxBytes(), "memory.limit")),
+                new Wal(str(wal.get("fsync-policy"), base.wal().fsyncPolicy()),
+                        num(wal.get("max-segment-bytes"), base.wal().maxSegmentBytes(), "wal.max-segment-bytes"),
+                        num(wal.get("shards"), base.wal().shardCount(), "wal.shards"),
+                        str(wal.get("io-mode"), base.wal().ioMode()),
+                        bool(wal.get("preallocate"), base.wal().preallocate(), "wal.preallocate"),
+                        num(wal.get("batch-max-entries"), base.wal().batchMaxEntries(), "wal.batch-max-entries"),
+                        resolvedArchive),
+                new Cache(num(cache.get("block-size"), base.cache().blockCacheCapacity(), "cache.block-size"),
+                        num(cache.get("hotkey-window-ms"), base.cache().hotKeyWindowMillis(),
+                                "cache.hotkey-window-ms"),
+                        num(cache.get("hotkey-threshold"), base.cache().hotKeyThreshold(),
+                                "cache.hotkey-threshold"),
+                        num(cache.get("max-hot-keys"), base.cache().maxHotKeys(), "cache.max-hot-keys"),
+                        num(cache.get("hotkey-cache-ttl-ms"), base.cache().hotKeyCacheTtlMillis(),
+                                "cache.hotkey-cache-ttl-ms"),
+                        num(cache.get("eviction-decay-interval-ms"), base.cache().evictionDecayIntervalMillis(),
+                                "cache.eviction-decay-interval-ms"),
+                        num(cache.get("max-evictions-per-cycle"), base.cache().maxEvictionsPerCycle(),
+                                "cache.max-evictions-per-cycle"),
+                        str(cache.get("eviction-policy"), base.cache().evictionPolicy()),
+                        num(cache.get("eviction-samples"), base.cache().evictionSamples(),
+                                "cache.eviction-samples")),
+                new Tiering(dbl(tiering.get("low-watermark"), base.tiering().lowWatermark(),
+                                "tiering.low-watermark"),
+                        dbl(tiering.get("high-watermark"), base.tiering().highWatermark(),
+                                "tiering.high-watermark"),
+                        dbl(tiering.get("critical-watermark"), base.tiering().criticalWatermark(),
+                                "tiering.critical-watermark"),
+                        num(tiering.get("backpressure-timeout-ms"), base.tiering().backpressureTimeoutMillis(),
+                                "tiering.backpressure-timeout-ms"),
+                        num(tiering.get("drain-timeout-ms"), base.tiering().drainTimeoutMillis(),
+                                "tiering.drain-timeout-ms"),
+                        num(tiering.get("max-entry-count"), base.tiering().maxEntryCount(),
+                                "tiering.max-entry-count"),
+                        num(tiering.get("warning-queue-tasks"), base.tiering().warningQueueTasks(),
+                                "tiering.warning-queue-tasks"),
+                        num(tiering.get("critical-queue-tasks"), base.tiering().criticalQueueTasks(),
+                                "tiering.critical-queue-tasks")),
+                new Gc(num(gc.get("batch-size"), base.gc().batchSize(), "gc.batch-size"),
+                        num(gc.get("worker-count"), base.gc().workerCount(), "gc.worker-count"),
+                        num(gc.get("max-memory"), base.gc().maxMemoryBytes(), "gc.max-memory")),
+                new Txn(num(txn.get("ttl-seconds"), base.txn().ttlSeconds(), "txn.ttl-seconds"),
+                        num(txn.get("max-duration-seconds"), base.txn().maxDurationSeconds(),
+                                "txn.max-duration-seconds")),
+                resolvedStorage,
+                resolvedVector,
+                new Observability(
+                        num(obs.get("management-port"), base.observability().managementPort(),
+                                "observability.management-port"),
+                        num(obs.get("slowlog-threshold-micros"), base.observability().slowLogThresholdMicros(),
+                                "observability.slowlog-threshold-micros"),
+                        num(obs.get("slowlog-max-len"), base.observability().slowLogMaxLen(),
+                                "observability.slowlog-max-len")));
     }
 
     public String describe() {
@@ -510,27 +586,57 @@ public record TieringConfig(
     }
 
     @SuppressWarnings("unchecked")
-    private static Map<String, Object> map(Object value) {
-        return value instanceof Map ? (Map<String, Object>) value : Map.of();
+    private static Map<String, Object> map(Object value, String section) {
+        if (value == null) {
+            return Map.of();
+        }
+        if (value instanceof Map<?, ?> m) {
+            return (Map<String, Object>) m;
+        }
+        throw new IllegalArgumentException("expected YAML mapping for '" + section + "', got: " + value.getClass().getSimpleName());
     }
 
     private static String str(Object value, String fallback) {
         return value == null ? fallback : String.valueOf(value);
     }
 
-    private static int num(Object value, int fallback) {
-        return value instanceof Number n ? n.intValue() : fallback;
+    private static int num(Object value, int fallback, String field) {
+        if (value == null) {
+            return fallback;
+        }
+        if (value instanceof Number n) {
+            return n.intValue();
+        }
+        throw new IllegalArgumentException("expected integer for '" + field + "', got: " + value);
     }
 
-    private static long num(Object value, long fallback) {
-        return value instanceof Number n ? n.longValue() : fallback;
+    private static long num(Object value, long fallback, String field) {
+        if (value == null) {
+            return fallback;
+        }
+        if (value instanceof Number n) {
+            return n.longValue();
+        }
+        throw new IllegalArgumentException("expected long for '" + field + "', got: " + value);
     }
 
-    private static double dbl(Object value, double fallback) {
-        return value instanceof Number n ? n.doubleValue() : fallback;
+    private static double dbl(Object value, double fallback, String field) {
+        if (value == null) {
+            return fallback;
+        }
+        if (value instanceof Number n) {
+            return n.doubleValue();
+        }
+        throw new IllegalArgumentException("expected number for '" + field + "', got: " + value);
     }
 
-    private static boolean bool(Object value, boolean fallback) {
-        return value instanceof Boolean b ? b : fallback;
+    private static boolean bool(Object value, boolean fallback, String field) {
+        if (value == null) {
+            return fallback;
+        }
+        if (value instanceof Boolean b) {
+            return b;
+        }
+        throw new IllegalArgumentException("expected boolean for '" + field + "', got: " + value);
     }
 }

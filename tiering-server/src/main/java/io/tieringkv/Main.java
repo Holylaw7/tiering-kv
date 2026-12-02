@@ -87,8 +87,11 @@ public final class Main {
             throw new IllegalArgumentException("unsupported --mode: " + mode
                     + " (expected standalone | cluster-node | gateway)");
         }
-        Path configPath = Path.of(cli.getOrDefault("config", "config/application.yaml"));
-        TieringConfig config = TieringConfig.load(configPath);
+        // v6.5.1 P0-12：显式指定 --config 时必须 Fail-Closed；未指定时仅在默认路径不存在时回退 defaults()
+        String explicitConfig = cli.get("config");
+        TieringConfig config = explicitConfig != null
+                ? TieringConfig.load(Path.of(explicitConfig))
+                : TieringConfig.loadOptional(Path.of("config/application.yaml"));
         config.validate();
         log.info("effective configuration: {}", config.describe());
         TieringConfig.Server srv = config.server();
@@ -177,8 +180,7 @@ public final class Main {
         HotKeyReadCache hotKeyCache = new HotKeyReadCache(
                 new HotKeyDetector(hotKeyPolicy), hotKeyPolicy, walStorage);
         StorageEngine storage = new TrackingStorageEngine(
-                new TieringStorageEngine(
-                        new HotKeyStorageEngine(walStorage, hotKeyCache), tiering),
+                new HotKeyStorageEngine(walStorage, hotKeyCache),
                 evictionManager);
         int shards = Math.min(config.workers().shardCount(),
                 Math.max(1, Runtime.getRuntime().availableProcessors()));
@@ -203,6 +205,8 @@ public final class Main {
         if (rehydrated > 0) {
             log.info("Vector index rehydrated: entries={} total={}", rehydrated, vectorStore.size());
         }
+        // v6.5.1 P0-11：将背压装饰器置于外侧，确保 BackPressureController.awaitWritable() 永在 L3(keyLock) 之前执行
+        StorageEngine commandStorage = new TieringStorageEngine(syncStorage, tiering);
         java.util.concurrent.ScheduledExecutorService vectorCheckpointer = startVectorCheckpointer(
                 vectorStore, vectorDir, vectorCheckpointFile, config.vector().checkpointIntervalMillis());
         VectorCollectionRegistry vectorRegistry = initializeVectorRegistry(
@@ -249,7 +253,7 @@ public final class Main {
         // 可观测性收敛（ADR-0355）：INFO 输出 Redis 兼容标准 section，
         // 供 Web 控制台解析真实运行态
         ServerInfoProvider serverInfo = new ServerInfoProvider(
-                metrics, memoryManager, syncStorage::size,
+                metrics, memoryManager, commandStorage::size,
                 config.server().port(), ServerVersion.current(),
                 tiering.metrics(), blockCache.statistics()::snapshot,
                 null, snapshotCoordinator, walManager, walArchiver); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
@@ -281,7 +285,7 @@ public final class Main {
                         vectorRegistry,
                         observability.multimodel(), observability.vector(),
                         aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, archiveStore),
-                syncStorage, executor, memoryManager::isOverLimit, aclPolicy, slowLog);
+                commandStorage, executor, memoryManager::isOverLimit, aclPolicy, slowLog);
         // 必须复用同一个 MetricsRegistry：否则 INFO 读取的实例与服务端
         // 实际埋点的实例不是同一个，qps/连接数会恒为 0（TD-082）
         TieringKvServer server = new TieringKvServer(

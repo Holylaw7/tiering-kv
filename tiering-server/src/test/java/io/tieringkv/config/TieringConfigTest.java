@@ -21,7 +21,10 @@ class TieringConfigTest {
 
     @Test
     void loadsApplicationYaml() {
-        TieringConfig config = TieringConfig.load(Path.of("config/application.yaml"));
+        Path appYaml = Files.exists(Path.of("config/application.yaml"))
+                ? Path.of("config/application.yaml")
+                : Path.of("../config/application.yaml");
+        TieringConfig config = TieringConfig.load(appYaml);
         assertThat(config.server().port()).isEqualTo(6379);
         assertThat(config.server().maxClients()).isEqualTo(10_000);
         assertThat(config.server().timeoutSeconds()).isZero();
@@ -92,11 +95,20 @@ class TieringConfigTest {
     }
 
     @Test
-    void missingFileFallsBackToDefaults() {
-        TieringConfig config = TieringConfig.load(dir.resolve("missing.yaml"));
-        assertThat(config.server().port()).isEqualTo(6379);
-        assertThat(config.tiering().highWatermark()).isEqualTo(0.85);
-        config.validate();
+    void missingExplicitFileFailsClosedWhileOptionalFallsBackToDefaults() {
+        Path missing = dir.resolve("missing.yaml");
+        assertThatThrownBy(() -> TieringConfig.load(missing))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("missing.yaml");
+
+        TieringConfig optional = TieringConfig.loadOptional(missing);
+        assertThat(optional.server().port()).isEqualTo(6379);
+        assertThat(optional.tiering().highWatermark()).isEqualTo(0.85);
+        optional.validate();
+
+        TieringConfig nullPath = TieringConfig.load(null);
+        assertThat(nullPath.server().port()).isEqualTo(6379);
+        nullPath.validate();
     }
 
     @Test

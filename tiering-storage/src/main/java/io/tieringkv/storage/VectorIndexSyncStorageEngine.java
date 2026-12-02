@@ -1,5 +1,6 @@
 package io.tieringkv.storage;
 
+import io.tieringkv.storage.tiering.TieringStorageEngine;
 import io.tieringkv.storage.types.MultiModelCodec;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
@@ -25,6 +26,7 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
     private final VectorIndexStore vectorStore;
     private final VectorWriteMetrics metrics;
     private final WALStorageEngine walStorage;
+    private final TieringStorageEngine tieringStorage;
 
     public VectorIndexSyncStorageEngine(StorageEngine delegate,
                                         VectorIndexStore vectorStore) {
@@ -43,6 +45,7 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
         this.vectorStore = vectorStore;
         this.metrics = metrics;
         this.walStorage = locateWalStorage(delegate);
+        this.tieringStorage = locateTieringStorage(delegate);
     }
 
     private static WALStorageEngine locateWalStorage(StorageEngine engine) {
@@ -60,9 +63,33 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
         return null;
     }
 
+    private static TieringStorageEngine locateTieringStorage(StorageEngine engine) {
+        StorageEngine cursor = engine;
+        while (cursor != null) {
+            if (cursor instanceof TieringStorageEngine tiering) {
+                return tiering;
+            }
+            if (cursor instanceof AbstractStorageDecorator decorator) {
+                cursor = decorator.unwrapDelegate();
+            } else {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** 在获取 L3(keyLock) 之前执行背压等待，杜绝 CRITICAL 持锁死锁（v6.5.1 P0-11）。 */
+    private void ensureWritableBeforeLock(byte[] key) {
+        if (tieringStorage != null
+                && (walStorage == null || !walStorage.walManager().isKeyLockHeldByCurrentThread(key))) {
+            tieringStorage.ensureWritable();
+        }
+    }
+
     @Override
     public void put(byte[] key, byte[] value) {
         if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
+            ensureWritableBeforeLock(key);
             walStorage.walManager().withKeyLock(key, () -> {
                 byte[] old = vectorStore.size() > 0 ? delegate.get(key) : null;
                 delegate.put(key, value);
@@ -78,6 +105,7 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
         if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
+            ensureWritableBeforeLock(key);
             walStorage.walManager().withKeyLock(key, () -> {
                 byte[] old = vectorStore.size() > 0 ? delegate.get(key) : null;
                 delegate.put(key, value, ttlMillis);
@@ -178,6 +206,7 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
     @Override
     public byte[] getSet(byte[] key, byte[] value) {
         if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
+            ensureWritableBeforeLock(key);
             return walStorage.walManager().withKeyLock(key, () -> {
                 byte[] old = atomic().getSet(key, value);
                 syncValueChange(key, old, value);
@@ -192,6 +221,7 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
     @Override
     public byte[] getAndSetPreservingTtl(byte[] key, byte[] value) {
         if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
+            ensureWritableBeforeLock(key);
             return walStorage.walManager().withKeyLock(key, () -> {
                 byte[] old = atomic().getAndSetPreservingTtl(key, value);
                 syncValueChange(key, old, value);
@@ -206,6 +236,7 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
     @Override
     public byte[] getDelete(byte[] key) {
         if (walStorage != null && vectorStore.size() > 0) {
+            ensureWritableBeforeLock(key);
             return walStorage.walManager().withKeyLock(key, () -> getDeleteInternal(key));
         }
         return getDeleteInternal(key);
@@ -225,6 +256,7 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
     @Override
     public boolean putIfAbsent(byte[] key, byte[] value) {
         if (walStorage != null && isVector(value)) {
+            ensureWritableBeforeLock(key);
             return walStorage.walManager().withKeyLock(key, () -> {
                 boolean wrote = atomic().putIfAbsent(key, value);
                 if (wrote) {
@@ -243,6 +275,7 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
     @Override
     public byte[] update(byte[] key, UnaryOperator<byte[]> transform) {
         if (walStorage != null && vectorStore.size() > 0) {
+            ensureWritableBeforeLock(key);
             return walStorage.walManager().withKeyLock(key, () -> {
                 byte[] old = delegate.get(key);
                 byte[] updated = atomic().update(key, transform);
