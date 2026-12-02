@@ -7,6 +7,7 @@ import { slowLogApi } from '@/api'
 import type { SlowLogEntryView, SlowLogView } from '@/api/types'
 import { useInstanceStore } from '@/stores/instance'
 import { useAuthStore } from '@/stores/auth'
+import { formatSlowLogCommand } from '@/utils/format'
 import EmptyState from '@/components/EmptyState.vue'
 import StatCard from '@/components/StatCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
@@ -64,7 +65,7 @@ function durationTone(micros: number): 'danger' | 'warn' | 'success' {
 }
 
 function openInTerminal(row: SlowLogEntryView) {
-  const full = [row.command, ...row.args].filter(Boolean).join(' ')
+  const full = formatSlowLogCommand(row.command, row.args)
   router.push({ path: '/terminal', query: { cmd: full } })
 }
 

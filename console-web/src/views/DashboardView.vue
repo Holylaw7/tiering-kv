@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import { dashboardApi, instanceApi } from '@/api'
@@ -23,6 +24,7 @@ const TIME_RANGES = [
   { value: 180, label: '3h', title: '近 3 小时' }
 ] as const
 
+const router = useRouter()
 const authStore = useAuthStore()
 const instanceStore = useInstanceStore()
 const overview = ref<OverviewView>()
@@ -149,6 +151,8 @@ const eventStream = useEventStream({
   },
   onUnauthorized: () => {
     poller.stop()
+    authStore.logout()
+    void router.push('/login')
   }
 })
 
@@ -279,8 +283,8 @@ onMounted(async () => {
           </template>
         </el-table-column>
         <el-table-column label="运行时长" width="130">
-          <template #default>
-            <span class="num">{{ formatUptime(live?.uptimeSeconds) }}</span>
+          <template #default="{ row }">
+            <span class="num">{{ row.id === selected?.id ? formatUptime(live?.uptimeSeconds) : '—' }}</span>
           </template>
         </el-table-column>
         <el-table-column prop="lastProbeAt" label="最近探测" width="184">

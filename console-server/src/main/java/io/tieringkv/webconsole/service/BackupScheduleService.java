@@ -38,7 +38,8 @@ public class BackupScheduleService {
 
     private static final Logger log = LoggerFactory.getLogger(BackupScheduleService.class);
     static final String BACKUP_SCHEDULE_LEASE_KEY = "scheduler:backup-schedule";
-    private static final Duration SCHEDULE_LEASE_TTL = Duration.ofSeconds(25);
+    /** 租约必须大于默认 30s 轮询周期，避免慢触发场景下租约提前过期导致双副本重入（v6.5.2 P1-23）。 */
+    static final Duration SCHEDULE_LEASE_TTL = Duration.ofSeconds(60);
 
     private final BackupScheduleRepository repository;
     private final DbInstanceRepository instanceRepository;
@@ -174,10 +175,11 @@ public class BackupScheduleService {
                 .findByEnabledTrueAndNextRunAtLessThanEqualOrderByNextRunAtAsc(now);
         int executed = 0;
         for (BackupSchedule schedule : due) {
-            // 先推进下次触发时间并落库，防止下游故障时每 30 秒热循环重试
+            // 通过条件 UPDATE 原子推进 nextRunAt 抢占执行权，杜绝多副本或边界重入（v6.5.2 P1-23）
+            LocalDateTime nextRunAt;
             try {
                 CronExpression cron = parseCron(schedule.getCronExpression());
-                schedule.setNextRunAt(nextExecution(cron, now));
+                nextRunAt = nextExecution(cron, now);
             } catch (BusinessException invalid) {
                 schedule.setEnabled(false);
                 schedule.setNextRunAt(null);
@@ -187,7 +189,10 @@ public class BackupScheduleService {
                 repository.save(schedule);
                 continue;
             }
-            repository.save(schedule);
+            if (repository.claimDueSchedule(schedule.getId(), now, nextRunAt) == 0) {
+                continue;
+            }
+            schedule.setNextRunAt(nextRunAt);
             executeSchedule(schedule, true);
             executed++;
         }

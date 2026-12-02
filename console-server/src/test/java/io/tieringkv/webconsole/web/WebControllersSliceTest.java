@@ -599,6 +599,8 @@ class WebControllersSliceTest {
                         .contentType(MediaType.APPLICATION_JSON).content("{\"instanceId\":1,\"command\":\"PING\"}"))
                 .andExpect(status().isOk());
         mockMvc.perform(get("/api/v1/terminal/history").header("Authorization", "Bearer " + viewerToken))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/v1/terminal/history").header("Authorization", "Bearer " + opsToken))
                 .andExpect(status().isOk());
 
         when(tieringTableService.list(1L)).thenReturn(null);

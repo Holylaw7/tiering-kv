@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * 逻辑备份与物理快照统一门面（Wave 3B M2）：
@@ -283,7 +284,16 @@ public class BackupService {
         // 备份是可恢复数据的敏感操作，必须留痕（Phase 11 P1）
         auditService.record("CREATE_BACKUP",
                 BackupSnapshotSupport.instanceName(instanceService, instanceId), created.getFileName(), true);
-        executor.execute(() -> runExport(recordId));
+        try {
+            executor.execute(() -> runExport(recordId));
+        } catch (RejectedExecutionException ex) {
+            capacityService.release(recordId, 0L);
+            created.setStatus(BackupStatus.FAILED);
+            created.setMessage("备份执行队列已满，任务被拒绝");
+            created.setFinishedAt(LocalDateTime.now());
+            repository.save(created);
+            throw BusinessException.tooManyRequests("备份执行队列繁忙，请稍后再试");
+        }
         return created;
     }
 
@@ -386,9 +396,24 @@ public class BackupService {
             auditService.record("CREATE_SAFETY_SNAPSHOT",
                     BackupSnapshotSupport.instanceName(instanceService, instanceId),
                     "beforeRestore=" + recordId + " file=" + safetyRecord.getFileName(), true);
-            executor.execute(() -> runSafetySnapshotThenRestore(safetyId, recordId, instanceId, record.getFileName()));
+            try {
+                executor.execute(() -> runSafetySnapshotThenRestore(safetyId, recordId, instanceId, record.getFileName()));
+            } catch (RejectedExecutionException ex) {
+                capacityService.release(safetyId, 0L);
+                safetyRecord.setStatus(BackupStatus.FAILED);
+                safetyRecord.setMessage("备份执行队列已满，任务被拒绝");
+                safetyRecord.setFinishedAt(LocalDateTime.now());
+                repository.save(safetyRecord);
+                restoreExecutor.finishRestore(saved, RestoreStatus.FAILED, 0L, "恢复执行队列已满，任务被拒绝");
+                throw BusinessException.tooManyRequests("备份/恢复执行队列繁忙，请稍后再试");
+            }
         } else {
-            executor.execute(() -> runRestore(recordId));
+            try {
+                executor.execute(() -> runRestore(recordId));
+            } catch (RejectedExecutionException ex) {
+                restoreExecutor.finishRestore(saved, RestoreStatus.FAILED, 0L, "恢复执行队列已满，任务被拒绝");
+                throw BusinessException.tooManyRequests("恢复执行队列繁忙，请稍后再试");
+            }
         }
         return saved;
     }

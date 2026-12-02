@@ -116,6 +116,38 @@ describe('useEventStream & parseSseBuffer', () => {
     scope.stop()
   })
 
+  it('detaches visibilitychange listener on 401 and unmount without leaking (P1-15)', async () => {
+    const addSpy = vi.spyOn(document, 'addEventListener')
+    const removeSpy = vi.spyOn(document, 'removeEventListener')
+    const onUnauthorized = vi.fn()
+    const fetchMock = vi.fn(async () => new Response('{"code":40100}', { status: 401 }))
+
+    const scope = effectScope()
+    const stream = scope.run(() =>
+      useEventStream({
+        url: () => '/api/v1/stream/dashboard?instanceId=1',
+        getToken: () => 'revoked-jwt',
+        onEvent: vi.fn(),
+        onUnauthorized,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        pauseWhenHidden: true
+      })
+    )!
+
+    stream.start()
+    const addedVis = addSpy.mock.calls.filter(([evt]) => evt === 'visibilitychange')
+    expect(addedVis).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(100)
+    expect(onUnauthorized).toHaveBeenCalledTimes(1)
+
+    const removedAfter401 = removeSpy.mock.calls.filter(([evt]) => evt === 'visibilitychange')
+    expect(removedAfter401.length).toBeGreaterThanOrEqual(1)
+    expect(removedAfter401[0][1]).toBe(addedVis[0][1])
+
+    scope.stop()
+  })
+
   it('backs off exponentially and falls back to polling after 3 consecutive failures', async () => {
     const fallbackChanges: boolean[] = []
     const fetchMock = vi.fn(async () => new Response('{"code":42900}', { status: 429 }))

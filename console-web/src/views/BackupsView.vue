@@ -190,68 +190,93 @@ async function load() {
 let pollTimer: number | undefined
 let restorePollTimer: number | undefined
 let checkpointPollTimer: number | undefined
+let disposed = false
+let backupPollInFlight = false
+let restorePollInFlight = false
+let checkpointPollInFlight = false
 
 function startPolling(recordId: number) {
+  if (disposed) return
   if (pollTimer) {
     window.clearInterval(pollTimer)
     pollTimer = undefined
   }
   let ticks = 0
   pollTimer = window.setInterval(async () => {
+    if (disposed || backupPollInFlight) return
+    backupPollInFlight = true
     ticks += 1
-    await load()
-    const current = rows.value.find((row) => row.id === recordId)
-    if (!current || current.status !== 'RUNNING') {
-      if (pollTimer) {
-        window.clearInterval(pollTimer)
-        pollTimer = undefined
+    try {
+      await load()
+      if (disposed) return
+      const current = rows.value.find((row) => row.id === recordId)
+      if (!current || current.status !== 'RUNNING') {
+        if (pollTimer) {
+          window.clearInterval(pollTimer)
+          pollTimer = undefined
+        }
+        if (current?.status === 'SUCCESS') {
+          ElMessage.success(`备份完成，共 ${current.keyCount} 个键`)
+        } else if (current?.status === 'FAILED') {
+          ElMessage.error(`备份失败：${current.message ?? '未知原因'}`)
+        }
+      } else if (ticks >= 150) {
+        if (pollTimer) {
+          window.clearInterval(pollTimer)
+          pollTimer = undefined
+        }
+        ElMessage.warning('备份仍在执行，请稍后刷新查看结果')
       }
-      if (current?.status === 'SUCCESS') {
-        ElMessage.success(`备份完成，共 ${current.keyCount} 个键`)
-      } else if (current?.status === 'FAILED') {
-        ElMessage.error(`备份失败：${current.message ?? '未知原因'}`)
-      }
-    } else if (ticks >= 150) {
-      if (pollTimer) {
-        window.clearInterval(pollTimer)
-        pollTimer = undefined
-      }
-      ElMessage.warning('备份仍在执行，请稍后刷新查看结果')
+    } catch {
+      // 网络或鉴权抖动时静默让位，避免未捕获 Promise 拒绝中断定时守卫
+    } finally {
+      backupPollInFlight = false
     }
   }, 2000)
 }
 
 function startRestorePolling(recordId: number) {
+  if (disposed) return
   if (restorePollTimer) {
     window.clearInterval(restorePollTimer)
     restorePollTimer = undefined
   }
   let ticks = 0
   restorePollTimer = window.setInterval(async () => {
+    if (disposed || restorePollInFlight) return
+    restorePollInFlight = true
     ticks += 1
-    await load()
-    const current = rows.value.find((row) => row.id === recordId)
-    if (!current || current.restoreStatus !== 'RESTORING') {
-      if (restorePollTimer) {
-        window.clearInterval(restorePollTimer)
-        restorePollTimer = undefined
+    try {
+      await load()
+      if (disposed) return
+      const current = rows.value.find((row) => row.id === recordId)
+      if (!current || current.restoreStatus !== 'RESTORING') {
+        if (restorePollTimer) {
+          window.clearInterval(restorePollTimer)
+          restorePollTimer = undefined
+        }
+        if (current?.restoreStatus === 'SUCCEEDED') {
+          ElMessage.success(`已恢复 ${current.restoredKeys ?? 0} 个键`)
+        } else if (current?.restoreStatus === 'FAILED') {
+          ElMessage.error(`恢复失败：${current.restoreMessage ?? '未知原因'}`)
+        }
+      } else if (ticks >= 200) {
+        if (restorePollTimer) {
+          window.clearInterval(restorePollTimer)
+          restorePollTimer = undefined
+        }
+        ElMessage.warning('恢复仍在后台执行，请稍后刷新查看结果')
       }
-      if (current?.restoreStatus === 'SUCCEEDED') {
-        ElMessage.success(`已恢复 ${current.restoredKeys ?? 0} 个键`)
-      } else if (current?.restoreStatus === 'FAILED') {
-        ElMessage.error(`恢复失败：${current.restoreMessage ?? '未知原因'}`)
-      }
-    } else if (ticks >= 200) {
-      if (restorePollTimer) {
-        window.clearInterval(restorePollTimer)
-        restorePollTimer = undefined
-      }
-      ElMessage.warning('恢复仍在后台执行，请稍后刷新查看结果')
+    } catch {
+      // 静默捕获单次轮询异常
+    } finally {
+      restorePollInFlight = false
     }
   }, 1500)
 }
 
 function stopPolling() {
+  disposed = true
   if (pollTimer) {
     window.clearInterval(pollTimer)
     pollTimer = undefined
@@ -267,16 +292,27 @@ function stopPolling() {
 }
 
 function pollCheckpointCompletion() {
+  if (disposed) return
   if (checkpointPollTimer) {
     window.clearInterval(checkpointPollTimer)
   }
   let ticks = 0
   checkpointPollTimer = window.setInterval(async () => {
+    if (disposed || checkpointPollInFlight) return
+    checkpointPollInFlight = true
     ticks += 1
-    await loadCheckpointStatus()
-    if (!checkpointStatus.value?.inProgress || ticks >= 15) {
-      window.clearInterval(checkpointPollTimer)
-      checkpointPollTimer = undefined
+    try {
+      await loadCheckpointStatus()
+      if (disposed || !checkpointStatus.value?.inProgress || ticks >= 15) {
+        if (checkpointPollTimer) {
+          window.clearInterval(checkpointPollTimer)
+          checkpointPollTimer = undefined
+        }
+      }
+    } catch {
+      // 静默捕获单次轮询异常
+    } finally {
+      checkpointPollInFlight = false
     }
   }, 1000)
 }
@@ -464,7 +500,9 @@ watch(() => store.selectedId, () => {
   void loadPitrState()
 })
 onMounted(async () => {
+  disposed = false
   await load()
+  if (disposed) return
   const running = rows.value.find((row) => row.status === 'RUNNING')
   if (running) startPolling(running.id)
   const restoring = rows.value.find((row) => row.restoreStatus === 'RESTORING')

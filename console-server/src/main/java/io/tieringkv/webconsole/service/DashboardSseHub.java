@@ -5,9 +5,11 @@ import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.DbInstance;
 import io.tieringkv.webconsole.domain.InstanceStatus;
 import io.tieringkv.webconsole.domain.MetricPoint;
+import io.tieringkv.webconsole.domain.User;
 import io.tieringkv.webconsole.observability.ConsoleMetricsBinder;
 import io.tieringkv.webconsole.repository.DbInstanceRepository;
 import io.tieringkv.webconsole.repository.MetricPointRepository;
+import io.tieringkv.webconsole.repository.UserRepository;
 import io.tieringkv.webconsole.web.dto.TrendPoint;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -16,6 +18,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
@@ -69,6 +73,7 @@ public class DashboardSseHub {
     private final ConcurrentHashMap<Long, AtomicInteger> userConnections = new ConcurrentHashMap<>();
     private final AtomicInteger globalConnections = new AtomicInteger(0);
     private volatile ConsoleMetricsBinder metricsBinder;
+    private volatile UserRepository userRepository;
 
     @Autowired
     public DashboardSseHub(ConsoleProperties properties,
@@ -98,8 +103,18 @@ public class DashboardSseHub {
         }
     }
 
+    @Autowired(required = false)
+    void setUserRepository(UserRepository userRepository) {
+        this.userRepository = userRepository;
+    }
+
     /** 为已认证用户建立仪表盘 SSE 订阅，超配额时立即抛出 429 异常。 */
     public SseEmitter subscribe(Long userId, Long instanceId) {
+        return subscribe(userId, instanceId, -1L);
+    }
+
+    /** 为已认证用户建立带 {@code tokenVersion} 绑定的仪表盘 SSE 订阅（v6.5.2 P1-17）。 */
+    public SseEmitter subscribe(Long userId, Long instanceId, long tokenVersion) {
         ConsoleProperties.Stream cfg = streamConfig();
         if (!cfg.isEnabled()) {
             throw BusinessException.serviceUnavailable("实时推送流已关闭，请使用轮询模式");
@@ -116,7 +131,7 @@ public class DashboardSseHub {
         String initialStatus = latestInstanceStatusQuietly(instanceId);
 
         Subscription sub = new Subscription(
-                subId, userId, instanceId, emitter, initialPointId, initialAlerts, initialStatus);
+                subId, userId, tokenVersion, instanceId, emitter, initialPointId, initialAlerts, initialStatus);
         subscriptions.put(subId, sub);
 
         emitter.onCompletion(() -> release(sub, "completed"));
@@ -131,6 +146,43 @@ public class DashboardSseHub {
                 new ConnectedEvent("sse", cfg.getHeartbeatIntervalMs(), instanceId, initialAlerts),
                 "connected");
         return emitter;
+    }
+
+    /**
+     * 立即断开指定用户在本副本上的全部活跃 SSE 长连接（v6.5.2 P1-17）：
+     * 用于登出、改密、重置口令、禁用、变更角色与删号场景。
+     */
+    public int disconnectUser(Long userId, String reason) {
+        if (userId == null || subscriptions.isEmpty()) {
+            return 0;
+        }
+        int closed = 0;
+        String safeReason = (reason == null || reason.isBlank()) ? "revoked" : reason;
+        for (Subscription sub : List.copyOf(subscriptions.values())) {
+            if (!sub.released.get() && userId.equals(sub.userId)) {
+                release(sub, safeReason);
+                safeComplete(sub.emitter);
+                closed++;
+            }
+        }
+        return closed;
+    }
+
+    /** 若当前处于事务内则在事务提交后断开目标用户 SSE 连接，否则立即执行。 */
+    public void disconnectUserAfterCommit(Long userId, String reason) {
+        if (userId == null) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    disconnectUser(userId, reason);
+                }
+            });
+        } else {
+            disconnectUser(userId, reason);
+        }
     }
 
     /** 主副本采集完成新指标后即时向匹配订阅者推送（并推进游标，防止随后 DB 尾随重复推送）。 */
@@ -265,8 +317,16 @@ public class DashboardSseHub {
         if (subscriptions.isEmpty()) {
             return;
         }
-        for (Subscription sub : List.copyOf(subscriptions.values())) {
+        List<Subscription> snapshot = List.copyOf(subscriptions.values());
+        Map<Long, User> liveUsers = loadActiveUsersQuietly(snapshot);
+        for (Subscription sub : snapshot) {
             if (sub.released.get()) {
+                continue;
+            }
+            if (liveUsers != null && isRevoked(sub, liveUsers.get(sub.userId))) {
+                log.debug("SSE 订阅会话已吊销或禁用，立即断开 userId={}", sub.userId);
+                release(sub, "revoked");
+                safeComplete(sub.emitter);
                 continue;
             }
             try {
@@ -283,6 +343,41 @@ public class DashboardSseHub {
                 safeCompleteWithError(sub.emitter, ex);
             }
         }
+    }
+
+    private Map<Long, User> loadActiveUsersQuietly(List<Subscription> snapshot) {
+        UserRepository repo = this.userRepository;
+        if (repo == null) {
+            return null;
+        }
+        Set<Long> userIds = new HashSet<>();
+        for (Subscription sub : snapshot) {
+            if (!sub.released.get() && sub.userId != null) {
+                userIds.add(sub.userId);
+            }
+        }
+        if (userIds.isEmpty()) {
+            return null;
+        }
+        try {
+            Map<Long, User> map = new HashMap<>();
+            for (User u : repo.findAllById(userIds)) {
+                if (u != null && u.getId() != null) {
+                    map.put(u.getId(), u);
+                }
+            }
+            return map;
+        } catch (RuntimeException ex) {
+            log.debug("SSE 心跳校验用户状态失败，保留连接等待下轮复核：{}", ex.getMessage());
+            return null;
+        }
+    }
+
+    private static boolean isRevoked(Subscription sub, User dbUser) {
+        if (dbUser == null || dbUser.getStatus() != 1) {
+            return true;
+        }
+        return sub.tokenVersion >= 0L && dbUser.getTokenVersion() != sub.tokenVersion;
     }
 
     @PreDestroy
@@ -433,6 +528,7 @@ public class DashboardSseHub {
     private static final class Subscription {
         private final String id;
         private final Long userId;
+        private final long tokenVersion;
         private final Long instanceId;
         private final SseEmitter emitter;
         private final Object sendLock = new Object();
@@ -441,10 +537,11 @@ public class DashboardSseHub {
         private final AtomicLong lastFiringAlerts;
         private final AtomicReference<String> lastInstanceStatus;
 
-        private Subscription(String id, Long userId, Long instanceId, SseEmitter emitter,
+        private Subscription(String id, Long userId, long tokenVersion, Long instanceId, SseEmitter emitter,
                              long initialPointId, long initialFiringAlerts, String initialStatus) {
             this.id = id;
             this.userId = userId;
+            this.tokenVersion = tokenVersion;
             this.instanceId = instanceId;
             this.emitter = emitter;
             this.lastPointId = new AtomicLong(initialPointId);

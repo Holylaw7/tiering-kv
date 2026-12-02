@@ -29,7 +29,7 @@ public class StreamController {
     public SseEmitter dashboardStream(@RequestParam(required = false) Long instanceId,
                                       HttpServletResponse response) {
         UserPrincipal current = SecurityUtils.currentUser();
-        SseEmitter emitter = sseHub.subscribe(current.id(), instanceId);
+        SseEmitter emitter = sseHub.subscribe(current.id(), instanceId, current.tokenVersion());
         // 显式关闭反向代理缓冲与缓存，与 Nginx location /api/v1/stream/ 形成双保险
         response.setHeader("X-Accel-Buffering", "no");
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-cache, no-transform");

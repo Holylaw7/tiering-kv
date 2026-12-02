@@ -6,9 +6,12 @@ import io.tieringkv.webconsole.domain.K8sFederationTarget;
 import io.tieringkv.webconsole.repository.K8sFederationTargetRepository;
 import io.tieringkv.webconsole.security.InstanceCredentialCipher;
 import io.tieringkv.webconsole.security.K8sEndpointGuard;
+import io.tieringkv.webconsole.security.PinnedK8sHttpClient;
 import io.tieringkv.webconsole.security.UserPrincipal;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import io.tieringkv.webconsole.web.dto.ClusterDtos.K8sBackupTriggerResult;
 import io.tieringkv.webconsole.web.dto.ClusterDtos.K8sClusterListView;
 import io.tieringkv.webconsole.web.dto.ClusterDtos.K8sClusterSummary;
@@ -27,6 +30,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -215,8 +220,8 @@ public class K8sOperatorBridgeService {
         }
 
         K8sFederationTarget saved = targetRepository.save(entity);
-        // 更新或禁用目标后立刻驱逐旧 HttpClient/SSLContext 缓存
-        clientCache.evict(key);
+        // 事务提交后再非阻塞驱逐旧 HttpClient/SSLContext 缓存，避免持 DB 连接等待飞行中请求（v6.5.2 P1-21）
+        runAfterCommit(() -> clientCache.evict(key));
         auditService.record("K8S_TARGET_UPDATE", key,
                 "apiServer=" + normalizedApi + ", namespace=" + namespace + ", enabled=" + saved.isEnabled()
                         + ", tokenRotated=" + tokenRotated, true);
@@ -233,7 +238,7 @@ public class K8sOperatorBridgeService {
         K8sFederationTarget entity = targetRepository.findByTargetKey(key)
                 .orElseThrow(() -> BusinessException.notFound("Kubernetes 联邦目标不存在：" + key));
         targetRepository.delete(entity);
-        clientCache.evict(key);
+        runAfterCommit(() -> clientCache.evict(key));
         auditService.record("K8S_TARGET_DELETE", key, "deleted target " + entity.getDisplayName(), true);
     }
 
@@ -242,8 +247,10 @@ public class K8sOperatorBridgeService {
         long startNanos = System.nanoTime();
         String secretToken = null;
         try {
+            InetAddress pinnedAddress = null;
             if (target.dbBacked()) {
-                endpointGuard.verifyForRequest(target.apiServer());
+                List<InetAddress> resolved = endpointGuard.verifyForRequest(target.apiServer());
+                pinnedAddress = resolved.isEmpty() ? null : resolved.get(0);
             }
             secretToken = target.resolveBearerToken();
             if (secretToken == null || secretToken.isBlank()) {
@@ -252,7 +259,7 @@ public class K8sOperatorBridgeService {
                         false, elapsed, 0, null, "缺少可用的 Kubernetes Bearer 令牌");
             }
             int timeoutMs = Math.max(1000, properties.getKubernetes().getFanoutTimeoutMs());
-            HttpCallOutcome outcome = executeJsonRequest(target, secretToken, "GET",
+            HttpCallOutcome outcome = executeJsonRequest(target, pinnedAddress, secretToken, "GET",
                     collectionUrl(target), null, timeoutMs);
             long elapsed = nanosToMillis(System.nanoTime() - startNanos);
             int code = outcome.statusCode();
@@ -333,11 +340,13 @@ public class K8sOperatorBridgeService {
         if (specPatch.isEmpty()) {
             throw BusinessException.badRequest("请至少指定一项需要调整的副本数（storage / gateway / metadata）");
         }
+        InetAddress pinnedAddress = null;
         if (target.dbBacked()) {
-            endpointGuard.verifyForRequest(target.apiServer());
+            List<InetAddress> resolved = endpointGuard.verifyForRequest(target.apiServer());
+            pinnedAddress = resolved.isEmpty() ? null : resolved.get(0);
         }
         Map<String, Object> patch = Map.of("spec", specPatch);
-        JsonNode updated = sendJsonOrThrow(target, token, "PATCH", resourceUrl(target, validName), patch);
+        JsonNode updated = sendJsonOrThrow(target, pinnedAddress, token, "PATCH", resourceUrl(target, validName), patch);
         auditService.record("K8S_CLUSTER_SCALE", auditResourceName(target, validName), specPatch.toString(), true);
         return parseCluster(updated, target);
     }
@@ -354,11 +363,13 @@ public class K8sOperatorBridgeService {
         if (image.chars().anyMatch(ch -> Character.isWhitespace(ch) || ch < 32)) {
             throw BusinessException.badRequest("目标镜像地址包含非法空白或控制字符");
         }
+        InetAddress pinnedAddress = null;
         if (target.dbBacked()) {
-            endpointGuard.verifyForRequest(target.apiServer());
+            List<InetAddress> resolved = endpointGuard.verifyForRequest(target.apiServer());
+            pinnedAddress = resolved.isEmpty() ? null : resolved.get(0);
         }
         Map<String, Object> patch = Map.of("spec", Map.of("image", image));
-        JsonNode updated = sendJsonOrThrow(target, token, "PATCH", resourceUrl(target, validName), patch);
+        JsonNode updated = sendJsonOrThrow(target, pinnedAddress, token, "PATCH", resourceUrl(target, validName), patch);
         auditService.record("K8S_CLUSTER_UPGRADE", auditResourceName(target, validName), "image=" + image, true);
         return parseCluster(updated, target);
     }
@@ -371,13 +382,15 @@ public class K8sOperatorBridgeService {
         ResolvedTarget target = resolveTargetForMutation(targetKey);
         String token = requireBearerToken(target);
         String validName = validateName(name, "集群资源名称");
+        InetAddress pinnedAddress = null;
         if (target.dbBacked()) {
-            endpointGuard.verifyForRequest(target.apiServer());
+            List<InetAddress> resolved = endpointGuard.verifyForRequest(target.apiServer());
+            pinnedAddress = resolved.isEmpty() ? null : resolved.get(0);
         }
         String requestId = "console-" + Instant.now().getEpochSecond();
         Map<String, Object> patch = Map.of(
                 "metadata", Map.of("annotations", Map.of(BACKUP_ANNOTATION, requestId)));
-        sendJsonOrThrow(target, token, "PATCH", resourceUrl(target, validName), patch);
+        sendJsonOrThrow(target, pinnedAddress, token, "PATCH", resourceUrl(target, validName), patch);
         auditService.record("K8S_CLUSTER_BACKUP", auditResourceName(target, validName),
                 "requestId=" + requestId, true);
         return new K8sBackupTriggerResult(
@@ -408,7 +421,7 @@ public class K8sOperatorBridgeService {
         }
         ResolvedTarget envTarget = envDefaultTarget(cfg);
         long startNanos = System.nanoTime();
-        JsonNode root = sendJsonOrThrow(envTarget, token, "GET", collectionUrl(envTarget), null);
+        JsonNode root = sendJsonOrThrow(envTarget, null, token, "GET", collectionUrl(envTarget), null);
         long elapsedMs = nanosToMillis(System.nanoTime() - startNanos);
         List<K8sClusterSummary> clusters = parseClusterItems(root, envTarget);
         K8sTargetStatusView statusView = new K8sTargetStatusView(
@@ -464,8 +477,10 @@ public class K8sOperatorBridgeService {
         long startNanos = System.nanoTime();
         String secretToken = null;
         try {
+            InetAddress pinnedAddress = null;
             if (target.dbBacked()) {
-                endpointGuard.verifyForRequest(target.apiServer());
+                List<InetAddress> resolved = endpointGuard.verifyForRequest(target.apiServer());
+                pinnedAddress = resolved.isEmpty() ? null : resolved.get(0);
             }
             secretToken = target.resolveBearerToken();
             if (secretToken == null || secretToken.isBlank()) {
@@ -476,7 +491,7 @@ public class K8sOperatorBridgeService {
                                 false, elapsed, 0, "缺少可用的 Bearer 令牌"),
                         List.of());
             }
-            HttpCallOutcome outcome = executeJsonRequest(target, secretToken, "GET",
+            HttpCallOutcome outcome = executeJsonRequest(target, pinnedAddress, secretToken, "GET",
                     collectionUrl(target), null, timeoutMs);
             long elapsed = nanosToMillis(System.nanoTime() - startNanos);
             if (outcome.statusCode() < 200 || outcome.statusCode() >= 300) {
@@ -665,10 +680,10 @@ public class K8sOperatorBridgeService {
                 null);
     }
 
-    private JsonNode sendJsonOrThrow(ResolvedTarget target, String token,
+    private JsonNode sendJsonOrThrow(ResolvedTarget target, InetAddress pinnedAddress, String token,
                                      String method, String url, Object body) {
         int timeoutMs = Math.max(1000, properties.getKubernetes().getRequestTimeoutMs());
-        HttpCallOutcome outcome = executeJsonRequest(target, token, method, url, body, timeoutMs);
+        HttpCallOutcome outcome = executeJsonRequest(target, pinnedAddress, token, method, url, body, timeoutMs);
         int code = outcome.statusCode();
         if (code == 404) {
             throw BusinessException.notFound("Kubernetes TieringKVCluster 资源不存在");
@@ -686,19 +701,32 @@ public class K8sOperatorBridgeService {
         }
     }
 
-    private HttpCallOutcome executeJsonRequest(ResolvedTarget target, String token,
+    private HttpCallOutcome executeJsonRequest(ResolvedTarget target, InetAddress pinnedAddress, String token,
                                                String method, String url, Object body, int timeoutMs) {
         int connectTimeoutMs = Math.max(1000, properties.getKubernetes().getConnectTimeoutMs());
-        HttpClient client = clientCache.getOrCreate(
+        K8sTargetClientCache.CachedClientEntry entry = clientCache.getOrCreateEntry(
                 target.targetKey(), target.apiServer(), target.caCertPem(), target.caCertPath(), connectTimeoutMs);
+        String patchJson = "PATCH".equals(method) ? objectMapper.writeValueAsString(body) : null;
+        if (pinnedAddress != null) {
+            try {
+                PinnedK8sHttpClient.HttpResponseData resp = PinnedK8sHttpClient.send(
+                        pinnedAddress, URI.create(url), method, token, patchJson,
+                        entry.sslContext(), connectTimeoutMs, Math.max(500, timeoutMs));
+                return new HttpCallOutcome(resp.statusCode(), resp.body());
+            } catch (SocketTimeoutException ex) {
+                throw BusinessException.upstream("请求 Kubernetes API 超时（>" + Math.max(500, timeoutMs) + "ms）");
+            } catch (IOException | RuntimeException ex) {
+                throw BusinessException.upstream("连接 Kubernetes API 失败：" + sanitizeError(ex.getMessage(), token));
+            }
+        }
+        HttpClient client = entry.client();
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofMillis(Math.max(500, timeoutMs)))
                 .header("Authorization", "Bearer " + token)
                 .header("Accept", "application/json");
         if ("PATCH".equals(method)) {
-            String json = objectMapper.writeValueAsString(body);
             builder.header("Content-Type", "application/merge-patch+json")
-                    .method("PATCH", HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
+                    .method("PATCH", HttpRequest.BodyPublishers.ofString(patchJson, StandardCharsets.UTF_8));
         } else {
             builder.GET();
         }
@@ -713,6 +741,19 @@ public class K8sOperatorBridgeService {
             throw BusinessException.upstream("调用 Kubernetes API 被中断");
         } catch (IOException | RuntimeException ex) {
             throw BusinessException.upstream("连接 Kubernetes API 失败：" + sanitizeError(ex.getMessage(), token));
+        }
+    }
+
+    private static void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
         }
     }
 

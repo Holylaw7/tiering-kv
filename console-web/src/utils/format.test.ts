@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatBytes, formatNumber, formatPercent } from './format'
+import { formatBytes, formatNumber, formatPercent, formatSlowLogCommand } from './format'
 
 describe('formatBytes', () => {
   it('小于 1KB 显示字节', () => {
@@ -43,5 +43,17 @@ describe('formatPercent', () => {
 
   it('超过 1 时原样计算（不做裁剪）', () => {
     expect(formatPercent(1.5)).toBe('150.0%')
+  })
+})
+
+describe('formatSlowLogCommand (P1-12)', () => {
+  it('后端 args[0] 已含命令名时不重复拼接 command', () => {
+    expect(formatSlowLogCommand('GET', ['GET', 'foo'])).toBe('GET foo')
+    expect(formatSlowLogCommand('SET', ['set', 'k', 'v'])).toBe('set k v')
+  })
+
+  it('args 仅含参数或为空时补全 command', () => {
+    expect(formatSlowLogCommand('PING', [])).toBe('PING')
+    expect(formatSlowLogCommand('GET', ['foo'])).toBe('GET foo')
   })
 })
