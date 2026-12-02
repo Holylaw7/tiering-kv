@@ -184,12 +184,13 @@ public final class Main {
                 Math.max(1, Runtime.getRuntime().availableProcessors()));
         KeyShardExecutor executor = new KeyShardExecutor(shards, "command-shard", config.wal().batchMaxEntries());
         MetricsRegistry metrics = new MetricsRegistry();
-        // M3-B1 + Wave 3C K1：向量索引加载 checkpoint（若本次恢复触发了 CLEAR_ALL 屏障，跳过陈旧快照由存储全量重建）
+        // M3-B1 + Wave 3C K1 + v6.5.1 P0-02：向量索引冷启动加载 default（优先 default.vidx，回退 default.tvif）
+        // 与全部 Path B 命名集合（*.tvif）；若本次恢复触发了 CLEAR_ALL 屏障，跳过陈旧快照由存储全量重建
         Path vectorDir = Path.of(config.vector().indexDir());
         Path vectorCheckpointFile = vectorDir.resolve("default.vidx");
-        VectorIndexStore vectorStore = (stats.clearedByBarrier() || coldReconciled)
-                ? new VectorIndexStore(config.vector().maxLevel())
-                : loadOrCreateVectorStore(vectorCheckpointFile, config.vector().maxLevel());
+        boolean skipStaleVectorSnapshot = stats.clearedByBarrier() || coldReconciled;
+        VectorIndexStore vectorStore = loadDefaultVectorStore(
+                vectorDir, vectorCheckpointFile, config.vector().maxLevel(), skipStaleVectorSnapshot);
         ObservabilityRegistry observability = new ObservabilityRegistry(
                 new VectorMetricsRegistry(vectorStore),
                 new ReplicationMetricsRegistry(),
@@ -204,8 +205,8 @@ public final class Main {
         }
         java.util.concurrent.ScheduledExecutorService vectorCheckpointer = startVectorCheckpointer(
                 vectorStore, vectorDir, vectorCheckpointFile, config.vector().checkpointIntervalMillis());
-        VectorCollectionRegistry vectorRegistry = VectorCollectionRegistry.ofDefault(vectorStore);
-        vectorRegistry.configureCheckpoint(vectorDir);
+        VectorCollectionRegistry vectorRegistry = initializeVectorRegistry(
+                vectorDir, vectorStore, skipStaleVectorSnapshot);
         ArchiveStore archiveStore = null;
         WalArchiver walArchiver = null;
         SnapshotArchiver snapshotArchiver = null;
@@ -311,6 +312,17 @@ public final class Main {
                 java.nio.file.Files.createDirectories(vectorDir);
                 vectorStore.checkpoint(vectorCheckpointFile);
             }
+            // v6.5.1 P0-02：优雅停机时同步落盘全部 Path B 命名集合（*.tvif）
+            for (String collectionName : vectorRegistry.names()) {
+                if (VectorCollectionRegistry.DEFAULT_COLLECTION.equals(collectionName)) {
+                    continue;
+                }
+                VectorIndexStore col = vectorRegistry.collectionIfPresent(collectionName);
+                if (col != null && (col.size() > 0
+                        || java.nio.file.Files.exists(vectorDir.resolve(collectionName + ".tvif")))) {
+                    vectorRegistry.checkpoint(collectionName, vectorDir);
+                }
+            }
         };
         ShutdownManager shutdownManager = new ShutdownManager(
                 server, metrics, walManager, memTable, config.tiering().drainTimeoutMillis(),
@@ -347,6 +359,39 @@ public final class Main {
                     System::currentTimeMillis,
                     migrationScheduler == null ? null : key -> !migrationScheduler.contains(key));
         };
+    }
+
+    static VectorIndexStore loadDefaultVectorStore(
+            Path vectorDir, Path checkpointFile, int maxLevel, boolean skipStaleSnapshot) {
+        if (skipStaleSnapshot) {
+            return new VectorIndexStore(maxLevel);
+        }
+        if (checkpointFile != null && java.nio.file.Files.exists(checkpointFile)) {
+            return loadOrCreateVectorStore(checkpointFile, maxLevel);
+        }
+        Path defaultTvif = vectorDir == null ? null
+                : vectorDir.resolve(VectorCollectionRegistry.DEFAULT_COLLECTION + ".tvif");
+        if (defaultTvif != null && java.nio.file.Files.exists(defaultTvif)) {
+            return loadOrCreateVectorStore(defaultTvif, maxLevel);
+        }
+        return new VectorIndexStore(maxLevel);
+    }
+
+    static VectorCollectionRegistry initializeVectorRegistry(
+            Path vectorDir, VectorIndexStore defaultStore, boolean skipStaleSnapshot) {
+        VectorCollectionRegistry registry = VectorCollectionRegistry.ofDefault(defaultStore);
+        registry.configureCheckpoint(vectorDir);
+        if (!skipStaleSnapshot && vectorDir != null && java.nio.file.Files.isDirectory(vectorDir)) {
+            try {
+                int loaded = registry.loadPersistedCollections(vectorDir);
+                if (loaded > 0) {
+                    log.info("Vector named collections loaded: count={} dir={}", loaded, vectorDir);
+                }
+            } catch (Exception ex) {
+                log.warn("Failed loading named vector collections from {}: {}", vectorDir, ex.getMessage());
+            }
+        }
+        return registry;
     }
 
     static VectorIndexStore loadOrCreateVectorStore(Path checkpointFile, int maxLevel) {

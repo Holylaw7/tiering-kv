@@ -251,6 +251,39 @@ public final class VectorCollectionRegistry implements AutoCloseable {
         return registry;
     }
 
+    /**
+     * 冷启动加载目录中全部非 default 持久化向量集合（*.tvif），保留已注入的 default 集合映射（v6.5.1 P0-02）。
+     *
+     * @return 本次成功加载的命名集合数量
+     */
+    public int loadPersistedCollections(Path directory) throws IOException {
+        if (directory == null || !Files.isDirectory(directory)) {
+            return 0;
+        }
+        int loaded = 0;
+        try (var paths = Files.list(directory)) {
+            List<Path> files = paths
+                    .filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName() != null
+                            && path.getFileName().toString().endsWith(".tvif"))
+                    .sorted()
+                    .toList();
+            for (Path file : files) {
+                String fileName = file.getFileName().toString();
+                String name = fileName.substring(0, fileName.length() - ".tvif".length());
+                if (name.isBlank() || DEFAULT_COLLECTION.equals(name)) {
+                    continue;
+                }
+                VectorIndexStore store = VectorIndexStore.load(file);
+                synchronized (registryLock) {
+                    collections.put(name, store);
+                }
+                loaded++;
+            }
+        }
+        return loaded;
+    }
+
     /** 定时刷脏集合（intervalMillis > 0）；重复调用幂等。 */
     public synchronized void startAutoCheckpoint(long intervalMillis) {
         if (intervalMillis <= 0) {

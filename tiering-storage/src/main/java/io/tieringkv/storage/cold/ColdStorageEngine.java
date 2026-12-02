@@ -45,7 +45,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private final Config config;
     /** B3 读写分离锁：并发冷点查共享读锁无阻塞，flush/compaction/元数据变更持写锁。 */
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
-    private final TreeMap<ByteBuffer, KeyValueEntry> pending = new TreeMap<>();
+    private final TreeMap<ByteBuffer, KeyValueEntry> pending = new TreeMap<>(Keys::compareBuffers);
     private final List<SSTableMeta> tables = new ArrayList<>(); // 旧 → 新
     private final Map<Long, SSTableReader> readers = new ConcurrentHashMap<>();
     private final Map<Long, Integer> readerPins = new HashMap<>();
@@ -338,20 +338,30 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             if (from < 0) {
                 return null;
             }
-            List<SSTableMeta> inputs = new ArrayList<>();
-            inputs.addAll(leveled.tablesAt(from));
-            inputs.addAll(leveled.tablesAt(from + 1));
+            List<SSTableMeta> olderTarget = leveled.tablesAt(from + 1);
+            List<SSTableMeta> newerSource = leveled.tablesAt(from);
+            List<SSTableMeta> inputs = new ArrayList<>(olderTarget.size() + newerSource.size());
+            // MergingIterator 优先级高者胜：必须将更旧的 from+1 层放在前面、更新的 from 层放在后面（v6.5.1 P1-04）
+            inputs.addAll(olderTarget);
+            inputs.addAll(newerSource);
             if (inputs.size() < 2) {
                 return null;
+            }
+            boolean hasDeeperLevels = false;
+            for (int lvl = from + 2; lvl <= leveled.maxLevel(); lvl++) {
+                if (!leveled.tablesAt(lvl).isEmpty()) {
+                    hasDeeperLevels = true;
+                    break;
+                }
             }
             long startedAt = System.nanoTime();
             compacting.set(true);
             try {
                 SSTableMeta output = new CompactionTask(
-                        config, inputs, nextTableId).run();
+                        config, inputs, nextTableId, !hasDeeperLevels).run();
                 nextTableId++;
                 installCompaction(output, inputs);
-                leveled.promote(from, output);
+                leveled.promoteMerged(from, olderTarget, output);
                 notifyCompaction(inputs, output, System.nanoTime() - startedAt);
                 return output;
             } finally {

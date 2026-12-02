@@ -56,7 +56,7 @@ public final class AclPolicy {
             "bgsave", "lastsave", "snapshot.verify", "pitr.window", "pitr.plan", "script",
             "eval", "evalsha", "multi", "exec", "discard", "unwatch",
             "publish", "subscribe", "unsubscribe", "psubscribe", "punsubscribe",
-            "vector.list", "vector.checkpoint");
+            "ts.mrange", "vector.list", "vector.checkpoint");
 
     private static final Set<String> MULTI_KEY_ALL = Set.of(
             "del", "unlink", "exists", "mget", "sinter", "sunion", "sdiff",
@@ -77,7 +77,7 @@ public final class AclPolicy {
             "getbit", "bitcount", "bitpos",
             "geopos", "geodist", "geohash", "geosearch", "georadius", "georadiusbymember",
             "object", "json.get", "json.type", "json.arrlen", "json.objkeys", "json.objlen",
-            "json.strlen", "ts.get", "ts.len", "ts.range", "ts.mrange",
+            "json.strlen", "ts.get", "ts.len", "ts.range", "ts.mrange", "ts.reduce",
             "vector.search", "vector.len", "vector.list", "vector.get");
 
     private final ConcurrentHashMap<String, UserRule> users = new ConcurrentHashMap<>();

@@ -36,6 +36,8 @@ public final class SetCommand implements Command {
                 }
                 storage.put(args.get(0), args.get(1), ttlMillis);
                 return new RespSimpleString("OK");
+            } catch (InvalidExpireTimeException e) {
+                return new RespError("ERR invalid expire time in 'set' command");
             } catch (TtlParseException e) {
                 return new RespError("ERR value is not an integer or out of range");
             }
@@ -45,7 +47,11 @@ public final class SetCommand implements Command {
 
     private static long parseSecondsToMillis(byte[] bytes) {
         try {
-            return Math.multiplyExact(Long.parseLong(new String(bytes, StandardCharsets.UTF_8).trim()), 1000);
+            long seconds = Long.parseLong(new String(bytes, StandardCharsets.UTF_8).trim());
+            if (seconds <= 0L) {
+                throw new InvalidExpireTimeException();
+            }
+            return Math.multiplyExact(seconds, 1000L);
         } catch (NumberFormatException | ArithmeticException e) {
             throw new TtlParseException();
         }
@@ -53,12 +59,19 @@ public final class SetCommand implements Command {
 
     private static long parseMillis(byte[] bytes) {
         try {
-            return Long.parseLong(new String(bytes, StandardCharsets.UTF_8).trim());
+            long millis = Long.parseLong(new String(bytes, StandardCharsets.UTF_8).trim());
+            if (millis <= 0L) {
+                throw new InvalidExpireTimeException();
+            }
+            return millis;
         } catch (NumberFormatException e) {
             throw new TtlParseException();
         }
     }
 
     private static final class TtlParseException extends RuntimeException {
+    }
+
+    private static final class InvalidExpireTimeException extends RuntimeException {
     }
 }

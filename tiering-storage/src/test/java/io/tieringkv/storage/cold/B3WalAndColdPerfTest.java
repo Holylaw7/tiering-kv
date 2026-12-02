@@ -173,14 +173,9 @@ class B3WalAndColdPerfTest {
         for (KeyValueEntry expected : entries) {
             KeyValueEntry foundVerified = Block.findEntry(buf, expected.key(), true);
             KeyValueEntry foundFast = Block.findEntry(buf, expected.key(), false);
-            if (expected.value() != null && expected.value().length == 0) {
-                // 与 Block.decode 一致：valueLength==0 解码为 null
-                assertThat(foundVerified.key()).isEqualTo(expected.key());
-                assertThat(foundVerified.value()).isNull();
-            } else {
-                assertThat(foundVerified).isEqualTo(expected);
-                assertThat(foundFast).isEqualTo(expected);
-            }
+            // v6.5.1 P0-05：空字符串存活值（valueLength==0, type==1）与 Block.decode 统一保留为非 null 空数组
+            assertThat(foundVerified).isEqualTo(expected);
+            assertThat(foundFast).isEqualTo(expected);
         }
         assertThat(Block.findEntry(buf, "missing-key".getBytes(StandardCharsets.UTF_8), true)).isNull();
 

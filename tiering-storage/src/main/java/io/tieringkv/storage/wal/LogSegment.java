@@ -163,6 +163,9 @@ public final class LogSegment implements AutoCloseable {
         if (!src.hasRemaining()) {
             return;
         }
+        if (channel == null) {
+            throw new java.nio.channels.ClosedChannelException();
+        }
         if (preallocated && logicalSize + src.remaining() > allocatedSize) {
             long target = alignUp(Math.max(allocatedSize + PREALLOC_STEP_BYTES, logicalSize + src.remaining()),
                     blockSize);
@@ -175,19 +178,27 @@ public final class LogSegment implements AutoCloseable {
             return;
         }
         long pos = logicalSize;
-        while (src.hasRemaining()) {
-            int written = channel.write(src, pos);
-            if (written <= 0) {
-                throw new IOException("WAL FileChannel.write returned " + written + " for " + path);
+        int startPos = src.position();
+        try {
+            while (src.hasRemaining()) {
+                int written = channel.write(src, pos);
+                if (written <= 0) {
+                    throw new IOException("WAL FileChannel.write returned " + written + " for " + path);
+                }
+                pos += written;
             }
-            pos += written;
+            logicalSize = pos;
+        } catch (IOException ex) {
+            // v6.5.1 P0-14：logicalSize 未推进时还原 src.position，确保上层保留缓冲并从同一偏移干净重试
+            src.position(startPos);
+            throw ex;
         }
-        logicalSize = pos;
     }
 
     private void appendDirect(ByteBuffer src) throws IOException {
         int mask = blockSize - 1;
         while (src.hasRemaining()) {
+            int chunkStart = src.position();
             int tailLen = (int) (logicalSize & mask);
             long alignedBase = logicalSize - tailLen;
             int maxChunk = DIRECT_STAGING_CAPACITY - tailLen;
@@ -202,7 +213,7 @@ public final class LogSegment implements AutoCloseable {
                 directStaging.put(prev);
             }
             int savedLimit = src.limit();
-            src.limit(src.position() + chunkLen);
+            src.limit(chunkStart + chunkLen);
             directStaging.put(src);
             src.limit(savedLimit);
 
@@ -213,12 +224,18 @@ public final class LogSegment implements AutoCloseable {
             directStaging.position(0).limit(paddedLen);
 
             long writePos = alignedBase;
-            while (directStaging.hasRemaining()) {
-                int written = channel.write(directStaging, writePos);
-                if (written <= 0) {
-                    throw new IOException("WAL O_DIRECT short write (0 bytes) for " + path);
+            try {
+                while (directStaging.hasRemaining()) {
+                    int written = channel.write(directStaging, writePos);
+                    if (written <= 0) {
+                        throw new IOException("WAL O_DIRECT short write (0 bytes) for " + path);
+                    }
+                    writePos += written;
                 }
-                writePos += written;
+            } catch (IOException ex) {
+                src.position(chunkStart);
+                src.limit(savedLimit);
+                throw ex;
             }
             logicalSize += chunkLen;
 

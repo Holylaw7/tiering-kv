@@ -39,6 +39,11 @@ public final class WALStorageEngine
 
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
+        if (ttlMillis != NO_TTL && ttlMillis <= 0L) {
+            // v6.5.1 P0-08：ttl <= 0 立即过期语义必须记为 WAL DELETE，严禁写 PUT(ttl<=0) 致恢复后永久复活
+            delete(key);
+            return;
+        }
         int shardId = wal.routeShard(key);
         wal.withKeyLock(key, () -> {
             long token = wal.appendSingleAndTrack(
@@ -117,12 +122,24 @@ public final class WALStorageEngine
 
         final int shardId = targetShard;
         long now = System.currentTimeMillis();
-        return wal.withBatchKeyLocks(ops, () -> {
-            long token = wal.appendBatchAndTrack(shardId, ops, now);
+        // v6.5.1 P0-08：将批内 ttl <= 0（且非 NO_TTL）的写入归一化为 DELETE，杜绝 WAL 落盘 PUT(ttl<=0)
+        List<WriteOp> normalizedOps = ops;
+        for (int i = 0; i < count; i++) {
+            WriteOp op = ops.get(i);
+            if (!op.delete() && op.ttlMillis() != NO_TTL && op.ttlMillis() <= 0L) {
+                if (normalizedOps == ops) {
+                    normalizedOps = new java.util.ArrayList<>(ops);
+                }
+                normalizedOps.set(i, WriteOp.delete(op.key()));
+            }
+        }
+        final List<WriteOp> batchOps = normalizedOps;
+        return wal.withBatchKeyLocks(batchOps, () -> {
+            long token = wal.appendBatchAndTrack(shardId, batchOps, now);
             try {
                 long deletedMask = 0L;
                 for (int i = 0; i < count; i++) {
-                    WriteOp op = ops.get(i);
+                    WriteOp op = batchOps.get(i);
                     if (op.delete()) {
                         if (delegate.delete(op.key()) && i < 64) {
                             deletedMask |= (1L << i);
@@ -356,10 +373,23 @@ public final class WALStorageEngine
             if (value == null) {
                 return false;
             }
-            long ttl = Math.max(0,
-                    expireAtMillis - System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            long ttl = expireAtMillis - now;
+            if (ttl <= 0L) {
+                // v6.5.1 P0-08：EXPIRE 0 / 过去时刻 EXPIREAT 必须记为 WAL DELETE，防止崩溃或 PITR 重放复活
+                long token = wal.appendSingleAndTrack(
+                        shardId, WALEntry.Operation.DELETE, now, key, null, NO_TTL);
+                try {
+                    if (delegate instanceof AtomicStringOps atomic) {
+                        return atomic.expireAt(key, expireAtMillis);
+                    }
+                    return delegate.delete(key);
+                } finally {
+                    wal.completeApply(shardId, token);
+                }
+            }
             long token = wal.appendSingleAndTrack(
-                    shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, value, ttl);
+                    shardId, WALEntry.Operation.PUT, now, key, value, ttl);
             try {
                 if (delegate instanceof AtomicStringOps atomic) {
                     return atomic.expireAt(key, expireAtMillis);

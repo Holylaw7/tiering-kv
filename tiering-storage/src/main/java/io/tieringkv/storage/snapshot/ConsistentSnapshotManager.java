@@ -215,14 +215,15 @@ public final class ConsistentSnapshotManager {
     public SnapshotResult createSnapshot() throws IOException {
         synchronized (snapshotMutex) {
             long totalStartNanos = System.nanoTime();
-            long createdAtMillis = System.currentTimeMillis();
+
+            // Phase 1: 微秒级写屏障捕获跨层一致逻辑切面（严禁任何磁盘 I/O；仅统计 L3 实际阻塞热写耗时）
+            // v6.5.1 P0-09：createdAtMillis 必须在持 L1.W -> L2 -> L3 写屏障期间采样，杜绝屏障前采样泄露未来写入
+            TimedCut timedCut = captureConsistentCut();
+            CapturedCut cut = timedCut.cut();
+            long createdAtMillis = cut.cutEpochMillis();
             long seq = sequenceGenerator.incrementAndGet();
             String snapshotId = String.format(Locale.ROOT, "%s%013d-%06d",
                     SnapshotManifest.SNAPSHOT_PREFIX, createdAtMillis, seq);
-
-            // Phase 1: 微秒级写屏障捕获跨层一致逻辑切面（严禁任何磁盘 I/O；仅统计 L3 实际阻塞热写耗时）
-            TimedCut timedCut = captureConsistentCut();
-            CapturedCut cut = timedCut.cut();
             long barrierDurationMicros = timedCut.barrierHoldMicros();
             long effectiveClearEpoch = resolveClearEpoch(cut);
 
@@ -419,7 +420,8 @@ public final class ConsistentSnapshotManager {
             if (vectorRegistry != null) {
                 vecSession = vectorRegistry.beginSnapshot();
             }
-            return new CapturedCut(walState, coldPin, memSession, vecSession);
+            long cutEpochMillis = System.currentTimeMillis();
+            return new CapturedCut(walState, coldPin, memSession, vecSession, cutEpochMillis);
         } catch (RuntimeException ex) {
             closeQuietly(vecSession);
             closeQuietly(memSession);
@@ -700,6 +702,7 @@ public final class ConsistentSnapshotManager {
             WALManager.WalCutState walState,
             ColdStorageEngine.ColdSnapshotPin coldPin,
             MemTable.SnapshotSession memSession,
-            VectorCollectionRegistry.RegistrySnapshotSession vecSession) {
+            VectorCollectionRegistry.RegistrySnapshotSession vecSession,
+            long cutEpochMillis) {
     }
 }
