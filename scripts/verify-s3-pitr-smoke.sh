@@ -23,7 +23,7 @@ SRC_CONTAINER="tk-pitr-smoke-src"
 T1_CONTAINER="tk-pitr-smoke-t1"
 LATEST_CONTAINER="tk-pitr-smoke-latest"
 
-NETWORK_NAME="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' "${S3_CONTAINER}")"
+NETWORK_NAME="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' "${S3_CONTAINER}" | head -n 1)"
 CORE_IMAGE="$(docker inspect -f '{{.Config.Image}}' "${CORE_CONTAINER}")"
 
 if [[ -z "${NETWORK_NAME}" || -z "${CORE_IMAGE}" ]]; then
@@ -32,9 +32,8 @@ if [[ -z "${NETWORK_NAME}" || -z "${CORE_IMAGE}" ]]; then
 fi
 
 WORK_DIR="$(mktemp -d)"
-chmod 777 "${WORK_DIR}"
+chmod 700 "${WORK_DIR}"
 mkdir -p "${WORK_DIR}/src-data" "${WORK_DIR}/restore" "${WORK_DIR}/cfg"
-chmod -R 777 "${WORK_DIR}"
 
 cleanup() {
   local rc=$?
@@ -314,7 +313,7 @@ dry_json="$(run_pitr_cli \
   --target-ts "${T1_MS}" \
   --dry-run)"
 echo "CLI --dry-run -> ${dry_json}"
-python3 -c 'import json,sys; s=sys.argv[1]; p=json.loads(s[s.index("{"):]); assert p["valid"] is True and p["snapshotSource"]=="ARCHIVE", p' "${dry_json}"
+python3 -c 'import json,sys; s=sys.argv[1]; p,_=json.JSONDecoder().raw_decode(s[s.index("{"):]); assert p["valid"] is True and p["snapshotSource"]=="ARCHIVE", p' "${dry_json}"
 
 t1_report="$(run_pitr_cli \
   --archive-type s3 \

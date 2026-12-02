@@ -86,27 +86,28 @@ public final class CredentialProbe {
         }
     }
 
-    /** 真实 HTTP 探针（ADR-0225）：GET 端点，2xx/3xx/4xx 视为可达。 */
+    /** 真实 HTTP 探针（ADR-0225 + v6.5.2 P1-32）：GET 端点，2xx/3xx/4xx 视为可达；按次关闭 HttpClient 且保留中断位。 */
     public static EndpointProber realHttpProber(long timeoutMillis) {
-        java.net.http.HttpClient client =
-                java.net.http.HttpClient.newBuilder()
-                        .connectTimeout(java.time.Duration
-                                .ofMillis(timeoutMillis))
-                        .build();
+        long safeTimeout = Math.max(100L, timeoutMillis);
         return (endpoint, timeout) -> {
-            try {
+            long effective = timeout > 0 ? timeout : safeTimeout;
+            try (java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofMillis(effective))
+                    .build()) {
                 var request = java.net.http.HttpRequest
                         .newBuilder()
                         .uri(java.net.URI.create(endpoint))
-                        .timeout(java.time.Duration.ofMillis(
-                                timeoutMillis))
+                        .timeout(java.time.Duration.ofMillis(effective))
                         .GET().build();
                 var response = client.send(request,
                         java.net.http.HttpResponse.BodyHandlers
                                 .discarding());
                 return response.statusCode() >= 200
                         && response.statusCode() < 500;
-            } catch (Exception ignored) {
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (java.io.IOException | IllegalArgumentException | SecurityException ignored) {
                 return false;
             }
         };

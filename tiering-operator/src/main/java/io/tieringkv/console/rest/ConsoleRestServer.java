@@ -8,13 +8,16 @@ import io.tieringkv.saas.ClusterTenant;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-/** 控制台 REST 服务（ADR-0139）：JDK HttpServer + 令牌 RBAC。 */
+/** 控制台 REST 服务（ADR-0139 + v6.5.2 P1-32）：JDK HttpServer + 令牌 RBAC + 托管线程池关闭。 */
 public final class ConsoleRestServer implements AutoCloseable {
 
     private final HttpServer server;
+    private final ExecutorService executor;
 
     public ConsoleRestServer(int port, ConsoleApi api)
             throws IOException {
@@ -26,6 +29,12 @@ public final class ConsoleRestServer implements AutoCloseable {
                              Supplier<String> prometheusProvider)
             throws IOException {
         this.server = HttpServer.create(new InetSocketAddress(port), 0);
+        AtomicInteger threadSeq = new AtomicInteger(1);
+        this.executor = Executors.newFixedThreadPool(4, r -> {
+            Thread t = new Thread(r, "console-rest-" + threadSeq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
         server.createContext("/tenants", exchange ->
                 handleTenants(exchange, api));
         server.createContext("/metrics", exchange ->
@@ -34,7 +43,7 @@ public final class ConsoleRestServer implements AutoCloseable {
                 handlePrometheus(exchange, api, prometheusProvider));
         server.createContext("/alerts", exchange ->
                 handleAlerts(exchange, api));
-        server.setExecutor(Executors.newFixedThreadPool(4));
+        server.setExecutor(executor);
     }
 
     public void start() {
@@ -117,8 +126,13 @@ public final class ConsoleRestServer implements AutoCloseable {
         }
     }
 
+    boolean isExecutorShutdown() {
+        return executor.isShutdown();
+    }
+
     @Override
     public void close() {
         server.stop(0);
+        executor.shutdownNow();
     }
 }

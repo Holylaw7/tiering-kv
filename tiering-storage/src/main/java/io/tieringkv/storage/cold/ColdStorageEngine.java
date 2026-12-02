@@ -273,10 +273,18 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     releasePinsLocked(pinnedIds);
                     throw new ColdCorruptionException(
                             "iterate " + meta.fileName() + " failed: " + e.getMessage());
+                } catch (RuntimeException e) {
+                    releasePinsLocked(pinnedIds);
+                    throw e;
                 }
             }
-            MergingIterator merged = new MergingIterator(sources);
-            return new FilteringIterator(merged, now, () -> releasePins(pinnedIds));
+            try {
+                MergingIterator merged = new MergingIterator(sources);
+                return new FilteringIterator(merged, now, () -> releasePins(pinnedIds));
+            } catch (RuntimeException e) {
+                releasePinsLocked(pinnedIds);
+                throw e;
+            }
         } finally {
             rwLock.writeLock().unlock();
         }

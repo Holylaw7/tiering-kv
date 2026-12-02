@@ -145,7 +145,16 @@ public final class LogSegment implements AutoCloseable {
         if (ch == null) {
             ch = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             if (!existed && !didPreallocate) {
-                ch.force(true);
+                try {
+                    ch.force(true);
+                } catch (IOException | RuntimeException ex) {
+                    try {
+                        ch.close();
+                    } catch (IOException suppressed) {
+                        ex.addSuppressed(suppressed);
+                    }
+                    throw ex;
+                }
             }
         }
         boolean metaSynced = existed || didPreallocate || !effectiveDirect;

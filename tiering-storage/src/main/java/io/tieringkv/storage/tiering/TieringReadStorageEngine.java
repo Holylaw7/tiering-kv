@@ -199,14 +199,32 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         }
     }
 
+    private static final long EXACT_SIZE_SCAN_THRESHOLD = 100_000L;
+
     @Override
     public long size() {
-        return delegate.size() + cold.liveCount();
+        long hotSize = delegate.size();
+        if (!cold.hasColdData()) {
+            return hotSize;
+        }
+        long approx = hotSize + cold.liveCount();
+        if (approx > EXACT_SIZE_SCAN_THRESHOLD) {
+            return approx;
+        }
+        // v6.5.2 P1-05：中小规模热冷并存时按去重归并视图精确计数，消除同键覆盖双算与热层墓碑遮蔽冷键
+        long count = 0L;
+        try (StorageIterator it = iterator()) {
+            while (it.hasNext()) {
+                it.next();
+                count++;
+            }
+        }
+        return count;
     }
 
     @Override
     public StorageIterator iterator() {
-        return new UnionStorageIterator(delegate.iterator(), cold.iterator());
+        return new UnionStorageIterator(delegate.iterator(), cold.iterator(), delegate::hasTombstone);
     }
 
     // ---------- 原子写：冷层键先 copy-up 再执行（TD-086 S3） ----------

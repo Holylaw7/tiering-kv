@@ -25,8 +25,18 @@ public final class WALReader implements AutoCloseable {
 
     public WALReader(Path segmentPath, long startOffset) throws IOException {
         this.path = segmentPath;
-        this.in = new BufferedInputStream(Files.newInputStream(segmentPath), 64 * 1024);
-        in.skipNBytes(startOffset); // 不足时抛 EOFException
+        InputStream opened = new BufferedInputStream(Files.newInputStream(segmentPath), 64 * 1024);
+        try {
+            opened.skipNBytes(startOffset); // 不足时抛 EOFException
+        } catch (IOException | RuntimeException ex) {
+            try {
+                opened.close();
+            } catch (IOException suppressed) {
+                ex.addSuppressed(suppressed);
+            }
+            throw ex;
+        }
+        this.in = opened;
         this.offset = startOffset;
     }
 

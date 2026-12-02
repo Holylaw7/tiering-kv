@@ -36,6 +36,10 @@ public class SSTableReader implements AutoCloseable {
         FileChannel channel = FileChannel.open(path, StandardOpenOption.READ);
         try {
             long fileSize = channel.size();
+            if (fileSize < SSTableWriter.FOOTER_SIZE) {
+                throw new ColdCorruptionException(
+                        "truncated sstable " + meta.fileName() + ": size=" + fileSize);
+            }
             byte[] footer = readFully(channel, fileSize - SSTableWriter.FOOTER_SIZE,
                     SSTableWriter.FOOTER_SIZE);
             SSTableWriter.FooterInfo footerInfo = SSTableWriter.decodeFooter(footer);

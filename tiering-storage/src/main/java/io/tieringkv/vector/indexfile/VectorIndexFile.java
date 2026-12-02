@@ -150,8 +150,12 @@ public final class VectorIndexFile {
             }
             channel.force(true);
         }
-        Files.move(temp, absolute, StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE);
+        try {
+            Files.move(temp, absolute, StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            Files.move(temp, absolute, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     public static IndexData read(Path file) throws IOException {

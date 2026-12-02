@@ -56,26 +56,56 @@ public final class TieringController implements AutoCloseable {
         this.memTable = memTable;
         this.wal = wal;
         this.cold = cold;
-        this.flushPool = new TierWorkerPool(config.flushWorkers(), "tiering-flush");
-        this.migrationPool = new TierWorkerPool(config.migrationWorkers(), "tiering-migration");
-        this.watermark = new WatermarkManager(config.watermarks());
-        this.backpressure = new BackPressureController(
-                watermark, memory, memTable::size, metrics::pendingMigrationCount);
-        this.flushScheduler = new FlushScheduler(
-                flushPool, memTable, wal, cold, metrics, null,
-                this::notifyStorageStateChanged);
-        this.migrationScheduler = new MigrationScheduler(
-                migrationPool,
-                new MigrationLog(config.migrationDirectory()),
-                cold, wal, memTable, metrics,
-                config.maxMigrationRetries(), config.retryBackoffMillis(),
-                0, -1, -1, this::notifyStorageStateChanged);
-        cold.setCompactionListener(this::onCompaction);
-        this.gaugeRefresher = new StorageGaugeRefresher(
-                cold, metrics, flushScheduler::inProgress,
-                () -> metrics.setMemoryGauges(memory.usedBytes(), memory.maxBytes(), memTable.size()),
-                500L);
-        this.gaugeRefresher.start();
+        TierWorkerPool createdFlushPool = null;
+        TierWorkerPool createdMigrationPool = null;
+        FlushScheduler createdFlushScheduler = null;
+        MigrationScheduler createdMigrationScheduler = null;
+        StorageGaugeRefresher createdGaugeRefresher = null;
+        try {
+            createdFlushPool = new TierWorkerPool(config.flushWorkers(), "tiering-flush");
+            createdMigrationPool = new TierWorkerPool(config.migrationWorkers(), "tiering-migration");
+            this.flushPool = createdFlushPool;
+            this.migrationPool = createdMigrationPool;
+            this.watermark = new WatermarkManager(config.watermarks());
+            this.backpressure = new BackPressureController(
+                    watermark, memory, memTable::size, metrics::pendingMigrationCount);
+            createdFlushScheduler = new FlushScheduler(
+                    flushPool, memTable, wal, cold, metrics, null,
+                    this::notifyStorageStateChanged);
+            this.flushScheduler = createdFlushScheduler;
+            createdMigrationScheduler = new MigrationScheduler(
+                    migrationPool,
+                    new MigrationLog(config.migrationDirectory()),
+                    cold, wal, memTable, metrics,
+                    config.maxMigrationRetries(), config.retryBackoffMillis(),
+                    0, -1, -1, this::notifyStorageStateChanged);
+            this.migrationScheduler = createdMigrationScheduler;
+            cold.setCompactionListener(this::onCompaction);
+            createdGaugeRefresher = new StorageGaugeRefresher(
+                    cold, metrics, flushScheduler::inProgress,
+                    () -> metrics.setMemoryGauges(memory.usedBytes(), memory.maxBytes(), memTable.size()),
+                    500L);
+            this.gaugeRefresher = createdGaugeRefresher;
+            this.gaugeRefresher.start();
+        } catch (IOException | RuntimeException | Error ex) {
+            closeQuietly(createdGaugeRefresher, ex);
+            closeQuietly(createdFlushScheduler, ex);
+            closeQuietly(createdMigrationScheduler, ex);
+            closeQuietly(createdFlushPool, ex);
+            closeQuietly(createdMigrationPool, ex);
+            throw ex;
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable resource, Throwable primary) {
+        if (resource == null) {
+            return;
+        }
+        try {
+            resource.close();
+        } catch (Exception suppressed) {
+            primary.addSuppressed(suppressed);
+        }
     }
 
     /** 后台 Flush / 迁移状态变化：立即刷新内存计数、请求冷层 Gauge 刷新，并在脱离 CRITICAL 时即时唤醒背压写线程（v6.5.1 P0-11）。 */
@@ -188,9 +218,44 @@ public final class TieringController implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        gaugeRefresher.close();
-        migrationScheduler.close();
-        flushPool.close();
-        migrationPool.close();
+        IOException firstIo = null;
+        RuntimeException firstRt = null;
+        for (AutoCloseable resource : new AutoCloseable[]{
+                gaugeRefresher, flushScheduler, migrationScheduler, flushPool, migrationPool}) {
+            if (resource == null) {
+                continue;
+            }
+            try {
+                resource.close();
+            } catch (IOException e) {
+                if (firstIo == null) {
+                    firstIo = e;
+                } else {
+                    firstIo.addSuppressed(e);
+                }
+            } catch (RuntimeException e) {
+                if (firstRt == null) {
+                    firstRt = e;
+                } else {
+                    firstRt.addSuppressed(e);
+                }
+            } catch (Exception e) {
+                IOException wrapped = new IOException(e);
+                if (firstIo == null) {
+                    firstIo = wrapped;
+                } else {
+                    firstIo.addSuppressed(wrapped);
+                }
+            }
+        }
+        if (firstIo != null) {
+            if (firstRt != null) {
+                firstIo.addSuppressed(firstRt);
+            }
+            throw firstIo;
+        }
+        if (firstRt != null) {
+            throw firstRt;
+        }
     }
 }

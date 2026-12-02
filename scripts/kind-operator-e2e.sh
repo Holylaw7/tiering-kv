@@ -43,20 +43,28 @@ dump_diagnostics() {
   kubectl -n "$NS" get tkc "$CR_NAME" -o yaml >&2 || true
   kubectl -n "$NS" describe po -l tieringkv.io/cluster="$CR_NAME" >&2 || true
 }
+ACTIVE_PF_PID=""
+cleanup_pf() {
+  if [[ -n "${ACTIVE_PF_PID}" ]]; then
+    kill "${ACTIVE_PF_PID}" 2>/dev/null || true
+    wait "${ACTIVE_PF_PID}" 2>/dev/null || true
+    ACTIVE_PF_PID=""
+  fi
+}
 trap dump_diagnostics ERR
+trap cleanup_pf EXIT INT TERM
 
 smoke_resp() {
   local local_port="$1"
   kubectl -n "$NS" port-forward "svc/${CR_NAME}-gateway" "${local_port}:6379" >/tmp/pf-operator.log 2>&1 &
-  local pf_pid=$!
-  trap 'kill "$pf_pid" 2>/dev/null || true' RETURN
+  ACTIVE_PF_PID=$!
+  trap 'cleanup_pf' RETURN
   sleep 3
   TIERINGKV_GATEWAY_HOST=127.0.0.1 \
     TIERINGKV_GATEWAY_PORT="$local_port" \
     TIERINGKV_SMOKE_ATTEMPTS=15 \
     scripts/container-smoke.sh
-  kill "$pf_pid" 2>/dev/null || true
-  wait "$pf_pid" 2>/dev/null || true
+  cleanup_pf
   trap - RETURN
 }
 
