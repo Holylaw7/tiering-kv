@@ -59,51 +59,56 @@ public final class RpcServer implements AutoCloseable {
     }
 
     public void start() throws InterruptedException {
-        if (security.sslEnabled() || tlsConfig != null) {
-            try {
-                Path cert = tlsConfig != null ? tlsConfig.serverCertFile()
-                        : security.certFile();
-                Path key = tlsConfig != null ? tlsConfig.serverKeyFile()
-                        : security.keyFile();
-                SslContextBuilder builder = SslContextBuilder.forServer(
-                        cert.toFile(), key.toFile());
-                if (tlsConfig != null && tlsConfig.mode() == TlsMode.MUTUAL) {
-                    builder.trustManager(tlsConfig.caFile().toFile())
-                            .clientAuth(io.netty.handler.ssl.ClientAuth.REQUIRE);
-                }
-                sslContext = builder.build();
-            } catch (Exception e) {
-                throw new IllegalStateException("failed to load TLS certificate", e);
-            }
-        }
-        if (security.rateLimitEnabled()) {
-            rateLimiter = new TokenBucket(security.rateLimitQps());
-        }
-        ServerBootstrap bootstrap = new ServerBootstrap()
-                .group(boss, worker)
-                .channel(NioServerSocketChannel.class)
-                .option(ChannelOption.SO_REUSEADDR, true)
-                .childOption(ChannelOption.TCP_NODELAY, true)
-                .childHandler(new ChannelInitializer<SocketChannel>() {
-                    @Override
-                    protected void initChannel(SocketChannel ch) {
-                        if (sslContext != null) {
-                            ch.pipeline().addLast("ssl", sslContext.newHandler(ch.alloc()));
-                        }
-                        ch.pipeline()
-                                .addLast("decoder", new RpcCodec.Decoder())
-                                .addLast("encoder", new RpcCodec.Encoder());
-                        if (hmacConfig != null) {
-                            ch.pipeline().addLast("auth", new HmacAuthInterceptor(
-                                    hmacConfig, NonceCache.defaults()));
-                        } else if (security.authenticationEnabled()) {
-                            ch.pipeline().addLast("auth", new RpcAuthInterceptor(
-                                    security.authToken(), security.authExpiryMillis()));
-                        }
-                        ch.pipeline().addLast("handler", new Handler());
+        try {
+            if (security.sslEnabled() || tlsConfig != null) {
+                try {
+                    Path cert = tlsConfig != null ? tlsConfig.serverCertFile()
+                            : security.certFile();
+                    Path key = tlsConfig != null ? tlsConfig.serverKeyFile()
+                            : security.keyFile();
+                    SslContextBuilder builder = SslContextBuilder.forServer(
+                            cert.toFile(), key.toFile());
+                    if (tlsConfig != null && tlsConfig.mode() == TlsMode.MUTUAL) {
+                        builder.trustManager(tlsConfig.caFile().toFile())
+                                .clientAuth(io.netty.handler.ssl.ClientAuth.REQUIRE);
                     }
-                });
-        channel = bootstrap.bind(port).sync().channel();
+                    sslContext = builder.build();
+                } catch (Exception e) {
+                    throw new IllegalStateException("failed to load TLS certificate", e);
+                }
+            }
+            if (security.rateLimitEnabled()) {
+                rateLimiter = new TokenBucket(security.rateLimitQps());
+            }
+            ServerBootstrap bootstrap = new ServerBootstrap()
+                    .group(boss, worker)
+                    .channel(NioServerSocketChannel.class)
+                    .option(ChannelOption.SO_REUSEADDR, true)
+                    .childOption(ChannelOption.TCP_NODELAY, true)
+                    .childHandler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(SocketChannel ch) {
+                            if (sslContext != null) {
+                                ch.pipeline().addLast("ssl", sslContext.newHandler(ch.alloc()));
+                            }
+                            ch.pipeline()
+                                    .addLast("decoder", new RpcCodec.Decoder())
+                                    .addLast("encoder", new RpcCodec.Encoder());
+                            if (hmacConfig != null) {
+                                ch.pipeline().addLast("auth", new HmacAuthInterceptor(
+                                        hmacConfig, NonceCache.defaults()));
+                            } else if (security.authenticationEnabled()) {
+                                ch.pipeline().addLast("auth", new RpcAuthInterceptor(
+                                        security.authToken(), security.authExpiryMillis()));
+                            }
+                            ch.pipeline().addLast("handler", new Handler());
+                        }
+                    });
+            channel = bootstrap.bind(port).sync().channel();
+        } catch (Throwable t) {
+            close();
+            throw t;
+        }
     }
 
     public void handler(Function<RpcFrame, RpcFrame> handler) {

@@ -45,10 +45,8 @@ final class ShardWorker implements Runnable {
             try {
                 first = queue.poll(200);
             } catch (InterruptedException e) {
-                if (closed.get()) {
-                    return;
-                }
-                continue;
+                Thread.currentThread().interrupt();
+                return;
             }
             if (first == null) {
                 continue;

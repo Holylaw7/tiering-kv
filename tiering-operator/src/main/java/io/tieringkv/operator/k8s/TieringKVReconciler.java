@@ -86,7 +86,7 @@ public final class TieringKVReconciler {
         }
 
         List<OperatorAction> actions = new ArrayList<>(
-                planner.plan(spec, current, generation));
+                planner.plan(spec, current, generation, expectedGateway));
         String backupRequestId = backupRequestId(resource);
         if (backupRequestId != null
                 && !K8sActionApplier.backupJobName(resource, backupRequestId)

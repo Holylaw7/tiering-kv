@@ -32,13 +32,18 @@ public final class NettyClusterGateway implements AutoCloseable {
     public void start(String host, int port) throws InterruptedException {
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
-        ServerBootstrap bootstrap = new ServerBootstrap()
-                .group(bossGroup, workerGroup)
-                .channel(NioServerSocketChannel.class)
-                .option(ChannelOption.SO_REUSEADDR, true)
-                .childOption(ChannelOption.TCP_NODELAY, true)
-                .childHandler(new ClusterGatewayInitializer(gateway, metrics));
-        serverChannel = bootstrap.bind(host, port).sync().channel();
+        try {
+            ServerBootstrap bootstrap = new ServerBootstrap()
+                    .group(bossGroup, workerGroup)
+                    .channel(NioServerSocketChannel.class)
+                    .option(ChannelOption.SO_REUSEADDR, true)
+                    .childOption(ChannelOption.TCP_NODELAY, true)
+                    .childHandler(new ClusterGatewayInitializer(gateway, metrics));
+            serverChannel = bootstrap.bind(host, port).sync().channel();
+        } catch (Throwable t) {
+            close();
+            throw t;
+        }
     }
 
     public int boundPort() {
@@ -53,12 +58,15 @@ public final class NettyClusterGateway implements AutoCloseable {
     public void close() {
         if (serverChannel != null) {
             serverChannel.close().awaitUninterruptibly();
+            serverChannel = null;
         }
         if (bossGroup != null) {
             bossGroup.shutdownGracefully();
+            bossGroup = null;
         }
         if (workerGroup != null) {
             workerGroup.shutdownGracefully();
+            workerGroup = null;
         }
     }
 }

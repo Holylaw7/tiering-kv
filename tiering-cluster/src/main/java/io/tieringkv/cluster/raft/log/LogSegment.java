@@ -43,7 +43,16 @@ public final class LogSegment implements AutoCloseable {
         FileChannel channel = FileChannel.open(file, StandardOpenOption.READ,
                 StandardOpenOption.WRITE);
         LogSegment segment = new LogSegment(file, channel);
-        return segment.scan();
+        try {
+            return segment.scan();
+        } catch (IOException | RuntimeException ex) {
+            try {
+                channel.close();
+            } catch (IOException suppressed) {
+                ex.addSuppressed(suppressed);
+            }
+            throw ex;
+        }
     }
 
     private Scan scan() throws IOException {

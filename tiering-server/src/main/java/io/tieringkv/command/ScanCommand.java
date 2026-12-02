@@ -48,8 +48,11 @@ public final class ScanCommand implements Command {
                 String option = CommandUtil.text(args.get(i))
                         .toLowerCase(Locale.ROOT);
                 if ("count".equals(option)) {
-                    count = (int) CommandUtil.parseLong(
+                    long parsedCount = CommandUtil.parseLong(
                             args.get(i + 1));
+                    count = parsedCount <= 0
+                            ? DEFAULT_COUNT
+                            : (int) Math.min(Integer.MAX_VALUE, parsedCount);
                 } else if ("match".equals(option)) {
                     match = CommandUtil.text(args.get(i + 1));
                 }
@@ -77,7 +80,7 @@ public final class ScanCommand implements Command {
             }
             Pattern compiled = match == null ? null : compileGlob(match);
             List<RespValue> keys = new ArrayList<>();
-            int to = Math.min(allKeys.size(), from + count);
+            int to = (int) Math.min(allKeys.size(), (long) from + count);
             for (int i = from; i < to; i++) {
                 byte[] key = allKeys.get(i);
                 if (compiled == null || globMatches(compiled, key)) {

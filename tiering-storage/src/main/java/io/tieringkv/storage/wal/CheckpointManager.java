@@ -204,18 +204,36 @@ public final class CheckpointManager {
     }
 
     private static List<KeyValueEntry> readEntries(ByteBuffer buffer) {
+        if (buffer.remaining() < 4) {
+            return null;
+        }
         int count = buffer.getInt();
         if (count < 0) {
             return null;
         }
-        List<KeyValueEntry> entries = new ArrayList<>(count);
+        List<KeyValueEntry> entries = new ArrayList<>(Math.min(count, 4096));
         for (int i = 0; i < count; i++) {
+            if (buffer.remaining() < 4) {
+                return null;
+            }
             int keyLength = buffer.getInt();
+            if (keyLength < 0 || keyLength > buffer.remaining()) {
+                return null;
+            }
             byte[] key = new byte[keyLength];
             buffer.get(key);
+            if (buffer.remaining() < 4) {
+                return null;
+            }
             int valueLength = buffer.getInt();
+            if (valueLength < 0 || valueLength > buffer.remaining()) {
+                return null;
+            }
             byte[] value = new byte[valueLength];
             buffer.get(value);
+            if (buffer.remaining() < 32) {
+                return null;
+            }
             long expire = buffer.getLong();
             long create = buffer.getLong();
             long update = buffer.getLong();
@@ -242,14 +260,23 @@ public final class CheckpointManager {
         }
     }
 
-    private static int estimateSizeV1(List<KeyValueEntry> entries) {
-        long size = 4 + 1 + 8 + 8 + 4 + entriesPayloadSize(entries);
-        return (int) Math.min(size, Integer.MAX_VALUE);
+    private static final int MAX_CHECKPOINT_BYTES = Integer.MAX_VALUE - 16;
+
+    private static int estimateSizeV1(List<KeyValueEntry> entries) throws IOException {
+        long size = 4L + 1L + 8L + 8L + 4L + entriesPayloadSize(entries);
+        return requireValidCheckpointSize(size);
     }
 
-    private static int estimateSizeV2(int shardCount, List<KeyValueEntry> entries) {
-        long size = 4 + 1 + 4 + (long) shardCount * (4 + 8 + 8) + 4 + entriesPayloadSize(entries) + 8;
-        return (int) Math.min(size, Integer.MAX_VALUE);
+    private static int estimateSizeV2(int shardCount, List<KeyValueEntry> entries) throws IOException {
+        long size = 4L + 1L + 4L + (long) shardCount * (4L + 8L + 8L) + 4L + entriesPayloadSize(entries) + 8L;
+        return requireValidCheckpointSize(size);
+    }
+
+    static int requireValidCheckpointSize(long size) throws IOException {
+        if (size < 0 || size > MAX_CHECKPOINT_BYTES) {
+            throw new IOException("checkpoint size exceeds 2 GiB single-buffer limit: " + size);
+        }
+        return (int) size;
     }
 
     private static long entriesPayloadSize(List<KeyValueEntry> entries) {

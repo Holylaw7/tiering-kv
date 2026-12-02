@@ -312,6 +312,9 @@ public final class K8sActionApplier implements ActionApplier {
                         .resource(desired).create();
                 return;
             }
+            if (isCronJobInSync(existing, desired)) {
+                return;
+            }
             client.batch().v1().cronjobs().inNamespace(namespace).withName(name)
                     .edit(cj -> {
                         cj.setSpec(desired.getSpec());
@@ -324,6 +327,46 @@ public final class K8sActionApplier implements ActionApplier {
                         return cj;
                     });
         });
+    }
+
+    /** 幂等比对（v6.5.2 P1-29）：CronJob 调度、镜像、挂起态与标签无漂移时跳过 edit()，消除 5s etcd 写风暴。 */
+    private static boolean isCronJobInSync(CronJob existing, CronJob desired) {
+        if (existing == null || existing.getSpec() == null || desired.getSpec() == null) {
+            return false;
+        }
+        var es = existing.getSpec();
+        var ds = desired.getSpec();
+        if (!java.util.Objects.equals(es.getSchedule(), ds.getSchedule())) {
+            return false;
+        }
+        if (!java.util.Objects.equals(es.getConcurrencyPolicy(), ds.getConcurrencyPolicy())) {
+            return false;
+        }
+        if (!java.util.Objects.equals(Boolean.TRUE.equals(es.getSuspend()), Boolean.TRUE.equals(ds.getSuspend()))) {
+            return false;
+        }
+        String existingImage = firstCronJobImage(existing);
+        String desiredImage = firstCronJobImage(desired);
+        if (!java.util.Objects.equals(existingImage, desiredImage)) {
+            return false;
+        }
+        Map<String, String> existingLabels = existing.getMetadata() == null ? null : existing.getMetadata().getLabels();
+        Map<String, String> desiredLabels = desired.getMetadata() == null ? null : desired.getMetadata().getLabels();
+        return java.util.Objects.equals(existingLabels, desiredLabels);
+    }
+
+    private static String firstCronJobImage(CronJob cj) {
+        if (cj.getSpec() == null || cj.getSpec().getJobTemplate() == null
+                || cj.getSpec().getJobTemplate().getSpec() == null
+                || cj.getSpec().getJobTemplate().getSpec().getTemplate() == null
+                || cj.getSpec().getJobTemplate().getSpec().getTemplate().getSpec() == null) {
+            return null;
+        }
+        var containers = cj.getSpec().getJobTemplate().getSpec().getTemplate().getSpec().getContainers();
+        if (containers == null || containers.isEmpty()) {
+            return null;
+        }
+        return containers.get(0).getImage();
     }
 
     private void ensureBackupJob(K8sTieringKVCluster resource, String requestId) {

@@ -269,8 +269,39 @@ public record TieringConfig(
                 Observability.defaults());
     }
 
-    /** 启动前置校验：拒绝明显非法的水位、内存、WAL 与向量层级配置。 */
+    /** 启动前置校验：拒绝明显非法的端口、线程、TLS、水位、内存、WAL 与向量层级配置（v6.5.2 P1-10）。 */
     public void validate() {
+        if (server == null || server.port() < 0 || server.port() > 65535) {
+            throw new IllegalArgumentException(
+                    "server.port must be in [0, 65535], got: " + (server == null ? "null" : server.port()));
+        }
+        if (server.maxClients() < 1) {
+            throw new IllegalArgumentException("server.max-clients must be >= 1");
+        }
+        if (server.timeoutSeconds() < 0) {
+            throw new IllegalArgumentException("server.timeout-seconds must be >= 0");
+        }
+        if (server.tls() != null && server.tls().enabled()) {
+            if (server.tls().certPath() == null || server.tls().certPath().isBlank()
+                    || server.tls().keyPath() == null || server.tls().keyPath().isBlank()) {
+                throw new IllegalArgumentException(
+                        "server.tls.cert-path and server.tls.key-path required when server.tls.enabled=true");
+            }
+            if (server.tls().requireClientAuth()
+                    && (server.tls().caPath() == null || server.tls().caPath().isBlank())) {
+                throw new IllegalArgumentException(
+                        "server.tls.ca-path required when server.tls.require-client-auth=true");
+            }
+        }
+        if (workers == null || workers.shardCount() < 1
+                || workers.flushWorkers() < 1 || workers.migrationWorkers() < 1) {
+            throw new IllegalArgumentException("workers shard/flush/migration counts must all be >= 1");
+        }
+        if (observability != null
+                && (observability.managementPort() < 0 || observability.managementPort() > 65535)) {
+            throw new IllegalArgumentException(
+                    "observability.management-port must be in [0, 65535], got: " + observability.managementPort());
+        }
         if (memory.maxBytes() <= 0) {
             throw new IllegalArgumentException("memory.limit must be positive");
         }
