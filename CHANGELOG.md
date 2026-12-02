@@ -5,6 +5,32 @@
 
 ## [Unreleased]
 
+## [6.5.0] - 2026-12-02
+
+### Added
+
+- **真正一致物理快照、WAL 连续归档与异地 S3 PITR 全栈闭环（Wave 4 K3-1 / K3-2 / K3-3，`ADR-0376` / `ADR-0377` / `ADR-0378`）**：
+  - **K3-1 一致物理快照**：加固 `TierWorkerPool.awaitIdle` 在途任务追踪消除出队竞态窗口，打通热/冷层一致物理快照落盘与 `BGSAVE` / `LASTSAVE` 一致性语义；
+  - **K3-2 WAL 连续归档与内核 PITR 引擎**：支持 WAL 分片归档、时间点重放引擎与 `@admin` ACL 隔离的 `WAL.ARCHIVE` / `PITR.INFO` 命令，精准重放类型化 KV（String/Hash/List/Set/ZSet/Stream/JSON/TimeSeries）与 Path A 向量（Path B 多集合向量保持在基线物理快照时间点）；
+  - **K3-3 零新增依赖 S3 归档、离线 CLI 与控制台 PITR 向导**：新增纯 JDK 21 `HttpClient` + AWS SigV4 流式上传 `S3ArchiveStore`（锁定 `HTTP/1.1` 兼容 RustFS/MinIO/AWS S3，零改动 `pom.xml`）、`SnapshotArchiver`（先写数据对象后写 `snapshot-manifest.json` 哨兵，本地 `BGSAVE` 成功与异地归档失败完全隔离）、离线恢复工具 `PitrRestoreCli` / `scripts/pitr-restore.sh`（显式拒绝明文密钥命令行参数，强制环境变量注入）、Flyway `V14__pitr_recovery_plans.sql` 恢复计划表与控制台 PITR 恢复向导；
+  - **真实 RustFS 异地容灾 E2E 冒烟**：在 `docker-compose-s3-e2e` 新增 `scripts/verify-s3-pitr-smoke.sh`，端到端验证「`BGSAVE` + WAL 连续归档入真实 RustFS → 彻底删除本地 `wal`/`cold`/`snapshots` → 离线 `pitr-restore.sh` 跨 `FLUSHALL` 完整恢复校验」（实测 11.4s 全通）。
+- **Netty `io_uring` 原生网络传输层（Wave 4 K2-a，`ADR-0379`）**：
+  - 根 `pom.xml` 引入 `io.netty:netty-bom:4.1.137.Final` 锁死全部 6 模块 Netty 家族版本，引入 `netty-incubator-transport-native-io_uring:0.0.26.Final`（`linux-x86_64` & `linux-aarch_64`，Trivy `0` CVE）；
+  - 唯一配置入口 `-Dtieringkv.transport=auto|io_uring|epoll|nio`（不侵入 `application.yaml` 与存储引擎），默认保持保守 `auto`（`epoll -> nio`，永不隐式开启 `io_uring`），覆盖探测期（非 Linux / `seccomp` `EPERM`）与运行期（`RLIMIT_MEMLOCK` / JNI 异常）两阶段安全降级及单次结构化 `WARN` 去重；
+  - `INFO server` 新增 `io_transport`、`io_transport_requested`、`io_transport_degraded`、`io_transport_fallback_reason` 字段，并更新 Helm `values.yaml` 运维前提注释；已在 Linux `x86_64` 实测 `IOUring.isAvailable=true -> active=io_uring`。
+- **多 K8s 集群联邦管理（Wave 4 U2，`ADR-0380`）**：
+  - 新增 Flyway `V15__k8s_federation_targets.sql`（`k8s_federation_target` 表），Bearer Token 采用 AES-256-GCM 静态加密存储；
+  - 新增面向内网 K8s API Server 的 `K8sEndpointGuard`（强制 HTTPS，双阶段 DNS 解析防 DNS Rebinding，硬拦截回环、云元数据 `169.254.0.0/16` / `100.100.100.200` / `fe80::/10` 及 NAT64/6to4/Teredo/IPv4-mapped IPv6，同时默认放行 RFC1918 VPC 私网）与 `K8sTargetClientCache`（锁定 `Redirect.NEVER` 并修复存量 `HttpClient` 泄漏）；
+  - 跨集群清单聚合采用有界线程池 4s 超时并发扇出与单集群故障隔离，落地方案 A（DB 非空即成为唯一权威源）及旧写路由多目标无 `default` 时 Fail-Closed 返回 `400`；严格 `ADMIN` RBAC 保护目标 CRUD 与连通性探测；前端拆分 `K8sFederationPanel.vue` + `K8sTargetDialog.vue`。
+- **控制面 SSE 实时数据流（Wave 4 U1-b，`ADR-0375`）**：
+  - 新增 `/api/v1/monitor/stream` SSE 实时推送通道（支持 HA 备副本平滑追尾与断线配额自动回收），前端总览与看板接入流式实时刷新。
+- **控制面 JWT 鉴权状态有界短缓存（Wave 4 S5，`ADR-0374`）**：
+  - 纯 JDK 有界 5s TTL 缓存降低高频接口与 SSE 请求的 DB `sys_user` 鉴权查询开销，并在登出/改密/禁用/角色变更时立即失效本地条目，同步对齐 HA 跨副本吊销门禁。
+- **高可用持久化告警状态与安全纵深加固（Wave 1 / 2A / 3A / 3C）**：
+  - **Flyway `V13__alert_ha_state.sql`（Wave 2A）**：新增 `alert_eval_state` 表实现告警持续时长与 Webhook 静默状态的多副本原子持久化与故障转移无缝续接，隔离 `@Scheduled` 线程池并实现有界并行监控采集与跨副本资源协调；
+  - **O(1) WAL `CLEAR_ALL` 屏障（Wave 3C K1）**：引入基于 epoch 的冷层对账机制，消除大键空间 `FLUSHALL` 阻塞；
+  - **安全纵深加固（Wave 1 / 3A）**：新增 `OutboundUrlGuard`（Webhook SSRF IP Pinning 与宽网段告警）、Helm `NetworkPolicy`、CSP/MySQL TLS 配置、`console-web` 迁移至 Alpine 3.24 + 发行版 Nginx 1.30.8 非特权只读根文件系统容器，并新增常驻 4 镜像 Trivy 扫描（`container-image-scan`）与 Vitest/JaCoCo/SpotBugs 硬门禁。
+
 ### Changed
 
 - **高管线写路径深度优化（Phase 1–3：Sharded WAL + 连续写批聚合 + 分块预分配/`fdatasync`/`O_DIRECT`，见 [docs/benchmark/v6.5.0-wal-write-path-report.md](docs/benchmark/v6.5.0-wal-write-path-report.md)）**：
@@ -12,6 +38,8 @@
   - **Phase 2（`ShardWorker` 连续写批聚合 + 全存储装饰链透传）**：新增 `BatchableShardTask` 与 `WriteOp`，`ShardWorker` 将 `drainTo(64)` 中的连续 `SET`/`DEL` 聚合成单次 `StorageEngine.applyWriteBatch`（256-bit 位图严格升序加锁无死锁，遇读/读改写命令立即刷出保线性一致，OOM 拒 `SET` 放行 `DEL`）；`VectorIndexSyncStorageEngine` 无向量时跳过前置全栈 `delegate.get(key)`；
   - **Phase 3（4 MB 分块预分配 + `fdatasync` + 纯 Java 21 `O_DIRECT` + 可观测性）**：`LogSegment` 移除 `BufferedOutputStream`，支持 4 MB 分块预分配、`force(false)`（`fdatasync`）与 Linux `ExtendedOpenOption.DIRECT` 4 KB 对齐尾页覆写（不支持挂载自动回退 NIO）；`WALReader` 识别预分配全零尾为干净逻辑 EOF；`config/application.yaml` 与 `TieringConfig` 新增 `wal.shards`/`io-mode`/`preallocate`/`batch-max-entries`；`deploy/console/docker-compose.yml` 拆出 `core-wal:/app/data/wal` 独立卷；`INFO persistence` 与 `/metrics` 暴露 `tieringkv_wal_*` 指标；
   - **同机容器实测收益**：`SET c=50, P=16`（`WAL EVERY_SEC`）由 `90,539 rps`（P50 `9.167 ms`）跃升至 **`376,648 rps`（4.16×，P50 降至 `1.039 ms` / -88.7%，达同窗无持久化 Redis 7 的 55.4%）**；强持久化 `WAL ALWAYS` 由 `6,154 rps` 跃升至 **`126,582 rps`（20.57×，P50 降 96.2%）**，开启 `O_DIRECT` 下 max 长尾收敛 `10.4×`（`208.3 ms → 20.1 ms`）；零分配写使 63 万键容器 RSS（`-Xmx2g` 默认 / ZGC 软上限调优）进一步降至 **`931.1 MiB`（-33.2%） / `641.7 MiB`（较 `v5.0.0` 降 53.4%）**；新增 `ShardedWalAndCheckpointV2Test` 与 `ShardWriteBatchingIntegrationTest` 全绿。
+- **控制面 Precision Light 视觉体系重构与模块化治理（Wave 3B / `TD-094 v2`）**：
+  - `console-web` 全面重塑为 Precision Light 统一浅色设计令牌体系（新增 `designTokens.test.ts` 守卫），按域拆分核心视图与 `BackupService` 职责，规范 SLF4J 结构化日志，修复多模型弹窗 Teleport DOM 隔离问题。
 
 ## [6.4.0] - 2026-11-27
 
