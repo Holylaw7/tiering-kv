@@ -26,6 +26,7 @@ public final class SSTableWriter implements AutoCloseable {
 
     private final long id;
     private final Path path;
+    private final FileOutputStream rawOut;
     private final OutputStream out;
     private final int blockTargetBytes;
     private final List<BlockIndex.IndexEntry> index = new ArrayList<>();
@@ -46,7 +47,8 @@ public final class SSTableWriter implements AutoCloseable {
             int blockTargetBytes) throws IOException {
         this.id = id;
         this.path = directory.resolve(String.format("%08d.sst", id));
-        this.out = new BufferedOutputStream(new FileOutputStream(path.toFile()), 64 * 1024);
+        this.rawOut = new FileOutputStream(path.toFile());
+        this.out = new BufferedOutputStream(rawOut, 64 * 1024);
         this.blockTargetBytes = blockTargetBytes;
         this.bloom = new BloomFilter(expectedInsertions, bitsPerKey);
     }
@@ -80,6 +82,8 @@ public final class SSTableWriter implements AutoCloseable {
         out.write(encodeFooter(indexOffset, indexBytes.length, bloomOffset, bloomBytes.length));
         offset += FOOTER_SIZE;
         out.flush();
+        // 先 fsync SSTable 数据与元数据，再允许上层 Manifest.write 落盘，消除掉电 0 字节表窗口（v6.5.1 P1-03）
+        rawOut.getChannel().force(true);
         out.close();
         finished = true;
         return new SSTableMeta(

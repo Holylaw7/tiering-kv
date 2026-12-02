@@ -118,7 +118,8 @@ public class KeyspaceService {
             } else if ("stream".equals(entry.type())) {
                 values[i] = safeDump(instance, "XRANGE", entry.key(), "-", "+", "COUNT", "50");
             } else if ("timeseries".equals(entry.type())) {
-                values[i] = safeDump(instance, "TS.RANGE", entry.key(), "-", "+");
+                // v6.5.1 P0-16：内核 TimeSeriesCommand.parseTimestamp 仅接受 -inf/+inf 或整数毫秒
+                values[i] = safeDump(instance, "TS.RANGE", entry.key(), "-inf", "+inf");
             }
         }
         if (!commands.isEmpty()) {
@@ -265,7 +266,7 @@ public class KeyspaceService {
             case "zset" -> toScoredList(execute(instance, "ZRANGE", key, "0", "-1", "WITHSCORES"));
             case "json" -> text(execute(instance, "JSON.GET", key));
             case "stream" -> safeDump(instance, "XRANGE", key, "-", "+", "COUNT", "50");
-            case "timeseries" -> safeDump(instance, "TS.RANGE", key, "-", "+");
+            case "timeseries" -> safeDump(instance, "TS.RANGE", key, "-inf", "+inf");
             default -> null;
         };
     }

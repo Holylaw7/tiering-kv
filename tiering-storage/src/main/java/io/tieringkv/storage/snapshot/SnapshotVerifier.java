@@ -93,6 +93,9 @@ public final class SnapshotVerifier {
             }
         }
 
+        if (manifest.memTableEntries() > 0 && !listedPaths.contains("checkpoint.bin")) {
+            errors.add("missing required checkpoint.bin for memTableEntries=" + manifest.memTableEntries());
+        }
         if (listedPaths.contains("checkpoint.bin")) {
             CheckpointManager.Checkpoint cp = CheckpointManager.read(snapshotDir);
             if (cp == null) {
@@ -103,22 +106,30 @@ public final class SnapshotVerifier {
             }
         }
 
-        if (listedPaths.contains("cold/MANIFEST")) {
+        // v6.5.1 P0-06：Manifest 实际文件名为 cold/manifest.bin（非 cold/MANIFEST）
+        if (manifest.coldTableCount() > 0 && !listedPaths.contains("cold/manifest.bin")) {
+            errors.add("missing required cold/manifest.bin for coldTableCount=" + manifest.coldTableCount());
+        }
+        if (listedPaths.contains("cold/manifest.bin")) {
             try {
                 Path coldDir = snapshotDir.resolve("cold");
                 Manifest.ManifestState coldState = Manifest.readState(coldDir);
                 if (coldState.clearEpoch() != manifest.clearEpoch()) {
-                    errors.add("cold/MANIFEST clearEpoch (" + coldState.clearEpoch()
+                    errors.add("cold/manifest.bin clearEpoch (" + coldState.clearEpoch()
                             + ") != manifest clearEpoch (" + manifest.clearEpoch() + ")");
+                }
+                if (coldState.tables().size() != manifest.coldTableCount()) {
+                    errors.add("cold/manifest.bin table count (" + coldState.tables().size()
+                            + ") != manifest coldTableCount (" + manifest.coldTableCount() + ")");
                 }
                 for (SSTableMeta meta : coldState.tables()) {
                     String expectedPath = "cold/" + meta.fileName();
                     if (!listedPaths.contains(expectedPath)) {
-                        errors.add("cold/MANIFEST references unlisted SSTable: " + expectedPath);
+                        errors.add("cold/manifest.bin references unlisted SSTable: " + expectedPath);
                     }
                 }
             } catch (IOException ex) {
-                errors.add("cold/MANIFEST decode failed: " + ex.getMessage());
+                errors.add("cold/manifest.bin decode failed: " + ex.getMessage());
             }
         }
 

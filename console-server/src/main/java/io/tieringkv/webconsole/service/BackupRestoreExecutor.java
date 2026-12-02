@@ -187,16 +187,22 @@ public class BackupRestoreExecutor {
     }
 
     @SuppressWarnings("unchecked")
+    private static final java.util.Set<String> SUPPORTED_RESTORE_TYPES = java.util.Set.of(
+            "string", "hash", "list", "set", "zset", "json");
+
     private void appendRestoreCommands(BackupService.SnapshotEntry entry,
                                        List<List<byte[]>> commands,
                                        List<String> ops) throws IOException {
         String key = entry.key();
-        if (key == null || entry.value() == null) {
+        String type = entry.type();
+        if (key == null || entry.value() == null || type == null || !SUPPORTED_RESTORE_TYPES.contains(type)) {
+            // v6.5.1 P0-15：严禁对不支持恢复的键类型（stream/timeseries/vector 等）先发 DEL 后跳过导致静默删库
+            log.debug("跳过不支持的类型恢复（不执行 DEL）：{} ({})", key, type);
             return;
         }
         commands.add(RespClient.commandBytes("DEL", key));
         ops.add("DEL");
-        switch (entry.type()) {
+        switch (type) {
             case "string" -> {
                 commands.add(RespClient.commandBytes("SET", key, String.valueOf(entry.value())));
                 ops.add("SET");
@@ -244,7 +250,9 @@ public class BackupRestoreExecutor {
                 commands.add(RespClient.commandBytes("JSON.SET", key, "$", json));
                 ops.add("JSON.SET");
             }
-            default -> log.debug("跳过不支持的类型恢复：{} ({})", key, entry.type());
+            default -> {
+                // 已在入口白名单拦截，不可达
+            }
         }
         if (entry.ttl() > 0) {
             commands.add(RespClient.commandBytes("EXPIRE", key, String.valueOf(entry.ttl())));

@@ -800,7 +800,7 @@ class CoreServicesBranchCoverageTest {
         );
         when(gateway.execute(inst, "XRANGE", "stm", "-", "+", "COUNT", "50"))
                 .thenReturn(new RespReply.Error("unsupported stream"));
-        when(gateway.execute(inst, "TS.RANGE", "ts", "-", "+"))
+        when(gateway.execute(inst, "TS.RANGE", "ts", "-inf", "+inf"))
                 .thenThrow(new IOException("ts io"));
         when(gateway.executeBatch(eq(inst), any())).thenReturn(List.of(
                 new RespReply.Bulk("v".getBytes(StandardCharsets.UTF_8)),

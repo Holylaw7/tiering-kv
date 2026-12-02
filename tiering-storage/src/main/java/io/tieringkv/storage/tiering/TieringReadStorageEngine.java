@@ -282,6 +282,8 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         if (coldEntry == null) {
             return null;
         }
+        // v6.5.1 P0-07：仅在冷层的键被 GETDEL 时必须同步记入 WAL DELETE + 热层墓碑，防止崩溃/PITR 复活
+        delegate.delete(key);
         cold.delete(key);
         return coldEntry.value();
     }
@@ -335,6 +337,13 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public boolean expireAt(byte[] key, long expireAtMillis) {
+        if (walStorage != null) {
+            return walStorage.walManager().withKeyLock(key, () -> expireAtInternal(key, expireAtMillis));
+        }
+        return expireAtInternal(key, expireAtMillis);
+    }
+
+    private boolean expireAtInternal(byte[] key, long expireAtMillis) {
         if (delegate.get(key) == null) {
             if (delegate.hasTombstone(key)) {
                 return false;
@@ -345,6 +354,8 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
             }
             long ttl = expireAtMillis - System.currentTimeMillis();
             if (ttl <= 0) {
+                // v6.5.1 P0-07：仅在冷层的键被 EXPIRE 0 / 过去 EXPIREAT 时必须记入 WAL DELETE + 热层墓碑
+                delegate.delete(key);
                 cold.delete(key);
                 return true;
             }

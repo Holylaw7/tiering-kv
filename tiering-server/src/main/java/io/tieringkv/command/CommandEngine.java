@@ -256,6 +256,10 @@ public final class CommandEngine {
                 String option = new String(args.get(2), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
                 try {
                     long parsed = Long.parseLong(new String(args.get(3), StandardCharsets.UTF_8).trim());
+                    if (parsed <= 0L) {
+                        // v6.5.1 P0-08：EX/PX <= 0 交由 SetCommand 返回标准错误，不进入批量写快路径
+                        return null;
+                    }
                     if ("ex".equals(option)) {
                         return WriteOp.put(args.get(0), args.get(1), Math.multiplyExact(parsed, 1000L));
                     }

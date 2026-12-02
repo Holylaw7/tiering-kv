@@ -154,15 +154,16 @@ public class BackupExportExecutor {
                             if ("none".equals(meta.type())) {
                                 continue;
                             }
+                            // v6.5.1 P1-14：严格超出 maxKeys 才中止（恰好等于 maxKeys 时合法完成）
+                            if (maxKeys > 0 && count >= maxKeys) {
+                                throw new IllegalStateException(
+                                        "备份键数超过配置上限 " + maxKeys + "，已中止以避免生成不完整备份");
+                            }
                             Object val = i < values.size() ? values.get(i) : null;
                             writer.write(objectMapper.writeValueAsString(
                                     new BackupService.SnapshotEntry(meta.key(), meta.type(), meta.ttl(), val)));
                             writer.newLine();
                             count++;
-                            if (maxKeys > 0 && count >= maxKeys) {
-                                throw new IllegalStateException(
-                                        "备份键数超过配置上限 " + maxKeys + "，已中止以避免生成不完整备份");
-                            }
                         }
                         long now = System.currentTimeMillis();
                         if (count > 0 && (count % BackupSnapshotSupport.PROGRESS_FLUSH_KEYS

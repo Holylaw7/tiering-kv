@@ -144,19 +144,48 @@ public final class WalArchiver implements AutoCloseable {
                 long bytes = 0L;
                 for (int shardId = 0; shardId < shards; shardId++) {
                     List<Long> sealed = wal.listSealedSegments(shardId);
+                    long expectedSeq = wal.archivedSequence(shardId) + 1L;
                     for (Long seq : sealed) {
+                        if (seq < expectedSeq) {
+                            skipped++;
+                            continue;
+                        }
+                        if (seq > expectedSeq) {
+                            // v6.5.1 P1-06：检测本地封口段跳号，逐段核验远端归档是否完整，遇真实缺口立即停止推进水位
+                            boolean gapDetected = false;
+                            while (expectedSeq < seq) {
+                                String missingMetaKey = WalArchiveSegmentMeta.metaObjectKey(shardId, expectedSeq);
+                                if (store.exists(missingMetaKey)) {
+                                    wal.markShardArchived(shardId, expectedSeq);
+                                    expectedSeq++;
+                                } else {
+                                    log.warn("Detected missing sealed WAL segment seq={} before seq={} on shard {}, halting archive advance",
+                                            expectedSeq, seq, shardId);
+                                    gapDetected = true;
+                                    break;
+                                }
+                            }
+                            if (gapDetected) {
+                                break;
+                            }
+                        }
                         String metaKey = WalArchiveSegmentMeta.metaObjectKey(shardId, seq);
                         if (store.exists(metaKey)) {
                             wal.markShardArchived(shardId, seq);
+                            expectedSeq = seq + 1L;
                             skipped++;
                             continue;
                         }
                         Path segmentPath = wal.shardSegmentPath(shardId, seq);
                         if (!Files.isRegularFile(segmentPath)) {
-                            continue;
+                            // v6.5.1 P1-06：缺失封口段时停止该分片扫描，严禁跳过缺口推进后续段归档水位
+                            log.warn("Missing sealed WAL segment {} for shard {}, halting archive advance for shard",
+                                    segmentPath, shardId);
+                            break;
                         }
                         WalArchiveSegmentMeta meta = archiveSingleSealedSegment(shards, shardId, seq, segmentPath);
                         wal.markShardArchived(shardId, seq);
+                        expectedSeq = seq + 1L;
                         archived++;
                         bytes += meta.logicalBytes();
                         totalArchivedSegments.incrementAndGet();
@@ -277,7 +306,8 @@ public final class WalArchiver implements AutoCloseable {
             }
             seqs.sort(Long::compareTo);
             for (Long seq : seqs) {
-                if (maxContiguous == 0L || seq == maxContiguous + 1L) {
+                // v6.5.1 P1-06：严格从序列 1 起连续推进水位，缺失前序段时绝不跳跃推进
+                if (seq == maxContiguous + 1L) {
                     maxContiguous = seq;
                 } else if (seq > maxContiguous + 1L) {
                     break;
