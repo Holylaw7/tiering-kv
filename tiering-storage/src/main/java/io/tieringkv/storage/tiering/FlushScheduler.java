@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** 异步 Flush 调度器（ADR-0020/0021）：后台执行、去重、失败保留重试。 */
-public final class FlushScheduler {
+public final class FlushScheduler implements AutoCloseable {
 
     private final TierWorkerPool pool;
     private final MemTable memTable;
@@ -157,33 +157,39 @@ public final class FlushScheduler {
             return false;
         }
         notifyStateChanged();
-        pool.execute(() -> {
-            try {
-                long start = System.nanoTime();
-                if (manager != null) {
-                    if (manager.immutableCount() == 0
-                            && manager.active().size() > 0) {
-                        manager.rotate();
-                    }
-                    java.util.Optional<MemTable> flushed =
-                            manager.flushOldest(cold);
-                    if (flushed.isPresent()) {
-                        metrics.recordFlush(flushed.get().size(),
+        try {
+            pool.execute(() -> {
+                try {
+                    long start = System.nanoTime();
+                    if (manager != null) {
+                        if (manager.immutableCount() == 0
+                                && manager.active().size() > 0) {
+                            manager.rotate();
+                        }
+                        java.util.Optional<MemTable> flushed =
+                                manager.flushOldest(cold);
+                        if (flushed.isPresent()) {
+                            metrics.recordFlush(flushed.get().size(),
+                                    System.nanoTime() - start);
+                        }
+                    } else {
+                        FlushManager.FlushStats stats =
+                                FlushManager.flush(memTable, wal, cold);
+                        metrics.recordFlush(stats.bytesFlushed(),
                                 System.nanoTime() - start);
                     }
-                } else {
-                    FlushManager.FlushStats stats =
-                            FlushManager.flush(memTable, wal, cold);
-                    metrics.recordFlush(stats.bytesFlushed(),
-                            System.nanoTime() - start);
+                } catch (Exception e) {
+                    // Flush 失败：内存数据保留（immutable 语义），下次触发重试
+                } finally {
+                    flushInProgress.set(false);
+                    notifyStateChanged();
                 }
-            } catch (Exception e) {
-                // Flush 失败：内存数据保留（immutable 语义），下次触发重试
-            } finally {
-                flushInProgress.set(false);
-                notifyStateChanged();
-            }
-        });
+            });
+        } catch (RuntimeException | Error ex) {
+            flushInProgress.set(false);
+            notifyStateChanged();
+            throw ex;
+        }
         return true;
     }
 

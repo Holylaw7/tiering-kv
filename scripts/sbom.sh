@@ -58,14 +58,19 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
   PYTHON_BIN="python"
 fi
 
+mkdir -p target
 MVN_DEPS_FILE="target/sbom-maven-deps.txt"
 : > "$MVN_DEPS_FILE"
 
 if [[ "$OFFLINE" != "true" ]] && command -v mvn >/dev/null 2>&1; then
-  mvn -B -q dependency:list -DoutputFile=target/deps-module.txt >/dev/null 2>&1 || true
+  if ! mvn -B -q dependency:list -DoutputFile=target/deps-module.txt >/dev/null 2>&1; then
+    echo "[sbom] WARN: root reactor dependency:list failed; falling back to POM declarations" >&2
+  fi
   find . -maxdepth 3 -path './tiering-*/target/deps-module.txt' -exec cat {} + >> "$MVN_DEPS_FILE" || true
   if [[ -f console-server/pom.xml ]]; then
-    (cd console-server && mvn -B -q dependency:list -DoutputFile=target/deps-console.txt >/dev/null 2>&1 || true)
+    if ! (cd console-server && mvn -B -q dependency:list -DoutputFile=target/deps-console.txt >/dev/null 2>&1); then
+      echo "[sbom] WARN: console-server dependency:list failed; falling back to POM declarations" >&2
+    fi
     [[ -f console-server/target/deps-console.txt ]] && cat console-server/target/deps-console.txt >> "$MVN_DEPS_FILE"
   fi
 fi

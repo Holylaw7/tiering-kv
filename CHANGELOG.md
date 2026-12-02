@@ -5,6 +5,23 @@
 
 ## [Unreleased]
 
+## [6.5.2] - 2026-12-02
+
+### Fixed
+
+- **Wave D1 — 控制面 HA 可靠性、安全边界与前端修复（16 项：`P1-12`/`15`/`17`–`25` + 5 项高价值 P2 + Flyway `V16`）**：
+  - **跨副本 SSE 吊销主动断连与 `V16` 索引优化**：`DashboardSseHub` 绑定用户 `tokenVersion`，在登出/改密/禁用/变更角色/删号提交后即时断开本副本全部 SSE 连接，并在 20s 心跳批量复核 DB 主动切断对端 HA 副本已吊销连接（`P1-17`）；新增 Flyway **`V16__metric_point_instance_id_idx.sql`** 建立 `metric_point(instance_id, id)` 组合索引（兼容 MySQL 8 与 H2），消除 HA 备副本 SSE 尾随全索引扫描（`P1-20`）；
+  - **IP 固定（IP-Pinned）联邦 K8s 客户端与缓存隔离**：新增 `PinnedK8sHttpClient` 直接将 TCP/TLS(SNI) 套接字连接至 `K8sEndpointGuard.verifyForRequest` 解析的已校验 IP，根治二次 DNS 解析引发的 DNS Rebinding TOCTOU 窗口；`K8sTargetClientCache` 改用原子 `compute` 与非阻塞关闭并在事务提交后驱逐及跨副本对账清理（`P1-21`）；
+  - **审计防丢弃与纯字面量 IP 解析**：`ClientIpResolver` 改用纯 Java IPv4/IPv6 字面量解析（0 DNS 查询）；`AuditService` 统一接入 `ClientIpResolver`、按列宽截断防伪造超长 XFF 丢审计、转义 CSV `"`/`\r` 及 LIKE 通配符（`P1-18`）；
+  - **备份事务解耦、配额与线程池防饥饿**：`BackupRetentionService` 将 S3/本地存储 I/O 移出 DB 大事务、`claimDeletion` 覆盖过期 `FAILED` 记录且手动删备份遇存储失败显式返回错误；`BackupCapacityService` 预建 `REQUIRES_NEW` 锚点消除 InnoDB gap-lock 死锁，`AsyncConfig.backupExecutor` 改用 `AbortPolicy`（满载返回 `429` 不阻塞 Tomcat 线程），定时备份租约扩至 `60s` 并原子认领（`P1-22`/`P1-23`）；`MonitorService.markStatus` 改为定向 `@Modifying UPDATE` 消除 detached 全行覆盖与复活已删实例（`P1-19`）；
+  - **防连接池自死锁、错误脱敏与 RBAC/审计补全**：HikariCP 默认池容扩至 `20`、定时线程池扩至 `8`，移除 `KeyspaceService` RESP 写方法外层 `@Transactional`；`GlobalExceptionHandler` 脱敏 500 内部信息并将非法 JSON/参数类型错映射为 `400`；校验告警重名（`409`）、非有限阈值（`400`）与 `email` `@Size(max = 128)`（同步更新 `docs/api/openapi.json` 与 `schema.d.ts`）；为 `TerminalController.history` 补加 `@PreAuthorize("hasAnyRole('ADMIN','OPS')")`、为 `BackupController` 删除/清理补加审计日志（`P1-25` + P2）；
+  - **前端可靠性与展示修正**：修复 `SlowLogView`“带入终端”重复拼接命令名（`P1-12`）、`useEventStream` 遇 `401` 自动登出并解绑全局 `visibilitychange` 监听（`P1-15`）、`BackupsView` 异步卸载后定时器泄漏与重入保护（`P1-24`）、`DashboardView` 纳管实例表运行时长错列与 `infoSections` `'Transaction'` 段落映射。
+- **Wave D2 — 存储内核资源边界、Operator 幂等性与脚本卫生（10 项：`P1-02`/`05`/`09`/`10`/`11`/`29`/`32`/`35` + `P2-02` + `P1-07` 边界文档）**：
+  - **存储快照、归并视图与异常路径资源回收**：`ConsistentSnapshotManager` 将 `default.vidx` 兼容同步纳入 `checkpointLock` + `clearEpoch` 校验（`P1-02`）并将快照留存淘汰改为按单调序列号排序防时钟回拨误删（`P1-11`）；`UnionStorageIterator` 过滤热层墓碑及被遮蔽冷键、`TieringReadStorageEngine.size()` 消除同键覆盖双算（`P1-05`）；修复 `S3ArchiveStore` 建桶失败漏关 `HttpClient` 且为非 `us-east-1` 补全 `<LocationConstraint>` XML；修复 `ColdStorageEngine.iterator()`（及截断 `.sst` 抛出 `ColdCorruptionException`）、`WALReader`、`AccessCounter`（默认 100k 有界容量）、`TieringController`/`FlushScheduler`、`LogSegment`、`RpcServer` 与 `NettyClusterGateway` 异常路径句柄/线程组泄漏（`P1-09`）；
+  - **边界 DoS/溢出与跨文件系统健壮性**：`RespDecoder` 增加 32 层数组嵌套上限防 `StackOverflowError` DoS、`ScanCommand` 防止 `from + count` 整数溢出、`KeyValueEntry` 超长 TTL 饱和截断至 `Long.MAX_VALUE`、`CheckpointManager` 增加 2 GiB 与损坏长度校验、`TieringConfig.validate()` 补齐端口/线程/TLS 路径校验（`P1-10`）；`ShardWorker` 恢复中断标志位，`MigrationLog`/`VectorIndexFile` 补齐 `AtomicMoveNotSupportedException` 回退且 `MigrationLog.compact()` 保证失败不遗留关闭流（`P1-11`）；
+  - **Operator 漂移自愈与零写风暴**：`OperatorPlanner` 与 `TieringKVReconciler` 纳入 `gatewayReplicas` 漂移恢复；`K8sActionApplier.upsertBackupCronJob` 与 `TieringKVOperator.reconcileNow` 增加稳态比对，跳过无变更的 `CronJob.edit()` 与 `updateStatus()` 消除 5s resync etcd 写风暴（`P1-29`）；修复 `ConsoleRestServer` 线程池关闭、`CredentialProbe` `HttpClient` 关闭及中断标志保留与 `TieringKVOperator` 托管生命周期端口冲突清理（`P1-32`）；
+  - **Compose / 脚本与 ADR 文档收尾**：`deploy/console/docker-compose.yml` MySQL 健康检查改用 `MYSQL_PWD` 消除命令行密码暴露；加固 `kind-e2e.sh`（不盲覆 Secret、RESP 响应校验与退出清理）、`sbom.sh`、`verify-s3-pitr-smoke.sh`（去冗余 `chmod 777` 与多网络解析修复）与 `kind-operator-e2e.sh` 信号清理（`P1-35`）；同步更正 `ADR-0378` 归档指标字段名（`P2-02`）并在 `ADR-0376` 记录 `P1-07` `L3` 尾刷边界。
+
 ## [6.5.1] - 2026-12-02
 
 ### Fixed

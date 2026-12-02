@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 # 用法：TIERINGKV_KIND_CLUSTER=true scripts/kind-e2e.sh run
 
 CLUSTER=${TIERINGKV_KIND_CLUSTER_NAME:-tiering-kv}
-IMAGE=${TIERINGKV_IMAGE:-ghcr.io/holylaw7/tiering-kv:v6.5.1}
+IMAGE=${TIERINGKV_IMAGE:-ghcr.io/holylaw7/tiering-kv:v6.5.2}
 
 case "${1:-run}" in
   run)
@@ -18,10 +18,12 @@ case "${1:-run}" in
     kind load docker-image "$IMAGE" \
       --name "$CLUSTER"
     kubectl create namespace tiering-kv || true
-    kubectl -n tiering-kv create secret generic tiering-kv-secrets \
-      --from-literal=admin-password=ci \
-      --from-literal=cluster-auth-token=ci \
-      --from-literal=backup-encryption-key=ci || true
+    if ! kubectl -n tiering-kv get secret tiering-kv-secrets >/dev/null 2>&1; then
+      kubectl -n tiering-kv create secret generic tiering-kv-secrets \
+        --from-literal=admin-password=ci \
+        --from-literal=cluster-auth-token=ci \
+        --from-literal=backup-encryption-key=ci
+    fi
     kubectl -n tiering-kv apply -f deploy/kubernetes/tiering-kv/
     kubectl -n tiering-kv rollout status statefulset/tiering-kv-meta \
       --timeout=180s
@@ -31,15 +33,35 @@ case "${1:-run}" in
       --timeout=120s
     mkdir -p target
     touch target/kind-cluster-ready
-    # 冒烟：gateway Service 端口转发 + RESP SET/GET
+    # 冒烟：gateway Service 端口转发 + RESP SET/GET 响应校验（异常/信号退出自动清理 port-forward）
+    PF_PID=""
+    cleanup_pf() {
+      if [[ -n "${PF_PID}" ]]; then
+        kill "${PF_PID}" 2>/dev/null || true
+        wait "${PF_PID}" 2>/dev/null || true
+        PF_PID=""
+      fi
+    }
+    trap cleanup_pf EXIT INT TERM
     kubectl -n tiering-kv port-forward svc/tiering-kv-gateway 6379:6379 &
     PF_PID=$!
     sleep 3
-    printf '*3\r\n$3\r\nSET\r\n$2\r\nk1\r\n$2\r\nv1\r\n' \
-      | timeout 5 bash -c 'cat > /dev/tcp/127.0.0.1/6379'
-    printf '*2\r\n$3\r\nGET\r\n$2\r\nk1\r\n' \
-      | timeout 5 bash -c 'cat > /dev/tcp/127.0.0.1/6379'
-    kill "$PF_PID" 2>/dev/null || true
+    resp_smoke="$(timeout 10 bash -c '
+      exec 3<>/dev/tcp/127.0.0.1/6379
+      printf "*3\r\n\$3\r\nSET\r\n\$2\r\nk1\r\n\$2\r\nv1\r\n" >&3
+      IFS= read -r -t 5 set_reply <&3
+      printf "*2\r\n\$3\r\nGET\r\n\$2\r\nk1\r\n" >&3
+      IFS= read -r -t 5 get_len <&3
+      IFS= read -r -t 5 get_val <&3
+      exec 3>&-
+      printf "%s|%s\n" "${set_reply%$'\''\r'\''}" "${get_val%$'\''\r'\''}"
+    ')"
+    if [[ "${resp_smoke}" != "+OK|v1" ]]; then
+      echo "ERROR: kind gateway RESP smoke unexpected reply: ${resp_smoke}" >&2
+      exit 1
+    fi
+    cleanup_pf
+    trap - EXIT INT TERM
     touch target/kind-gateway-smoke
     ;;
   pdb-drain)

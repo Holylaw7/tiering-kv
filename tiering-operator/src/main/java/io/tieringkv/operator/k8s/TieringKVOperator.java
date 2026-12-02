@@ -225,6 +225,7 @@ public final class TieringKVOperator implements AutoCloseable {
         boolean deleting = false;
         try {
             ensureFinalizer(resource);
+            K8sTieringKVClusterStatus previousStatus = resource.getStatus();
             K8sTieringKVClusterStatus observed = applier.observe(resource);
             if (observed != null) {
                 resource.setStatus(observed);
@@ -241,7 +242,7 @@ public final class TieringKVOperator implements AutoCloseable {
                 client.upsert(resource);
                 reconciler.forget(resource);
                 deleting = true;
-            } else {
+            } else if (!statusEquals(previousStatus, result.status())) {
                 client.updateStatus(resource);
             }
             return resource;
@@ -250,6 +251,26 @@ public final class TieringKVOperator implements AutoCloseable {
             keyLock.lock.unlock();
             releaseKeyLockRef(key, keyLock, deleting);
         }
+    }
+
+    /** 稳态状态比对（v6.5.2 P1-29）：状态全部字段无变化时跳过 updateStatus()，避免 5s resync etcd 写风暴。 */
+    static boolean statusEquals(K8sTieringKVClusterStatus a, K8sTieringKVClusterStatus b) {
+        if (a == b) {
+            return true;
+        }
+        if (a == null || b == null) {
+            return false;
+        }
+        return a.getReadyMetadata() == b.getReadyMetadata()
+                && a.getReadyStorage() == b.getReadyStorage()
+                && a.getReadyGateway() == b.getReadyGateway()
+                && a.getObservedGeneration() == b.getObservedGeneration()
+                && java.util.Objects.equals(a.getLastAction(), b.getLastAction())
+                && java.util.Objects.equals(a.getPhase(), b.getPhase())
+                && java.util.Objects.equals(a.getLastBackupJob(), b.getLastBackupJob())
+                && java.util.Objects.equals(a.getLastBackupStatus(), b.getLastBackupStatus())
+                && java.util.Objects.equals(a.getLastBackupTime(), b.getLastBackupTime())
+                && java.util.Objects.equals(a.getMessage(), b.getMessage());
     }
 
     private KeyLock acquireKeyLock(String key) {
@@ -414,26 +435,42 @@ public final class TieringKVOperator implements AutoCloseable {
 
         KubernetesClient kubernetesClient =
                 new KubernetesClientBuilder().build();
-        OperatorLeaderElector elector = leaderElection
-                ? new OperatorLeaderElector(kubernetesClient, leaseNs, leaseName,
-                        resolveIdentity(), leaseDuration)
-                : null;
-        TieringKVOperator operator = new TieringKVOperator(
-                kubernetesClient,
-                new Fabric8OperatorClient(kubernetesClient),
-                new K8sActionApplier(kubernetesClient),
-                watchNs,
-                elector);
-        OperatorHealthServer healthServer = healthPort > 0
-                ? new OperatorHealthServer(healthPort, operator::isReady)
-                : null;
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            operator.close();
-            if (healthServer != null) {
-                healthServer.close();
-            }
-        }, "tiering-kv-operator-shutdown"));
-        try (operator) {
+        runWithManagedLifecycle(kubernetesClient, watchNs, healthPort,
+                leaderElection, leaseNs, leaseName, leaseDuration);
+    }
+
+    /** 托管生命周期启动（v6.5.2 P1-32）：确保健康端口冲突或启动异常时 K8s 客户端、健康服务与执行器全部安全关闭。 */
+    static void runWithManagedLifecycle(KubernetesClient kubernetesClient,
+                                        String watchNs,
+                                        int healthPort,
+                                        boolean leaderElection,
+                                        String leaseNs,
+                                        String leaseName,
+                                        int leaseDuration) throws Exception {
+        TieringKVOperator operator = null;
+        OperatorHealthServer healthServer = null;
+        try {
+            OperatorLeaderElector elector = leaderElection
+                    ? new OperatorLeaderElector(kubernetesClient, leaseNs, leaseName,
+                            resolveIdentity(), leaseDuration)
+                    : null;
+            operator = new TieringKVOperator(
+                    kubernetesClient,
+                    new Fabric8OperatorClient(kubernetesClient),
+                    new K8sActionApplier(kubernetesClient),
+                    watchNs,
+                    elector);
+            healthServer = healthPort > 0
+                    ? new OperatorHealthServer(healthPort, operator::isReady)
+                    : null;
+            TieringKVOperator hookOperator = operator;
+            OperatorHealthServer hookHealth = healthServer;
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                hookOperator.close();
+                if (hookHealth != null) {
+                    hookHealth.close();
+                }
+            }, "tiering-kv-operator-shutdown"));
             if (healthServer != null) {
                 healthServer.start();
                 log.info("Tiering-KV Operator health server on :{}", healthServer.boundPort());
@@ -444,6 +481,9 @@ public final class TieringKVOperator implements AutoCloseable {
                     leaderElection ? "enabled" : "disabled");
             operator.awaitStopped();
         } finally {
+            if (operator != null) {
+                operator.close();
+            }
             if (healthServer != null) {
                 healthServer.close();
             }

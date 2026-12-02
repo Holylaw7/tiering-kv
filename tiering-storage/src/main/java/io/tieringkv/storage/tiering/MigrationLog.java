@@ -87,10 +87,8 @@ public final class MigrationLog implements AutoCloseable {
         return unfinished;
     }
 
-    /** 压缩日志：仅保留给定任务（启动恢复完成后调用）。 */
+    /** 压缩日志：仅保留给定任务（启动恢复完成后调用）。先写临时文件，失败后保证原流可重新打开继续追加（v6.5.2 P1-11）。 */
     public synchronized void compact(List<MigrationTask> keep) throws IOException {
-        out.flush();
-        out.close();
         Path tmp = path.resolveSibling("migration.tmp");
         try (OutputStream fresh = new BufferedOutputStream(
                 new FileOutputStream(tmp.toFile(), false), 64 * 1024)) {
@@ -112,9 +110,24 @@ public final class MigrationLog implements AutoCloseable {
                 buffer.putLong(crc);
                 fresh.write(buffer.array());
             }
+            fresh.flush();
         }
-        Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        this.out = new BufferedOutputStream(new FileOutputStream(path.toFile(), true), 64 * 1024);
+        if (out != null) {
+            out.flush();
+            out.close();
+            out = null;
+        }
+        try {
+            try {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            if (out == null) {
+                this.out = new BufferedOutputStream(new FileOutputStream(path.toFile(), true), 64 * 1024);
+            }
+        }
     }
 
     @Override

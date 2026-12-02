@@ -9,7 +9,6 @@ import io.tieringkv.webconsole.web.dto.KeyDetail;
 import io.tieringkv.webconsole.web.dto.KeyEntry;
 import io.tieringkv.webconsole.web.dto.KeyScanPage;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -184,7 +183,6 @@ public class KeyspaceService {
         return new KeyDetail(key, type, ttl, value(instance, key, type));
     }
 
-    @Transactional
     public void delete(Long instanceId, String key) {
         DbInstance instance = instanceService.require(instanceId);
         RespReply reply = execute(instance, "DEL", key);
@@ -192,7 +190,6 @@ public class KeyspaceService {
                 "deleted=" + integer(reply), true);
     }
 
-    @Transactional
     public void expire(Long instanceId, String key, long ttlSeconds) {
         DbInstance instance = instanceService.require(instanceId);
         if (ttlSeconds <= 0) {
@@ -204,7 +201,6 @@ public class KeyspaceService {
                 "ttl=" + ttlSeconds, true);
     }
 
-    @Transactional
     public void setString(Long instanceId, String key, String value) {
         DbInstance instance = instanceService.require(instanceId);
         String type = type(instance, key);
@@ -217,7 +213,6 @@ public class KeyspaceService {
     }
 
     /** hash 单字段写入（TD-089）：不存在则新建，存在则覆盖。 */
-    @Transactional
     public void setHashField(Long instanceId, String key, String field, String value) {
         DbInstance instance = instanceService.require(instanceId);
         String type = type(instance, key);
@@ -233,7 +228,6 @@ public class KeyspaceService {
     }
 
     /** hash 单字段删除（TD-089）：字段不存在返回 404。 */
-    @Transactional
     public void deleteHashField(Long instanceId, String key, String field) {
         DbInstance instance = instanceService.require(instanceId);
         String type = type(instance, key);

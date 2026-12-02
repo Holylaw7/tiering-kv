@@ -22,6 +22,7 @@ public final class RespDecoder extends ByteToMessageDecoder {
     private static final int MAX_INLINE_LENGTH = 64 * 1024;
     private static final int MAX_BULK_LENGTH = 512 * 1024 * 1024;
     private static final int MAX_ARRAY_LENGTH = 1024 * 1024;
+    static final int MAX_NESTING_DEPTH = 32;
 
     /** 单值解码（测试/工具用）：解码输入中的第一个 RESP 值。 */
     public static RespValue decodeSingle(ByteBuf in) {
@@ -41,7 +42,7 @@ public final class RespDecoder extends ByteToMessageDecoder {
         while (in.isReadable()) {
             int start = in.readerIndex();
             try {
-                out.add(parseValue(in));
+                out.add(parseValue(in, 0));
             } catch (IncompleteInputException e) {
                 in.readerIndex(start);
                 return;
@@ -49,7 +50,10 @@ public final class RespDecoder extends ByteToMessageDecoder {
         }
     }
 
-    private RespValue parseValue(ByteBuf in) throws IncompleteInputException {
+    private RespValue parseValue(ByteBuf in, int depth) throws IncompleteInputException {
+        if (depth >= MAX_NESTING_DEPTH) {
+            throw new RespProtocolException("max nesting depth exceeded");
+        }
         if (!in.isReadable()) {
             throw IncompleteInputException.INSTANCE;
         }
@@ -65,7 +69,7 @@ public final class RespDecoder extends ByteToMessageDecoder {
             case '$':
                 return parseBulkString(in);
             case '*':
-                return parseArray(in);
+                return parseArray(in, depth);
             default:
                 // 非 RESP 类型前缀按 inline 命令处理（如 PING\r\n）
                 in.readerIndex(start);
@@ -90,7 +94,10 @@ public final class RespDecoder extends ByteToMessageDecoder {
         return new RespBulkString(data);
     }
 
-    private RespValue parseArray(ByteBuf in) throws IncompleteInputException {
+    private RespValue parseArray(ByteBuf in, int depth) throws IncompleteInputException {
+        if (depth + 1 >= MAX_NESTING_DEPTH) {
+            throw new RespProtocolException("max nesting depth exceeded");
+        }
         long length = readAsciiLong(in, "invalid multibulk length");
         if (length == -1) {
             return RespNull.ARRAY;
@@ -101,7 +108,7 @@ public final class RespDecoder extends ByteToMessageDecoder {
         int capacity = (int) Math.min(length, 64);
         List<RespValue> values = new ArrayList<>(capacity);
         for (int i = 0; i < length; i++) {
-            values.add(parseValue(in));
+            values.add(parseValue(in, depth + 1));
         }
         return new RespArray(values);
     }

@@ -91,6 +91,10 @@ public class AlertService {
     public AlertRule update(Long id, AlertRuleRequest request) {
         AlertRule rule = ruleRepository.findById(id)
                 .orElseThrow(() -> BusinessException.notFound("规则不存在：" + id));
+        String trimmedName = request.name().trim();
+        if (ruleRepository.existsByNameAndIdNot(trimmedName, id)) {
+            throw BusinessException.conflict("规则名称已存在：" + trimmedName);
+        }
         apply(rule, request);
         ruleRepository.save(rule);
         auditService.record("ALERT_RULE_UPDATE", rule.getName(), request.metric(), true);
@@ -262,6 +266,9 @@ public class AlertService {
     }
 
     private void apply(AlertRule rule, AlertRuleRequest request) {
+        if (request.threshold() == null || !Double.isFinite(request.threshold())) {
+            throw BusinessException.badRequest("阈值必须为有限数值");
+        }
         rule.setName(request.name().trim());
         rule.setInstanceId(request.instanceId());
         rule.setMetric(request.metric());

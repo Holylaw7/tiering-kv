@@ -183,6 +183,9 @@ export function useEventStream(options: UseEventStreamOptions): EventStreamHandl
 
       if (response.status === 401) {
         active.value = false
+        generation += 1
+        abortCurrent()
+        detachVisibility()
         status.value = 'idle'
         setFallback(false)
         options.onUnauthorized?.()
@@ -269,11 +272,12 @@ export function useEventStream(options: UseEventStreamOptions): EventStreamHandl
   }
 
   function stop() {
+    // 无论当前是否已因 401 等原因回到 idle，卸载/停止时都必须确保解绑 document visibilitychange 监听（v6.5.2 P1-15）
+    detachVisibility()
     if (!active.value && status.value === 'idle') return
     active.value = false
     generation += 1
     abortCurrent()
-    detachVisibility()
     consecutiveFailures = 0
     status.value = 'idle'
     setFallback(false)

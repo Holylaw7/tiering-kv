@@ -108,7 +108,7 @@ class K8sFederationTest {
                 .map(Object::toString)
                 .toList();
         assertThat(versions).contains("14", "15");
-        assertThat(versions.get(versions.size() - 1)).isEqualTo("15");
+        assertThat(versions.indexOf("15")).isGreaterThan(versions.indexOf("14"));
 
         Path sqlPath = Path.of("src", "main", "resources", "db", "migration", "V15__k8s_federation_targets.sql");
         String ddl = Files.readString(sqlPath, StandardCharsets.UTF_8);

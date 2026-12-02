@@ -150,7 +150,7 @@ async function submit() {
 
     <footer class="foot">
       <span>Tiering-KV Operations Console</span>
-      <span class="mono">Spring Boot 4 · Vue 3 · v6.5.1</span>
+      <span class="mono">Spring Boot 4 · Vue 3 · v6.5.2</span>
     </footer>
   </div>
 </template>

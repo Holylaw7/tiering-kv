@@ -68,9 +68,9 @@ public final class KeyValueEntry {
         this.lfuState = encodeLfu(timeSlotOf(updateTimestamp, lfuDecayMillis), LFU_INIT_VAL);
     }
 
-    /** 新建存活 entry；ttlMillis &lt;= 0 表示永不过期。 */
+    /** 新建存活 entry；ttlMillis &lt;= 0 表示永不过期；超长 TTL 饱和截断至 Long.MAX_VALUE（v6.5.2 P1-10）。 */
     public static KeyValueEntry live(byte[] key, byte[] value, long nowMillis, long ttlMillis, long version) {
-        long expireTimestamp = ttlMillis > 0 ? nowMillis + ttlMillis : -1;
+        long expireTimestamp = computeExpireTimestamp(nowMillis, ttlMillis);
         return new KeyValueEntry(key, value, nowMillis, nowMillis, expireTimestamp, version, false,
                 sizeOf(key, value));
     }
@@ -83,9 +83,16 @@ public final class KeyValueEntry {
 
     static KeyValueEntry liveOwned(byte[] key, byte[] value, long nowMillis,
                                    long ttlMillis, long version, long lfuDecayMillis) {
-        long expireTimestamp = ttlMillis > 0 ? nowMillis + ttlMillis : -1;
+        long expireTimestamp = computeExpireTimestamp(nowMillis, ttlMillis);
         return new KeyValueEntry(key, value, nowMillis, nowMillis,
                 expireTimestamp, version, false, sizeOf(key, value), lfuDecayMillis);
+    }
+
+    private static long computeExpireTimestamp(long nowMillis, long ttlMillis) {
+        if (ttlMillis <= 0) {
+            return -1L;
+        }
+        return nowMillis > Long.MAX_VALUE - ttlMillis ? Long.MAX_VALUE : nowMillis + ttlMillis;
     }
 
     /** tombstone：保留键位但不物理删除（为 WAL / Snapshot / LSM 准备）。 */

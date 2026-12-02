@@ -1,10 +1,12 @@
 package io.tieringkv.webconsole.service;
 
 import io.tieringkv.webconsole.common.BusinessException;
+import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.OpLog;
 import io.tieringkv.webconsole.observability.ConsoleMetricsBinder;
 import io.tieringkv.webconsole.observability.RequestCorrelationFilter;
 import io.tieringkv.webconsole.repository.OpLogRepository;
+import io.tieringkv.webconsole.security.ClientIpResolver;
 import io.tieringkv.webconsole.security.SecurityUtils;
 import io.tieringkv.webconsole.security.UserPrincipal;
 import jakarta.persistence.criteria.Predicate;
@@ -40,24 +42,31 @@ public class AuditService {
 
     private final OpLogRepository repository;
     private final ConsoleMetricsBinder metricsBinder;
+    private final ConsoleProperties properties;
 
     public AuditService(OpLogRepository repository) {
-        this(repository, null);
+        this(repository, null, null);
+    }
+
+    public AuditService(OpLogRepository repository, ConsoleMetricsBinder metricsBinder) {
+        this(repository, metricsBinder, null);
     }
 
     @Autowired
     public AuditService(OpLogRepository repository,
-                        @Autowired(required = false) ConsoleMetricsBinder metricsBinder) {
+                        @Autowired(required = false) ConsoleMetricsBinder metricsBinder,
+                        @Autowired(required = false) ConsoleProperties properties) {
         this.repository = repository;
         this.metricsBinder = metricsBinder;
+        this.properties = properties;
     }
 
     /**
-     * 写审计（TD-102）。
+     * 写审计（TD-102 + v6.5.2 P1-18）。
      *
      * <p>必须用 REQUIRES_NEW：失败操作往往伴随业务异常，若加入调用方事务会被一起回滚，
-     * 导致"失败操作不留痕"——而这恰是审计最需要记录的场景（Phase 10 实测：
-     * 终端被拦截命令返回 400，但审计里查不到）。
+     * 导致"失败操作不留痕"。同时对所有定长列做防御性截断并统一经 {@link ClientIpResolver} 解析来源 IP，
+     * 防止伪造超长 XFF 触发列长溢出静默丢审计。
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void record(String action, String target, String detail, boolean success) {
@@ -65,16 +74,16 @@ public class AuditService {
         try {
             UserPrincipal principal = SecurityUtils.currentUser();
             entry.setUserId(principal.id());
-            entry.setUsername(principal.username());
+            entry.setUsername(clamp(principal.username(), 64));
         } catch (BusinessException ignored) {
             entry.setUsername("anonymous");
         }
-        entry.setAction(action);
-        entry.setTarget(target);
+        entry.setAction(clamp(action == null ? "UNKNOWN" : action, 64));
+        entry.setTarget(clamp(target, 255));
         entry.setDetail(detail);
-        entry.setIp(clientIp());
+        entry.setIp(clamp(clientIp(), 64));
         entry.setSuccess(success);
-        entry.setRequestId(RequestCorrelationFilter.currentRequestId());
+        entry.setRequestId(clamp(RequestCorrelationFilter.currentRequestId(), 64));
         if (metricsBinder != null) {
             metricsBinder.recordAudit(action, success);
         }
@@ -142,18 +151,18 @@ public class AuditService {
             List<Predicate> predicates = new ArrayList<>();
             if (action != null && !action.isBlank()) {
                 predicates.add(builder.like(builder.lower(root.get("action")),
-                        "%" + action.toLowerCase() + "%"));
+                        "%" + escapeLike(action.toLowerCase(java.util.Locale.ROOT)) + "%", '\\'));
             }
             if (username != null && !username.isBlank()) {
                 predicates.add(builder.like(builder.lower(root.get("username")),
-                        "%" + username.toLowerCase() + "%"));
+                        "%" + escapeLike(username.toLowerCase(java.util.Locale.ROOT)) + "%", '\\'));
             }
             if (success != null) {
                 predicates.add(builder.equal(root.get("success"), success));
             }
             if (requestId != null && !requestId.isBlank()) {
                 predicates.add(builder.like(builder.lower(root.get("requestId")),
-                        "%" + requestId.trim().toLowerCase() + "%"));
+                        "%" + escapeLike(requestId.trim().toLowerCase(java.util.Locale.ROOT)) + "%", '\\'));
             }
             if (from != null) {
                 predicates.add(builder.greaterThanOrEqualTo(root.get("createdAt"), from));
@@ -174,19 +183,35 @@ public class AuditService {
             return "";
         }
         String escaped = value.replace("\"", "\"\"");
-        return escaped.indexOf(',') >= 0 || escaped.indexOf('\n') >= 0
-                ? "\"" + escaped + "\"" : escaped;
+        boolean needsQuotes = value.indexOf(',') >= 0
+                || value.indexOf('"') >= 0
+                || value.indexOf('\n') >= 0
+                || value.indexOf('\r') >= 0;
+        return needsQuotes ? "\"" + escaped + "\"" : escaped;
+    }
+
+    private static String escapeLike(String raw) {
+        return raw.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+    }
+
+    private static String clamp(String value, int maxLen) {
+        if (value == null || value.length() <= maxLen) {
+            return value;
+        }
+        return value.substring(0, maxLen);
     }
 
     private String clientIp() {
         if (RequestContextHolder.getRequestAttributes()
                 instanceof ServletRequestAttributes attributes) {
             HttpServletRequest request = attributes.getRequest();
-            String forwarded = request.getHeader("X-Forwarded-For");
-            if (forwarded != null && !forwarded.isBlank()) {
-                return forwarded.split(",")[0].trim();
-            }
-            return request.getRemoteAddr();
+            List<String> trusted = properties != null && properties.getSecurity() != null
+                    ? properties.getSecurity().getTrustedProxies()
+                    : List.of();
+            String resolved = ClientIpResolver.resolve(request, trusted);
+            return resolved != null ? resolved : "unknown";
         }
         return "unknown";
     }

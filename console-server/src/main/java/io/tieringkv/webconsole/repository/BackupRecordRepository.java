@@ -55,7 +55,7 @@ public interface BackupRecordRepository extends JpaRepository<BackupRecord, Long
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = "UPDATE backup_record SET delete_state = 'RETIRING', delete_claimed_at = :now "
-            + "WHERE id = :id AND delete_state IS NULL AND status = 'SUCCESS' "
+            + "WHERE id = :id AND delete_state IS NULL AND status IN ('SUCCESS', 'FAILED') "
             + "AND restore_status <> 'RESTORING'", nativeQuery = true)
     int claimDeletion(@Param("id") Long id, @Param("now") LocalDateTime now);
 

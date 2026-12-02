@@ -12,6 +12,14 @@ public final class OperatorPlanner {
     public List<OperatorAction> plan(TieringKVClusterSpec spec,
                                      TieringKVClusterStatus current,
                                      long generation) {
+        return plan(spec, current, generation, -1);
+    }
+
+    /** 扩展计划引擎（v6.5.2 P1-29）：显式校验 gatewayReplicas 漂移，杜绝 Gateway 归零后 CR 卡死 UPGRADING。 */
+    public List<OperatorAction> plan(TieringKVClusterSpec spec,
+                                     TieringKVClusterStatus current,
+                                     long generation,
+                                     int expectedGateway) {
         validate(spec);
         List<OperatorAction> actions = new ArrayList<>();
         if (current.readyMetadata() == 0 && current.readyStorage() == 0
@@ -41,6 +49,19 @@ public final class OperatorPlanner {
                     OperatorAction.ActionType.SCALE_DOWN, "storage",
                     "storage replicas " + current.readyStorage()
                             + " -> " + spec.storageReplicas()));
+        }
+        if (expectedGateway >= 0) {
+            if (current.readyGateway() < expectedGateway) {
+                actions.add(new OperatorAction(
+                        OperatorAction.ActionType.SCALE_UP, "gateway",
+                        "gateway replicas " + current.readyGateway()
+                                + " -> " + expectedGateway));
+            } else if (current.readyGateway() > expectedGateway) {
+                actions.add(new OperatorAction(
+                        OperatorAction.ActionType.SCALE_DOWN, "gateway",
+                        "gateway replicas " + current.readyGateway()
+                                + " -> " + expectedGateway));
+            }
         }
         if (current.observedGeneration() < generation) {
             actions.add(new OperatorAction(

@@ -140,7 +140,16 @@ public final class S3ArchiveStore implements ArchiveStore {
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
         if (config.autoCreateBucket()) {
-            ensureBucketExists();
+            try {
+                ensureBucketExists();
+            } catch (IOException | RuntimeException ex) {
+                try {
+                    httpClient.close();
+                } catch (RuntimeException suppressed) {
+                    ex.addSuppressed(suppressed);
+                }
+                throw ex;
+            }
         }
     }
 
@@ -430,9 +439,26 @@ public final class S3ArchiveStore implements ArchiveStore {
             throw new IOException("S3 bucket HEAD failed for bucket=" + config.bucket()
                     + " status=" + head.statusCode());
         }
-        HttpResponse<byte[]> put = sendWithRetry(
-                "PUT", null, Map.of(), Map.of(), EMPTY_PAYLOAD_SHA256,
-                HttpRequest.BodyPublishers::noBody, HttpResponse.BodyHandlers.ofByteArray(), true);
+        HttpResponse<byte[]> put;
+        if ("us-east-1".equalsIgnoreCase(config.region())) {
+            put = sendWithRetry(
+                    "PUT", null, Map.of(), Map.of(), EMPTY_PAYLOAD_SHA256,
+                    HttpRequest.BodyPublishers::noBody, HttpResponse.BodyHandlers.ofByteArray(), true);
+        } else {
+            // AWS S3 / 兼容对象存储规范：非 us-east-1 建桶须携带 LocationConstraint XML（v6.5.2 P1-09）
+            String escapedRegion = config.region()
+                    .replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;");
+            byte[] xmlBody = ("<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                    + "<LocationConstraint>" + escapedRegion + "</LocationConstraint>"
+                    + "</CreateBucketConfiguration>").getBytes(StandardCharsets.UTF_8);
+            String xmlSha = sha256Hex(xmlBody);
+            put = sendWithRetry(
+                    "PUT", null, Map.of(), Map.of("content-type", "application/xml"), xmlSha,
+                    () -> HttpRequest.BodyPublishers.ofByteArray(xmlBody),
+                    HttpResponse.BodyHandlers.ofByteArray(), true);
+        }
         int status = put.statusCode();
         if (status == 200 || status == 204 || status == 409) {
             return;

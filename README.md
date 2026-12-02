@@ -4,7 +4,7 @@
 > 内存/磁盘分层 + 分布式事务 + 多模型值 + 向量检索 + SQL + 云原生运行时，
 > 配套 **Vue 3 + Spring Boot 的 Web 运维管理平台**（前后端分离）。
 
-**版本：v6.5.1（2026-12-02）** · **约 6,830+ 个内核测试方法 + 82 项 Operator 测试 + 314 项控制面测试（JaCoCo ≥ 89%）+ 88 项 Vitest + 9 组 Playwright E2E + RustFS 真实 S3 PITR 异地恢复冒烟 + 15 分钟双副本 HA 混合压测（214 万次 RESP / 168 次 SSE / 0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双副本 HA 实时故障转移/探针/Prometheus 指标与跨副本 JWT 吊销门禁 + 真实 kind Operator 6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
+**版本：v6.5.2（2026-12-02）** · **约 6,850+ 个内核测试方法 + 85 项 Operator 测试 + 330 项控制面测试（JaCoCo 分支覆盖率 ≥ 72%）+ 91 项 Vitest + 9 组 Playwright E2E + RustFS 真实 S3 PITR 异地恢复冒烟 + 双副本 HA 混合压测与跨副本 SSE 吊销实测（0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双副本 HA 实时故障转移/探针/Prometheus 指标与跨副本 JWT 吊销门禁 + 真实 kind Operator 6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
 docs/testing/measurement-conventions.md)） ·
 技术债 **全量清零**（含 `TD-085` 关闭、`TD-094 v2` Precision Light 重构、`.trivyignore` `0` 例外） ·
 JDK 21 · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 21/21 门禁全绿

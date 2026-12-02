@@ -15,6 +15,7 @@ describe('infoSections helper', () => {
       EmptySection: {},
       Stats: { total_keys: '42' },
       Persistence: { rdb_last_bgsave_status: 'ok' },
+      Transaction: { active_txns: '2' },
       Vector: { vector_count: '128' },
       CustomMetric: { custom_flag: '1' },
       Tiering: { tiering_memtable_used_bytes: '1024', tiering_hot_keys: '10' }
@@ -23,13 +24,15 @@ describe('infoSections helper', () => {
     expect(groups.map((g) => g.name)).toEqual([
       'Tiering',
       'Persistence',
+      'Transaction',
       'Vector',
       'CustomMetric',
       'Server',
       'Stats'
     ])
     expect(groups[0]).toMatchObject({ name: 'Tiering', label: '分层存储', extended: true })
-    expect(groups[4]).toMatchObject({ name: 'Server', label: '服务端', extended: false })
+    expect(groups[2]).toMatchObject({ name: 'Transaction', label: '分布式事务', extended: true })
+    expect(groups[5]).toMatchObject({ name: 'Server', label: '服务端', extended: false })
   })
 
   it('filters entries case-insensitively across keys and values and counts matches', () => {

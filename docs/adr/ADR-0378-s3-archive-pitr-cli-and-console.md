@@ -48,7 +48,7 @@ Wave 4 K3-1 与 K3-2 已在本地存储内核与本地盘归档上打通「真�
 ```
 
 - **提交哨兵顺序**：按 `snapshot-manifest.json` 中记录的文件清单逐一以 `putFile` 流式上传全部数据文件，**全部成功后再上传 `snapshot-manifest.json`**；任何中断都不会令 PITR 规划器选中半残远端快照；
-- **失败隔离**：严格在本地 `snapshots/snap-*` 完成原子提交与 `LATEST` 更新之后触发归档；若 S3 短时抖动失败，**绝不回滚或删除本地有效快照**，记录失败计数与最近错误信息并在 `INFO persistence` 暴露（`snapshot_archive_enabled` / `snapshot_archive_count` / `snapshot_archive_failed_count` / `snapshot_archive_last_id` / `snapshot_archive_last_error`），且支持通过 `archivePendingSnapshots` 补传追平；
+- **失败隔离**：严格在本地 `snapshots/snap-*` 完成原子提交与 `LATEST` 更新之后触发归档；若 S3 短时抖动失败，**绝不回滚或删除本地有效快照**，记录失败计数与最近错误信息并在 `INFO persistence` 暴露（`snapshot_archive_enabled` / `snapshot_archive_total` / `snapshot_archive_failed_total` / `snapshot_archive_last_id` / `snapshot_archive_last_error`），且支持通过 `archivePendingSnapshots` 补传追平；
 - **宿主机全毁可恢复**：扩展 `PitrRecoveryRequest.fromArchivedSnapshot(...)` 与 `PitrRecoveryCoordinator`，可纯从 `ArchiveStore` 拉取指定/最新已提交基线快照并经 `SnapshotVerifier` 验真后衔接 `WalArchiveChainValidator` 与两阶段回放。
 
 ### 2.3 操作安全边界：数据面只读 Dry-Run + 离线隔离 CLI + 控制面 `ADMIN` 二次确认

@@ -484,6 +484,7 @@ class LargeServicesBranchCoverageTest {
         when(leaseSvc.tryAcquire(anyString(), any())).thenReturn(true);
         when(schedRepo.findByEnabledTrueAndNextRunAtLessThanEqualOrderByNextRunAtAsc(any()))
                 .thenReturn(List.of(badCron, existing, logical));
+        when(schedRepo.claimDueSchedule(any(), any(), any())).thenReturn(1);
         when(bkSvc.triggerCheckpoint(1L)).thenReturn(new BackupService.CheckpointResult(false, "", 0L));
         when(bkSvc.export(1L)).thenThrow(new RuntimeException("export crash"));
         schedSvc.scheduledTick();

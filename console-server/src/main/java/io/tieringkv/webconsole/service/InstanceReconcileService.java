@@ -2,8 +2,10 @@ package io.tieringkv.webconsole.service;
 
 import io.tieringkv.webconsole.domain.DbInstance;
 import io.tieringkv.webconsole.domain.InstanceDeletedEvent;
+import io.tieringkv.webconsole.domain.K8sFederationTarget;
 import io.tieringkv.webconsole.observability.ConsoleMetricsBinder;
 import io.tieringkv.webconsole.repository.DbInstanceRepository;
+import io.tieringkv.webconsole.repository.K8sFederationTargetRepository;
 import jakarta.persistence.PersistenceException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,6 +47,8 @@ public class InstanceReconcileService {
     private final BackupService backupService;
     private final AlertStateStore alertStateStore;
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
+    private volatile K8sFederationTargetRepository k8sTargetRepository;
+    private volatile K8sTargetClientCache k8sTargetClientCache;
 
     @Autowired
     public InstanceReconcileService(DbInstanceRepository instanceRepository,
@@ -59,6 +63,13 @@ public class InstanceReconcileService {
         this.monitorService = monitorService;
         this.backupService = backupService;
         this.alertStateStore = alertStateStore;
+    }
+
+    @Autowired(required = false)
+    void setK8sFederationResources(K8sFederationTargetRepository k8sTargetRepository,
+                                   K8sTargetClientCache k8sTargetClientCache) {
+        this.k8sTargetRepository = k8sTargetRepository;
+        this.k8sTargetClientCache = k8sTargetClientCache;
     }
 
     @EventListener
@@ -135,10 +146,30 @@ public class InstanceReconcileService {
         if (backupService != null) {
             cleaned += backupService.reconcileInstanceLocks(activeIds);
         }
+        cleaned += reconcileK8sFederationTargets();
         if (cleaned > 0) {
             log.info("HA 跨副本本地资源对账完成：清理或刷新 {} 项陈旧实例资源", cleaned);
         }
         return cleaned;
+    }
+
+    /** HA 跨副本对账：驱逐已被对端副本删除或禁用的 K8s 联邦目标 HttpClient 缓存（v6.5.2 P1-21）。 */
+    private int reconcileK8sFederationTargets() {
+        K8sFederationTargetRepository repo = this.k8sTargetRepository;
+        K8sTargetClientCache cache = this.k8sTargetClientCache;
+        if (repo == null || cache == null || cache.size() == 0) {
+            return 0;
+        }
+        try {
+            Set<String> enabledKeys = repo.findAllByOrderByIdAsc().stream()
+                    .filter(K8sFederationTarget::isEnabled)
+                    .map(K8sFederationTarget::getTargetKey)
+                    .collect(java.util.stream.Collectors.toSet());
+            return cache.retainOnly(enabledKeys);
+        } catch (DataAccessException | TransactionException | PersistenceException ex) {
+            log.debug("HA 跨副本对账 K8s 联邦目标失败，下轮重试：{}", ex.getClass().getSimpleName());
+            return 0;
+        }
     }
 
     int consecutiveFailureCount() {

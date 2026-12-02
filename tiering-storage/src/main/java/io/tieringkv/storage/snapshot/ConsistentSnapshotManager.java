@@ -361,20 +361,25 @@ public final class ConsistentSnapshotManager {
                 writeLatestAtomically(snapshotId);
 
                 // 2.7 兼容刷新 walDir/checkpoint.bin (+ META) 与 default.vidx（零二次物化，直接字节级复用；
-                //     在 L2(checkpointLock) 内串行且校验 clearEpoch 未被并发 FLUSHALL 推进，防写回旧纪元）
-                if (syncWalCheckpointCompat && wal != null) {
-                    final long snapshotClearEpoch = effectiveClearEpoch;
-                    final int snapshotShardCount = effectiveShardCount;
-                    wal.runUnderCheckpointLock(() -> {
-                        if (wal.committedClearEpoch() == snapshotClearEpoch) {
-                            syncWalCheckpointCompatFiles(finalDir, wal.directory(), snapshotShardCount);
-                        }
-                    });
-                }
-                if (compatVectorCheckpointFile != null) {
-                    if (wal == null || wal.committedClearEpoch() == effectiveClearEpoch) {
-                        syncCompatVectorFile(finalDir, defaultVectorPresent);
+                //     两者统一在 L2(checkpointLock) 内串行且校验 clearEpoch 未被并发 FLUSHALL 推进，防写回旧纪元，P1-02）
+                if (wal != null) {
+                    if (syncWalCheckpointCompat || compatVectorCheckpointFile != null) {
+                        final long snapshotClearEpoch = effectiveClearEpoch;
+                        final int snapshotShardCount = effectiveShardCount;
+                        final boolean vectorPresent = defaultVectorPresent;
+                        wal.runUnderCheckpointLock(() -> {
+                            if (wal.committedClearEpoch() == snapshotClearEpoch) {
+                                if (syncWalCheckpointCompat) {
+                                    syncWalCheckpointCompatFiles(finalDir, wal.directory(), snapshotShardCount);
+                                }
+                                if (compatVectorCheckpointFile != null) {
+                                    syncCompatVectorFile(finalDir, vectorPresent);
+                                }
+                            }
+                        });
                     }
+                } else if (compatVectorCheckpointFile != null) {
+                    syncCompatVectorFile(finalDir, defaultVectorPresent);
                 }
 
                 // 2.8 LATEST 落盘后再清理超限旧快照（硬性排除当前 LATEST；失败只记 WARN）
@@ -507,7 +512,11 @@ public final class ConsistentSnapshotManager {
             return;
         }
         try {
-            List<Path> committed = listCommittedSnapshots();
+            List<Path> committed = new ArrayList<>(listCommittedSnapshots());
+            // v6.5.2 P1-11：按单调递增快照序列号（snap-<ts>-<seq>）排序淘汰，杜绝系统时钟回拨误删较新快照
+            committed.sort(java.util.Comparator
+                    .comparingLong(ConsistentSnapshotManager::parseSnapshotSequence)
+                    .thenComparing(p -> p.getFileName() == null ? "" : p.getFileName().toString()));
             int toDelete = committed.size() - maxRetainedSnapshots;
             if (toDelete <= 0) {
                 return;
@@ -540,20 +549,32 @@ public final class ConsistentSnapshotManager {
     private long detectHighestSequence() throws IOException {
         long highest = 0L;
         for (Path dir : listCommittedSnapshots()) {
-            Path fn = dir.getFileName();
-            if (fn == null) {
-                continue;
-            }
-            String name = fn.toString();
-            int dash = name.lastIndexOf('-');
-            if (dash > 0 && dash < name.length() - 1) {
-                try {
-                    highest = Math.max(highest, Long.parseLong(name.substring(dash + 1)));
-                } catch (NumberFormatException ignored) {
-                }
+            long seq = parseSnapshotSequence(dir);
+            if (seq > highest) {
+                highest = seq;
             }
         }
         return highest;
+    }
+
+    static long parseSnapshotSequence(Path dir) {
+        if (dir == null) {
+            return -1L;
+        }
+        Path fn = dir.getFileName();
+        if (fn == null) {
+            return -1L;
+        }
+        String name = fn.toString();
+        int dash = name.lastIndexOf('-');
+        if (dash > 0 && dash < name.length() - 1) {
+            try {
+                return Long.parseLong(name.substring(dash + 1));
+            } catch (NumberFormatException ignored) {
+                return -1L;
+            }
+        }
+        return -1L;
     }
 
     private static long resolveClearEpoch(CapturedCut cut) {
