@@ -38,6 +38,11 @@ import io.tieringkv.storage.cache.SampledLfuPolicy;
 import io.tieringkv.storage.cache.SegmentLFUPolicy;
 import io.tieringkv.storage.cache.TrackingStorageEngine;
 import io.tieringkv.storage.cold.ColdMigration;
+import io.tieringkv.storage.archive.ArchiveStore;
+import io.tieringkv.storage.archive.LocalFilesystemArchiveStore;
+import io.tieringkv.storage.archive.S3ArchiveStore;
+import io.tieringkv.storage.archive.SnapshotArchiver;
+import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.io.IOStatistics;
 import io.tieringkv.storage.tiering.TieringController;
@@ -199,15 +204,54 @@ public final class Main {
         }
         java.util.concurrent.ScheduledExecutorService vectorCheckpointer = startVectorCheckpointer(
                 vectorStore, vectorDir, vectorCheckpointFile, config.vector().checkpointIntervalMillis());
+        VectorCollectionRegistry vectorRegistry = VectorCollectionRegistry.ofDefault(vectorStore);
+        vectorRegistry.configureCheckpoint(vectorDir);
+        ArchiveStore archiveStore = null;
+        WalArchiver walArchiver = null;
+        SnapshotArchiver snapshotArchiver = null;
+        if (config.wal().archive() != null && config.wal().archive().enabled()) {
+            TieringConfig.Wal.Archive arcCfg = config.wal().archive();
+            String arcBackend = arcCfg.backend() == null
+                    ? "local"
+                    : arcCfg.backend().trim().toLowerCase(java.util.Locale.ROOT);
+            if ("s3".equals(arcBackend)) {
+                TieringConfig.Wal.Archive.S3 s3 = arcCfg.s3();
+                archiveStore = new S3ArchiveStore(new S3ArchiveStore.Config(
+                        s3.endpoint(), s3.region(), s3.bucket(), s3.prefix(),
+                        s3.accessKey(), s3.secretKey(), s3.pathStyle(), s3.autoCreateBucket(),
+                        null, null, 3, 200L));
+            } else {
+                archiveStore = new LocalFilesystemArchiveStore(Path.of(arcCfg.localDir()));
+            }
+            walArchiver = new WalArchiver(
+                    walManager,
+                    archiveStore,
+                    arcCfg.pollIntervalMillis(),
+                    arcCfg.timeoutSeconds());
+            walArchiver.start();
+            if (arcCfg.archiveSnapshots()) {
+                snapshotArchiver = new SnapshotArchiver(archiveStore);
+            }
+            log.info("WAL continuous archiving enabled: backend={}, location={}, archiveSnapshots={}, "
+                            + "pollMs={}, timeoutSec={}",
+                    archiveStore.backendType(),
+                    archiveStore.locationDescription(),
+                    arcCfg.archiveSnapshots(),
+                    arcCfg.pollIntervalMillis(),
+                    arcCfg.timeoutSeconds());
+        }
         PhysicalSnapshotCoordinator snapshotCoordinator = new PhysicalSnapshotCoordinator(
-                walManager, memTable, cold, vectorStore, vectorCheckpointFile, observability.vector());
+                Path.of(config.storage().snapshotDir()),
+                config.storage().maxRetainedSnapshots(),
+                walManager, memTable, cold, vectorRegistry, vectorCheckpointFile,
+                observability.vector(), snapshotArchiver);
         // 可观测性收敛（ADR-0355）：INFO 输出 Redis 兼容标准 section，
         // 供 Web 控制台解析真实运行态
         ServerInfoProvider serverInfo = new ServerInfoProvider(
                 metrics, memoryManager, syncStorage::size,
                 config.server().port(), ServerVersion.current(),
                 tiering.metrics(), blockCache.statistics()::snapshot,
-                null, snapshotCoordinator, walManager); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
+                null, snapshotCoordinator, walManager, walArchiver); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
         Map<String, Supplier<String>> infoSections =
                 new HashMap<>(observability.infoSections());
         infoSections.putAll(serverInfo.sections());
@@ -230,14 +274,12 @@ public final class Main {
         SlowLog slowLog = new SlowLog(
                 config.observability().slowLogThresholdMicros(),
                 config.observability().slowLogMaxLen());
-        VectorCollectionRegistry vectorRegistry = VectorCollectionRegistry.ofDefault(vectorStore);
-        vectorRegistry.configureCheckpoint(vectorDir);
         CommandEngine commandEngine = new CommandEngine(
                 CommandRegistry.createDefaultWithRuntime(
                         serverInfo::render, Map.copyOf(infoSections),
                         vectorRegistry,
                         observability.multimodel(), observability.vector(),
-                        aclPolicy, runtimeConfig, slowLog, snapshotCoordinator),
+                        aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, archiveStore),
                 syncStorage, executor, memoryManager::isOverLimit, aclPolicy, slowLog);
         // 必须复用同一个 MetricsRegistry：否则 INFO 读取的实例与服务端
         // 实际埋点的实例不是同一个，qps/连接数会恒为 0（TD-082）
@@ -272,9 +314,16 @@ public final class Main {
         };
         ShutdownManager shutdownManager = new ShutdownManager(
                 server, metrics, walManager, memTable, config.tiering().drainTimeoutMillis(),
-                managementHttp, snapshotCoordinator, vectorCloser, executor, tiering, cold, walManager);
+                managementHttp, snapshotCoordinator, walArchiver, vectorCloser, executor, tiering, cold, walManager);
         server.start();
-        log.info("Tiering-KV listening on {}", server.boundPort());
+        io.tieringkv.network.tcp.NettyTransportFactory.TransportResolution transport = server.transportResolution();
+        if (transport.degraded()) {
+            log.info("Tiering-KV listening on {} (io_transport={}, requested={}, degraded=true, reason={})",
+                    server.boundPort(), transport.activeName(), transport.requestedMode(), transport.fallbackReason());
+        } else {
+            log.info("Tiering-KV listening on {} (io_transport={}, requested={})",
+                    server.boundPort(), transport.activeName(), transport.requestedMode());
+        }
         Runtime.getRuntime().addShutdownHook(new Thread(shutdownManager::shutdown));
         server.awaitTermination();
     }

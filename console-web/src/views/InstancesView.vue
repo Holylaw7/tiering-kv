@@ -6,6 +6,7 @@ import { instanceApi } from '@/api'
 import type { InstanceView } from '@/api/types'
 import { useInstanceStore } from '@/stores/instance'
 import { useAuthStore } from '@/stores/auth'
+import EmptyState from '@/components/EmptyState.vue'
 import StatCard from '@/components/StatCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import PageToolbar from '@/components/PageToolbar.vue'
@@ -106,6 +107,12 @@ async function remove(row: InstanceView) {
   await Promise.all([load(), store.load()])
 }
 
+function splitDateTime(ts?: string | null): [string, string] {
+  if (!ts) return ['—', '']
+  const parts = ts.trim().split(/[ T]/)
+  return parts.length >= 2 ? [parts[0], parts[1].slice(0, 8)] : [ts, '']
+}
+
 onMounted(load)
 </script>
 
@@ -114,11 +121,13 @@ onMounted(load)
     <div class="page-header">
       <div>
         <h2 class="page-title">实例管理</h2>
-        <p class="page-subtitle">纳管 Tiering-KV 实例，控制面通过 RESP 协议访问，不依赖内核进程内 API</p>
+        <p class="page-subtitle">纳管 Tiering-KV 实例，控制面通过 RESP 协议访问，不依赖内核进程内 API。</p>
       </div>
-      <el-button v-if="auth.canOperate" type="primary" @click="openCreate">
-        <el-icon><Plus /></el-icon> 纳管实例
-      </el-button>
+      <div class="header-actions">
+        <el-button v-if="auth.canOperate" type="primary" @click="openCreate">
+          <el-icon><Plus /></el-icon> 纳管实例
+        </el-button>
+      </div>
     </div>
 
     <div class="kpi-grid">
@@ -135,61 +144,85 @@ onMounted(load)
 
     <div class="panel">
       <PageToolbar meta="控制面通过独立 RESP 连接池访问，不共享存储引擎进程">
-        <el-button @click="load">
+        <el-button size="small" @click="load">
           <el-icon><Refresh /></el-icon> 刷新列表
         </el-button>
       </PageToolbar>
 
-      <el-table :data="rows" size="default">
-        <el-table-column prop="name" label="名称" min-width="140" />
-        <el-table-column label="地址" min-width="210">
-          <template #default="{ row }">
-            <div class="addr-cell">
-              <span class="mono">{{ row.host }}:{{ row.port }}</span>
-              <StatusBadge v-if="row.tlsEnabled" label="TLS" tone="accent" mono />
+      <div class="table-frame">
+        <el-table :data="rows" size="small">
+          <template #empty>
+            <div class="empty-pad">
+              <EmptyState title="尚未纳管实例" description="点击右上角「纳管实例」添加第一个 Tiering-KV 节点。" />
             </div>
           </template>
-        </el-table-column>
-        <el-table-column label="状态" width="110">
-          <template #default="{ row }">
-            <StatusBadge
-              :label="row.status"
-              :tone="row.status === 'UP' ? 'success' : row.status === 'DOWN' ? 'danger' : 'neutral'"
-              dot
-              mono
-            />
-          </template>
-        </el-table-column>
-        <el-table-column label="版本" width="110">
-          <template #default="{ row }">
-            <span class="mono">{{ row.version || '—' }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="口令" width="90">
-          <template #default="{ row }">
-            <StatusBadge v-if="row.hasPassword" label="已配置" tone="accent" />
-            <span v-else class="muted">无</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip />
-        <el-table-column prop="lastProbeAt" label="最近探测" width="170" />
-        <el-table-column label="操作" width="170" align="right">
-          <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="probe(row as InstanceView)">探测</el-button>
-            <el-button v-if="auth.canOperate" link type="primary" size="small" @click="openEdit(row as InstanceView)">编辑</el-button>
-            <el-button v-if="auth.isAdmin" link type="danger" size="small" @click="remove(row as InstanceView)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
+          <el-table-column prop="name" label="名称" min-width="124" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="name-strong">{{ row.name }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="地址" min-width="184">
+            <template #default="{ row }">
+              <div class="addr-cell">
+                <span class="mono addr-text">{{ row.host }}:{{ row.port }}</span>
+                <StatusBadge v-if="row.tlsEnabled" label="TLS" tone="accent" mono />
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="94">
+            <template #default="{ row }">
+              <StatusBadge
+                :label="row.status"
+                :tone="row.status === 'UP' ? 'success' : row.status === 'DOWN' ? 'danger' : 'neutral'"
+                dot
+                mono
+              />
+            </template>
+          </el-table-column>
+          <el-table-column label="版本" width="76">
+            <template #default="{ row }">
+              <span class="mono muted">{{ row.version || '—' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="口令" width="84">
+            <template #default="{ row }">
+              <StatusBadge v-if="row.hasPassword" label="已配置" tone="accent" />
+              <span v-else class="muted">无</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="remark" label="备注" min-width="112" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="muted">{{ row.remark || '—' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="lastProbeAt" label="最近探测" width="108">
+            <template #default="{ row }">
+              <div class="time-stack mono num">
+                <span class="time-date">{{ splitDateTime(row.lastProbeAt)[0] }}</span>
+                <span v-if="splitDateTime(row.lastProbeAt)[1]" class="time-clock">{{ splitDateTime(row.lastProbeAt)[1] }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="166" align="right">
+            <template #default="{ row }">
+              <div class="action-bar">
+                <el-button link type="primary" size="small" @click="probe(row as InstanceView)">探测</el-button>
+                <el-button v-if="auth.canOperate" link type="primary" size="small" @click="openEdit(row as InstanceView)">编辑</el-button>
+                <el-button v-if="auth.isAdmin" link type="danger" size="small" @click="remove(row as InstanceView)">删除</el-button>
+              </div>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
     </div>
 
-    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑实例' : '纳管实例'" width="480px">
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="90px">
+    <el-dialog v-model="dialogVisible" :title="editingId ? '编辑实例' : '纳管实例'" width="480px" append-to-body>
+      <el-form ref="formRef" :model="form" :rules="rules" label-width="92px">
         <el-form-item label="名称" prop="name">
           <el-input v-model="form.name" placeholder="如 local-6379" />
         </el-form-item>
         <el-form-item label="主机" prop="host">
-          <el-input v-model="form.host" placeholder="127.0.0.1" />
+          <el-input v-model="form.host" class="mono" placeholder="127.0.0.1" />
         </el-form-item>
         <el-form-item label="端口" prop="port">
           <el-input-number v-model="form.port" :min="1" :max="65535" controls-position="right" />
@@ -214,6 +247,7 @@ onMounted(load)
             v-model="form.tlsCaCert"
             type="textarea"
             :rows="4"
+            class="mono"
             placeholder="可选 PEM 格式根证书（留空使用系统信任库或保留已存证书）"
           />
         </el-form-item>
@@ -227,13 +261,69 @@ onMounted(load)
 </template>
 
 <style scoped>
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.table-frame {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.empty-pad {
+  padding: 10px 16px;
+}
+
+.name-strong {
+  font-weight: 500;
+  color: var(--text);
+}
+
 .addr-cell {
   display: inline-flex;
   align-items: center;
   gap: 8px;
 }
 
+.addr-text {
+  color: var(--text-2);
+}
+
 .muted {
   color: var(--text-3);
+  font-size: var(--text-xs);
+}
+
+.time-stack {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.4;
+}
+
+.time-date {
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.time-clock {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.action-bar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.action-bar :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 </style>

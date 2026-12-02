@@ -95,58 +95,60 @@ watch(
     <div v-loading="loading" class="tables">
       <div class="tables-head">
         <p class="tables-note">
-          数据来自 <span class="mono">INFO sstables</span>（按需读取）。键数为表条目累加，
+          数据来自 <span class="code-chip">INFO sstables</span>（按需读取）。键数为表条目累加，
           含历史版本，不是去重后的键数。
         </p>
-        <span class="order-badge" :title="keyOrderHint">{{ keyOrderLabel }}</span>
+        <span class="order-badge mono" :title="keyOrderHint">{{ keyOrderLabel }}</span>
       </div>
       <div v-if="errorText" class="tables-error">{{ errorText }}</div>
       <template v-else>
         <div class="tables-summary">
-          <span>{{ totals.count }} 张表</span>
-          <span class="num">{{ formatBytes(totals.totalBytes) }}</span>
-          <span class="num">{{ formatNumber(totals.totalEntries) }} entries</span>
+          <span class="sum-pill num">{{ totals.count }} 张表</span>
+          <span class="sum-pill num">{{ formatBytes(totals.totalBytes) }}</span>
+          <span class="sum-pill num">{{ formatNumber(totals.totalEntries) }} entries</span>
           <span v-if="tableList.length > pageSize" class="tables-hint">
             排序作用于全部 {{ tableList.length }} 张表，分页仅影响展示
           </span>
         </div>
-        <el-table
-          :data="pagedTables"
-          size="small"
-          empty-text="冷层暂无 SSTable"
-          :default-sort="{ prop: 'id', order: 'ascending' }"
-          @sort-change="onSortChange"
-        >
-          <el-table-column prop="id" label="ID" width="86" sortable="custom">
-            <template #default="{ row }"><span class="mono">#{{ row.id }}</span></template>
-          </el-table-column>
-          <el-table-column prop="keys" label="键数" width="118" align="right" sortable="custom">
-            <template #default="{ row }"><span class="num">{{ formatNumber(row.keys) }}</span></template>
-          </el-table-column>
-          <el-table-column prop="bytes" label="大小" width="110" align="right" sortable="custom">
-            <template #default="{ row }"><span class="num">{{ formatBytes(row.bytes) }}</span></template>
-          </el-table-column>
-          <el-table-column label="键范围（字节序）" min-width="250">
-            <template #default="{ row }">
-              <el-tooltip placement="top-start" :show-after="300">
-                <template #content>
-                  <div class="range-full">
-                    <div>first: {{ row.firstKey || '(空)' }}</div>
-                    <div>last: {{ row.lastKey || '(空)' }}</div>
-                    <div class="range-raw">first_b64: {{ row.firstKeyBase64 || '(空)' }}</div>
-                    <div class="range-raw">last_b64: {{ row.lastKeyBase64 || '(空)' }}</div>
-                  </div>
-                </template>
-                <span class="mono range">{{ row.firstKey || '—' }} … {{ row.lastKey || '—' }}</span>
-              </el-tooltip>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="96" align="right">
-            <template #default="{ row }">
-              <button class="link-btn" type="button" @click="copyRange(row as SstableTable)">复制 Key</button>
-            </template>
-          </el-table-column>
-        </el-table>
+        <div class="tables-frame">
+          <el-table
+            :data="pagedTables"
+            size="small"
+            empty-text="冷层暂无 SSTable"
+            :default-sort="{ prop: 'id', order: 'ascending' }"
+            @sort-change="onSortChange"
+          >
+            <el-table-column prop="id" label="ID" width="86" sortable="custom">
+              <template #default="{ row }"><span class="mono">#{{ row.id }}</span></template>
+            </el-table-column>
+            <el-table-column prop="keys" label="键数" width="118" align="right" sortable="custom">
+              <template #default="{ row }"><span class="num">{{ formatNumber(row.keys) }}</span></template>
+            </el-table-column>
+            <el-table-column prop="bytes" label="大小" width="110" align="right" sortable="custom">
+              <template #default="{ row }"><span class="num">{{ formatBytes(row.bytes) }}</span></template>
+            </el-table-column>
+            <el-table-column label="键范围（字节序）" min-width="250">
+              <template #default="{ row }">
+                <el-tooltip placement="top-start" :show-after="300">
+                  <template #content>
+                    <div class="range-full">
+                      <div>first: {{ row.firstKey || '(空)' }}</div>
+                      <div>last: {{ row.lastKey || '(空)' }}</div>
+                      <div class="range-raw">first_b64: {{ row.firstKeyBase64 || '(空)' }}</div>
+                      <div class="range-raw">last_b64: {{ row.lastKeyBase64 || '(空)' }}</div>
+                    </div>
+                  </template>
+                  <span class="mono range">{{ row.firstKey || '—' }} … {{ row.lastKey || '—' }}</span>
+                </el-tooltip>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="96" align="right">
+              <template #default="{ row }">
+                <button class="link-btn" type="button" @click="copyRange(row as SstableTable)">复制 Key</button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
         <el-pagination
           v-if="tableList.length > pageSize"
           v-model:current-page="page"
@@ -164,7 +166,7 @@ watch(
 .tables {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .tables-head {
@@ -176,43 +178,62 @@ watch(
 
 .tables-note {
   margin: 0;
-  font-size: 11.5px;
-  line-height: 1.7;
-  color: var(--text-3);
+  font-size: var(--text-xs);
+  line-height: 1.65;
+  color: var(--text-2);
 }
 
 .order-badge {
   flex: none;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface-2);
-  font-size: 10.5px;
-  letter-spacing: 0.04em;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: 0.02em;
   color: var(--text-2);
 }
 
 .tables-error {
   padding: 12px 14px;
-  border: 1px solid #f3cfcf;
+  border: 1px solid var(--danger-line);
   border-radius: var(--radius-sm);
   background: var(--danger-soft);
   color: var(--danger);
-  font-size: 12px;
+  font-size: var(--text-sm);
 }
 
 .tables-summary {
   display: flex;
-  gap: 18px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--line-soft);
-  font-size: 12px;
-  color: var(--text-2);
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sum-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-1);
 }
 
 .tables-hint {
   margin-left: auto;
+  font-size: var(--text-xs);
   color: var(--text-3);
+}
+
+.tables-frame {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
 }
 
 .tables-pager {
@@ -220,20 +241,20 @@ watch(
 }
 
 .range {
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--text-2);
 }
 
 .range-full {
   max-width: 420px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   line-height: 1.6;
   word-break: break-all;
 }
 
 .range-raw {
-  color: rgba(255, 255, 255, 0.6);
-  font-family: var(--font-mono, monospace);
+  opacity: 0.7;
+  font-family: var(--font-mono);
 }
 
 .link-btn {
@@ -242,10 +263,12 @@ watch(
   background: transparent;
   color: var(--accent);
   font-size: inherit;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .link-btn:hover {
+  color: var(--accent-hover);
   text-decoration: underline;
 }
 </style>

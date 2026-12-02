@@ -15,6 +15,8 @@ public final class TierWorkerPool implements AutoCloseable {
 
     private final ThreadPoolExecutor executor;
     private final AtomicInteger peakWorkers;
+    /** 精确在途任务计数（提交前递增、finally 递减），消除 ThreadPoolExecutor.getActiveCount()/getQueue() 瞬态空窗。 */
+    private final AtomicInteger inFlightTasks = new AtomicInteger();
 
     public TierWorkerPool(int workers, String poolName) {
         if (workers <= 0) {
@@ -38,15 +40,19 @@ public final class TierWorkerPool implements AutoCloseable {
 
     /** 提交任务；异常被包装捕获（不传播到调用方线程之外的线程）。 */
     public void execute(Runnable task) {
+        inFlightTasks.incrementAndGet();
         try {
             executor.execute(() -> {
                 try {
                     task.run();
                 } catch (Throwable t) {
                     // 隔离 worker 异常：记录并继续，不导致 server 退出
+                } finally {
+                    inFlightTasks.decrementAndGet();
                 }
             });
         } catch (RejectedExecutionException e) {
+            inFlightTasks.decrementAndGet();
             // 池已关闭：静默丢弃（控制器关闭阶段）
         }
     }
@@ -85,11 +91,11 @@ public final class TierWorkerPool implements AutoCloseable {
     /** 测试/关闭辅助：等待队列与活动任务清空。 */
     public boolean awaitIdle(long timeoutMillis) throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMillis;
-        while ((executor.getActiveCount() > 0 || executor.getQueue().size() > 0)
+        while ((inFlightTasks.get() > 0 || executor.getActiveCount() > 0 || !executor.getQueue().isEmpty())
                 && System.currentTimeMillis() < deadline) {
             Thread.sleep(5);
         }
-        return executor.getActiveCount() == 0 && executor.getQueue().isEmpty();
+        return inFlightTasks.get() == 0 && executor.getActiveCount() == 0 && executor.getQueue().isEmpty();
     }
 
     @Override

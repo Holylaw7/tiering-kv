@@ -5,6 +5,7 @@ import { BarChart, LineChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsOption } from 'echarts'
+import { ensureTkvChartTheme } from '@/utils/chartTheme'
 import { observeElementResize } from '@/utils/resizeObserver'
 
 echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
@@ -27,7 +28,8 @@ function render() {
 
 onMounted(() => {
   if (container.value) {
-    chart = echarts.init(container.value, undefined, { renderer: 'canvas' })
+    const themeName = ensureTkvChartTheme((name, theme) => echarts.registerTheme(name, theme))
+    chart = echarts.init(container.value, themeName, { renderer: 'canvas' })
     render()
     stopResizeObserver = observeElementResize(container.value, () => chart?.resize(), 50)
   }
@@ -47,35 +49,58 @@ onBeforeUnmount(() => {
 <template>
   <section class="panel chart">
     <header class="head">
-      <h3 class="title">{{ title }}</h3>
-      <span v-if="hint" class="hint">{{ hint }}</span>
+      <div class="head-left">
+        <h3 class="title">{{ title }}</h3>
+        <span v-if="hint" class="hint num">{{ hint }}</span>
+      </div>
+      <div class="head-extra">
+        <slot name="extra" />
+      </div>
     </header>
-    <div ref="container" class="canvas" :style="{ height: height || '240px' }"></div>
+    <div ref="container" class="canvas" :style="{ height: height || '236px' }"></div>
   </section>
 </template>
 
 <style scoped>
 .chart {
-  padding: 14px 16px 10px;
+  padding: 15px 18px 12px;
+  transition: border-color var(--dur) var(--ease);
+}
+
+.chart:hover {
+  border-color: var(--line-strong);
 }
 
 .head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 6px;
+  margin-bottom: 10px;
+}
+
+.head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.head-extra:empty {
+  display: none;
 }
 
 .title {
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text);
 }
 
 .hint {
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--text-3);
 }
 

@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntSupplier;
 
 /**
  * Micrometer / Prometheus 自定义业务指标绑定器（v6.4.0 D2）。
@@ -169,6 +170,44 @@ public class ConsoleMetricsBinder {
                 .tag("success", Boolean.toString(success))
                 .register(registry)
                 .increment();
+    }
+
+    /** 记录 JWT 用户状态短期缓存访问结果（Wave 4 S5：hit / miss / stale_refresh / bypass / evict）。 */
+    public void recordJwtCacheRequest(String result) {
+        Counter.builder("tieringkv_console_jwt_cache_requests_total")
+                .description("Cumulative JWT auth state short-cache lookups and evictions by result")
+                .tag("result", safeTag(result))
+                .register(registry)
+                .increment();
+    }
+
+    /** 注册 JWT 用户状态缓存当前条目数 Gauge。 */
+    public void registerJwtCacheSizeGauge(IntSupplier sizeSupplier) {
+        if (sizeSupplier == null) {
+            return;
+        }
+        Gauge.builder("tieringkv_console_jwt_cache_size", sizeSupplier, IntSupplier::getAsInt)
+                .description("Current number of entries in the JWT auth state short-cache")
+                .register(registry);
+    }
+
+    /** 记录 SSE 实时推送生命周期与事件计数（Wave 4 U1-b）。 */
+    public void recordSseEvent(String type) {
+        Counter.builder("tieringkv_console_sse_events_total")
+                .description("Cumulative SSE stream lifecycle and push events by type")
+                .tag("type", safeTag(type))
+                .register(registry)
+                .increment();
+    }
+
+    /** 注册当前活跃 SSE 连接数 Gauge。 */
+    public void registerSseActiveGauge(IntSupplier activeSupplier) {
+        if (activeSupplier == null) {
+            return;
+        }
+        Gauge.builder("tieringkv_console_sse_connections_active", activeSupplier, IntSupplier::getAsInt)
+                .description("Current active SSE dashboard stream connections on this replica")
+                .register(registry);
     }
 
     private InstanceMetricState stateFor(DbInstance instance) {

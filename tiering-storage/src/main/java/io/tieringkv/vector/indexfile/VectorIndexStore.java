@@ -6,12 +6,19 @@ import io.tieringkv.vector.hnsw.HnswIndex;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * 向量索引存储闭环（ADR-0319）：内存 VectorStore + 文件 checkpoint。
+ * 向量索引存储闭环（ADR-0319 + ADR-0376 COW 一致快照）：内存 VectorStore + 文件 checkpoint。
  *
- * <p>put/delete 走低延迟内存路径；{@link #checkpoint} 原子落盘
+ * <p>put/delete 走低延迟内存路径；{@link #beginSnapshot()} 以 O(1) Copy-on-Write 预像机制
+ * 在微秒级屏障内锁死切面，屏障外无阻塞物化；{@link #checkpoint} 原子落盘
  * （temp + fsync + rename）；{@link #load} 校验 CRC 后重建；
  * {@link #rebuildIndex} 从唯一向量集重建 HNSW 分层。
  */
@@ -19,6 +26,8 @@ public final class VectorIndexStore {
 
     private final int maxLevel;
     private final VectorStore store = new VectorStore();
+    private final Object snapshotLock = new Object();
+    private volatile VectorSnapshotSession activeSnapshot;
     private volatile int dim;
 
     public VectorIndexStore(int maxLevel) {
@@ -26,14 +35,108 @@ public final class VectorIndexStore {
     }
 
     public void put(Embedding embedding) {
-        store.put(embedding);
-        if (dim == 0 && embedding.values().length > 0) {
-            dim = embedding.values().length;
+        synchronized (snapshotLock) {
+            VectorSnapshotSession snap = activeSnapshot;
+            if (snap != null) {
+                snap.recordPreImage(embedding.id(), store.get(embedding.id()));
+            }
+            store.put(embedding);
+            if (dim == 0 && embedding.values().length > 0) {
+                dim = embedding.values().length;
+            }
         }
     }
 
     public boolean delete(String id) {
-        return store.delete(id);
+        synchronized (snapshotLock) {
+            VectorSnapshotSession snap = activeSnapshot;
+            if (snap != null) {
+                snap.recordPreImage(id, store.get(id));
+            }
+            return store.delete(id);
+        }
+    }
+
+    public void clear() {
+        synchronized (snapshotLock) {
+            VectorSnapshotSession snap = activeSnapshot;
+            if (snap != null) {
+                for (Embedding existing : store.embeddings()) {
+                    snap.recordPreImage(existing.id(), existing);
+                }
+            }
+            store.clear();
+        }
+    }
+
+    /**
+     * 开启 O(1) Copy-on-Write 向量快照会话（ADR-0376）：
+     * 绝不遍历向量集合，绝不执行磁盘 I/O；并发写/删/清空自动登记预像。
+     */
+    public VectorSnapshotSession beginSnapshot() {
+        synchronized (snapshotLock) {
+            if (activeSnapshot != null) {
+                throw new IllegalStateException("vector snapshot session already active");
+            }
+            VectorSnapshotSession session = new VectorSnapshotSession(this, maxLevel, dim);
+            activeSnapshot = session;
+            return session;
+        }
+    }
+
+    /** 向量集合 Copy-on-Write 一致快照会话（ADR-0376）。 */
+    public static final class VectorSnapshotSession implements AutoCloseable {
+
+        private final VectorIndexStore owner;
+        private final int maxLevel;
+        private final int cutDim;
+        private final ConcurrentHashMap<String, Optional<Embedding>> preImage = new ConcurrentHashMap<>();
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private VectorSnapshotSession(VectorIndexStore owner, int maxLevel, int cutDim) {
+            this.owner = owner;
+            this.maxLevel = maxLevel;
+            this.cutDim = cutDim;
+        }
+
+        void recordPreImage(String id, Embedding existing) {
+            if (!closed.get() && id != null) {
+                preImage.putIfAbsent(id, Optional.ofNullable(existing));
+            }
+        }
+
+        /** 在屏障外无阻塞物化切面精确向量集（按 ID 字典序确定性输出）。 */
+        public VectorIndexFile.IndexData materialize() {
+            if (closed.get()) {
+                throw new IllegalStateException("vector snapshot session already closed");
+            }
+            Map<String, Embedding> entries = owner.store.copyEntries();
+            // 预像具有切面权威性：Optional.of(old) 还原旧值，Optional.empty() 剔除切面后新增 ID
+            for (Map.Entry<String, Optional<Embedding>> e : preImage.entrySet()) {
+                Optional<Embedding> original = e.getValue();
+                if (original.isPresent()) {
+                    entries.put(e.getKey(), original.get());
+                } else {
+                    entries.remove(e.getKey());
+                }
+            }
+            List<Embedding> sorted = new ArrayList<>(entries.values());
+            sorted.sort(Comparator.comparing(Embedding::id));
+            int effectiveDim = sorted.isEmpty() ? cutDim : sorted.get(0).values().length;
+            return new VectorIndexFile.IndexData(maxLevel, effectiveDim, sorted);
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                synchronized (owner.snapshotLock) {
+                    if (owner.activeSnapshot == this) {
+                        owner.activeSnapshot = null;
+                    }
+                }
+                preImage.clear();
+            }
+        }
     }
 
     public int size() {

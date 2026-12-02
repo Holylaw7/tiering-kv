@@ -20,16 +20,19 @@ defineProps<{
 
 <style scoped>
 .stat {
+  position: relative;
+  overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   padding: 14px 16px 13px;
   box-shadow: var(--shadow-card);
-  transition: border-color 0.14s var(--ease);
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
 }
 
 .stat:hover {
   border-color: var(--line-strong);
+  box-shadow: var(--shadow-raised);
 }
 
 .stat-top {
@@ -49,15 +52,15 @@ defineProps<{
 
 .value {
   margin-top: 8px;
-  font-size: 22px;
+  font-size: 23px;
   font-weight: 600;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
   color: var(--text);
-  line-height: 1.2;
+  line-height: 1.18;
 }
 
 .hint {
-  margin-top: 5px;
+  margin-top: 6px;
   font-size: var(--text-xs);
   color: var(--text-3);
   overflow: hidden;
@@ -65,8 +68,29 @@ defineProps<{
   white-space: nowrap;
 }
 
+/* 语义色顶缘细指示条（仅在非默认 tone 时出现，克制凸显状态） */
+.is-accent::before,
+.is-success::before,
+.is-warn::before,
+.is-danger::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+}
+
+.is-accent::before {
+  background: var(--accent);
+}
+
 .is-accent .value {
   color: var(--accent);
+}
+
+.is-success::before {
+  background: var(--success);
 }
 
 .is-success .value {
@@ -77,12 +101,20 @@ defineProps<{
   border-color: var(--warn-line);
 }
 
+.is-warn::before {
+  background: var(--warn);
+}
+
 .is-warn .value {
   color: var(--warn);
 }
 
 .is-danger {
   border-color: var(--danger-line);
+}
+
+.is-danger::before {
+  background: var(--danger);
 }
 
 .is-danger .value {

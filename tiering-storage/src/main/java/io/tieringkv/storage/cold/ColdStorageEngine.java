@@ -13,11 +13,16 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.Stream;
 
 /**
  * 冷存储引擎（ADR-0017）：pending 缓冲 + SSTable 列表 + Manifest。
@@ -64,6 +69,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private volatile boolean liveCountKnown;
     private Thread liveCountRefresher;
     private boolean closed;
+    private final int startupOrphansCleaned;
     /** Compaction 是否正在执行（INFO 用，TD-097）。 */
     private final java.util.concurrent.atomic.AtomicBoolean compacting =
             new java.util.concurrent.atomic.AtomicBoolean();
@@ -103,6 +109,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         List<SSTableMeta> loaded = manifestState.tables();
         tables.addAll(loaded);
         nextTableId = loaded.stream().mapToLong(SSTableMeta::id).max().orElse(0) + 1;
+        this.startupOrphansCleaned = sweepOrphanFilesOnStartup(config.directory(), loaded);
         this.compactionManager = new CompactionManager(this);
         if (ioStats != null) {
             ioStats.setMappedBytes(loaded.stream().mapToLong(SSTableMeta::fileSize).sum());
@@ -378,6 +385,16 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
+    /** 冷层是否持有任何待刷条目或 SSTable（O(1)，不触发 tablesSnapshot 复制）。 */
+    public boolean hasColdData() {
+        rwLock.readLock().lock();
+        try {
+            return !pending.isEmpty() || !tables.isEmpty();
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
     public List<SSTableMeta> tablesSnapshot() {
         tablesSnapshotCalls.incrementAndGet();
         rwLock.readLock().lock();
@@ -580,6 +597,171 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         });
     }
 
+    /**
+     * 真一致物理快照冷层固定句柄（ADR-0376）：
+     * 在 {@code rwLock.writeLock()} 下微秒级递增所有活跃 SSTable 的 {@code readerPins} 并浅拷贝 {@code pending}，
+     * 不触发磁盘刷盘；后台 Compaction 与 {@code clearToEpoch} 仍可并发推进，退休表因 Pin 保护而延迟删除，
+     * 直至 {@link #close()} 幂等释放后立即清扫。
+     */
+    public static final class ColdSnapshotPin implements AutoCloseable {
+
+        private final long clearEpoch;
+        private final List<KeyValueEntry> pendingSnapshot;
+        private final List<SSTableMeta> pinnedTables;
+        private final Path coldDirectory;
+        private final double bloomBitsPerKey;
+        private final int blockTargetBytes;
+        private final Runnable releaseAction;
+        private final AtomicBoolean released = new AtomicBoolean(false);
+
+        private ColdSnapshotPin(
+                long clearEpoch,
+                List<KeyValueEntry> pendingSnapshot,
+                List<SSTableMeta> pinnedTables,
+                Path coldDirectory,
+                double bloomBitsPerKey,
+                int blockTargetBytes,
+                Runnable releaseAction) {
+            this.clearEpoch = clearEpoch;
+            this.pendingSnapshot = List.copyOf(pendingSnapshot);
+            this.pinnedTables = List.copyOf(pinnedTables);
+            this.coldDirectory = coldDirectory;
+            this.bloomBitsPerKey = bloomBitsPerKey;
+            this.blockTargetBytes = blockTargetBytes;
+            this.releaseAction = releaseAction;
+        }
+
+        public long clearEpoch() {
+            return clearEpoch;
+        }
+
+        public List<KeyValueEntry> pendingSnapshot() {
+            return pendingSnapshot;
+        }
+
+        public List<SSTableMeta> pinnedTables() {
+            return pinnedTables;
+        }
+
+        public Path coldDirectory() {
+            return coldDirectory;
+        }
+
+        public double bloomBitsPerKey() {
+            return bloomBitsPerKey;
+        }
+
+        public int blockTargetBytes() {
+            return blockTargetBytes;
+        }
+
+        public boolean isReleased() {
+            return released.get();
+        }
+
+        @Override
+        public void close() {
+            if (released.compareAndSet(false, true)) {
+                releaseAction.run();
+            }
+        }
+    }
+
+    /**
+     * 在 {@code L4(rwLock.writeLock)} 内以 O(tables + pending) 纯内存开销捕获冷层一致切面并 Pin 全部活跃 SSTable。
+     * 严禁在锁内执行任何磁盘 I/O。
+     */
+    public ColdSnapshotPin acquireSnapshotPin() {
+        rwLock.writeLock().lock();
+        try {
+            ensureOpen();
+            List<KeyValueEntry> pendingCopy = new ArrayList<>(pending.values());
+            List<SSTableMeta> tableCopy = List.copyOf(tables);
+            List<Long> pinnedIds = new ArrayList<>(tableCopy.size());
+            for (SSTableMeta meta : tableCopy) {
+                readerPins.merge(meta.id(), 1, Integer::sum);
+                pinnedIds.add(meta.id());
+            }
+            return new ColdSnapshotPin(
+                    clearEpoch,
+                    pendingCopy,
+                    tableCopy,
+                    config.directory(),
+                    config.bloomBitsPerKey(),
+                    config.blockTargetBytes(),
+                    () -> releasePins(pinnedIds));
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    /** 诊断用：启动时从冷目录清扫掉的未入 MANIFEST 孤儿 `.sst` / `.tmp` 文件数量。 */
+    public int startupOrphansCleaned() {
+        return startupOrphansCleaned;
+    }
+
+    /** 诊断用：当前持有的 SSTable 读/快照总引用计数。 */
+    public int activePinCount() {
+        rwLock.readLock().lock();
+        try {
+            int total = 0;
+            for (Integer count : readerPins.values()) {
+                total += count;
+            }
+            return total;
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    /** 诊断用：等待 Pin 释放或延迟删除的退休 SSTable 条目数。 */
+    public int retiredReaderCount() {
+        rwLock.readLock().lock();
+        try {
+            return retiredReaders.size();
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    private static int sweepOrphanFilesOnStartup(Path directory, List<SSTableMeta> liveTables) {
+        if (!Files.isDirectory(directory)) {
+            return 0;
+        }
+        Set<String> liveNames = new HashSet<>(liveTables.size());
+        for (SSTableMeta meta : liveTables) {
+            liveNames.add(meta.fileName());
+        }
+        int cleaned = 0;
+        try (Stream<Path> files = Files.list(directory)) {
+            List<Path> candidates = files.toList();
+            for (Path file : candidates) {
+                if (!Files.isRegularFile(file)) {
+                    continue;
+                }
+                Path fileNamePath = file.getFileName();
+                if (fileNamePath == null) {
+                    continue;
+                }
+                String name = fileNamePath.toString();
+                boolean isOrphanSst = name.endsWith(".sst") && !liveNames.contains(name);
+                boolean isOrphanTmp = name.endsWith(".tmp");
+                if (isOrphanSst || isOrphanTmp) {
+                    try {
+                        if (Files.deleteIfExists(file)) {
+                            cleaned++;
+                        }
+                    } catch (IOException ignored) {
+                        // 启动清扫失败不阻断冷层打开，交由后续生命周期重试
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+            return cleaned;
+        }
+        return cleaned;
+    }
+
     private void releasePins(List<Long> pinnedIds) {
         if (pinnedIds.isEmpty()) {
             return;
@@ -608,14 +790,26 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         if (retiredReaders.isEmpty()) {
             return;
         }
-        java.util.Iterator<RetiredReader> it = retiredReaders.iterator();
+        ListIterator<RetiredReader> it = retiredReaders.listIterator();
         while (it.hasNext()) {
             RetiredReader retired = it.next();
             if (readerPins.getOrDefault(retired.id(), 0) > 0) {
                 continue;
             }
-            if (closeAndDeleteQuietly(retired.reader(), retired.path(), retired.id())) {
+            if (retired.reader() != null) {
+                try {
+                    retired.reader().close();
+                } catch (IOException ignored) {
+                }
+            }
+            try {
+                Files.deleteIfExists(retired.path());
                 it.remove();
+            } catch (IOException e) {
+                // Windows mmap 文件尚未解除映射：原地清空 reader 引用留待下次回收，避免 ConcurrentModificationException
+                if (retired.reader() != null) {
+                    it.set(new RetiredReader(retired.id(), null, retired.path()));
+                }
             }
         }
     }

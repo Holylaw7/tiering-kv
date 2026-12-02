@@ -55,15 +55,52 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
-        // 带 TTL 覆盖写时若冷层存在旧版本，需同步写冷层墓碑，防止热层过期后旧值复活
-        if (ttlMillis != NO_TTL && cold.entry(key) != null) {
-            cold.delete(key);
+        // 带 TTL 覆盖写时若冷层存在旧版本，需同步写冷层墓碑，防止热层过期后旧值复活；
+        // 有 WAL 时在 L3(keyLock) 内原子完成热写与冷层墓碑（L3 -> L4），消除快照切面竞态（ADR-0376）
+        if (ttlMillis != NO_TTL) {
+            if (walStorage != null) {
+                walStorage.walManager().withKeyLock(key, () -> {
+                    if (cold.entry(key) != null) {
+                        cold.delete(key);
+                    }
+                    delegate.put(key, value, ttlMillis);
+                });
+                return;
+            }
+            if (cold.entry(key) != null) {
+                cold.delete(key);
+            }
         }
         delegate.put(key, value, ttlMillis);
     }
 
     @Override
     public long applyWriteBatch(int shardHint, java.util.List<io.tieringkv.storage.WriteOp> ops) {
+        boolean needsColdSync = false;
+        if (cold.hasColdData()) {
+            for (int i = 0; i < ops.size(); i++) {
+                io.tieringkv.storage.WriteOp op = ops.get(i);
+                if (op.delete() || op.ttlMillis() != NO_TTL) {
+                    needsColdSync = true;
+                    break;
+                }
+            }
+        }
+        if (needsColdSync && walStorage != null) {
+            // 当批量包含删除/TTL 且冷层非空时，逐条走 L3 -> L4 原子路径，消除跨层切面竞态
+            long deletedMask = 0L;
+            for (int i = 0; i < ops.size(); i++) {
+                io.tieringkv.storage.WriteOp op = ops.get(i);
+                if (op.delete()) {
+                    if (delete(op.key()) && i < 64) {
+                        deletedMask |= (1L << i);
+                    }
+                } else {
+                    put(op.key(), op.value(), op.ttlMillis());
+                }
+            }
+            return deletedMask;
+        }
         long coldDeletedMask = 0L;
         for (int i = 0; i < ops.size(); i++) {
             io.tieringkv.storage.WriteOp op = ops.get(i);
@@ -109,6 +146,13 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public boolean delete(byte[] key) {
+        if (walStorage != null) {
+            return walStorage.walManager().withKeyLock(key, () -> deleteInternal(key));
+        }
+        return deleteInternal(key);
+    }
+
+    private boolean deleteInternal(byte[] key) {
         boolean removedHot = delegate.delete(key);
         boolean removedCold = false;
         KeyValueEntry entry = cold.entry(key);
@@ -217,6 +261,13 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public byte[] getDelete(byte[] key) {
+        if (walStorage != null) {
+            return walStorage.walManager().withKeyLock(key, () -> getDeleteInternal(key));
+        }
+        return getDeleteInternal(key);
+    }
+
+    private byte[] getDeleteInternal(byte[] key) {
         if (delegate.get(key) != null) {
             byte[] hotOld = atomic().getDelete(key);
             if (cold.entry(key) != null) {

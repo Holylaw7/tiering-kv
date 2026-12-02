@@ -1,21 +1,32 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Finished, Refresh, Setting, Upload } from '@element-plus/icons-vue'
+import { Refresh } from '@element-plus/icons-vue'
 import type { EChartsOption } from 'echarts'
 import { clusterApi } from '@/api'
 import type {
   ClusterTopologyView,
   K8sClusterListView,
-  K8sClusterSummary
+  K8sClusterSummary,
+  K8sTargetCreateRequest,
+  K8sTargetUpdateRequest,
+  K8sTargetView
 } from '@/api/types'
 import { useInstanceStore } from '@/stores/instance'
 import { useAuthStore } from '@/stores/auth'
+import {
+  CHART_AXIS_LABEL,
+  CHART_AXIS_LINE,
+  CHART_COLORS,
+  CHART_SPLIT_LINE,
+  CHART_TOOLTIP
+} from '@/utils/chartTheme'
 import ChartPanel from '@/components/ChartPanel.vue'
 import EmptyState from '@/components/EmptyState.vue'
-import PageToolbar from '@/components/PageToolbar.vue'
 import StatCard from '@/components/StatCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
+import K8sFederationPanel from '@/components/topology/K8sFederationPanel.vue'
+import K8sTargetDialog from '@/components/topology/K8sTargetDialog.vue'
 
 const store = useInstanceStore()
 const auth = useAuthStore()
@@ -24,11 +35,20 @@ const loading = ref(false)
 const topology = ref<ClusterTopologyView | null>(null)
 const topologyError = ref('')
 const k8sView = ref<K8sClusterListView | null>(null)
+const k8sTargets = ref<K8sTargetView[]>([])
+const selectedTargetKey = ref('')
+
+// K8s 联邦目标管理对话框
+const targetDialogVisible = ref(false)
+const editingTarget = ref<K8sTargetView | null>(null)
+const targetSaving = ref(false)
+const testingTargetKey = ref<string | null>(null)
 
 // K8s 扩容与滚动升级对话框（ref 避免 Volar 3.3 reactive 收窄退化）
 const scaleDialogVisible = ref(false)
 const scaleSaving = ref(false)
 const scaleForm = ref({
+  targetKey: '',
   name: '',
   storageReplicas: 3,
   gatewayReplicas: 1,
@@ -38,38 +58,93 @@ const scaleForm = ref({
 const upgradeDialogVisible = ref(false)
 const upgradeSaving = ref(false)
 const upgradeForm = ref({
+  targetKey: '',
   name: '',
   image: ''
 })
 
 const backingUpCluster = ref<string | null>(null)
 
+const isHorizontalSlotChart = computed(() => (topology.value?.regions?.length ?? 0) > 6)
+
+const slotChartHeight = computed(() => {
+  const count = topology.value?.regions?.length ?? 0
+  if (count <= 6) return '256px'
+  return `${Math.min(480, Math.max(256, count * 30 + 56))}px`
+})
+
 const slotChartOption = computed<EChartsOption>(() => {
   const regions = topology.value?.regions ?? []
+  if (isHorizontalSlotChart.value) {
+    return {
+      backgroundColor: 'transparent',
+      tooltip: {
+        ...CHART_TOOLTIP,
+        axisPointer: { type: 'shadow' }
+      },
+      grid: { left: 168, right: 28, top: 18, bottom: 32 },
+      xAxis: {
+        type: 'value',
+        name: 'HashSlots',
+        nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 10 },
+        axisLabel: CHART_AXIS_LABEL,
+        splitLine: CHART_SPLIT_LINE,
+        axisLine: { show: false }
+      },
+      yAxis: {
+        type: 'category',
+        inverse: true,
+        data: regions.map((r) => `${r.regionId} (${r.host}:${r.port})`),
+        axisLabel: { ...CHART_AXIS_LABEL, interval: 0 },
+        axisLine: CHART_AXIS_LINE,
+        axisTick: { show: false }
+      },
+      series: [
+        {
+          name: '槽位数',
+          type: 'bar',
+          barMaxWidth: 18,
+          data: regions.map((r) => r.slotCount),
+          itemStyle: {
+            color: CHART_COLORS.accent,
+            borderRadius: [0, 4, 4, 0]
+          }
+        }
+      ]
+    }
+  }
   return {
+    backgroundColor: 'transparent',
     tooltip: {
-      trigger: 'axis',
+      ...CHART_TOOLTIP,
       axisPointer: { type: 'shadow' }
     },
-    grid: { left: 54, right: 20, top: 20, bottom: 32 },
+    grid: { left: 60, right: 20, top: 28, bottom: 40 },
     xAxis: {
       type: 'category',
-      data: regions.map((r) => `${r.regionId} (${r.host}:${r.port})`),
-      axisLabel: { color: '#94a3b8', fontSize: 11 }
+      data: regions.map((r) => `${r.regionId}\n${r.host}:${r.port}`),
+      axisLabel: { ...CHART_AXIS_LABEL, lineHeight: 15, interval: 0 },
+      axisLine: CHART_AXIS_LINE,
+      axisTick: { show: false }
     },
     yAxis: {
       type: 'value',
       name: 'HashSlots',
-      axisLabel: { color: '#94a3b8', fontSize: 11 },
-      splitLine: { lineStyle: { color: 'rgba(148,163,184,0.14)' } }
+      nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 10 },
+      axisLabel: CHART_AXIS_LABEL,
+      splitLine: CHART_SPLIT_LINE,
+      axisLine: { show: false }
     },
     series: [
       {
         name: '槽位数',
         type: 'bar',
-        barMaxWidth: 52,
+        barMaxWidth: 48,
         data: regions.map((r) => r.slotCount),
-        itemStyle: { borderRadius: [4, 4, 0, 0] }
+        itemStyle: {
+          color: CHART_COLORS.accent,
+          borderRadius: [4, 4, 0, 0]
+        }
       }
     ]
   }
@@ -81,11 +156,27 @@ const lastSaveText = computed(() => {
   return new Date(p.lastSaveTime * 1000).toLocaleString('zh-CN', { hour12: false })
 })
 
+const federationHint = computed(() => {
+  if (!k8sView.value?.enabled) return '纯 JDK HttpClient · 零外部依赖'
+  const statuses = k8sView.value.targetStatuses ?? []
+  if (statuses.length > 1) {
+    const ok = statuses.filter((s) => s.reachable).length
+    return `${ok}/${statuses.length} 目标在线`
+  }
+  return `命名空间 ${k8sView.value.namespace || 'tiering-kv'}`
+})
+
 async function load() {
   loading.value = true
   topologyError.value = ''
   try {
     const tasks: Array<Promise<void>> = [
+      clusterApi.k8sTargets().then((res) => {
+        k8sTargets.value = res
+        if (selectedTargetKey.value && !res.some((t) => t.targetKey === selectedTargetKey.value)) {
+          selectedTargetKey.value = ''
+        }
+      }),
       clusterApi.k8sClusters().then((res) => {
         k8sView.value = res
       })
@@ -111,8 +202,71 @@ async function load() {
   }
 }
 
+function openCreateTarget() {
+  editingTarget.value = null
+  targetDialogVisible.value = true
+}
+
+function openEditTarget(target: K8sTargetView) {
+  editingTarget.value = target
+  targetDialogVisible.value = true
+}
+
+async function handleCreateTarget(payload: K8sTargetCreateRequest) {
+  targetSaving.value = true
+  try {
+    await clusterApi.createK8sTarget(payload)
+    ElMessage.success(`已接入联邦目标「${payload.displayName}」`)
+    targetDialogVisible.value = false
+    await load()
+  } finally {
+    targetSaving.value = false
+  }
+}
+
+async function handleUpdateTarget(targetKey: string, payload: K8sTargetUpdateRequest) {
+  targetSaving.value = true
+  try {
+    await clusterApi.updateK8sTarget(targetKey, payload)
+    ElMessage.success(`已更新联邦目标「${targetKey}」并重建客户端缓存`)
+    targetDialogVisible.value = false
+    await load()
+  } finally {
+    targetSaving.value = false
+  }
+}
+
+async function handleDeleteTarget(target: K8sTargetView) {
+  await ElMessageBox.confirm(
+    `确认删除联邦目标「${target.displayName} (${target.targetKey})」？删除后将立即清理其客户端缓存，不影响远端 K8s 集群运行。`,
+    '删除联邦目标',
+    { type: 'warning' }
+  )
+  await clusterApi.deleteK8sTarget(target.targetKey)
+  ElMessage.success(`已移除联邦目标 ${target.targetKey}`)
+  if (selectedTargetKey.value === target.targetKey) {
+    selectedTargetKey.value = ''
+  }
+  await load()
+}
+
+async function handleTestTarget(targetKey: string) {
+  testingTargetKey.value = targetKey
+  try {
+    const res = await clusterApi.testK8sTarget(targetKey)
+    if (res.reachable) {
+      ElMessage.success(`目标 ${res.displayName} 连通正常（${res.latencyMs}ms，发现 ${res.clusterCount} 套集群）`)
+    } else {
+      ElMessage.error(`目标 ${res.displayName} 探测失败：${res.error || '不可达'}`)
+    }
+  } finally {
+    testingTargetKey.value = null
+  }
+}
+
 function openScale(row: K8sClusterSummary) {
   scaleForm.value = {
+    targetKey: row.targetKey || '',
     name: row.name,
     storageReplicas: row.storageReplicas,
     gatewayReplicas: row.gatewayReplicas,
@@ -124,11 +278,15 @@ function openScale(row: K8sClusterSummary) {
 async function submitScale() {
   scaleSaving.value = true
   try {
-    await clusterApi.scaleK8sCluster(scaleForm.value.name, {
-      storageReplicas: scaleForm.value.storageReplicas,
-      gatewayReplicas: scaleForm.value.gatewayReplicas,
-      metadataReplicas: scaleForm.value.metadataReplicas
-    })
+    await clusterApi.scaleK8sCluster(
+      scaleForm.value.name,
+      {
+        storageReplicas: scaleForm.value.storageReplicas,
+        gatewayReplicas: scaleForm.value.gatewayReplicas,
+        metadataReplicas: scaleForm.value.metadataReplicas
+      },
+      scaleForm.value.targetKey || undefined
+    )
     ElMessage.success(`已下发 ${scaleForm.value.name} 在线扩缩容指令，Operator 正在协调`)
     scaleDialogVisible.value = false
     await load()
@@ -139,6 +297,7 @@ async function submitScale() {
 
 function openUpgrade(row: K8sClusterSummary) {
   upgradeForm.value = {
+    targetKey: row.targetKey || '',
     name: row.name,
     image: row.image || ''
   }
@@ -152,7 +311,11 @@ async function submitUpgrade() {
   }
   upgradeSaving.value = true
   try {
-    await clusterApi.upgradeK8sCluster(upgradeForm.value.name, upgradeForm.value.image.trim())
+    await clusterApi.upgradeK8sCluster(
+      upgradeForm.value.name,
+      upgradeForm.value.image.trim(),
+      upgradeForm.value.targetKey || undefined
+    )
     ElMessage.success(`已触发 ${upgradeForm.value.name} 镜像滚动升级`)
     upgradeDialogVisible.value = false
     await load()
@@ -162,14 +325,16 @@ async function submitUpgrade() {
 }
 
 async function triggerK8sBackup(row: K8sClusterSummary) {
+  const targetLabel = row.targetName || row.targetKey || 'default'
   await ElMessageBox.confirm(
-    `确认为集群「${row.name}」通过 Operator CR 注解触发按需备份 Job？`,
+    `确认为目标「${targetLabel}」中的集群「${row.name}」通过 Operator CR 注解触发按需备份 Job？`,
     '触发按需备份',
     { type: 'info' }
   )
-  backingUpCluster.value = row.name
+  const key = `${row.targetKey || 'default'}:${row.name}`
+  backingUpCluster.value = key
   try {
-    const res = await clusterApi.backupK8sCluster(row.name)
+    const res = await clusterApi.backupK8sCluster(row.name, row.targetKey || undefined)
     ElMessage.success(res.message)
     await load()
   } finally {
@@ -191,8 +356,9 @@ onMounted(load)
         </p>
       </div>
       <div class="header-actions">
-        <el-button @click="load">
-          <el-icon><Refresh /></el-icon> 刷新拓扑
+        <el-button size="small" @click="load">
+          <el-icon><Refresh /></el-icon>
+          <span>刷新拓扑</span>
         </el-button>
       </div>
     </div>
@@ -224,10 +390,10 @@ onMounted(load)
         :hint="topology?.persistence ? `最近快照：${lastSaveText}` : '实时 Keyspace 聚合'"
       />
       <StatCard
-        label="K8s Operator 桥接"
+        label="K8s 多集群联邦"
         :value="k8sView?.enabled ? `${k8sView.clusters.length} 套集群` : '未接入'"
         :tone="k8sView?.enabled ? 'success' : 'default'"
-        :hint="k8sView?.enabled ? `命名空间 ${k8sView.namespace}` : '纯 JDK HttpClient · 零外部依赖'"
+        :hint="federationHint"
       />
     </div>
 
@@ -236,160 +402,105 @@ onMounted(load)
         title="16384 HashSlot 分片分布"
         :hint="topology?.distributed ? 'CRC16(key) % N 均匀路由' : '单机模式独占全部 16384 槽位'"
         :option="slotChartOption"
-        height="260px"
+        :height="slotChartHeight"
       />
 
-      <div class="panel card-pad">
-        <h3 class="section-title">Region 节点清单</h3>
+      <section class="panel flush region-panel">
+        <div class="section-head">
+          <h3 class="section-title">Region 节点清单</h3>
+          <span class="section-count num">{{ topology?.regions?.length ?? 0 }} 个分片</span>
+        </div>
         <el-table :data="topology?.regions ?? []" size="small">
           <template #empty>
-            <EmptyState title="暂无 Region 数据" description="请确保当前选中实例在线并支持 INFO 命令。" />
+            <div class="empty-pad">
+              <EmptyState title="暂无 Region 数据" description="请确保当前选中实例在线并支持 INFO 命令。" />
+            </div>
           </template>
-          <el-table-column prop="regionId" label="Region" width="110">
+          <el-table-column prop="regionId" label="Region" width="112">
             <template #default="{ row }">
               <StatusBadge :label="row.regionId" :tone="topology?.distributed ? 'accent' : 'neutral'" mono />
             </template>
           </el-table-column>
-          <el-table-column label="节点地址" min-width="180">
+          <el-table-column label="节点地址" min-width="176" show-overflow-tooltip>
             <template #default="{ row }">
-              <span class="mono">{{ row.host }}:{{ row.port }}</span>
+              <span class="mono addr-text">{{ row.host }}:{{ row.port }}</span>
             </template>
           </el-table-column>
           <el-table-column label="槽位数" width="90" align="right">
             <template #default="{ row }"><span class="num">{{ row.slotCount }}</span></template>
           </el-table-column>
-          <el-table-column label="占比" width="150">
+          <el-table-column label="占比" width="148">
             <template #default="{ row }">
               <div class="pct-cell">
                 <el-progress :percentage="Math.round(row.slotPercent)" :stroke-width="6" :show-text="false" style="width: 72px" />
-                <span class="mono">{{ row.slotPercent.toFixed(1) }}%</span>
+                <span class="mono num muted">{{ row.slotPercent.toFixed(1) }}%</span>
               </div>
             </template>
           </el-table-column>
         </el-table>
-      </div>
+      </section>
     </div>
 
-    <div v-if="topology?.transaction" class="panel card-pad gap-bottom">
-      <h3 class="section-title">Percolator 2PC 分布式事务实时指标（# Transaction）</h3>
+    <section v-if="topology?.transaction" class="panel gap-bottom">
+      <div class="panel-title">
+        <span>Percolator 2PC 分布式事务实时指标</span>
+        <span class="code-chip"># Transaction</span>
+      </div>
       <div class="txn-grid">
         <div class="metric-box">
           <span class="metric-label">累计提交</span>
-          <strong class="metric-val mono">{{ topology.transaction.committedTxn }}</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.committedTxn }}</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">活跃事务</span>
-          <strong class="metric-val mono">{{ topology.transaction.activeTxn }}</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.activeTxn }}</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">冲突 / 回滚</span>
-          <strong class="metric-val mono">{{ topology.transaction.conflictTxn }} / {{ topology.transaction.rollbackTxn }}</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.conflictTxn }} / {{ topology.transaction.rollbackTxn }}</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">平均提交延迟</span>
-          <strong class="metric-val mono">{{ topology.transaction.commitLatencyMs.toFixed(3) }} ms</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.commitLatencyMs.toFixed(3) }} ms</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">平均 Prewrite 延迟</span>
-          <strong class="metric-val mono">{{ topology.transaction.prepareLatencyMs.toFixed(3) }} ms</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.prepareLatencyMs.toFixed(3) }} ms</strong>
         </div>
         <div class="metric-box">
           <span class="metric-label">锁持有 / 网络重试</span>
-          <strong class="metric-val mono">{{ topology.transaction.lockCount }} / {{ topology.transaction.networkRetry }}</strong>
+          <strong class="metric-val mono num">{{ topology.transaction.lockCount }} / {{ topology.transaction.networkRetry }}</strong>
         </div>
       </div>
-    </div>
+    </section>
 
-    <div class="panel">
-      <PageToolbar
-        :meta="
-          k8sView?.enabled
-            ? `Kubernetes Operator 托管集群（命名空间 ${k8sView.namespace} · tieringkv.io/v1）`
-            : 'Kubernetes Operator 桥接（纯 JDK HttpClient 直连，未启用时自动降级）'
-        "
-      >
-        <StatusBadge
-          :label="k8sView?.enabled ? 'K8s 已接入' : '未启用桥接'"
-          :tone="k8sView?.enabled ? 'success' : 'neutral'"
-          dot
-        />
-      </PageToolbar>
+    <K8sFederationPanel
+      :k8s-view="k8sView"
+      :targets="k8sTargets"
+      :selected-target-key="selectedTargetKey"
+      :is-admin="auth.isAdmin"
+      :can-operate="auth.canOperate"
+      :backing-up-cluster="backingUpCluster"
+      :testing-target-key="testingTargetKey"
+      @select-target="selectedTargetKey = $event"
+      @open-create-target="openCreateTarget"
+      @open-edit-target="openEditTarget"
+      @delete-target="handleDeleteTarget"
+      @test-target="handleTestTarget"
+      @scale="openScale"
+      @upgrade="openUpgrade"
+      @backup="triggerK8sBackup"
+    />
 
-      <div v-if="k8sView && !k8sView.enabled" class="k8s-disabled">
-        <el-alert
-          type="info"
-          show-icon
-          :closable="false"
-          :title="k8sView.message || '当前控制面未开启 Kubernetes Operator 桥接'"
-          description="部署在 Kubernetes 中时，配置环境变量 CONSOLE_K8S_ENABLED=true 并为控制台 Pod 绑定 TieringKVCluster RBAC 权限，即可在页面直接完成扩缩容、镜像滚动升级与按需备份。"
-        />
-      </div>
+    <K8sTargetDialog
+      v-model="targetDialogVisible"
+      :editing-target="editingTarget"
+      :saving="targetSaving"
+      @create="handleCreateTarget"
+      @update="handleUpdateTarget"
+    />
 
-      <el-table v-else :data="k8sView?.clusters ?? []" size="small">
-        <template #empty>
-          <EmptyState title="当前命名空间暂无 TieringKVCluster CR" description="可使用 kubectl apply -f deploy/operator/kind-cluster-sample.yaml 创建集群。" />
-        </template>
-        <el-table-column prop="name" label="集群名称" min-width="130">
-          <template #default="{ row }"><span class="mono">{{ row.name }}</span></template>
-        </el-table-column>
-        <el-table-column label="状态" width="110">
-          <template #default="{ row }">
-            <StatusBadge
-              :label="row.phase"
-              :tone="row.phase === 'READY' ? 'success' : row.phase === 'FAILED' ? 'danger' : 'warn'"
-              dot
-              mono
-            />
-          </template>
-        </el-table-column>
-        <el-table-column label="副本就绪 (Meta / Storage / GW)" width="200">
-          <template #default="{ row }">
-            <span class="mono">
-              {{ row.readyMetadata }}/{{ row.metadataReplicas }} ·
-              {{ row.readyStorage }}/{{ row.storageReplicas }} ·
-              {{ row.readyGateway }}/{{ row.gatewayReplicas }}
-            </span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="image" label="运行镜像" min-width="210">
-          <template #default="{ row }"><span class="mono">{{ row.image || '—' }}</span></template>
-        </el-table-column>
-        <el-table-column label="最近备份" width="150">
-          <template #default="{ row }">
-            <StatusBadge
-              v-if="row.lastBackupStatus"
-              :label="row.lastBackupStatus"
-              :tone="row.lastBackupStatus === 'SUCCEEDED' ? 'success' : 'warn'"
-              mono
-            />
-            <span v-else class="muted">—</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="云原生操作" width="240">
-          <template #default="{ row }">
-            <el-button v-if="auth.isAdmin" link type="primary" size="small" @click="openScale(row as K8sClusterSummary)">
-              <el-icon><Setting /></el-icon> 扩缩容
-            </el-button>
-            <el-button v-if="auth.isAdmin" link type="warning" size="small" @click="openUpgrade(row as K8sClusterSummary)">
-              <el-icon><Upload /></el-icon> 滚动升级
-            </el-button>
-            <el-button
-              v-if="auth.canOperate"
-              link
-              type="primary"
-              size="small"
-              :loading="backingUpCluster === row.name"
-              @click="triggerK8sBackup(row as K8sClusterSummary)"
-            >
-              <el-icon><Finished /></el-icon> 按需备份
-            </el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </div>
-
-    <!-- 在线扩缩容对话框 -->
-    <el-dialog v-model="scaleDialogVisible" :title="`在线扩缩容：${scaleForm.name}`" width="440px">
+    <el-dialog v-model="scaleDialogVisible" :title="`在线扩缩容：${scaleForm.name}`" width="440px" append-to-body>
       <el-form label-width="116px" @submit.prevent>
         <el-form-item label="Storage 副本数">
           <el-input-number v-model="scaleForm.storageReplicas" :min="1" :max="32" />
@@ -407,8 +518,7 @@ onMounted(load)
       </template>
     </el-dialog>
 
-    <!-- 滚动升级镜像对话框 -->
-    <el-dialog v-model="upgradeDialogVisible" :title="`滚动升级镜像：${upgradeForm.name}`" width="500px">
+    <el-dialog v-model="upgradeDialogVisible" :title="`滚动升级镜像：${upgradeForm.name}`" width="500px" append-to-body>
       <el-form label-width="96px" @submit.prevent>
         <el-form-item label="目标镜像">
           <el-input v-model="upgradeForm.image" placeholder="例如 ghcr.io/holylaw7/tiering-kv:v6.2.0" />
@@ -429,7 +539,7 @@ onMounted(load)
 }
 
 .gap-bottom {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 
 .topology-grid {
@@ -444,14 +554,42 @@ onMounted(load)
   }
 }
 
-.card-pad {
-  padding: 14px 16px;
+.region-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px 12px;
 }
 
 .section-title {
-  margin: 0 0 10px;
-  font-size: 13px;
+  margin: 0;
+  font-size: var(--text-base);
   font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.section-count {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
+.empty-pad {
+  padding: 10px 18px;
+}
+
+.addr-text {
+  color: var(--text-2);
+}
+
+.name-strong {
+  font-weight: 500;
   color: var(--text);
 }
 
@@ -463,14 +601,14 @@ onMounted(load)
 
 .txn-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
   gap: 10px;
 }
 
 .metric-box {
-  padding: 10px 12px;
+  padding: 11px 14px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--line-soft);
+  border: 1px solid var(--line);
   background: var(--surface-2);
   display: flex;
   flex-direction: column;
@@ -484,11 +622,12 @@ onMounted(load)
 
 .metric-val {
   font-size: 15px;
+  font-weight: 600;
   color: var(--text);
 }
 
 .k8s-disabled {
-  padding: 14px 16px;
+  padding-top: 4px;
 }
 
 .muted {

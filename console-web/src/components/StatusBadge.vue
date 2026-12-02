@@ -34,18 +34,20 @@ const toneClass = computed(() => `tone-${props.tone}`)
   gap: 5px;
   height: 22px;
   padding: 0 8px;
-  border-radius: 5px;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--line);
-  background: var(--surface-3);
+  background: var(--surface-2);
   color: var(--text-2);
   font-size: var(--text-xs);
   font-weight: 500;
+  letter-spacing: 0.01em;
   line-height: 1;
   white-space: nowrap;
 }
 
 .status-badge.is-mono {
   font-family: var(--font-mono);
+  font-size: var(--text-xs);
 }
 
 .badge-dot {
@@ -82,7 +84,7 @@ const toneClass = computed(() => `tone-${props.tone}`)
 
 .tone-cache {
   background: var(--tier-cache-soft);
-  border-color: #bfe7e2;
-  color: var(--tier-cache);
+  border-color: var(--tier-cache-line);
+  color: var(--tier-cache-text);
 }
 </style>

@@ -6,11 +6,13 @@ import io.tieringkv.webconsole.repository.UserRepository;
 import io.tieringkv.webconsole.security.JwtService;
 import io.tieringkv.webconsole.security.LoginAttemptGuard;
 import io.tieringkv.webconsole.security.SecurityUtils;
+import io.tieringkv.webconsole.security.UserAuthStateCache;
 import io.tieringkv.webconsole.security.UserPrincipal;
 import io.tieringkv.webconsole.web.dto.ChangePasswordRequest;
 import io.tieringkv.webconsole.web.dto.LoginRequest;
 import io.tieringkv.webconsole.web.dto.LoginResponse;
 import io.tieringkv.webconsole.web.dto.UserView;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,6 +28,7 @@ public class AuthService {
     private final JwtService jwtService;
     private final AuditService auditService;
     private final LoginAttemptGuard attemptGuard;
+    private UserAuthStateCache authStateCache;
 
     public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder,
                        JwtService jwtService, AuditService auditService,
@@ -35,6 +38,11 @@ public class AuthService {
         this.jwtService = jwtService;
         this.auditService = auditService;
         this.attemptGuard = attemptGuard;
+    }
+
+    @Autowired(required = false)
+    void setAuthStateCache(UserAuthStateCache authStateCache) {
+        this.authStateCache = authStateCache;
     }
 
     @Transactional
@@ -74,6 +82,7 @@ public class AuthService {
         attemptGuard.recordSuccess(username);
         user.setLastLoginAt(LocalDateTime.now());
         userRepository.save(user);
+        evictAuthCache(user.getId());
         String token = jwtService.issue(user);
         auditService.record("LOGIN", user.getUsername(), "登录成功", true);
         return new LoginResponse(token, jwtService.ttl().toSeconds(), UserView.of(user));
@@ -97,6 +106,7 @@ public class AuthService {
         user.setPassword(passwordEncoder.encode(request.newPassword()));
         user.bumpTokenVersion();
         userRepository.save(user);
+        evictAuthCache(user.getId());
         attemptGuard.recordSuccess(user.getUsername());
         auditService.record("PASSWORD_CHANGE", user.getUsername(), "自助修改并吊销旧令牌", true);
     }
@@ -109,7 +119,14 @@ public class AuthService {
                 .orElseThrow(() -> BusinessException.unauthorized("用户不存在"));
         user.bumpTokenVersion();
         userRepository.save(user);
+        evictAuthCache(user.getId());
         auditService.record("LOGOUT", user.getUsername(), "主动登出并吊销令牌", true);
+    }
+
+    private void evictAuthCache(Long userId) {
+        if (authStateCache != null) {
+            authStateCache.evictAfterCommit(userId);
+        }
     }
 
     public UserView currentUser() {

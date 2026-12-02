@@ -28,6 +28,22 @@ wal:
   io-mode: auto        # auto | nio | direct（auto 走预分配+fdatasync 最优均衡；direct 启用 Linux O_DIRECT 4KB 对齐写）
   preallocate: true    # 预分配段文件以消除追加写变更 inode.i_size 引发的元数据刷盘
   batch-max-entries: 64
+  # Wave 4 K3-2 / K3-3 WAL 与基线快照双后端连续归档配置（ADR-0377 / ADR-0378，默认关闭）
+  archive:
+    enabled: false
+    backend: local       # local | s3（纯 JDK 21 SigV4，兼容 RustFS/MinIO/AWS S3，默认 Path-Style）
+    archive-snapshots: true  # 开启归档时默认同步上传每次 BGSAVE 基线快照，闭合宿主机损毁异地 PITR
+    # local-dir: ./data/archive
+    # poll-interval-ms: 5000
+    # timeout-seconds: 60
+    # s3:
+    #   endpoint: http://rustfs:9000
+    #   region: us-east-1
+    #   bucket: tiering-kv-archive
+    #   prefix: prod/
+    #   path-style: true
+    #   auto-create-bucket: true
+    #   # 凭据推荐通过环境变量 TIERING_ARCHIVE_S3_ACCESS_KEY / TIERING_ARCHIVE_S3_SECRET_KEY 注入
 
 cache:
   block-size: 1024
@@ -45,6 +61,8 @@ storage:
   # wal-dir: ./data/wal
   # cold-dir: ./data/cold
   # migration-dir: ./data/migration
+  # snapshot-dir: ./data/snapshots
+  # max-retained-snapshots: 5   # 默认保留最近 5 份真一致物理快照；<=0 表示不自动清理（ADR-0376）
 
 vector:
   # index-dir: ./data/vector

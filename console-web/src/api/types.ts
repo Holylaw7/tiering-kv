@@ -302,6 +302,108 @@ export interface CheckpointStatusView {
   lastError?: string
 }
 
+export interface PitrSnapshotSummary {
+  snapshotId: string
+  createdAtEpochMillis: number
+  clearEpoch: number
+  walShardCount: number
+  memTableEntries: number
+  coldTableCount: number
+  localAvailable: boolean
+  archivedInStore: boolean
+}
+
+export interface PitrWindowView {
+  supported: boolean
+  archiveEnabled: boolean
+  archiveBackend: string
+  archiveLocation: string
+  earliestTimestampMillis: number
+  latestTimestampMillis: number
+  vectorScope: string
+  snapshots: PitrSnapshotSummary[]
+}
+
+export interface SnapshotVerifyView {
+  supported: boolean
+  valid: boolean
+  snapshotId?: string
+  createdAtEpochMillis: number
+  clearEpoch: number
+  walShardCount: number
+  memTableEntries: number
+  coldTableCount: number
+  fileCount: number
+  archivedInStore: boolean
+  errors: string[]
+}
+
+export interface PitrGapDetail {
+  shardId: number
+  fromSequence: number
+  toSequence: number
+  reason: string
+}
+
+export interface PitrPreviewRequest {
+  instanceId: number
+  targetMode: 'LATEST' | 'TIMESTAMP'
+  targetTimestampMillis?: number
+  baseSnapshotId?: string
+  targetDataDir: string
+}
+
+export interface PitrPreviewView {
+  valid: boolean
+  selectedSnapshotId?: string
+  snapshotSource?: string
+  targetMode: string
+  targetTimestampMillis: number
+  baseCreatedAtEpochMillis: number
+  baseClearEpoch: number
+  estimatedClearEpoch: number
+  clearBarriersCrossed: number
+  shardCount: number
+  segmentsToReplay: number
+  bytesToReplay: number
+  vectorScope: string
+  archiveBackend: string
+  archiveLocation: string
+  gaps: PitrGapDetail[]
+  error?: string
+  cliCommand: string
+}
+
+export interface PitrPlanApproveRequest {
+  instanceId: number
+  targetMode: 'LATEST' | 'TIMESTAMP'
+  targetTimestampMillis?: number
+  baseSnapshotId?: string
+  targetDataDir: string
+  confirmInstanceName: string
+  note?: string
+}
+
+export interface PitrPlanView {
+  id: number
+  instanceId: number
+  instanceName: string
+  baseSnapshotId: string
+  targetMode: string
+  targetTimestampMillis: number
+  targetDataDir: string
+  archiveBackend: string
+  archiveLocation: string
+  segmentsToReplay: number
+  clearBarriersCrossed: number
+  vectorScope: string
+  cliCommand: string
+  status: string
+  approvedBy: string
+  note?: string
+  createdAt: string
+}
+
 export type BackupScheduleMode = 'LOGICAL' | 'CHECKPOINT'
 
 export interface BackupScheduleView {
@@ -549,19 +651,90 @@ export interface K8sClusterSummary {
   backupScheduleCron?: string
   message?: string
   createdAt?: string
+  targetKey?: string
+  targetName?: string
+  region?: string
+  environment?: string
+}
+
+export interface K8sTargetStatusView {
+  targetKey: string
+  displayName: string
+  region?: string
+  environment?: string
+  namespace: string
+  source: 'DB' | 'ENV' | string
+  reachable: boolean
+  latencyMs: number
+  clusterCount: number
+  error?: string
 }
 
 export interface K8sClusterListView {
   enabled: boolean
-  namespace: string
-  apiServer: string
+  namespace?: string
+  apiServer?: string
   message?: string
   clusters: K8sClusterSummary[]
+  targetStatuses?: K8sTargetStatusView[]
 }
 
 export interface K8sBackupTriggerResult {
+  targetKey?: string
   clusterName: string
   namespace: string
   requestId: string
   message: string
+}
+
+export interface K8sTargetView {
+  id?: number
+  targetKey: string
+  displayName: string
+  region?: string
+  environment: string
+  apiServer: string
+  namespace: string
+  enabled: boolean
+  hasToken: boolean
+  hasCustomCa: boolean
+  source: 'DB' | 'ENV' | string
+  readOnly: boolean
+  createdBy?: string
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface K8sTargetCreateRequest {
+  targetKey: string
+  displayName: string
+  region?: string
+  environment?: string
+  apiServer: string
+  namespace: string
+  bearerToken: string
+  caCertPem?: string
+  enabled?: boolean
+}
+
+export interface K8sTargetUpdateRequest {
+  displayName: string
+  region?: string
+  environment?: string
+  apiServer: string
+  namespace: string
+  bearerToken?: string
+  caCertPem?: string
+  clearCaCert?: boolean
+  enabled?: boolean
+}
+
+export interface K8sTargetTestResult {
+  targetKey: string
+  displayName: string
+  reachable: boolean
+  latencyMs: number
+  clusterCount: number
+  httpStatus?: number
+  error?: string
 }

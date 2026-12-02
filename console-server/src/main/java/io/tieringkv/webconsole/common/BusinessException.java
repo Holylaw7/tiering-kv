@@ -41,6 +41,10 @@ public class BusinessException extends RuntimeException {
         return new BusinessException(429, 42900, message);
     }
 
+    public static BusinessException serviceUnavailable(String message) {
+        return new BusinessException(503, 50300, message);
+    }
+
     public int getStatus() {
         return status;
     }

@@ -95,7 +95,7 @@ onMounted(() => {
         <p class="page-subtitle">直连实例执行原始命令；危险命令由平台策略拦截并全程审计。</p>
       </div>
       <div class="head-actions">
-        <span class="session mono">
+        <span class="session code-chip mono">
           <span class="dot"></span>{{ store.selected?.host }}:{{ store.selected?.port }}
         </span>
         <el-button size="small" @click="clear">清空会话</el-button>
@@ -105,8 +105,9 @@ onMounted(() => {
     <div class="workspace">
       <section class="terminal">
         <header class="term-bar">
+          <span class="term-lights" aria-hidden="true"><i></i><i></i><i></i></span>
           <span class="term-title">会话 · {{ store.selected?.name ?? '未选择实例' }}</span>
-          <span class="term-meta mono">{{ entries.length }} 条命令</span>
+          <span class="term-meta mono num">{{ entries.length }} 条命令</span>
           <button class="term-action" type="button" @click="expanded = !expanded">
             {{ expanded ? '收起' : '展开' }}
           </button>
@@ -115,14 +116,14 @@ onMounted(() => {
         <div ref="outputRef" class="term-body mono" :class="{ expanded }">
           <div v-if="!entries.length" class="term-empty">
             <p class="term-empty-title">会话尚未开始</p>
-            <p class="term-empty-desc">输入命令后回车执行；下方快捷命令可直接点击。</p>
+            <p class="term-empty-desc">输入命令后回车执行；右侧快捷命令可直接点击。</p>
           </div>
 
           <div v-for="(entry, index) in entries" :key="index" class="entry">
             <div class="cmd">
               <span class="prompt">{{ store.selected?.name }}&gt;</span>
               <span class="text">{{ entry.command }}</span>
-              <span class="cost">{{ entry.costMs }} ms · {{ entry.at }}</span>
+              <span class="cost num">{{ entry.costMs }} ms · {{ entry.at }}</span>
             </div>
             <pre :class="['reply', { error: entry.error }]">{{ render(entry.payload) }}</pre>
           </div>
@@ -178,7 +179,7 @@ onMounted(() => {
                 {{ item.command }}
                 <StatusBadge v-if="isRedacted(item.command)" label="已脱敏" tone="accent" />
               </span>
-              <span class="history-meta">{{ item.costMs }} ms · {{ item.createdAt?.slice(11) }}</span>
+              <span class="history-meta num">{{ item.costMs }} ms · {{ item.createdAt?.slice(11) }}</span>
             </li>
           </ul>
         </section>
@@ -191,7 +192,7 @@ onMounted(() => {
 .head-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex: none;
 }
 
@@ -199,8 +200,8 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-2);
+  height: 26px;
+  padding: 0 9px;
 }
 
 .session .dot {
@@ -208,16 +209,17 @@ onMounted(() => {
   height: 6px;
   border-radius: 50%;
   background: var(--success);
+  box-shadow: 0 0 0 2px var(--success-soft);
 }
 
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-columns: minmax(0, 1fr) 312px;
   gap: 16px;
   align-items: start;
 }
 
-/* ---------- 终端工作区（浅色页面中的深色面） ---------- */
+/* ---------- 终端工作区（浅色控制台中的高对比度深色 CLI） ---------- */
 
 .terminal {
   display: flex;
@@ -226,7 +228,7 @@ onMounted(() => {
   border-radius: var(--radius);
   background: var(--term-bg);
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
+  box-shadow: var(--shadow-raised);
 }
 
 .term-bar {
@@ -239,22 +241,37 @@ onMounted(() => {
   background: var(--term-surface);
 }
 
+.term-lights {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-right: 2px;
+}
+
+.term-lights i {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--term-line-strong);
+}
+
 .term-title {
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 500;
-  color: var(--term-text);
+  color: var(--term-text-strong);
 }
 
 .term-meta {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--term-muted);
 }
 
 .term-body {
-  height: 460px;
+  height: 468px;
   scroll-behavior: smooth;
   overflow-y: auto;
-  padding: 14px 16px;
+  padding: 15px 16px;
   color: var(--term-text);
   font-size: 12.5px;
   line-height: 1.65;
@@ -266,19 +283,20 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   height: 100%;
-  gap: 4px;
+  gap: 5px;
   text-align: center;
 }
 
 .term-empty-title {
   margin: 0;
-  font-size: 13px;
-  color: #c6ccd4;
+  font-size: var(--text-base);
+  font-weight: 500;
+  color: var(--term-text);
 }
 
 .term-empty-desc {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--term-muted);
 }
 
@@ -294,17 +312,18 @@ onMounted(() => {
 
 .prompt {
   color: var(--term-prompt);
-  font-size: 12px;
+  font-size: var(--text-sm);
+  font-weight: 600;
 }
 
 .text {
-  color: #e8ecf1;
+  color: var(--term-text-strong);
   word-break: break-all;
 }
 
 .cost {
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   color: var(--term-muted);
   white-space: nowrap;
 }
@@ -315,7 +334,7 @@ onMounted(() => {
   border: 0;
   border-left: 1px solid var(--term-line);
   background: transparent;
-  color: #aab3bf;
+  color: var(--term-text-dim);
   font-size: 12.5px;
   line-height: 1.65;
   white-space: pre-wrap;
@@ -324,7 +343,7 @@ onMounted(() => {
 
 .reply.error {
   color: var(--term-error);
-  border-left-color: #5a2a2d;
+  border-left-color: var(--term-error-line);
 }
 
 .term-body.expanded {
@@ -333,18 +352,22 @@ onMounted(() => {
 
 .term-action {
   margin-left: auto;
-  padding: 2px 8px;
-  border: 1px solid var(--term-line);
-  border-radius: 4px;
-  background: transparent;
-  color: var(--term-muted);
-  font-size: 11px;
+  padding: 2px 9px;
+  border: 1px solid var(--term-line-strong);
+  border-radius: var(--radius-xs);
+  background: var(--term-btn);
+  color: var(--term-text-dim);
+  font-size: var(--text-xs);
+  font-weight: 500;
   cursor: pointer;
+  transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease),
+    background-color var(--dur) var(--ease);
 }
 
 .term-action:hover {
-  color: var(--term-text);
-  border-color: #3a414b;
+  background: var(--term-btn-hover);
+  color: var(--term-text-strong);
+  border-color: var(--term-muted);
 }
 
 /* ---------- 输入区 ---------- */
@@ -363,41 +386,42 @@ onMounted(() => {
   height: 32px;
   padding: 0 10px;
   border: 1px solid var(--term-line);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--term-bg);
-  color: var(--term-text);
+  color: var(--term-text-strong);
   font-size: 12.5px;
   outline: none;
-  transition: border-color 0.14s var(--ease), box-shadow 0.14s var(--ease);
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
 }
 
 .command-input::placeholder {
-  color: #5f6772;
+  color: var(--term-placeholder);
 }
 
 .command-input:focus {
   border-color: var(--term-prompt);
-  box-shadow: 0 0 0 3px rgba(122, 162, 247, 0.16);
+  box-shadow: var(--term-focus-ring);
 }
 
 .send {
   height: 32px;
   padding: 0 14px;
-  border: 1px solid #2f3640;
-  border-radius: 6px;
-  background: #22262d;
-  color: #e8ecf1;
-  font-size: 12.5px;
+  border: 1px solid var(--term-line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--term-btn);
+  color: var(--term-text-strong);
+  font-size: var(--text-sm);
+  font-weight: 500;
   cursor: pointer;
-  transition: background-color 0.14s var(--ease);
+  transition: background-color var(--dur) var(--ease);
 }
 
 .send:hover:not(:disabled) {
-  background: #2b3038;
+  background: var(--term-btn-hover);
 }
 
 .send:disabled {
-  opacity: 0.6;
+  opacity: 0.55;
   cursor: default;
 }
 
@@ -409,7 +433,7 @@ onMounted(() => {
 }
 
 .side-block {
-  padding: 14px 16px;
+  padding: 15px 16px;
 }
 
 .chip-group + .chip-group {
@@ -419,8 +443,10 @@ onMounted(() => {
 .chip-group-label {
   display: block;
   margin-bottom: 6px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
   color: var(--text-3);
 }
 
@@ -433,25 +459,25 @@ onMounted(() => {
 .chip {
   padding: 4px 8px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: var(--surface-2);
   color: var(--text-2);
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   cursor: pointer;
-  transition: background-color 0.14s var(--ease), color 0.14s var(--ease),
-    border-color 0.14s var(--ease);
+  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
 }
 
 .chip:hover {
-  background: var(--surface-3);
-  border-color: var(--line-strong);
-  color: var(--text-1);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent);
 }
 
 .side-empty {
   padding: 18px 0;
   text-align: center;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-3);
 }
 
@@ -469,7 +495,7 @@ onMounted(() => {
   margin: 0 -8px;
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: background-color 0.14s var(--ease);
+  transition: background-color var(--dur) var(--ease);
 }
 
 .history-item:hover {
@@ -493,7 +519,7 @@ onMounted(() => {
 
 .history-cmd {
   grid-column: 2;
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-1);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -502,7 +528,7 @@ onMounted(() => {
 
 .history-meta {
   grid-column: 2;
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   color: var(--text-3);
 }
 

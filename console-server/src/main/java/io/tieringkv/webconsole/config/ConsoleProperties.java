@@ -18,6 +18,7 @@ public class ConsoleProperties {
     private final Pool pool = new Pool();
     private final Security security = new Security();
     private final Kubernetes kubernetes = new Kubernetes();
+    private final Stream stream = new Stream();
 
     public Jwt getJwt() {
         return jwt;
@@ -53,6 +54,10 @@ public class ConsoleProperties {
 
     public Kubernetes getKubernetes() {
         return kubernetes;
+    }
+
+    public Stream getStream() {
+        return stream;
     }
 
     /** 启动引导：{@code name@host:port}，为空则沿用数据库中的实例。 */
@@ -410,6 +415,8 @@ public class ConsoleProperties {
         private boolean blockPrivateWebhookUrls = true;
         /** 私有化部署显式放行的 Webhook 目标 IP、CIDR 或主机名白名单。 */
         private List<String> webhookAllowedCidrs = new ArrayList<>();
+        /** JWT 用户活跃状态短期缓存配置（Wave 4 S5，纯 JDK 有界堆内缓存）。 */
+        private final JwtCache jwtCache = new JwtCache();
 
         public String getEncryptionKey() { return encryptionKey; }
         public void setEncryptionKey(String encryptionKey) { this.encryptionKey = encryptionKey; }
@@ -432,9 +439,23 @@ public class ConsoleProperties {
             this.webhookAllowedCidrs = webhookAllowedCidrs == null
                     ? new ArrayList<>() : new ArrayList<>(webhookAllowedCidrs);
         }
+        public JwtCache getJwtCache() { return jwtCache; }
     }
 
-    /** Kubernetes Operator 无依赖 REST 桥接配置（v6.2.0 C2，纯 JDK HttpClient）。 */
+    /** JWT 认证用户状态短期缓存配置（Wave 4 S5 / ADR-0374）。 */
+    public static class JwtCache {
+        /** 缓存生存时间（毫秒），默认 5000ms；<= 0 时关闭缓存直接回库校验。 */
+        private long ttlMs = 5_000L;
+        /** 缓存最大条目上限，防止堆内存无界增长。 */
+        private int maxSize = 4_096;
+
+        public long getTtlMs() { return ttlMs; }
+        public void setTtlMs(long ttlMs) { this.ttlMs = ttlMs; }
+        public int getMaxSize() { return maxSize; }
+        public void setMaxSize(int maxSize) { this.maxSize = maxSize; }
+    }
+
+    /** Kubernetes Operator 无依赖 REST 桥接与多集群联邦配置（v6.2.0 C2 + Wave 4 U2，纯 JDK HttpClient）。 */
     public static class Kubernetes {
         private boolean enabled = false;
         private String apiServer = "https://kubernetes.default.svc";
@@ -444,6 +465,14 @@ public class ConsoleProperties {
         private String bearerToken;
         private int connectTimeoutMs = 3000;
         private int requestTimeoutMs = 8000;
+        /** 联邦聚合列表单目标最大扇出超时（毫秒），默认 4000ms，防慢目标拖垮健康集群。 */
+        private int fanoutTimeoutMs = 4000;
+        /** 是否允许联邦目标使用非 TLS 的 http:// 协议（默认 false，仅开发测试显式开启）。 */
+        private boolean allowInsecureHttp = false;
+        /** 是否允许联邦目标解析到本机环回地址（默认 false，仅本机单测显式开启）。 */
+        private boolean allowLoopback = false;
+        /** 可选允许接入的 K8s API Server IP/CIDR/主机名白名单（默认空：放行 RFC1918 VPC 私网与公网，硬拦截云元数据与环回）。 */
+        private List<String> allowedApiCidrs = new ArrayList<>();
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -461,5 +490,49 @@ public class ConsoleProperties {
         public void setConnectTimeoutMs(int connectTimeoutMs) { this.connectTimeoutMs = connectTimeoutMs; }
         public int getRequestTimeoutMs() { return requestTimeoutMs; }
         public void setRequestTimeoutMs(int requestTimeoutMs) { this.requestTimeoutMs = requestTimeoutMs; }
+        public int getFanoutTimeoutMs() { return fanoutTimeoutMs; }
+        public void setFanoutTimeoutMs(int fanoutTimeoutMs) { this.fanoutTimeoutMs = fanoutTimeoutMs; }
+        public boolean isAllowInsecureHttp() { return allowInsecureHttp; }
+        public void setAllowInsecureHttp(boolean allowInsecureHttp) { this.allowInsecureHttp = allowInsecureHttp; }
+        public boolean isAllowLoopback() { return allowLoopback; }
+        public void setAllowLoopback(boolean allowLoopback) { this.allowLoopback = allowLoopback; }
+        public List<String> getAllowedApiCidrs() { return allowedApiCidrs; }
+        public void setAllowedApiCidrs(List<String> allowedApiCidrs) {
+            this.allowedApiCidrs = allowedApiCidrs == null
+                    ? new ArrayList<>() : new ArrayList<>(allowedApiCidrs);
+        }
+    }
+
+    /** SSE 实时推送配置（Wave 4 U1-b / ADR-0375）。 */
+    public static class Stream {
+        private boolean enabled = true;
+        private int maxConnectionsPerUser = 5;
+        private int maxGlobalConnections = 200;
+        private long heartbeatIntervalMs = 20_000L;
+        private long standbyPollIntervalMs = 2_500L;
+        private long emitterTimeoutMs = 1_800_000L;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public int getMaxConnectionsPerUser() { return maxConnectionsPerUser; }
+        public void setMaxConnectionsPerUser(int maxConnectionsPerUser) {
+            this.maxConnectionsPerUser = maxConnectionsPerUser;
+        }
+        public int getMaxGlobalConnections() { return maxGlobalConnections; }
+        public void setMaxGlobalConnections(int maxGlobalConnections) {
+            this.maxGlobalConnections = maxGlobalConnections;
+        }
+        public long getHeartbeatIntervalMs() { return heartbeatIntervalMs; }
+        public void setHeartbeatIntervalMs(long heartbeatIntervalMs) {
+            this.heartbeatIntervalMs = heartbeatIntervalMs;
+        }
+        public long getStandbyPollIntervalMs() { return standbyPollIntervalMs; }
+        public void setStandbyPollIntervalMs(long standbyPollIntervalMs) {
+            this.standbyPollIntervalMs = standbyPollIntervalMs;
+        }
+        public long getEmitterTimeoutMs() { return emitterTimeoutMs; }
+        public void setEmitterTimeoutMs(long emitterTimeoutMs) {
+            this.emitterTimeoutMs = emitterTimeoutMs;
+        }
     }
 }

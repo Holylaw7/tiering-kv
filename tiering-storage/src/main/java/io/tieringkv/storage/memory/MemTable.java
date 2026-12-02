@@ -3,6 +3,7 @@ package io.tieringkv.storage.memory;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.AtomicStringOps;
+import io.tieringkv.storage.types.ByteArrayKey;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ServiceLoader;
@@ -13,9 +14,13 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.UnaryOperator;
 
@@ -43,6 +48,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     private final AtomicLong liveSize = new AtomicLong();
     private final TTLManager ttlManager;
     private final ScheduledExecutorService scheduler;
+    private final AtomicReference<SnapshotSession> activeSnapshot = new AtomicReference<>();
     private volatile long lfuDecayIntervalMillis = 60_000L;
 
     private MemTable(MemoryManager memoryManager, TimeSource timeSource, boolean startTtlScheduler) {
@@ -116,6 +122,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         segment.lock.writeLock().lock();
         try {
             KeyValueEntry old = segment.list.putAndGetOld(entry);
+            recordPreImageLocked(old);
             if (old != null) {
                 removeMemory(segment, old.size());
                 if (old.isLive(now)) {
@@ -173,6 +180,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                                     mutation.key(), mutation.value(), now,
                                     mutation.ttlMillis(), versionId);
                             KeyValueEntry old = segment.list.putAndGetOld(entry);
+                            recordPreImageLocked(old);
                             if (old != null) {
                                 removeMemory(segment, old.size());
                                 if (old.isLive(now)) {
@@ -256,6 +264,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                                 mutation.key(), mutation.value(), now,
                                 mutation.ttlMillis(), versions[i]);
                         KeyValueEntry old = segment.list.putAndGetOld(entry);
+                        recordPreImageLocked(old);
                         if (old != null) {
                             removeMemory(segment, old.size());
                             if (old.isLive(now)) {
@@ -282,6 +291,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     private void applyDeleteLocked(Segment segment, byte[] key, long now, long versionId) {
         KeyValueEntry current = segment.list.get(key);
         if (current != null && current.isLive(now)) {
+            recordPreImageLocked(current);
             KeyValueEntry tombstone = KeyValueEntry.tombstone(key, now, versionId);
             segment.list.put(tombstone);
             removeMemory(segment, current.size());
@@ -332,6 +342,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         try {
             KeyValueEntry current = segment.list.get(key);
             boolean wasLive = current != null && current.isLive(now);
+            recordPreImageLocked(current);
             KeyValueEntry tombstone = KeyValueEntry.tombstone(key, now, version.next());
             segment.list.put(tombstone);
             if (current != null) {
@@ -366,6 +377,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             if (current == null || !current.isLive(now)) {
                 return false;
             }
+            recordPreImageLocked(current);
             KeyValueEntry tombstone = KeyValueEntry.tombstone(key, now, version.next());
             segment.list.put(tombstone);
             removeMemory(segment, current.size());
@@ -391,6 +403,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             if (current == null || !current.isLive(now)) {
                 return false;
             }
+            recordPreImageLocked(current);
             segment.list.remove(key);
             removeMemory(segment, current.size());
             liveSize.decrementAndGet();
@@ -419,6 +432,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                     if (current == null || !current.isLive(now)) {
                         continue;
                     }
+                    recordPreImageLocked(current);
                     segment.list.remove(key);
                     removeMemory(segment, current.size());
                     liveSize.decrementAndGet();
@@ -444,9 +458,15 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                 lockSegmentWrite(segments[i]);
                 locked++;
             }
+            SnapshotSession snap = activeSnapshot.get();
             long reclaimedBytes = 0L;
             for (int i = 0; i < SEGMENT_COUNT; i++) {
                 Segment segment = segments[i];
+                if (snap != null) {
+                    for (KeyValueEntry entry : segment.list.entriesInOrder()) {
+                        snap.recordPreImage(entry);
+                    }
+                }
                 segment.list.clear();
                 reclaimedBytes += segment.bytes;
                 segment.bytes = 0L;
@@ -483,6 +503,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             if (current == null || current.version() != expectedVersion || !current.isLive(now)) {
                 return false;
             }
+            recordPreImageLocked(current);
             segment.list.remove(key);
             removeMemory(segment, current.size());
             liveSize.decrementAndGet();
@@ -601,6 +622,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                 return null;
             }
             byte[] old = current.value();
+            recordPreImageLocked(current);
             KeyValueEntry tombstone = KeyValueEntry.tombstone(key,
                     now, version.next());
             segment.list.put(tombstone);
@@ -737,6 +759,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     private void applyLiveLocked(Segment segment,
                                  KeyValueEntry entry, long now) {
         KeyValueEntry old = segment.list.putAndGetOld(entry);
+        recordPreImageLocked(old);
         if (old != null) {
             removeMemory(segment, old.size());
             if (old.isLive(now)) {
@@ -821,10 +844,10 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
      * 防止误删"已重新设置 TTL"的新数据（ADR-0009 版本守卫）。
      */
     boolean expireIfMatches(int segmentIndex, byte[] key, long versionId, long expireMillis) {
-        long now = timeSource.nowMillis();
         Segment segment = segments[segmentIndex];
         segment.lock.writeLock().lock();
         try {
+            long now = timeSource.nowMillis();
             KeyValueEntry current = segment.list.get(key);
             if (current == null
                     || current.version() != versionId
@@ -832,6 +855,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                     || !current.isExpired(now)) {
                 return false;
             }
+            recordPreImageLocked(current);
             segment.list.remove(key);
             removeMemory(segment, current.size());
             liveSize.decrementAndGet();
@@ -944,6 +968,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         try {
             KeyValueEntry old = segment.list.get(key);
             if (old != null && old.isLive(now)) {
+                recordPreImageLocked(old);
                 segment.list.remove(key);
                 removeMemory(segment, old.size());
                 liveSize.decrementAndGet();
@@ -953,6 +978,101 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             segment.lock.writeLock().unlock();
         }
         notifyMemoryPressureIfNeeded();
+    }
+
+    /**
+     * 开启 O(1) Copy-on-Write 一致快照会话（ADR-0376）：
+     * 仅登记切面版本号与时刻，绝不遍历跳表或阻塞写；后续并发写自动留存 {@code <= cutVersion} 预像。
+     */
+    public SnapshotSession beginSnapshot() {
+        long cutVersion = version.current();
+        long cutTimeMillis = timeSource.nowMillis();
+        SnapshotSession session = new SnapshotSession(this, cutVersion, cutTimeMillis);
+        if (!activeSnapshot.compareAndSet(null, session)) {
+            throw new IllegalStateException("memtable snapshot session already active");
+        }
+        return session;
+    }
+
+    private void recordPreImageLocked(KeyValueEntry old) {
+        SnapshotSession snap = activeSnapshot.get();
+        if (snap != null && old != null) {
+            snap.recordPreImage(old);
+        }
+    }
+
+    /**
+     * MemTable Copy-on-Write 一致快照会话（ADR-0376）：
+     * 屏障内 O(1) 创建，屏障外逐段物化并合并预像，{@link #close()} 幂等释放全部预像内存。
+     */
+    public static final class SnapshotSession implements AutoCloseable {
+
+        private final MemTable owner;
+        private final long cutVersion;
+        private final long cutTimeMillis;
+        private final ConcurrentHashMap<ByteArrayKey, KeyValueEntry> preImage = new ConcurrentHashMap<>();
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        private SnapshotSession(MemTable owner, long cutVersion, long cutTimeMillis) {
+            this.owner = owner;
+            this.cutVersion = cutVersion;
+            this.cutTimeMillis = cutTimeMillis;
+        }
+
+        public long cutVersion() {
+            return cutVersion;
+        }
+
+        public long cutTimeMillis() {
+            return cutTimeMillis;
+        }
+
+        void recordPreImage(KeyValueEntry old) {
+            if (!closed.get() && old != null && old.version() <= cutVersion) {
+                preImage.putIfAbsent(new ByteArrayKey(old.key()), old);
+            }
+        }
+
+        /**
+         * 在屏障外无阻塞物化切面时刻的精确存活键列表（按无符号字节升序排列，与 CheckpointManager 契约一致）。
+         */
+        public List<KeyValueEntry> materializeEntries() {
+            if (closed.get()) {
+                throw new IllegalStateException("memtable snapshot session already closed");
+            }
+            TreeMap<ByteArrayKey, KeyValueEntry> merged = new TreeMap<>(
+                    (a, b) -> Arrays.compareUnsigned(a.data(), b.data()));
+            for (Segment segment : owner.segments) {
+                segment.lock.readLock().lock();
+                try {
+                    for (KeyValueEntry entry : segment.list.entriesInOrder()) {
+                        if (entry.version() <= cutVersion && entry.isLive(cutTimeMillis)) {
+                            merged.put(new ByteArrayKey(entry.key()), entry);
+                        }
+                    }
+                } finally {
+                    segment.lock.readLock().unlock();
+                }
+            }
+            // 预像对切面状态具权威性：凡 <= cutVersion 被并发改写/删除/迁移/清空的键均在此还原
+            for (Map.Entry<ByteArrayKey, KeyValueEntry> e : preImage.entrySet()) {
+                KeyValueEntry original = e.getValue();
+                if (original.isLive(cutTimeMillis)) {
+                    merged.put(e.getKey(), original);
+                } else {
+                    merged.remove(e.getKey());
+                }
+            }
+            return List.copyOf(merged.values());
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                owner.activeSnapshot.compareAndSet(this, null);
+                preImage.clear();
+            }
+        }
     }
 
     private void addMemory(Segment segment, long bytes) {

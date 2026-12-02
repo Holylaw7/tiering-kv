@@ -5,8 +5,11 @@ import type {
   CheckpointResult, CheckpointStatusView, ClusterTopologyView,
   InstanceView, JsonKeysView, JsonQueryView,
   K8sBackupTriggerResult, K8sClusterListView, K8sClusterSummary,
+  K8sTargetCreateRequest, K8sTargetTestResult, K8sTargetUpdateRequest, K8sTargetView,
   KeyDetail, KeyScanPage, KeyspaceAnalysisView,
-  LoginResponse, OpLog, OverviewView, PageResult, RestorePreviewView, RestoreRequest, SlowLogView,
+  LoginResponse, OpLog, OverviewView, PageResult,
+  PitrPlanApproveRequest, PitrPlanView, PitrPreviewRequest, PitrPreviewView, PitrWindowView,
+  RestorePreviewView, RestoreRequest, SlowLogView, SnapshotVerifyView,
   SstableTableView, SystemInfo, TerminalHistory,
   TerminalResult, TimeSeriesKeysView, TimeSeriesPoint, TimeSeriesRangeView,
   TrendPoint, UserView, VectorCollectionsView, VectorSearchResultView, WebhookTestResult
@@ -122,6 +125,21 @@ export const backupApi = {
     http.post<unknown, BackupScheduleRunResult>(`/backups/schedules/${id}/run-now`)
 }
 
+export const pitrApi = {
+  window: (instanceId: number) =>
+    http.get<unknown, PitrWindowView>('/pitr/window', { params: { instanceId } }),
+  verifySnapshot: (instanceId: number, snapshotId?: string) =>
+    http.post<unknown, SnapshotVerifyView>('/pitr/verify-snapshot', null, {
+      params: snapshotId ? { instanceId, snapshotId } : { instanceId }
+    }),
+  preview: (payload: PitrPreviewRequest) =>
+    http.post<unknown, PitrPreviewView>('/pitr/preview', payload),
+  approvePlan: (payload: PitrPlanApproveRequest) =>
+    http.post<unknown, PitrPlanView>('/pitr/plans', payload),
+  plans: (instanceId?: number) =>
+    http.get<unknown, PitrPlanView[]>('/pitr/plans', { params: instanceId ? { instanceId } : undefined })
+}
+
 export interface AuditQuery {
   action?: string
   username?: string
@@ -202,14 +220,39 @@ export const multiModelApi = {
 export const clusterApi = {
   topology: (instanceId: number) =>
     http.get<unknown, ClusterTopologyView>('/cluster/topology', { params: { instanceId } }),
-  k8sClusters: () =>
-    http.get<unknown, K8sClusterListView>('/cluster/k8s/clusters'),
+  k8sTargets: () => http.get<unknown, K8sTargetView[]>('/cluster/k8s/targets'),
+  createK8sTarget: (payload: K8sTargetCreateRequest) =>
+    http.post<unknown, K8sTargetView>('/cluster/k8s/targets', payload),
+  updateK8sTarget: (targetKey: string, payload: K8sTargetUpdateRequest) =>
+    http.put<unknown, K8sTargetView>(`/cluster/k8s/targets/${encodeURIComponent(targetKey)}`, payload),
+  deleteK8sTarget: (targetKey: string) =>
+    http.delete<unknown, void>(`/cluster/k8s/targets/${encodeURIComponent(targetKey)}`),
+  testK8sTarget: (targetKey: string) =>
+    http.post<unknown, K8sTargetTestResult>(`/cluster/k8s/targets/${encodeURIComponent(targetKey)}/test`),
+  k8sClusters: (targetKey?: string) =>
+    http.get<unknown, K8sClusterListView>('/cluster/k8s/clusters', targetKey ? { params: { targetKey } } : undefined),
   scaleK8sCluster: (
     name: string,
-    payload: { storageReplicas?: number; gatewayReplicas?: number; metadataReplicas?: number }
-  ) => http.post<unknown, K8sClusterSummary>(`/cluster/k8s/clusters/${encodeURIComponent(name)}/scale`, payload),
-  upgradeK8sCluster: (name: string, image: string) =>
-    http.post<unknown, K8sClusterSummary>(`/cluster/k8s/clusters/${encodeURIComponent(name)}/upgrade`, { image }),
-  backupK8sCluster: (name: string) =>
-    http.post<unknown, K8sBackupTriggerResult>(`/cluster/k8s/clusters/${encodeURIComponent(name)}/backup`)
+    payload: { storageReplicas?: number; gatewayReplicas?: number; metadataReplicas?: number },
+    targetKey?: string
+  ) =>
+    http.post<unknown, K8sClusterSummary>(
+      targetKey
+        ? `/cluster/k8s/targets/${encodeURIComponent(targetKey)}/clusters/${encodeURIComponent(name)}/scale`
+        : `/cluster/k8s/clusters/${encodeURIComponent(name)}/scale`,
+      payload
+    ),
+  upgradeK8sCluster: (name: string, image: string, targetKey?: string) =>
+    http.post<unknown, K8sClusterSummary>(
+      targetKey
+        ? `/cluster/k8s/targets/${encodeURIComponent(targetKey)}/clusters/${encodeURIComponent(name)}/upgrade`
+        : `/cluster/k8s/clusters/${encodeURIComponent(name)}/upgrade`,
+      { image }
+    ),
+  backupK8sCluster: (name: string, targetKey?: string) =>
+    http.post<unknown, K8sBackupTriggerResult>(
+      targetKey
+        ? `/cluster/k8s/targets/${encodeURIComponent(targetKey)}/clusters/${encodeURIComponent(name)}/backup`
+        : `/cluster/k8s/clusters/${encodeURIComponent(name)}/backup`
+    )
 }

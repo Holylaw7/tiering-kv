@@ -23,6 +23,7 @@ import {
 } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { useInstanceStore } from '@/stores/instance'
+import { firingAlertHint } from '@/composables/useEventStream'
 import { alertApi, authApi } from '@/api'
 import StatusBadge from '@/components/StatusBadge.vue'
 
@@ -141,6 +142,12 @@ onMounted(async () => {
   await Promise.all([instanceStore.load(), loadAlertSummary()])
 })
 
+watch(firingAlertHint, (count) => {
+  if (count !== null) {
+    firingAlertCount.value = count
+  }
+})
+
 watch(
   () => route.path,
   () => {
@@ -176,17 +183,19 @@ function goAlerts() {
   <div class="shell" :class="{ collapsed }">
     <aside class="sidebar">
       <div class="brand">
-        <svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.5" />
-          <path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.5" />
-        </svg>
+        <span class="mark-box" aria-hidden="true">
+          <svg class="mark" viewBox="0 0 24 24" fill="none">
+            <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.65" />
+            <path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.65" />
+          </svg>
+        </span>
         <div v-if="!collapsed" class="brand-text">
           <span class="wordmark">Tiering-KV</span>
           <span class="brand-sub">Ops Console</span>
         </div>
       </div>
 
-      <nav class="nav">
+      <nav class="nav" aria-label="主导航">
         <div v-for="group in navGroups" :key="group.name" class="nav-group">
           <p v-if="!collapsed" class="nav-label">{{ group.name }}</p>
           <el-menu :default-active="route.path" :collapse="collapsed" router class="menu">
@@ -199,10 +208,16 @@ function goAlerts() {
       </nav>
 
       <div class="sidebar-foot">
-        <button class="collapse" type="button" :aria-label="collapsed ? '展开侧栏' : '收起侧栏'" @click="collapsed = !collapsed">
+        <button
+          class="collapse"
+          type="button"
+          :aria-label="collapsed ? '展开侧栏' : '收起侧栏'"
+          :title="collapsed ? '展开侧栏' : '收起侧栏'"
+          @click="collapsed = !collapsed"
+        >
           <el-icon><component :is="collapsed ? Expand : Fold" /></el-icon>
         </button>
-        <span v-if="!collapsed" class="version mono">v6.4.0</span>
+        <span v-if="!collapsed" class="version mono">v6.5.0</span>
       </div>
     </aside>
 
@@ -217,34 +232,44 @@ function goAlerts() {
           >
             <el-icon><Operation /></el-icon>
           </button>
+
           <div class="breadcrumbs">
             <span class="crumb-group">{{ currentGroup }}</span>
-            <span class="crumb-slash">/</span>
+            <span class="crumb-slash" aria-hidden="true">/</span>
             <span class="crumb">{{ currentTitle }}</span>
           </div>
-          <span class="sep"></span>
-          <el-select
-            :model-value="instanceStore.selectedId"
-            class="instance-select"
-            placeholder="选择实例"
-            @change="onInstanceChange"
-          >
-            <el-option
-              v-for="item in instanceStore.list"
-              :key="item.id"
-              :label="item.name"
-              :value="item.id"
+
+          <span class="sep" aria-hidden="true"></span>
+
+          <div class="instance-capsule">
+            <span
+              class="dot"
+              :class="(currentInstance?.status ?? 'unknown').toLowerCase()"
+              aria-hidden="true"
+            ></span>
+            <el-select
+              :model-value="instanceStore.selectedId"
+              class="instance-select"
+              placeholder="选择实例"
+              @change="onInstanceChange"
             >
-              <span class="option">
-                <span class="dot" :class="item.status.toLowerCase()"></span>
-                <span class="option-name">{{ item.name }}</span>
-                <span class="option-addr mono">{{ item.host }}:{{ item.port }}</span>
-              </span>
-            </el-option>
-          </el-select>
-          <span v-if="currentInstance" class="endpoint mono">
-            {{ currentInstance.host }}:{{ currentInstance.port }}
-          </span>
+              <el-option
+                v-for="item in instanceStore.list"
+                :key="item.id"
+                :label="item.name"
+                :value="item.id"
+              >
+                <span class="option">
+                  <span class="dot" :class="item.status.toLowerCase()"></span>
+                  <span class="option-name">{{ item.name }}</span>
+                  <span class="option-addr mono">{{ item.host }}:{{ item.port }}</span>
+                </span>
+              </el-option>
+            </el-select>
+            <span v-if="currentInstance" class="endpoint mono">
+              {{ currentInstance.host }}:{{ currentInstance.port }}
+            </span>
+          </div>
         </div>
 
         <div class="topbar-right">
@@ -255,15 +280,19 @@ function goAlerts() {
             @click="goAlerts"
           >
             <span class="dot" :class="firingAlertCount > 0 ? 'down' : 'up'"></span>
-            <span>{{ firingAlertCount > 0 ? `${firingAlertCount} 条活跃告警` : '告警正常' }}</span>
+            <span class="num">{{ firingAlertCount > 0 ? `${firingAlertCount} 条活跃告警` : '告警正常' }}</span>
           </button>
+
           <StatusBadge
             :label="currentInstance?.status === 'UP' ? '运行中' : currentInstance?.status === 'DOWN' ? '连接失败' : '未知'"
             :tone="currentInstance?.status === 'UP' ? 'success' : currentInstance?.status === 'DOWN' ? 'danger' : 'neutral'"
             dot
           />
-          <span class="online">{{ instanceStore.upCount }}/{{ instanceStore.list.length }} 实例在线</span>
-          <span class="sep"></span>
+
+          <span class="online num">{{ instanceStore.upCount }}/{{ instanceStore.list.length }} 实例在线</span>
+
+          <span class="sep" aria-hidden="true"></span>
+
           <el-dropdown trigger="click" @command="handleCommand">
             <button class="account" type="button">
               <span class="avatar">{{ auth.displayName.slice(0, 1).toUpperCase() }}</span>
@@ -288,7 +317,7 @@ function goAlerts() {
       </main>
     </div>
 
-    <el-dialog v-model="passwordVisible" title="修改口令" width="420px">
+    <el-dialog v-model="passwordVisible" title="修改口令" width="420px" append-to-body>
       <el-form label-width="88px" @submit.prevent>
         <el-form-item label="原口令">
           <el-input v-model="passwordForm.oldPassword" type="password" show-password autocomplete="current-password" />
@@ -306,7 +335,14 @@ function goAlerts() {
       </template>
     </el-dialog>
 
-    <el-drawer v-if="mobileDrawer" v-model="mobileDrawer" direction="ltr" size="252px" title="导航菜单" class="mobile-nav-drawer">
+    <el-drawer
+      v-if="mobileDrawer"
+      v-model="mobileDrawer"
+      direction="ltr"
+      size="252px"
+      title="导航菜单"
+      class="mobile-nav-drawer"
+    >
       <div v-for="group in navGroups" :key="group.name" class="nav-group">
         <p class="nav-label">{{ group.name }}</p>
         <el-menu :default-active="route.path" router class="menu">
@@ -323,22 +359,23 @@ function goAlerts() {
 <style scoped>
 .shell {
   display: grid;
-  grid-template-columns: 236px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
   height: 100vh;
   background: var(--bg);
+  transition: grid-template-columns 0.18s var(--ease);
 }
 
 .shell.collapsed {
-  grid-template-columns: 60px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-w-collapsed) minmax(0, 1fr);
 }
 
-/* ---------- 侧栏 ---------- */
+/* ---------- 侧栏（纯白表面 + hairline 边界，拉开画布层次） ---------- */
 
 .sidebar {
   display: flex;
   flex-direction: column;
-  background: var(--surface-2);
-  border-right: 1px solid var(--line-soft);
+  background: var(--surface);
+  border-right: 1px solid var(--line);
   min-height: 0;
 }
 
@@ -346,43 +383,60 @@ function goAlerts() {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 54px;
-  padding: 0 16px;
+  height: var(--topbar-h);
+  padding: 0 14px;
   border-bottom: 1px solid var(--line-soft);
   flex: none;
 }
 
-.mark {
-  width: 20px;
-  height: 20px;
-  color: var(--accent);
+.shell.collapsed .brand {
+  justify-content: center;
+  padding: 0;
+}
+
+.mark-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--ink);
+  color: var(--text-inverse);
   flex: none;
+  box-shadow: var(--shadow-card);
+}
+
+.mark {
+  width: 16px;
+  height: 16px;
 }
 
 .brand-text {
   display: flex;
   flex-direction: column;
   line-height: 1.15;
+  min-width: 0;
 }
 
 .wordmark {
   font-size: var(--text-base);
   font-weight: 600;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
   color: var(--text);
   white-space: nowrap;
 }
 
 .brand-sub {
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   color: var(--text-3);
-  letter-spacing: 0.03em;
+  letter-spacing: 0.01em;
 }
 
 .nav {
   flex: 1;
   overflow-y: auto;
-  padding: 6px 0 10px;
+  padding: 10px 0 14px;
 }
 
 .nav-group + .nav-group {
@@ -390,11 +444,11 @@ function goAlerts() {
 }
 
 .nav-label {
-  margin: 0 0 2px;
-  padding: 0 18px;
-  font-size: 10.5px;
+  margin: 0 0 4px;
+  padding: 0 20px;
+  font-size: var(--text-xs);
   font-weight: 600;
-  letter-spacing: 0.07em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--text-3);
 }
@@ -407,10 +461,15 @@ function goAlerts() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 40px;
+  height: 42px;
   padding: 0 12px;
   border-top: 1px solid var(--line-soft);
   flex: none;
+}
+
+.shell.collapsed .sidebar-foot {
+  justify-content: center;
+  padding: 0;
 }
 
 .collapse {
@@ -425,16 +484,22 @@ function goAlerts() {
   background: transparent;
   color: var(--text-3);
   cursor: pointer;
-  transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
 }
 
 .collapse:hover {
   background: var(--surface-3);
-  color: var(--text-1);
+  border-color: var(--line);
+  color: var(--text);
 }
 
 .version {
-  font-size: 10.5px;
+  font-size: var(--text-xs);
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
   color: var(--text-3);
 }
 
@@ -451,11 +516,11 @@ function goAlerts() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  height: 52px;
+  gap: 14px;
+  height: var(--topbar-h);
   padding: 0 24px;
   background: var(--surface);
-  border-bottom: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line);
   flex: none;
 }
 
@@ -469,7 +534,7 @@ function goAlerts() {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   flex: none;
 }
 
@@ -487,13 +552,13 @@ function goAlerts() {
 
 .crumb-slash {
   font-size: var(--text-xs);
-  color: var(--line-strong);
+  color: var(--text-4);
 }
 
 .crumb {
   font-size: var(--text-base);
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.012em;
   color: var(--text);
 }
 
@@ -510,6 +575,72 @@ function goAlerts() {
   cursor: pointer;
 }
 
+.mobile-trigger:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+/* 实例切换胶囊 */
+.instance-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  transition: border-color var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+
+.instance-capsule:hover {
+  border-color: var(--line-strong);
+  background: var(--surface);
+}
+
+.instance-select {
+  width: 148px;
+}
+
+.instance-select :deep(.el-select__wrapper) {
+  height: 26px;
+  min-height: 26px;
+  background: transparent;
+  box-shadow: none !important;
+  padding: 0 2px;
+}
+
+.instance-select :deep(.el-select__selected-item) {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.endpoint {
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+  font-size: var(--text-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.option-name {
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+.option-addr {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+
 .alert-pill {
   display: inline-flex;
   align-items: center;
@@ -517,24 +648,27 @@ function goAlerts() {
   height: 24px;
   padding: 0 9px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface-2);
   color: var(--text-2);
   font-size: var(--text-xs);
+  font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.14s var(--ease), background-color 0.14s var(--ease);
+  transition: border-color var(--dur) var(--ease), background-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
 }
 
 .alert-pill:hover {
   border-color: var(--line-strong);
   background: var(--surface-3);
+  color: var(--text);
 }
 
 .alert-pill.is-firing {
   background: var(--danger-soft);
   border-color: var(--danger-line);
   color: var(--danger);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .sep {
@@ -543,81 +677,48 @@ function goAlerts() {
   background: var(--line);
 }
 
-.instance-select {
-  width: 172px;
-}
-
-.instance-select :deep(.el-select__wrapper) {
-  height: 28px;
-  min-height: 28px;
-  background: transparent;
-  box-shadow: none;
-  padding-left: 4px;
-}
-
-.instance-select :deep(.el-select__wrapper:hover) {
-  background: var(--surface-3);
-  box-shadow: none;
-}
-
-.option {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.option-name {
-  color: var(--text-1);
-}
-
-.option-addr {
-  color: var(--text-3);
-  font-size: 11px;
-}
-
-.endpoint {
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
 .dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   display: inline-block;
   flex: none;
-  background: var(--text-3);
+  background: var(--text-4);
 }
 
 .dot.up {
   background: var(--success);
+  box-shadow: 0 0 0 2px var(--success-soft);
 }
 
 .dot.down {
   background: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-soft);
 }
 
 .online {
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   color: var(--text-3);
+  white-space: nowrap;
 }
 
 .account {
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: 190px;
-  padding: 3px 6px 3px 3px;
+  max-width: 196px;
+  padding: 3px 7px 3px 4px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-1);
   cursor: pointer;
-  transition: background-color 0.14s var(--ease), border-color 0.14s var(--ease);
+  transition: background-color var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
 
 .account:hover {
-  background: var(--surface-3);
+  background: var(--surface-2);
+  border-color: var(--line);
 }
 
 .avatar {
@@ -627,11 +728,11 @@ function goAlerts() {
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  background: var(--surface-3);
-  border: 1px solid var(--line);
-  font-size: 11px;
+  background: var(--ink);
+  font-size: var(--text-xs);
   font-weight: 600;
-  color: var(--text-1);
+  color: var(--text-inverse);
+  flex: none;
 }
 
 .who {
@@ -644,6 +745,7 @@ function goAlerts() {
 .name {
   font-size: var(--text-sm);
   font-weight: 500;
+  color: var(--text);
   max-width: 96px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -651,18 +753,24 @@ function goAlerts() {
 }
 
 .role {
-  font-size: 10px;
-  letter-spacing: 0.05em;
+  font-size: var(--text-xs);
+  letter-spacing: 0.03em;
   color: var(--text-3);
 }
 
 .chev {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-3);
 }
 
-@media (max-width: 1380px) {
+@media (max-width: 1320px) {
   .endpoint {
+    display: none;
+  }
+}
+
+@media (max-width: 1160px) {
+  .online {
     display: none;
   }
 }
@@ -681,7 +789,6 @@ function goAlerts() {
     display: inline-flex;
   }
 
-  .online,
   .crumb-group,
   .crumb-slash,
   .crumb,
@@ -690,7 +797,7 @@ function goAlerts() {
   }
 
   .instance-select {
-    width: 132px;
+    width: 128px;
   }
 
   .topbar {

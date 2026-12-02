@@ -35,11 +35,12 @@ const safetySnapshotModel = computed({
     v-model="visible"
     title="安全恢复向导（Dry-Run 冲突预览）"
     width="560px"
+    append-to-body
   >
     <div v-loading="previewLoading" class="restore-wizard">
       <div v-if="target" class="wizard-meta">
         <span>目标归档：</span>
-        <span class="mono">{{ target.fileName }}</span>
+        <span class="code-chip">{{ target.fileName }}</span>
         <StatusBadge
           :label="verifyBadgeLabel(preview?.verifyStatus ?? target.verifyStatus)"
           :tone="verifyBadgeTone(preview?.verifyStatus ?? target.verifyStatus)"
@@ -53,25 +54,25 @@ const safetySnapshotModel = computed({
         :title="preview.warning"
         :closable="false"
         show-icon
-        style="margin: 12px 0"
+        class="wizard-alert"
       />
 
       <div v-if="preview" class="preview-grid">
         <div class="preview-stat">
           <span class="preview-label">归档总键数</span>
-          <strong class="num">{{ preview.totalKeys }}</strong>
+          <strong class="preview-val num">{{ preview.totalKeys }}</strong>
         </div>
         <div class="preview-stat preview-conflict">
           <span class="preview-label">覆盖冲突键</span>
-          <strong class="num">{{ preview.conflictKeys }}</strong>
+          <strong class="preview-val num">{{ preview.conflictKeys }}</strong>
         </div>
         <div class="preview-stat preview-new">
           <span class="preview-label">预计新增键</span>
-          <strong class="num">{{ preview.newKeys }}</strong>
+          <strong class="preview-val num">{{ preview.newKeys }}</strong>
         </div>
         <div class="preview-stat">
           <span class="preview-label">已过期跳过</span>
-          <strong class="num">{{ preview.expiredKeys }}</strong>
+          <strong class="preview-val num">{{ preview.expiredKeys }}</strong>
         </div>
       </div>
 
@@ -125,18 +126,22 @@ const safetySnapshotModel = computed({
   color: var(--text-2);
 }
 
+.wizard-alert {
+  margin: 12px 0;
+}
+
 .preview-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
-  margin: 12px 0;
+  margin: 14px 0;
 }
 
 .preview-stat {
   padding: 10px 12px;
-  border: 1px solid var(--border-1);
+  border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: var(--bg-subtle);
+  background: var(--surface-2);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -147,20 +152,38 @@ const safetySnapshotModel = computed({
   color: var(--text-3);
 }
 
-.preview-conflict strong {
+.preview-val {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+}
+
+.preview-conflict {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+}
+
+.preview-conflict .preview-val {
   color: var(--warn);
 }
 
-.preview-new strong {
+.preview-new {
+  border-color: var(--success-line);
+  background: var(--success-soft);
+}
+
+.preview-new .preview-val {
   color: var(--success);
 }
 
 .preview-section {
-  margin-top: 12px;
+  margin-top: 14px;
 }
 
 .preview-section-title {
   font-size: var(--text-xs);
+  font-weight: 600;
   color: var(--text-3);
   margin-bottom: 6px;
 }
@@ -175,25 +198,26 @@ const safetySnapshotModel = computed({
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  max-height: 110px;
+  max-height: 112px;
   overflow-y: auto;
-  padding: 8px;
-  border: 1px solid var(--border-1);
+  padding: 9px 10px;
+  border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: var(--bg-subtle);
+  background: var(--surface-2);
 }
 
 .conflict-key {
   font-size: var(--text-xs);
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-1);
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--text-1);
 }
 
 .safety-option {
   margin-top: 14px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border-1);
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
 }
 </style>

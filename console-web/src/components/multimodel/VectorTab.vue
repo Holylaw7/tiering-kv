@@ -159,7 +159,7 @@ async function checkpointCollection() {
         placeholder="选择集合"
         filterable
         allow-create
-        style="width: 180px"
+        style="width: 184px"
       >
         <el-option
           v-for="col in vectorInfo?.collections ?? []"
@@ -184,26 +184,30 @@ async function checkpointCollection() {
     <div class="split-grid">
       <div class="sub-card">
         <h4 class="sub-title">集合清单</h4>
-        <el-table :data="vectorInfo?.collections ?? []" size="small">
-          <template #empty>
-            <EmptyState title="暂无向量集合" description="点击「写入向量」自动创建默认或自定义集合。" />
-          </template>
-          <el-table-column prop="name" label="集合名称">
-            <template #default="{ row }">
-              <el-button link type="primary" @click="selectedCollection = row.name">
-                <span class="mono">{{ row.name }}</span>
-              </el-button>
+        <div class="table-frame">
+          <el-table :data="vectorInfo?.collections ?? []" size="small">
+            <template #empty>
+              <div class="empty-pad">
+                <EmptyState title="暂无向量集合" description="点击「写入向量」自动创建默认或自定义集合。" />
+              </div>
             </template>
-          </el-table-column>
-          <el-table-column prop="count" label="向量数" width="88" align="right">
-            <template #default="{ row }"><span class="num">{{ row.count }}</span></template>
-          </el-table-column>
-          <el-table-column v-if="canOperate" label="操作" width="76">
-            <template #default="{ row }">
-              <el-button link type="danger" size="small" @click="dropCollection(row.name)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
+            <el-table-column prop="name" label="集合名称">
+              <template #default="{ row }">
+                <el-button link type="primary" @click="selectedCollection = row.name">
+                  <span class="mono">{{ row.name }}</span>
+                </el-button>
+              </template>
+            </el-table-column>
+            <el-table-column prop="count" label="向量数" width="88" align="right">
+              <template #default="{ row }"><span class="num">{{ row.count }}</span></template>
+            </el-table-column>
+            <el-table-column v-if="canOperate" label="操作" width="76" align="right">
+              <template #default="{ row }">
+                <el-button link type="danger" size="small" @click="dropCollection(row.name)">删除</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
       </div>
 
       <div class="sub-card">
@@ -212,7 +216,7 @@ async function checkpointCollection() {
           <el-input
             v-model="vectorQueryText"
             placeholder="输入查询向量，例如 0.1, 0.2, 0.3, 0.4"
-            class="flex-1"
+            class="flex-1 mono"
           />
           <el-input-number v-model="vectorTopK" :min="1" :max="100" style="width: 116px" />
           <el-button
@@ -224,36 +228,40 @@ async function checkpointCollection() {
             <el-icon><Search /></el-icon> 检索
           </el-button>
         </div>
-        <div v-if="vectorResult" class="result-meta mono">
+        <div v-if="vectorResult" class="result-meta mono num">
           集合 {{ vectorResult.collection }} · 命中 {{ vectorResult.hits.length }} 条 · 耗时 {{ vectorResult.costMs }} ms
         </div>
-        <el-table :data="vectorResult?.hits ?? []" size="small" style="margin-top: 8px">
-          <template #empty>
-            <EmptyState title="输入向量并点击检索" description="返回按相似度排序的 Top-K 向量 ID 与分值。" />
-          </template>
-          <el-table-column type="index" label="#" width="48" />
-          <el-table-column prop="id" label="向量 ID" min-width="140">
-            <template #default="{ row }"><span class="mono">{{ row.id }}</span></template>
-          </el-table-column>
-          <el-table-column label="相似度 / 分值" min-width="200">
-            <template #default="{ row }">
-              <div class="score-cell">
-                <el-progress
-                  :percentage="normalizeSimilarityPercent(row.score)"
-                  :stroke-width="6"
-                  :show-text="false"
-                  style="width: 110px"
-                />
-                <span class="mono">{{ Number(row.score).toFixed(4) }}</span>
+        <div class="table-frame result-table">
+          <el-table :data="vectorResult?.hits ?? []" size="small">
+            <template #empty>
+              <div class="empty-pad">
+                <EmptyState title="输入向量并点击检索" description="返回按相似度排序的 Top-K 向量 ID 与分值。" />
               </div>
             </template>
-          </el-table-column>
-          <el-table-column v-if="canOperate" label="操作" width="76">
-            <template #default="{ row }">
-              <el-button link type="danger" size="small" @click="deleteVectorItem(row.id)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
+            <el-table-column type="index" label="#" width="48" />
+            <el-table-column prop="id" label="向量 ID" min-width="140">
+              <template #default="{ row }"><span class="mono">{{ row.id }}</span></template>
+            </el-table-column>
+            <el-table-column label="相似度 / 分值" min-width="200">
+              <template #default="{ row }">
+                <div class="score-cell">
+                  <el-progress
+                    :percentage="normalizeSimilarityPercent(row.score)"
+                    :stroke-width="6"
+                    :show-text="false"
+                    style="width: 110px"
+                  />
+                  <span class="mono num">{{ Number(row.score).toFixed(4) }}</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column v-if="canOperate" label="操作" width="76" align="right">
+              <template #default="{ row }">
+                <el-button link type="danger" size="small" @click="deleteVectorItem(row.id)">删除</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
       </div>
     </div>
 
@@ -270,6 +278,7 @@ async function checkpointCollection() {
             v-model="addVectorForm.valuesText"
             type="textarea"
             :rows="4"
+            class="mono"
             placeholder="逗号或空格分隔浮点数，如 0.1, 0.2, 0.3, 0.4"
           />
         </el-form-item>
@@ -297,17 +306,17 @@ async function checkpointCollection() {
 }
 
 .sub-card {
-  border: 1px solid var(--line-soft);
-  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
   background: var(--surface-2);
-  padding: 14px;
+  padding: 14px 16px;
 }
 
 .sub-title {
   margin: 0 0 10px;
   font-size: var(--text-sm);
   font-weight: 600;
-  color: var(--text-1);
+  color: var(--text);
 }
 
 .query-bar {
@@ -322,9 +331,29 @@ async function checkpointCollection() {
 }
 
 .result-meta {
-  margin-top: 8px;
+  margin-top: 10px;
+  display: inline-flex;
+  padding: 3px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
   font-size: var(--text-xs);
-  color: var(--text-3);
+  color: var(--text-2);
+}
+
+.table-frame {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.result-table {
+  margin-top: 10px;
+}
+
+.empty-pad {
+  padding: 10px 14px;
 }
 
 .score-cell {

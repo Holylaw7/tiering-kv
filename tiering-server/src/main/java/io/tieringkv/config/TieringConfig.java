@@ -1,5 +1,7 @@
 package io.tieringkv.config;
 
+import io.tieringkv.storage.archive.WalArchiver;
+import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
 import io.tieringkv.storage.wal.WALConfig;
 import org.yaml.snakeyaml.Yaml;
 
@@ -86,9 +88,69 @@ public record TieringConfig(
             int shardCount,
             String ioMode,
             boolean preallocate,
-            int batchMaxEntries) {
+            int batchMaxEntries,
+            Archive archive) {
+
         public Wal(String fsyncPolicy, long maxSegmentBytes) {
-            this(fsyncPolicy, maxSegmentBytes, 16, "auto", true, 64);
+            this(fsyncPolicy, maxSegmentBytes, 16, "auto", true, 64, Archive.disabled());
+        }
+
+        public Wal(
+                String fsyncPolicy,
+                long maxSegmentBytes,
+                int shardCount,
+                String ioMode,
+                boolean preallocate,
+                int batchMaxEntries) {
+            this(fsyncPolicy, maxSegmentBytes, shardCount, ioMode, preallocate, batchMaxEntries, Archive.disabled());
+        }
+
+        /** WAL 连续归档配置（Wave 4 K3-2 / K3-3，ADR-0377 / ADR-0378）：支持 local 与纯 JDK S3 双后端及快照自动归档。 */
+        public record Archive(
+                boolean enabled,
+                String backend,
+                String localDir,
+                long pollIntervalMillis,
+                long timeoutSeconds,
+                boolean archiveSnapshots,
+                S3 s3) {
+
+            public Archive(
+                    boolean enabled,
+                    String localDir,
+                    long pollIntervalMillis,
+                    long timeoutSeconds) {
+                this(enabled, "local", localDir, pollIntervalMillis, timeoutSeconds, true, S3.disabled());
+            }
+
+            public static Archive disabled() {
+                return new Archive(false, "local", null,
+                        WalArchiver.DEFAULT_POLL_INTERVAL_MILLIS,
+                        WalArchiver.DEFAULT_ARCHIVE_TIMEOUT_SECONDS,
+                        true,
+                        S3.disabled());
+            }
+
+            public record S3(
+                    String endpoint,
+                    String region,
+                    String bucket,
+                    String prefix,
+                    String accessKey,
+                    String secretKey,
+                    boolean pathStyle,
+                    boolean autoCreateBucket) {
+                public static S3 disabled() {
+                    return new S3(null, "us-east-1", null, "", null, null, true, true);
+                }
+
+                @Override
+                public String toString() {
+                    return "S3{endpoint=" + endpoint + ", region=" + region
+                            + ", bucket=" + bucket + ", prefix=" + prefix
+                            + ", pathStyle=" + pathStyle + ", accessKey=***, secretKey=***}";
+                }
+            }
         }
     }
 
@@ -148,7 +210,21 @@ public record TieringConfig(
     public record Txn(long ttlSeconds, long maxDurationSeconds) {
     }
 
-    public record Storage(String dataDir, String walDir, String coldDir, String migrationDir) {
+    public record Storage(
+            String dataDir,
+            String walDir,
+            String coldDir,
+            String migrationDir,
+            String snapshotDir,
+            int maxRetainedSnapshots) {
+
+        public Storage(String dataDir, String walDir, String coldDir, String migrationDir) {
+            this(dataDir, walDir, coldDir, migrationDir,
+                    Path.of((dataDir == null || dataDir.isBlank()) ? "./data" : dataDir)
+                            .resolve("snapshots").toString(),
+                    ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS);
+        }
+
         public static Storage defaults() {
             return ofDataDir("./data");
         }
@@ -160,7 +236,9 @@ public record TieringConfig(
                     base,
                     root.resolve("wal").toString(),
                     root.resolve("cold").toString(),
-                    root.resolve("migration").toString());
+                    root.resolve("migration").toString(),
+                    root.resolve("snapshots").toString(),
+                    ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS);
         }
     }
 
@@ -216,6 +294,35 @@ public record TieringConfig(
         }
         if (wal.batchMaxEntries() < 1) {
             throw new IllegalArgumentException("wal.batch-max-entries must be >= 1");
+        }
+        if (wal.archive() != null && wal.archive().enabled()) {
+            String archiveBackend = wal.archive().backend() == null
+                    ? "local"
+                    : wal.archive().backend().trim().toLowerCase(Locale.ROOT);
+            if ("local".equals(archiveBackend)) {
+                if (wal.archive().localDir() == null || wal.archive().localDir().isBlank()) {
+                    throw new IllegalArgumentException(
+                            "wal.archive.local-dir required when wal.archive.backend=local");
+                }
+            } else if ("s3".equals(archiveBackend)) {
+                Wal.Archive.S3 s3 = wal.archive().s3();
+                if (s3 == null || s3.endpoint() == null || s3.endpoint().isBlank()
+                        || s3.bucket() == null || s3.bucket().isBlank()) {
+                    throw new IllegalArgumentException(
+                            "wal.archive.s3.endpoint and wal.archive.s3.bucket required when wal.archive.backend=s3");
+                }
+                if (s3.accessKey() == null || s3.accessKey().isBlank()
+                        || s3.secretKey() == null || s3.secretKey().isBlank()) {
+                    throw new IllegalArgumentException(
+                            "wal.archive.s3 access-key/secret-key (or TIERING_ARCHIVE_S3_ACCESS_KEY/"
+                                    + "TIERING_ARCHIVE_S3_SECRET_KEY) required when wal.archive.backend=s3");
+                }
+            } else {
+                throw new IllegalArgumentException("invalid wal.archive.backend: " + wal.archive().backend());
+            }
+            if (wal.archive().pollIntervalMillis() < 100L) {
+                throw new IllegalArgumentException("wal.archive.poll-interval-ms must be >= 100");
+            }
         }
         if (tiering.lowWatermark() <= 0
                 || tiering.lowWatermark() >= tiering.highWatermark()
@@ -277,11 +384,47 @@ public record TieringConfig(
                     dataDir,
                     str(storage.get("wal-dir"), defaultPaths.walDir()),
                     str(storage.get("cold-dir"), defaultPaths.coldDir()),
-                    str(storage.get("migration-dir"), defaultPaths.migrationDir()));
+                    str(storage.get("migration-dir"), defaultPaths.migrationDir()),
+                    str(storage.get("snapshot-dir"), defaultPaths.snapshotDir()),
+                    num(storage.get("max-retained-snapshots"), defaultPaths.maxRetainedSnapshots()));
             Vector resolvedVector = new Vector(
                     str(vector.get("index-dir"), Path.of(dataDir, "vector").toString()),
                     num(vector.get("max-level"), base.vector().maxLevel()),
                     num(vector.get("checkpoint-interval-ms"), base.vector().checkpointIntervalMillis()));
+
+            Map<String, Object> walArchive = map(wal.get("archive"));
+            boolean archiveEnabled = bool(walArchive.get("enabled"), base.wal().archive().enabled());
+            String archiveBackend = str(walArchive.get("backend"), "local").trim().toLowerCase(Locale.ROOT);
+            boolean archiveSnapshots = bool(walArchive.get("archive-snapshots"), true);
+            Map<String, Object> archiveS3Map = map(walArchive.get("s3"));
+            String s3AccessKey = str(archiveS3Map.get("access-key"), null);
+            if (s3AccessKey == null || s3AccessKey.isBlank()) {
+                s3AccessKey = System.getenv("TIERING_ARCHIVE_S3_ACCESS_KEY");
+            }
+            String s3SecretKey = str(archiveS3Map.get("secret-key"), null);
+            if (s3SecretKey == null || s3SecretKey.isBlank()) {
+                s3SecretKey = System.getenv("TIERING_ARCHIVE_S3_SECRET_KEY");
+            }
+            Wal.Archive.S3 resolvedS3 = new Wal.Archive.S3(
+                    str(archiveS3Map.get("endpoint"), null),
+                    str(archiveS3Map.get("region"), "us-east-1"),
+                    str(archiveS3Map.get("bucket"), null),
+                    str(archiveS3Map.get("prefix"), ""),
+                    s3AccessKey,
+                    s3SecretKey,
+                    bool(archiveS3Map.get("path-style"), true),
+                    bool(archiveS3Map.get("auto-create-bucket"), true));
+            Wal.Archive resolvedArchive = new Wal.Archive(
+                    archiveEnabled,
+                    archiveBackend,
+                    str(walArchive.get("local-dir"),
+                            archiveEnabled && "local".equals(archiveBackend)
+                                    ? Path.of(dataDir, "archive").toString()
+                                    : null),
+                    num(walArchive.get("poll-interval-ms"), base.wal().archive().pollIntervalMillis()),
+                    num(walArchive.get("timeout-seconds"), base.wal().archive().timeoutSeconds()),
+                    archiveSnapshots,
+                    resolvedS3);
 
             return new TieringConfig(
                     new Server(
@@ -305,7 +448,8 @@ public record TieringConfig(
                             num(wal.get("shards"), base.wal().shardCount()),
                             str(wal.get("io-mode"), base.wal().ioMode()),
                             bool(wal.get("preallocate"), base.wal().preallocate()),
-                            num(wal.get("batch-max-entries"), base.wal().batchMaxEntries())),
+                            num(wal.get("batch-max-entries"), base.wal().batchMaxEntries()),
+                            resolvedArchive),
                     new Cache(num(cache.get("block-size"), base.cache().blockCacheCapacity()),
                             num(cache.get("hotkey-window-ms"), base.cache().hotKeyWindowMillis()),
                             num(cache.get("hotkey-threshold"), base.cache().hotKeyThreshold()),

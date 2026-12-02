@@ -3,6 +3,9 @@ package io.tieringkv.observability;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.monitor.MetricsRegistry;
+import io.tieringkv.network.tcp.NettyTransportFactory;
+import io.tieringkv.storage.archive.SnapshotArchiver;
+import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.memory.MemoryManager;
 import io.tieringkv.storage.tiering.StorageMetrics;
 import io.tieringkv.storage.wal.WALManager;
@@ -37,6 +40,7 @@ public final class ServerInfoProvider {
     private final Runnable refreshGauges;
     private final PhysicalSnapshotCoordinator snapshotCoordinator;
     private final WALManager walManager;
+    private final WalArchiver walArchiver;
 
     public ServerInfoProvider(MetricsRegistry metrics,
                               MemoryManager memory,
@@ -86,6 +90,22 @@ public final class ServerInfoProvider {
                               Runnable refreshGauges,
                               PhysicalSnapshotCoordinator snapshotCoordinator,
                               WALManager walManager) {
+        this(metrics, memory, keyCount, port, version, storageMetrics, cacheStats,
+                refreshGauges, snapshotCoordinator, walManager, null);
+    }
+
+    /** Wave 4 K3-2 完整构造（ADR-0377）：在 `# Persistence` 中附加 WAL 连续归档状态。 */
+    public ServerInfoProvider(MetricsRegistry metrics,
+                              MemoryManager memory,
+                              Supplier<Long> keyCount,
+                              int port,
+                              String version,
+                              StorageMetrics storageMetrics,
+                              Supplier<CacheStatistics.Snapshot> cacheStats,
+                              Runnable refreshGauges,
+                              PhysicalSnapshotCoordinator snapshotCoordinator,
+                              WALManager walManager,
+                              WalArchiver walArchiver) {
         if (metrics == null) {
             throw new IllegalArgumentException("metrics required");
         }
@@ -102,6 +122,7 @@ public final class ServerInfoProvider {
         this.refreshGauges = refreshGauges;
         this.snapshotCoordinator = snapshotCoordinator;
         this.walManager = walManager;
+        this.walArchiver = walArchiver;
     }
 
     /** 单个 section 的提供者（INFO &lt;section&gt; 使用）。 */
@@ -151,19 +172,27 @@ public final class ServerInfoProvider {
 
     private String server() {
         long uptime = uptimeSeconds();
-        return "# Server\r\n"
-                + "redis_version:" + version + "\r\n"
-                + "tieringkv_version:" + version + "\r\n"
-                + "redis_mode:standalone\r\n"
-                + "os:" + System.getProperty("os.name", "unknown") + "\r\n"
-                + "arch_bits:" + System.getProperty("os.arch", "unknown") + "\r\n"
-                + "process_id:" + ProcessHandle.current().pid() + "\r\n"
-                + "run_id:" + runId + "\r\n"
-                + "tcp_port:" + port + "\r\n"
-                + "uptime_in_seconds:" + uptime + "\r\n"
-                + "uptime_in_days:" + (uptime / 86_400) + "\r\n"
-                + "jdk_version:" + System.getProperty("java.version", "unknown")
-                + "\r\n";
+        NettyTransportFactory.TransportResolution transport = NettyTransportFactory.resolve();
+        StringBuilder sb = new StringBuilder(384);
+        sb.append("# Server\r\n")
+                .append("redis_version:").append(version).append("\r\n")
+                .append("tieringkv_version:").append(version).append("\r\n")
+                .append("redis_mode:standalone\r\n")
+                .append("os:").append(System.getProperty("os.name", "unknown")).append("\r\n")
+                .append("arch_bits:").append(System.getProperty("os.arch", "unknown")).append("\r\n")
+                .append("process_id:").append(ProcessHandle.current().pid()).append("\r\n")
+                .append("run_id:").append(runId).append("\r\n")
+                .append("tcp_port:").append(port).append("\r\n")
+                .append("io_transport:").append(transport.activeName()).append("\r\n")
+                .append("io_transport_requested:").append(transport.requestedMode()).append("\r\n")
+                .append("io_transport_degraded:").append(transport.degraded() ? 1 : 0).append("\r\n");
+        if (transport.degraded() && transport.fallbackReason() != null) {
+            sb.append("io_transport_fallback_reason:").append(transport.fallbackReason()).append("\r\n");
+        }
+        sb.append("uptime_in_seconds:").append(uptime).append("\r\n")
+                .append("uptime_in_days:").append(uptime / 86_400).append("\r\n")
+                .append("jdk_version:").append(System.getProperty("java.version", "unknown")).append("\r\n");
+        return sb.toString();
     }
 
     private String clients() {
@@ -292,6 +321,11 @@ public final class ServerInfoProvider {
             String safeErr = s.lastError().replace('\r', ' ').replace('\n', ' ');
             sb.append("rdb_last_bgsave_error:").append(safeErr).append("\r\n");
         }
+        if (s.lastSnapshotId() != null && !s.lastSnapshotId().isBlank()) {
+            sb.append("consistent_snapshot_id:").append(s.lastSnapshotId()).append("\r\n");
+        }
+        sb.append("consistent_snapshot_barrier_us:").append(s.lastBarrierMicros()).append("\r\n")
+                .append("consistent_snapshot_clear_epoch:").append(s.lastClearEpoch()).append("\r\n");
         if (walManager != null) {
             long batches = walManager.groupCommitBatches();
             long records = walManager.groupCommitRecords();
@@ -308,6 +342,45 @@ public final class ServerInfoProvider {
                     .append("wal_fsync_max_ms:")
                     .append(String.format(Locale.ROOT, "%.3f", walManager.maxFsyncNanos() / 1_000_000.0))
                     .append("\r\n");
+        }
+        if (walArchiver != null) {
+            WalArchiver.StatusSnapshot ar = walArchiver.status();
+            sb.append("wal_archive_enabled:1\r\n")
+                    .append("wal_archive_backend:").append(walArchiver.store().backendType()).append("\r\n")
+                    .append("wal_archive_location:")
+                    .append(walArchiver.store().locationDescription().replace('\r', ' ').replace('\n', ' '))
+                    .append("\r\n")
+                    .append("wal_archive_running:").append(ar.running() ? 1 : 0).append("\r\n")
+                    .append("wal_archive_segments_total:").append(ar.totalArchivedSegments()).append("\r\n")
+                    .append("wal_archive_bytes_total:").append(ar.totalArchivedBytes()).append("\r\n")
+                    .append("wal_archive_failed_total:").append(ar.failedAttempts()).append("\r\n")
+                    .append("wal_archive_last_time:").append(ar.lastArchiveEpochSeconds()).append("\r\n")
+                    .append("wal_archive_min_sequence:").append(ar.minArchivedSequence()).append("\r\n");
+            if (ar.lastError() != null && !ar.lastError().isBlank()) {
+                sb.append("wal_archive_last_error:")
+                        .append(ar.lastError().replace('\r', ' ').replace('\n', ' '))
+                        .append("\r\n");
+            }
+        } else {
+            sb.append("wal_archive_enabled:0\r\n");
+        }
+        SnapshotArchiver snapArchiver = snapshotCoordinator.snapshotArchiver();
+        if (snapArchiver != null) {
+            SnapshotArchiver.StatusSnapshot sa = snapArchiver.status();
+            sb.append("snapshot_archive_enabled:1\r\n")
+                    .append("snapshot_archive_total:").append(sa.totalArchivedSnapshots()).append("\r\n")
+                    .append("snapshot_archive_failed_total:").append(sa.failedAttempts()).append("\r\n")
+                    .append("snapshot_archive_last_time:").append(sa.lastArchivedEpochSeconds()).append("\r\n");
+            if (sa.lastArchivedSnapshotId() != null && !sa.lastArchivedSnapshotId().isBlank()) {
+                sb.append("snapshot_archive_last_id:").append(sa.lastArchivedSnapshotId()).append("\r\n");
+            }
+            if (sa.lastError() != null && !sa.lastError().isBlank()) {
+                sb.append("snapshot_archive_last_error:")
+                        .append(sa.lastError().replace('\r', ' ').replace('\n', ' '))
+                        .append("\r\n");
+            }
+        } else {
+            sb.append("snapshot_archive_enabled:0\r\n");
         }
         return sb.toString();
     }

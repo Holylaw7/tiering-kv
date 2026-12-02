@@ -111,6 +111,10 @@ console:
     block-private-webhook-urls: ${CONSOLE_WEBHOOK_BLOCK_PRIVATE_URLS:true}
     # 私有化部署放行的内网 Webhook 目标 IP/CIDR/主机名白名单（逗号分隔）
     webhook-allowed-cidrs: ${CONSOLE_WEBHOOK_ALLOWED_CIDRS:}
+    # JWT 用户状态短期缓存（Wave 4 S5 / ADR-0374，ttl-ms <= 0 一键回退直查数据库）
+    jwt-cache:
+      ttl-ms: ${CONSOLE_JWT_CACHE_TTL_MS:5000}
+      max-size: ${CONSOLE_JWT_CACHE_MAX_SIZE:4096}
   terminal:
     # 危险命令黑名单（逗号分隔，命中直接拒绝）
     blocked-commands: ${CONSOLE_BLOCKED_COMMANDS:FLUSHALL,FLUSHDB,SHUTDOWN,DEBUG}
@@ -122,6 +126,18 @@ console:
     token-path: ${CONSOLE_K8S_TOKEN_PATH:/var/run/secrets/kubernetes.io/serviceaccount/token}
     ca-cert-path: ${CONSOLE_K8S_CA_CERT_PATH:/var/run/secrets/kubernetes.io/serviceaccount/ca.crt}
     bearer-token: ${CONSOLE_K8S_BEARER_TOKEN:}
+    fanout-timeout-ms: ${CONSOLE_K8S_FANOUT_TIMEOUT_MS:4000}
+    allow-insecure-http: ${CONSOLE_K8S_ALLOW_INSECURE_HTTP:false}
+    allow-loopback: ${CONSOLE_K8S_ALLOW_LOOPBACK:false}
+    allowed-api-cidrs: ${CONSOLE_K8S_ALLOWED_API_CIDRS:}
+  stream:
+    # SSE 实时推送配置（Wave 4 U1-b / ADR-0375，false 时前端自动降级为轮询）
+    enabled: ${CONSOLE_STREAM_ENABLED:true}
+    max-connections-per-user: ${CONSOLE_STREAM_MAX_PER_USER:5}
+    max-global-connections: ${CONSOLE_STREAM_MAX_GLOBAL:200}
+    heartbeat-interval-ms: ${CONSOLE_STREAM_HEARTBEAT_MS:20000}
+    standby-poll-interval-ms: ${CONSOLE_STREAM_STANDBY_POLL_MS:2500}
+    emitter-timeout-ms: ${CONSOLE_STREAM_EMITTER_TIMEOUT_MS:1800000}
 
 management:
   endpoints:
