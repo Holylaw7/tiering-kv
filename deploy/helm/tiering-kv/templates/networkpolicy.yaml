@@ -34,7 +34,7 @@ spec:
               app.kubernetes.io/component: console-server
       ports:
         - protocol: TCP
-          port: {{ .Values.consoleServer.service.port }}
+          port: 8080
     {{- end }}
 ---
 {{- end }}
@@ -155,6 +155,33 @@ spec:
         - protocol: TCP
           port: 80
     {{- end }}
+    {{- if or .Values.networkPolicy.allowK8sApiEgress .Values.consoleServer.kubernetes.enabled .Values.networkPolicy.k8sApiCidrs }}
+    # In-cluster & VPC federated Kubernetes API Server egress (v6.5.1 P0-20):
+    # Allows :6443 (and configured k8sApiCidrs) while explicitly blocking loopback and cloud IMDS.
+    - to:
+        {{- if .Values.networkPolicy.k8sApiCidrs }}
+        {{- range .Values.networkPolicy.k8sApiCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- else }}
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 100.100.100.200/32
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.k8sApiPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+        {{- if .Values.networkPolicy.k8sApiCidrs }}
+        - protocol: TCP
+          port: 443
+        {{- end }}
+    {{- end }}
 ---
 {{- end }}
 {{- if .Values.tieringKv.enabled }}
@@ -186,6 +213,14 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.tieringKv.ports.resp }}
+    {{- end }}
+    {{- with .Values.networkPolicy.prometheusNamespaceSelector }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml . | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.tieringKv.ports.management }}
     {{- end }}
 {{- end }}
 {{- end }}

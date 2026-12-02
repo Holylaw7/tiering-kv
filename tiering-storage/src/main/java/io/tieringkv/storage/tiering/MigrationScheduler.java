@@ -345,6 +345,10 @@ public final class MigrationScheduler implements AutoCloseable {
                     log.append(task.withStatus(MigrationTask.Status.SUCCESS));
                     inFlight.remove(ByteBuffer.wrap(task.key()));
                     metrics.migrationCompleted(true, elapsed);
+                    Consumer<MigrationTask> listener = completionListener;
+                    if (listener != null) {
+                        listener.accept(task.withStatus(MigrationTask.Status.SUCCESS));
+                    }
                     processed = i + 1;
                 }
             }

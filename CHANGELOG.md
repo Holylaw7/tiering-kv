@@ -23,7 +23,7 @@
   - 新增面向内网 K8s API Server 的 `K8sEndpointGuard`（强制 HTTPS，双阶段 DNS 解析防 DNS Rebinding，硬拦截回环、云元数据 `169.254.0.0/16` / `100.100.100.200` / `fe80::/10` 及 NAT64/6to4/Teredo/IPv4-mapped IPv6，同时默认放行 RFC1918 VPC 私网）与 `K8sTargetClientCache`（锁定 `Redirect.NEVER` 并修复存量 `HttpClient` 泄漏）；
   - 跨集群清单聚合采用有界线程池 4s 超时并发扇出与单集群故障隔离，落地方案 A（DB 非空即成为唯一权威源）及旧写路由多目标无 `default` 时 Fail-Closed 返回 `400`；严格 `ADMIN` RBAC 保护目标 CRUD 与连通性探测；前端拆分 `K8sFederationPanel.vue` + `K8sTargetDialog.vue`。
 - **控制面 SSE 实时数据流（Wave 4 U1-b，`ADR-0375`）**：
-  - 新增 `/api/v1/monitor/stream` SSE 实时推送通道（支持 HA 备副本平滑追尾与断线配额自动回收），前端总览与看板接入流式实时刷新。
+  - 新增 `/api/v1/stream/dashboard` SSE 实时推送通道（支持 HA 备副本平滑追尾与断线配额自动回收），前端总览与看板接入流式实时刷新。
 - **控制面 JWT 鉴权状态有界短缓存（Wave 4 S5，`ADR-0374`）**：
   - 纯 JDK 有界 5s TTL 缓存降低高频接口与 SSE 请求的 DB `sys_user` 鉴权查询开销，并在登出/改密/禁用/角色变更时立即失效本地条目，同步对齐 HA 跨副本吊销门禁。
 - **高可用持久化告警状态与安全纵深加固（Wave 1 / 2A / 3A / 3C）**：

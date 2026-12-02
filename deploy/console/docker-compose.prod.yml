@@ -1,5 +1,27 @@
-# Tiering-KV Console 生产覆盖配置（O3-C）
-# 用法：docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# Tiering-KV Console 生产覆盖配置（O3-C + v6.5.1 P0-21 HA+Prod 安全对齐）
+# 单副本生产：
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# 双副本 HA 生产（启用 --profile ha 同步注入 console-server-2 全量 prod 安全策略，防双副本分裂）：
+#   docker compose -f docker-compose.yml -f docker-compose.ha.yml -f docker-compose.prod.yml --profile ha --profile s3 up -d --build
+x-console-server-prod: &console-server-prod
+  restart: unless-stopped
+  mem_limit: 1g
+  environment:
+    SPRING_PROFILES_ACTIVE: prod
+    SPRINGDOC_API_DOCS_ENABLED: "false"
+    SPRINGDOC_SWAGGER_UI_ENABLED: "false"
+    CONSOLE_DB_URL: jdbc:mysql://mysql:3306/tiering_console?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&sslMode=${MYSQL_SSL_MODE:-REQUIRED}
+    CONSOLE_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请先在 .env 中设置 MYSQL_ROOT_PASSWORD}
+    CONSOLE_JWT_SECRET: ${CONSOLE_JWT_SECRET:?请先在 .env 中设置至少 32 字节的 CONSOLE_JWT_SECRET}
+    CONSOLE_ADMIN_PASSWORD: ${CONSOLE_ADMIN_PASSWORD:?请先在 .env 中设置至少 12 位的 CONSOLE_ADMIN_PASSWORD}
+    CONSOLE_ENCRYPTION_KEY: ${CONSOLE_ENCRYPTION_KEY:-}
+    CONSOLE_REQUIRE_ENCRYPTION_IN_PROD: ${CONSOLE_REQUIRE_ENCRYPTION_IN_PROD:-false}
+    CONSOLE_LOGIN_ATTEMPT_STORE: ${CONSOLE_LOGIN_ATTEMPT_STORE:-db}
+    CONSOLE_WEBHOOK_BLOCK_PRIVATE_URLS: ${CONSOLE_WEBHOOK_BLOCK_PRIVATE_URLS:-true}
+    CONSOLE_WEBHOOK_ALLOWED_CIDRS: ${CONSOLE_WEBHOOK_ALLOWED_CIDRS:-}
+    CONSOLE_K8S_ALLOW_INSECURE_HTTP: "false"
+    CONSOLE_K8S_ALLOW_LOOPBACK: "false"
+
 services:
   mysql:
     restart: unless-stopped
@@ -12,21 +34,13 @@ services:
     mem_limit: 1536m
 
   console-server:
-    restart: unless-stopped
-    mem_limit: 1g
-    environment:
-      SPRING_PROFILES_ACTIVE: prod
-      SPRINGDOC_API_DOCS_ENABLED: "false"
-      SPRINGDOC_SWAGGER_UI_ENABLED: "false"
-      CONSOLE_DB_URL: jdbc:mysql://mysql:3306/tiering_console?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&sslMode=${MYSQL_SSL_MODE:-REQUIRED}
-      CONSOLE_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请先在 .env 中设置 MYSQL_ROOT_PASSWORD}
-      CONSOLE_JWT_SECRET: ${CONSOLE_JWT_SECRET:?请先在 .env 中设置至少 32 字节的 CONSOLE_JWT_SECRET}
-      CONSOLE_ADMIN_PASSWORD: ${CONSOLE_ADMIN_PASSWORD:?请先在 .env 中设置至少 12 位的 CONSOLE_ADMIN_PASSWORD}
-      CONSOLE_ENCRYPTION_KEY: ${CONSOLE_ENCRYPTION_KEY:-}
-      CONSOLE_REQUIRE_ENCRYPTION_IN_PROD: ${CONSOLE_REQUIRE_ENCRYPTION_IN_PROD:-false}
-      CONSOLE_LOGIN_ATTEMPT_STORE: ${CONSOLE_LOGIN_ATTEMPT_STORE:-db}
-      CONSOLE_WEBHOOK_BLOCK_PRIVATE_URLS: ${CONSOLE_WEBHOOK_BLOCK_PRIVATE_URLS:-true}
-      CONSOLE_WEBHOOK_ALLOWED_CIDRS: ${CONSOLE_WEBHOOK_ALLOWED_CIDRS:-}
+    <<: *console-server-prod
+
+  console-server-2:
+    <<: *console-server-prod
+    build:
+      context: ../../console-server
+    profiles: ["ha"]
 
   console-web:
     restart: unless-stopped
