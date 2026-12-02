@@ -15,7 +15,7 @@ tieringKv:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv
-    tag: v6.5.1
+    tag: v6.5.2
   # JDK 21 分代 ZGC + Netty 池化内存，保证低尾延迟；
   # 网络传输默认保守采用 auto（epoll -> nio），永不隐式开启 io_uring（ADR-0379）。
   # 如需在 Linux 5.10+（建议 5.15+）节点显式启用 Netty io_uring，可追加：
@@ -91,7 +91,7 @@ consoleServer:
   springdocEnabled: false
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-server
-    tag: v6.5.1
+    tag: v6.5.2
   javaOpts: "-XX:MaxRAMPercentage=75"
   service:
     type: ClusterIP
@@ -168,7 +168,7 @@ consoleWeb:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-web
-    tag: v6.5.1
+    tag: v6.5.2
   service:
     type: ClusterIP
     port: 80
@@ -206,7 +206,7 @@ operator:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-operator
-    tag: v6.5.1
+    tag: v6.5.2
   javaOpts: "-XX:MaxRAMPercentage=70.0"
   healthPort: 8088
   leaderElection: true

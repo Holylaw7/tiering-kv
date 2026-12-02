@@ -217,7 +217,7 @@ function goAlerts() {
         >
           <el-icon><component :is="collapsed ? Expand : Fold" /></el-icon>
         </button>
-        <span v-if="!collapsed" class="version mono">v6.5.1</span>
+        <span v-if="!collapsed" class="version mono">v6.5.2</span>
       </div>
     </aside>
 
