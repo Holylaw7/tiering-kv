@@ -121,7 +121,7 @@ class BackupExportExecutorTest {
         assertThat(rec.getStatus()).isEqualTo(BackupStatus.FAILED);
         assertThat(rec.getMessage()).contains("SCAN 返回结构异常");
 
-        // 3. maxKeys=1 limit reached
+        // 3. maxKeys=1: 恰好 1 个存活键应成功（v6.5.1 P1-14），超过 1 个存活键才中止失败
         BackupExportExecutor limited = newExecutor(dir, repo, instSvc, ksSvc, gateway, capSvc, false, 1L);
         when(gateway.execute(eq(inst), eq("SCAN"), any(), any(), any(), any(), any()))
                 .thenReturn(new RespReply.Array(List.of(
@@ -133,6 +133,15 @@ class BackupExportExecutorTest {
                 new KeyEntry("k1", "none", -2),
                 new KeyEntry("k2", "string", -1)));
         when(ksSvc.readValuesBatch(eq(inst), any())).thenReturn(Arrays.asList(null, "v2"));
+        limited.runExport(20L);
+        assertThat(rec.getStatus()).isEqualTo(BackupStatus.SUCCESS);
+        assertThat(rec.getKeyCount()).isEqualTo(1L);
+
+        // 4. maxKeys=1 且存在 2 个存活键 → 超过配置上限中止
+        when(ksSvc.inspectBatch(eq(inst), any())).thenReturn(List.of(
+                new KeyEntry("k1", "string", -1),
+                new KeyEntry("k2", "string", -1)));
+        when(ksSvc.readValuesBatch(eq(inst), any())).thenReturn(List.of("v1", "v2"));
         limited.runExport(20L);
         assertThat(rec.getStatus()).isEqualTo(BackupStatus.FAILED);
         assertThat(rec.getMessage()).contains("超过配置上限");

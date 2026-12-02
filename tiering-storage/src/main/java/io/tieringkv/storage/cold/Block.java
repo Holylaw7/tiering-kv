@@ -72,13 +72,21 @@ public final class Block {
             long version = buffer.getLong();
             byte[] key = new byte[keyLength];
             buffer.get(key);
-            byte[] value = valueLength == 0 ? null : new byte[valueLength];
-            if (value != null) {
-                buffer.get(value);
-            }
-            boolean deleted = type == 2;
             if (type != 1 && type != 2) {
                 throw new ColdCorruptionException("bad entry type");
+            }
+            boolean deleted = type == 2;
+            byte[] value;
+            if (deleted) {
+                value = null;
+                if (valueLength > 0) {
+                    buffer.position(buffer.position() + valueLength);
+                }
+            } else {
+                value = new byte[valueLength];
+                if (valueLength > 0) {
+                    buffer.get(value);
+                }
             }
             entries.add(new KeyValueEntry(key, value, create, update, expire, version, deleted,
                     KeyValueEntry.sizeOf(key, value)));
@@ -115,11 +123,20 @@ public final class Block {
                 long version = buffer.getLong();
                 byte[] key = new byte[keyLength];
                 buffer.get(key);
-                byte[] value = valueLength == 0 ? null : new byte[valueLength];
-                if (value != null) {
-                    buffer.get(value);
+                boolean deleted = type == 2;
+                byte[] value;
+                if (deleted) {
+                    value = null;
+                    if (valueLength > 0) {
+                        buffer.position(buffer.position() + valueLength);
+                    }
+                } else {
+                    value = new byte[valueLength];
+                    if (valueLength > 0) {
+                        buffer.get(value);
+                    }
                 }
-                return new KeyValueEntry(key, value, create, update, expire, version, type == 2,
+                return new KeyValueEntry(key, value, create, update, expire, version, deleted,
                         KeyValueEntry.sizeOf(key, value));
             }
             buffer.position(keyPos + keyLength + valueLength);

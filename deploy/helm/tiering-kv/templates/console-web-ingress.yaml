@@ -7,10 +7,12 @@ metadata:
   labels:
     {{- include "tiering-kv.labels" . | nindent 4 }}
     app.kubernetes.io/component: console-web
-  {{- with .Values.consoleWeb.ingress.annotations }}
-  annotations:
-    {{- toYaml . | nindent 4 }}
+  {{- $annotations := dict "nginx.ingress.kubernetes.io/proxy-read-timeout" "3600" "nginx.ingress.kubernetes.io/proxy-send-timeout" "3600" }}
+  {{- if .Values.consoleWeb.ingress.annotations }}
+  {{- $annotations = merge (deepCopy .Values.consoleWeb.ingress.annotations) $annotations }}
   {{- end }}
+  annotations:
+    {{- toYaml $annotations | nindent 4 }}
 spec:
   {{- if .Values.consoleWeb.ingress.className }}
   ingressClassName: {{ .Values.consoleWeb.ingress.className | quote }}

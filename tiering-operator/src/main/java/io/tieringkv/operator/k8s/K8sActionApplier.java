@@ -566,6 +566,7 @@ public final class K8sActionApplier implements ActionApplier {
                 .withImage(resource.getSpec().getImage())
                 .withImagePullPolicy("IfNotPresent")
                 .withSecurityContext(containerSecurityContext())
+                .withResources(containerResources("backup"))
                 .withCommand("/bin/bash", "-euo", "pipefail", "-c")
                 .withArgs(backupScript())
                 .withEnv(
@@ -577,13 +578,23 @@ public final class K8sActionApplier implements ActionApplier {
                                 .withValue(String.valueOf(REDIS_PORT)).build(),
                         new EnvVarBuilder().withName("BACKUP_REQUEST_ID")
                                 .withValue(requestId).build())
+                .withVolumeMounts(new VolumeMountBuilder()
+                        .withName("tmp")
+                        .withMountPath("/tmp")
+                        .build())
                 .build();
         return new PodTemplateSpecBuilder()
                 .withMetadata(new ObjectMetaBuilder().withLabels(labels).build())
                 .withSpec(new PodSpecBuilder()
+                        .withAutomountServiceAccountToken(false)
                         .withRestartPolicy("OnFailure")
                         .withSecurityContext(podSecurityContext())
                         .withContainers(backupContainer)
+                        .withVolumes(new VolumeBuilder()
+                                .withName("tmp")
+                                .withNewEmptyDir()
+                                .endEmptyDir()
+                                .build())
                         .build())
                 .build();
     }
@@ -601,9 +612,17 @@ public final class K8sActionApplier implements ActionApplier {
                 + "IFS= read -r -t 5 dbsize <&3\n"
                 + "dbsize=${dbsize%$'\\r'}\n"
                 + "printf '*1\\r\\n$6\\r\\nBGSAVE\\r\\n' >&3\n"
-                + "IFS= read -r -t 5 bgsave <&3 || bgsave=''\n"
+                + "IFS= read -r -t 10 bgsave <&3 || bgsave=''\n"
                 + "bgsave=${bgsave%$'\\r'}\n"
                 + "exec 3>&-\n"
+                + "case \"$bgsave\" in\n"
+                + "  +*)\n"
+                + "    ;;\n"
+                + "  *)\n"
+                + "    echo \"[backup] BGSAVE failed or timed out: reply='$bgsave'\" >&2\n"
+                + "    exit 1\n"
+                + "    ;;\n"
+                + "esac\n"
                 + "echo \"[backup] cluster=$CLUSTER_NAME request=$BACKUP_REQUEST_ID "
                 + "ping=$pong dbsize=$dbsize bgsave=$bgsave\"\n";
     }
@@ -621,11 +640,14 @@ public final class K8sActionApplier implements ActionApplier {
         int containerPort = gateway ? REDIS_PORT : rpcPort;
         List<VolumeMount> mounts = new ArrayList<>();
         mounts.add(new VolumeMountBuilder().withName(CONFIG_VOLUME)
-                .withMountPath(CONFIG_MOUNT).build());
+                .withMountPath(CONFIG_MOUNT)
+                .withReadOnly(true).build());
         if (withData) {
             mounts.add(new VolumeMountBuilder().withName(DATA_VOLUME)
                     .withMountPath(DATA_MOUNT).build());
         }
+        mounts.add(new VolumeMountBuilder().withName("tmp")
+                .withMountPath("/tmp").build());
         List<EnvVar> env = new ArrayList<>();
         env.add(new EnvVarBuilder().withName("POD_NAME")
                 .withValueFrom(new EnvVarSourceBuilder()
@@ -655,6 +677,7 @@ public final class K8sActionApplier implements ActionApplier {
                 .withImage(resource.getSpec().getImage())
                 .withImagePullPolicy("IfNotPresent")
                 .withSecurityContext(containerSecurityContext())
+                .withResources(containerResources(role))
                 .withCommand("/bin/sh", CONFIG_MOUNT + "/start.sh")
                 .withEnv(env)
                 .withPorts(new ContainerPortBuilder()
@@ -665,17 +688,24 @@ public final class K8sActionApplier implements ActionApplier {
                 .withLivenessProbe(tcpProbe(portName, 15, 10))
                 .withVolumeMounts(mounts)
                 .build();
-        List<Volume> volumes = List.of(new VolumeBuilder()
-                .withName(CONFIG_VOLUME)
-                .withConfigMap(new ConfigMapVolumeSourceBuilder()
-                        .withName(configMapName(resource)).build())
-                .build());
+        List<Volume> volumes = List.of(
+                new VolumeBuilder()
+                        .withName(CONFIG_VOLUME)
+                        .withConfigMap(new ConfigMapVolumeSourceBuilder()
+                                .withName(configMapName(resource)).build())
+                        .build(),
+                new VolumeBuilder()
+                        .withName("tmp")
+                        .withNewEmptyDir()
+                        .endEmptyDir()
+                        .build());
         return new PodTemplateSpecBuilder()
                 .withMetadata(new ObjectMetaBuilder()
                         .withLabels(labels)
                         .addToAnnotations(CONFIG_HASH_ANNOTATION, configHash)
                         .build())
                 .withSpec(new PodSpecBuilder()
+                        .withAutomountServiceAccountToken(false)
                         .withTerminationGracePeriodSeconds(gateway ? 30L : 60L)
                         .withSecurityContext(podSecurityContext())
                         .withContainers(container)
@@ -696,9 +726,43 @@ public final class K8sActionApplier implements ActionApplier {
     private static SecurityContext containerSecurityContext() {
         return new SecurityContextBuilder()
                 .withAllowPrivilegeEscalation(false)
+                .withReadOnlyRootFilesystem(true)
                 .withCapabilities(new CapabilitiesBuilder()
                         .withDrop("ALL")
                         .build())
+                .build();
+    }
+
+    private static io.fabric8.kubernetes.api.model.ResourceRequirements containerResources(String role) {
+        String reqCpu;
+        String reqMem;
+        String limCpu;
+        String limMem;
+        switch (role) {
+            case "storage" -> {
+                reqCpu = "100m";
+                reqMem = "256Mi";
+                limCpu = "1";
+                limMem = "1Gi";
+            }
+            case "backup" -> {
+                reqCpu = "25m";
+                reqMem = "32Mi";
+                limCpu = "200m";
+                limMem = "128Mi";
+            }
+            default -> {
+                reqCpu = "50m";
+                reqMem = "128Mi";
+                limCpu = "500m";
+                limMem = "512Mi";
+            }
+        }
+        return new io.fabric8.kubernetes.api.model.ResourceRequirementsBuilder()
+                .addToRequests("cpu", new io.fabric8.kubernetes.api.model.Quantity(reqCpu))
+                .addToRequests("memory", new io.fabric8.kubernetes.api.model.Quantity(reqMem))
+                .addToLimits("cpu", new io.fabric8.kubernetes.api.model.Quantity(limCpu))
+                .addToLimits("memory", new io.fabric8.kubernetes.api.model.Quantity(limMem))
                 .build();
     }
 
@@ -853,7 +917,7 @@ public final class K8sActionApplier implements ActionApplier {
                 + "  participant|storage)\n"
                 + "    REGION_ID=$(awk -v name=\"$NODE_ID\" '$1 == name {print $2}' "
                 + "/etc/tiering-kv/regions.conf)\n"
-                + "    if [ -z \"$REGION_ID\" ]; then REGION_ID=\"r${NODE_ID##*-}\"; fi\n"
+                + "    if [ -z \"$REGION_ID\" ]; then REGION_ID=\"r$(( ${NODE_ID##*-} + 1 ))\"; fi\n"
                 + "    exec java -Xmx\"${JVM_XMX:-512m}\" -cp /app/tiering-kv.jar "
                 + "io.tieringkv.runtime.TxnRuntimeMain "
                 + "--role participant --node-id \"$NODE_ID\" "

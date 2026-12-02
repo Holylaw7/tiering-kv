@@ -5,28 +5,36 @@ import io.tieringkv.storage.types.ByteArrayKey;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
- * 阻塞命令通知（ADR-0293）：push 唤醒等待者；等待在命令执行线程/虚拟线程
+ * 阻塞命令通知（ADR-0293 + v6.5.1 P1-08）：push 唤醒等待者；等待在命令执行线程/虚拟线程
  * （事件循环外），不阻塞事件循环，也不占用分片工作线程。
+ *
+ * <p>使用 {@link CountDownLatch} 状态守卫消除提前通知丢失与虚假唤醒，
+ * 并通过 {@link ConcurrentHashMap#compute} / {@link ConcurrentHashMap#computeIfPresent}
+ * 保证等待集合增删与空桶回收的原子性。
  */
 public final class BlockingListNotifier {
 
-    private static final Map<ByteArrayKey, CopyOnWriteArraySet<Object>> WAITERS =
+    private static final Map<ByteArrayKey, Set<Waiter>> WAITERS =
             new ConcurrentHashMap<>();
 
     private BlockingListNotifier() {
     }
 
     public static void notifyPush(byte[] key) {
-        CopyOnWriteArraySet<Object> waiters = WAITERS.get(new ByteArrayKey(key));
+        if (key == null) {
+            return;
+        }
+        Set<Waiter> waiters = WAITERS.get(new ByteArrayKey(key));
         if (waiters != null) {
-            for (Object signal : waiters) {
-                synchronized (signal) {
-                    signal.notifyAll();
-                }
+            for (Waiter waiter : waiters) {
+                waiter.signal();
             }
         }
     }
@@ -43,35 +51,46 @@ public final class BlockingListNotifier {
         if (keys == null || keys.isEmpty()) {
             return false;
         }
-        Object signal = new Object();
+        Waiter waiter = new Waiter();
         List<ByteArrayKey> wrapped = new ArrayList<>(keys.size());
         for (byte[] key : keys) {
             ByteArrayKey bk = new ByteArrayKey(key);
             wrapped.add(bk);
-            WAITERS.computeIfAbsent(bk, ignored -> new CopyOnWriteArraySet<>()).add(signal);
+            WAITERS.compute(bk, (ignored, existing) -> {
+                Set<Waiter> set = existing != null ? existing : new CopyOnWriteArraySet<>();
+                set.add(waiter);
+                return set;
+            });
         }
         try {
-            synchronized (signal) {
-                if (timeoutMillis <= 0) {
-                    signal.wait();
-                } else {
-                    signal.wait(timeoutMillis);
-                }
-                return true;
-            }
+            return waiter.await(timeoutMillis);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
         } finally {
             for (ByteArrayKey bk : wrapped) {
-                CopyOnWriteArraySet<Object> set = WAITERS.get(bk);
-                if (set != null) {
-                    set.remove(signal);
-                    if (set.isEmpty()) {
-                        WAITERS.remove(bk, set);
-                    }
-                }
+                WAITERS.computeIfPresent(bk, (ignored, existing) -> {
+                    existing.remove(waiter);
+                    return existing.isEmpty() ? null : existing;
+                });
             }
+        }
+    }
+
+    private static final class Waiter {
+        private final CountDownLatch latch = new CountDownLatch(1);
+
+        void signal() {
+            latch.countDown();
+        }
+
+        boolean await(long timeoutMillis) throws InterruptedException {
+            if (timeoutMillis <= 0L) {
+                latch.await();
+            } else {
+                latch.await(timeoutMillis, TimeUnit.MILLISECONDS);
+            }
+            return true;
         }
     }
 }

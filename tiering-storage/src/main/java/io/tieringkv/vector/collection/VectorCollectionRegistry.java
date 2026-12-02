@@ -20,6 +20,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * 向量多集合命名空间（ADR-0338）：collection → VectorIndexStore，
@@ -33,6 +34,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class VectorCollectionRegistry implements AutoCloseable {
 
     public static final String DEFAULT_COLLECTION = "default";
+    /** 集合名白名单正则（v6.5.1 P0-13）：仅允许安全文件名字符，严禁路径分隔符、控制字符及 ".."。 */
+    private static final Pattern SAFE_COLLECTION_NAME = Pattern.compile("^[a-zA-Z0-9._-]{1,64}$");
 
     private final int defaultMaxLevel;
     private final Map<String, VectorIndexStore> collections =
@@ -118,9 +121,18 @@ public final class VectorCollectionRegistry implements AutoCloseable {
 
     public void put(String collection, Embedding embedding) {
         String name = normalize(collection);
+        if (embedding == null || embedding.values().length == 0) {
+            throw new IllegalArgumentException("embedding with positive dimension required");
+        }
         synchronized (registryLock) {
-            collections.computeIfAbsent(name, ignored -> new VectorIndexStore(defaultMaxLevel))
-                    .put(embedding);
+            VectorIndexStore existing = collections.get(name);
+            if (existing != null) {
+                existing.put(embedding);
+            } else {
+                VectorIndexStore created = new VectorIndexStore(defaultMaxLevel);
+                created.put(embedding);
+                collections.put(name, created);
+            }
             dirty.add(name);
         }
     }
@@ -212,7 +224,12 @@ public final class VectorCollectionRegistry implements AutoCloseable {
             throw new IOException("checkpoint dir not configured");
         }
         Files.createDirectories(target);
-        VectorIndexFile.write(target.resolve(name + ".tvif"),
+        Path normalizedDir = target.toAbsolutePath().normalize();
+        Path outputFile = normalizedDir.resolve(name + ".tvif").normalize();
+        if (!outputFile.startsWith(normalizedDir)) {
+            throw new IOException("unsafe checkpoint path for collection: " + name);
+        }
+        VectorIndexFile.write(outputFile,
                 new VectorIndexFile.IndexData(store.maxLevel(),
                         store.dim(), store.snapshot()));
         dirty.remove(name);
@@ -244,11 +261,47 @@ public final class VectorCollectionRegistry implements AutoCloseable {
                 String fileName = file.getFileName().toString();
                 String name = fileName.substring(0,
                         fileName.length() - ".tvif".length());
+                if (!isSafeCollectionName(name)) {
+                    continue;
+                }
                 registry.collections.put(name,
                         VectorIndexStore.load(file));
             }
         }
         return registry;
+    }
+
+    /**
+     * 冷启动加载目录中全部非 default 持久化向量集合（*.tvif），保留已注入的 default 集合映射（v6.5.1 P0-02）。
+     *
+     * @return 本次成功加载的命名集合数量
+     */
+    public int loadPersistedCollections(Path directory) throws IOException {
+        if (directory == null || !Files.isDirectory(directory)) {
+            return 0;
+        }
+        int loaded = 0;
+        try (var paths = Files.list(directory)) {
+            List<Path> files = paths
+                    .filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName() != null
+                            && path.getFileName().toString().endsWith(".tvif"))
+                    .sorted()
+                    .toList();
+            for (Path file : files) {
+                String fileName = file.getFileName().toString();
+                String name = fileName.substring(0, fileName.length() - ".tvif".length());
+                if (!isSafeCollectionName(name) || DEFAULT_COLLECTION.equals(name)) {
+                    continue;
+                }
+                VectorIndexStore store = VectorIndexStore.load(file);
+                synchronized (registryLock) {
+                    collections.put(name, store);
+                }
+                loaded++;
+            }
+        }
+        return loaded;
     }
 
     /** 定时刷脏集合（intervalMillis > 0）；重复调用幂等。 */
@@ -294,10 +347,22 @@ public final class VectorCollectionRegistry implements AutoCloseable {
         }
     }
 
+    private static boolean isSafeCollectionName(String name) {
+        return name != null
+                && !name.isBlank()
+                && SAFE_COLLECTION_NAME.matcher(name).matches()
+                && !".".equals(name)
+                && !name.contains("..");
+    }
+
     private static String normalize(String name) {
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException(
                     "collection name required");
+        }
+        if (!isSafeCollectionName(name)) {
+            throw new IllegalArgumentException(
+                    "invalid collection name: must match ^[a-zA-Z0-9._-]{1,64}$ and must not contain '..'");
         }
         return name;
     }

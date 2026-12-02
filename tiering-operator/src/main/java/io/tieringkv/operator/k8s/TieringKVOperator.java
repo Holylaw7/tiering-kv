@@ -11,6 +11,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -41,7 +42,7 @@ public final class TieringKVOperator implements AutoCloseable {
     private final ActionApplier applier;
     private final String watchNamespace;
     private final OperatorLeaderElector leaderElector;
-    private final ConcurrentHashMap<String, ReentrantLock> resourceLocks =
+    private final ConcurrentHashMap<String, KeyLock> resourceLocks =
             new ConcurrentHashMap<>();
     private final CountDownLatch stopped = new CountDownLatch(1);
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -59,6 +60,7 @@ public final class TieringKVOperator implements AutoCloseable {
                 return thread;
             });
     private volatile SharedIndexInformer<K8sTieringKVCluster> informer;
+    private volatile ScheduledFuture<?> resyncFuture;
     private boolean started;
 
     public TieringKVOperator(KubernetesClient kubernetesClient,
@@ -112,19 +114,40 @@ public final class TieringKVOperator implements AutoCloseable {
                 this::pollLeadership, renewSeconds, renewSeconds, TimeUnit.SECONDS);
     }
 
+    /** 供单测核验定时重同步任务生命周期与防叠加语义。 */
+    ScheduledFuture<?> activeResyncFuture() {
+        return resyncFuture;
+    }
+
+    /** 供单测核验每 CR 互斥锁表清理语义。 */
+    int trackedLockCount() {
+        return resourceLocks.size();
+    }
+
+    /** 供单测模拟一次选主轮询。 */
+    void pollLeadershipOnceForTest() {
+        pollLeadership();
+    }
+
     private void pollLeadership() {
         if (closed.get()) {
             return;
         }
-        boolean acquired = leaderElector.tryAcquireOrRenew();
-        if (acquired && !watching.get()) {
-            log.info("[operator] acquired leadership lease={} identity={}",
-                    leaderElector.leaseName(), leaderElector.identity());
-            startWatching();
-        } else if (!acquired && watching.get()) {
-            log.warn("[operator] lost leadership lease={}, pausing reconcile",
-                    leaderElector.leaseName());
-            stopWatching();
+        try {
+            boolean acquired = leaderElector.tryAcquireOrRenew();
+            if (acquired && !watching.get()) {
+                log.info("[operator] acquired leadership lease={} identity={}",
+                        leaderElector.leaseName(), leaderElector.identity());
+                startWatching();
+            } else if (!acquired && watching.get()) {
+                log.warn("[operator] lost leadership lease={}, pausing reconcile",
+                        leaderElector.leaseName());
+                stopWatching();
+            }
+        } catch (Throwable failure) {
+            // v6.5.1 P0-22：兜底捕获 Throwable，防止单次 CRD 未就绪或 K8s API 异常永久终止定时续租任务
+            log.error("[operator] leadership election/watch tick failed: {}",
+                    failure.getMessage(), failure);
         }
     }
 
@@ -132,7 +155,6 @@ public final class TieringKVOperator implements AutoCloseable {
         if (watching.get() || closed.get()) {
             return;
         }
-        watching.set(true);
         ResourceEventHandler<K8sTieringKVCluster> handler =
                 new ResourceEventHandler<>() {
                     @Override
@@ -152,18 +174,31 @@ public final class TieringKVOperator implements AutoCloseable {
                         // 资源删除：清理由 Finalizer + K8s GC 负责
                     }
                 };
-        informer = watchNamespace == null
+        SharedIndexInformer<K8sTieringKVCluster> created = watchNamespace == null
                 ? kubernetesClient.resources(K8sTieringKVCluster.class)
                         .inAnyNamespace().inform(handler)
                 : kubernetesClient.resources(K8sTieringKVCluster.class)
                         .inNamespace(watchNamespace).inform(handler);
-        resyncExecutor.scheduleWithFixedDelay(this::reconcileAll,
+        ScheduledFuture<?> previousResync = resyncFuture;
+        if (previousResync != null) {
+            previousResync.cancel(false);
+        }
+        informer = created;
+        // v6.5.1 P0-22：仅在 inform() 成功后置 watching=true，避免启动异常时假报 /readyz=200 且阻止后续重试
+        watching.set(true);
+        // v6.5.1 P1-26：持有 resyncFuture，失主或关闭时 cancel(false) 防止多次选主叠加定时循环
+        resyncFuture = resyncExecutor.scheduleWithFixedDelay(this::reconcileAll,
                 RESYNC_INITIAL_DELAY_SECONDS, RESYNC_PERIOD_SECONDS,
                 TimeUnit.SECONDS);
     }
 
     private synchronized void stopWatching() {
         watching.set(false);
+        ScheduledFuture<?> currentResync = resyncFuture;
+        resyncFuture = null;
+        if (currentResync != null) {
+            currentResync.cancel(false);
+        }
         SharedIndexInformer<K8sTieringKVCluster> current = informer;
         informer = null;
         if (current != null) {
@@ -186,9 +221,8 @@ public final class TieringKVOperator implements AutoCloseable {
     public K8sTieringKVCluster reconcileNow(
             K8sTieringKVCluster resource) {
         String key = lockKey(resource);
-        ReentrantLock lock = resourceLocks.computeIfAbsent(
-                key, ignored -> new ReentrantLock());
-        lock.lock();
+        KeyLock keyLock = acquireKeyLock(key);
+        boolean deleting = false;
         try {
             ensureFinalizer(resource);
             K8sTieringKVClusterStatus observed = applier.observe(resource);
@@ -205,14 +239,42 @@ public final class TieringKVOperator implements AutoCloseable {
             if (isDeleting(resource)) {
                 removeFinalizer(resource);
                 client.upsert(resource);
-                resourceLocks.remove(key, lock);
+                reconciler.forget(resource);
+                deleting = true;
             } else {
                 client.updateStatus(resource);
             }
             return resource;
         } finally {
-            lock.unlock();
+            // v6.5.1 P1-28：严格先 unlock() 再在 computeIfPresent 中按引用计数归零安全摘除锁条目
+            keyLock.lock.unlock();
+            releaseKeyLockRef(key, keyLock, deleting);
         }
+    }
+
+    private KeyLock acquireKeyLock(String key) {
+        KeyLock entry = resourceLocks.compute(key, (ignored, existing) -> {
+            KeyLock holder = existing != null ? existing : new KeyLock();
+            holder.refs++;
+            return holder;
+        });
+        entry.lock.lock();
+        return entry;
+    }
+
+    private void releaseKeyLockRef(String key, KeyLock entry, boolean cleanup) {
+        resourceLocks.computeIfPresent(key, (ignored, existing) -> {
+            if (existing != entry) {
+                return existing;
+            }
+            existing.refs--;
+            return (cleanup && existing.refs <= 0) ? null : existing;
+        });
+    }
+
+    private static final class KeyLock {
+        final ReentrantLock lock = new ReentrantLock();
+        int refs;
     }
 
     private void reconcileAll() {

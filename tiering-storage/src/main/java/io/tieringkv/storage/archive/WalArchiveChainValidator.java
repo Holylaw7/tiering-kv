@@ -81,6 +81,8 @@ public final class WalArchiveChainValidator {
 
         List<WalArchiveGapException.GapDetail> gaps = new ArrayList<>();
         List<ValidatedShardChain> shardChains = new ArrayList<>(shardCount);
+        List<Integer> idleShardIds = new ArrayList<>();
+        boolean anyShardCrossedClearEpoch = false;
 
         for (int shardId = 0; shardId < shardCount; shardId++) {
             SnapshotManifest.WalShardPosition basePos = baseManifest.walPositions().get(shardId);
@@ -90,6 +92,14 @@ public final class WalArchiveChainValidator {
             TreeMap<Long, WalArchiveSegmentMeta> bySeq = loadShardMetas(store, shardId, shardCount);
             WalArchiveSegmentMeta baseMeta = bySeq.get(baseSeq);
             if (baseMeta == null) {
+                // v6.5.1 P0-03：仅当基线偏移为 0、归档仓自 baseSeq 起无任何后续元对象且无孤儿 .log 对象时，
+                // 才视为合法空闲分片（避免要求 WalArchiver 上传空段，同时拦截删除 .meta.json 的篡改场景）
+                boolean hasOrphanLog = store.exists(WalArchiveSegmentMeta.logObjectKey(shardId, baseSeq));
+                if (baseOffset == 0L && bySeq.tailMap(baseSeq, true).isEmpty() && !hasOrphanLog) {
+                    idleShardIds.add(shardId);
+                    shardChains.add(new ValidatedShardChain(shardId, baseSeq, 0L, List.of()));
+                    continue;
+                }
                 gaps.add(new WalArchiveGapException.GapDetail(shardId, baseSeq, baseSeq, "MISSING_BASE_SEGMENT"));
                 continue;
             }
@@ -115,10 +125,22 @@ public final class WalArchiveChainValidator {
                     // 已越过目标时间点且此前无任何空洞，可提前结束该分片选取
                     break;
                 }
+                if (meta.maxClearEpoch() > baseManifest.clearEpoch()) {
+                    anyShardCrossedClearEpoch = true;
+                }
                 selected.add(meta);
                 expectedSeq = seq + 1L;
             }
             shardChains.add(new ValidatedShardChain(shardId, baseSeq, baseOffset, selected));
+        }
+
+        // 若窗口内其他分片已出现更高 clearEpoch（全分片 FLUSHALL 屏障），则不存在合法空闲分片
+        if (anyShardCrossedClearEpoch && !idleShardIds.isEmpty()) {
+            for (int idleShard : idleShardIds) {
+                SnapshotManifest.WalShardPosition basePos = baseManifest.walPositions().get(idleShard);
+                gaps.add(new WalArchiveGapException.GapDetail(
+                        idleShard, basePos.sequence(), basePos.sequence(), "MISSING_BASE_SEGMENT"));
+            }
         }
 
         if (!gaps.isEmpty()) {

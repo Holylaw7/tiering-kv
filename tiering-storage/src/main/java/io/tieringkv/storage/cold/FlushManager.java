@@ -46,17 +46,20 @@ public final class FlushManager {
             bytesFlushed += entry.size();
         }
         long removed = 0;
+        long now = System.currentTimeMillis();
         for (KeyValueEntry entry : snapshot) {
             if (memTable.removePhysicalIfVersion(entry.key(), entry.version())) {
                 removed++;
             } else {
-                // Flush 期间若该键被并发删除为 tombstone，需同步在冷层写入墓碑防止旧值复活
+                // Flush 期间若该键被并发删除、过期或覆写为带 TTL 键（如 SETEX），需同步写冷层墓碑防止旧冷值复活（v6.5.1 P1-03）
                 KeyValueEntry latest = memTable.getEntry(entry.key());
-                if (latest != null && latest.deleted()) {
+                if (latest == null || latest.deleted() || !latest.isLive(now) || latest.expireTimestamp() >= 0L) {
                     cold.delete(entry.key());
                 }
             }
         }
+        // WAL checkpoint 推进低水位前，先将冷层 pending（含刚写入的墓碑及单键迁移项）持久化落盘
+        cold.flushPending();
         if (wal != null) {
             wal.checkpoint(memTable);
         }

@@ -15,8 +15,14 @@ Tiering-KV ({{ .Chart.AppVersion }}) has been deployed to namespace {{ .Release.
 {{- end }}
 {{- end }}
 
+{{- if and .Values.consoleServer.enabled (eq .Values.consoleServer.springProfilesActive "prod") }}
+3. Production Security Guard Active (SPRING_PROFILES_ACTIVE=prod):
+   - Ensure consoleServer.database.password, consoleServer.security.jwtSecret (>= 32B) and consoleServer.security.adminPassword (>= 12 chars) are provided (or via consoleServer.security.existingSecret).
+   - For local dev/sandbox testing without production secrets, install with: --set consoleServer.springProfilesActive=default
+{{- end }}
+
 {{- if and .Values.consoleServer.enabled (ge (int .Values.consoleServer.replicaCount) 2) }}
-3. High-Availability Mode Active:
+4. High-Availability Mode Active:
    - consoleServer.replicaCount = {{ .Values.consoleServer.replicaCount }}
    - CONSOLE_LOGIN_ATTEMPT_STORE automatically switched to "{{ include "tiering-kv.loginAttemptStore" . }}"
    - Ensure backup storage is configured with shared S3 (consoleServer.backup.storageType=s3) for cross-replica restores.

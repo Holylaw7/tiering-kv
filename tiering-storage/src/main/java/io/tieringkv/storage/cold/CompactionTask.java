@@ -6,21 +6,32 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
-/** 全量合并任务（ADR-0019）：latest-wins；tombstone 与过期 TTL 直接丢弃。 */
+/** 合并任务（ADR-0019 / v6.5.1 P1-04）：latest-wins；仅在底层全量/底级合并时丢弃 tombstone 与过期键。 */
 public final class CompactionTask {
 
     private final ColdStorageEngine.Config config;
     private final List<SSTableMeta> inputs;
     private final long outputId;
+    private final boolean dropTombstones;
 
     public CompactionTask(ColdStorageEngine.Config config, List<SSTableMeta> inputs, long outputId) {
+        this(config, inputs, outputId, true);
+    }
+
+    public CompactionTask(
+            ColdStorageEngine.Config config,
+            List<SSTableMeta> inputs,
+            long outputId,
+            boolean dropTombstones) {
         this.config = config;
         this.inputs = inputs;
         this.outputId = outputId;
+        this.dropTombstones = dropTombstones;
     }
 
     public SSTableMeta run() throws IOException {
         long expectedEntries = inputs.stream().mapToLong(SSTableMeta::entryCount).sum();
+        int bloomInsertions = (int) Math.max(1L, Math.min(expectedEntries, Integer.MAX_VALUE));
         List<SSTableReader> readers = new ArrayList<>(inputs.size());
         try {
             List<MergingIterator.Source> sources = new ArrayList<>(inputs.size());
@@ -32,20 +43,44 @@ public final class CompactionTask {
             MergingIterator merged = new MergingIterator(sources);
             long now = System.currentTimeMillis();
             try (SSTableWriter writer = new SSTableWriter(config.directory(), outputId,
-                    (int) Math.min(expectedEntries, Integer.MAX_VALUE),
+                    bloomInsertions,
                     config.bloomBitsPerKey(), config.blockTargetBytes())) {
                 while (merged.hasNext()) {
                     KeyValueEntry entry = merged.next();
-                    if (entry.deleted() || entry.isExpired(now)) {
-                        continue; // tombstone 移除键；过期 TTL 丢弃
+                    if (entry.deleted()) {
+                        if (dropTombstones) {
+                            continue;
+                        }
+                        writer.writeEntry(entry);
+                        continue;
+                    }
+                    if (entry.isExpired(now)) {
+                        if (dropTombstones) {
+                            continue;
+                        }
+                        // 非底层合并：将过期键转为墓碑保留，防止更深层旧值复活
+                        writer.writeEntry(KeyValueEntry.tombstone(entry.key(), now, entry.version()));
+                        continue;
                     }
                     writer.writeEntry(entry);
                 }
                 return writer.finish();
             }
         } finally {
+            IOException firstErr = null;
             for (SSTableReader reader : readers) {
-                reader.close();
+                try {
+                    reader.close();
+                } catch (IOException ex) {
+                    if (firstErr == null) {
+                        firstErr = ex;
+                    } else {
+                        firstErr.addSuppressed(ex);
+                    }
+                }
+            }
+            if (firstErr != null) {
+                throw firstErr;
             }
         }
     }

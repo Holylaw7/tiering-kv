@@ -41,7 +41,7 @@ public final class ClusterStateMachine {
                 ClusterPhase.PENDING));
     }
 
-    private ClusterPhase current;
+    private volatile ClusterPhase current;
 
     public ClusterStateMachine(ClusterPhase initial) {
         if (initial == null) {
@@ -55,7 +55,7 @@ public final class ClusterStateMachine {
     }
 
     /** 执行转换；非法转换抛 IllegalArgumentException。 */
-    public ClusterPhase transition(ClusterPhase target) {
+    public synchronized ClusterPhase transition(ClusterPhase target) {
         if (target == null) {
             throw new IllegalArgumentException("target required");
         }

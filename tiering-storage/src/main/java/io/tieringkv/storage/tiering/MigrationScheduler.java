@@ -3,13 +3,11 @@ package io.tieringkv.storage.tiering;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.memory.MemTable;
-import io.tieringkv.storage.wal.WALEntry;
 import io.tieringkv.storage.wal.WALManager;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
@@ -18,8 +16,8 @@ import java.util.stream.Collectors;
 import java.util.function.Consumer;
 
 /**
- * 异步迁移调度器（ADR-0020/0022）：入队（inFlight 去重）→ worker 执行
- * （冷层写入 → WAL DELETE → 版本守卫删内存）→ SUCCESS；失败重试上限后 FAILED。
+ * 异步迁移调度器（ADR-0020/0022 / v6.5.1 P0-01）：入队（inFlight 去重）→ worker 执行
+ * （冷层 SSTable+Manifest 持久化 fsync → 版本守卫纯物理删热键，严禁写 WAL DELETE）→ SUCCESS；失败重试上限后 FAILED。
  */
 public final class MigrationScheduler implements AutoCloseable {
 
@@ -262,7 +260,7 @@ public final class MigrationScheduler implements AutoCloseable {
                     || !latest.isLive(System.currentTimeMillis())) {
                 return false;
             }
-            cold.put(latest);
+            writeSingleEntryDurable(latest);
             memTable.removePhysicalIfVersion(task.key(), task.version());
             return true;
         }
@@ -272,11 +270,19 @@ public final class MigrationScheduler implements AutoCloseable {
             if (latest == null || latest.version() != task.version() || !latest.isLive(now)) {
                 return false;
             }
-            cold.put(latest);
-            wal.append(WALEntry.delete(now, task.key(), 0));
+            // v6.5.1 P0-01：先将条目 fsync 落盘至冷层 SSTable + Manifest，再纯物理淘汰热键，严禁写用户级 WALEntry.DELETE
+            writeSingleEntryDurable(latest);
             memTable.removePhysicalIfVersion(task.key(), task.version());
             return true;
         });
+    }
+
+    private void writeSingleEntryDurable(KeyValueEntry latest) {
+        try {
+            cold.writeTable(List.of(latest));
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException("cold migration durable write failed", e);
+        }
     }
 
     private void runBatch(List<MigrationTask> tasks) {
@@ -305,8 +311,8 @@ public final class MigrationScheduler implements AutoCloseable {
                 }
             }
             if (!entries.isEmpty()) {
-                // SSTable 要求 key 有序：按字典序排序后一次写表
-                entries.sort(Comparator.comparing(KeyValueEntry::key, Arrays::compare));
+                // SSTable 要求 key 按无符号字典序升序后一次写表（v6.5.1 P0-04）
+                entries.sort(Comparator.comparing(KeyValueEntry::key, io.tieringkv.storage.cold.Keys::compare));
                 cold.writeTable(entries);
                 long elapsed = (System.nanoTime() - startNanos)
                         / Math.max(1, activeTasks.size());
@@ -318,16 +324,31 @@ public final class MigrationScheduler implements AutoCloseable {
                             KeyValueEntry latest = memTable.getEntry(task.key());
                             if (latest != null && latest.version() == task.version()
                                     && latest.isLive(ts)) {
-                                wal.append(WALEntry.delete(ts, task.key(), 0));
+                                // v6.5.1 P0-01：冷表与 Manifest 均已 fsync，仅物理移除热键，绝不写 WALEntry.DELETE
                                 memTable.removePhysicalIfVersion(task.key(), task.version());
+                            } else if (latest == null || latest.deleted() || !latest.isLive(ts)
+                                    || latest.expireTimestamp() >= 0L) {
+                                // v6.5.1 P1-03：批量写冷期间并发 DEL / SETEX / 过期，写冷墓碑防止刚落盘旧值复活
+                                cold.delete(task.key());
                             }
                         });
                     } else {
-                        memTable.removePhysicalIfVersion(task.key(), task.version());
+                        long ts = System.currentTimeMillis();
+                        if (!memTable.removePhysicalIfVersion(task.key(), task.version())) {
+                            KeyValueEntry latest = memTable.getEntry(task.key());
+                            if (latest == null || latest.deleted() || !latest.isLive(ts)
+                                    || latest.expireTimestamp() >= 0L) {
+                                cold.delete(task.key());
+                            }
+                        }
                     }
                     log.append(task.withStatus(MigrationTask.Status.SUCCESS));
                     inFlight.remove(ByteBuffer.wrap(task.key()));
                     metrics.migrationCompleted(true, elapsed);
+                    Consumer<MigrationTask> listener = completionListener;
+                    if (listener != null) {
+                        listener.accept(task.withStatus(MigrationTask.Status.SUCCESS));
+                    }
                     processed = i + 1;
                 }
             }

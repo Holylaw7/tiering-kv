@@ -178,10 +178,14 @@ public final class RecoveryManager {
         long now = System.currentTimeMillis();
         switch (entry.operation()) {
             case PUT -> {
-                if (entry.ttlMillis() > 0) {
-                    long expireAt = entry.timestamp() + entry.ttlMillis();
+                if (entry.ttlMillis() == 0L) {
+                    // v6.5.1 P0-08：兼容旧 WAL 中的 ttl=0 立即过期记录，写墓碑防复活，绝不按无 TTL 永久恢复
+                    memTable.putTombstone(entry.key());
+                } else if (entry.ttlMillis() > 0L) {
+                    long expireAt = entry.timestamp() > Long.MAX_VALUE - entry.ttlMillis()
+                            ? Long.MAX_VALUE : entry.timestamp() + entry.ttlMillis();
                     long remaining = expireAt - now;
-                    if (remaining <= 0) {
+                    if (remaining <= 0L) {
                         // 宕机期间已过期：显式写 tombstone 避免冷层或检查点旧值复活
                         memTable.putTombstone(entry.key());
                         return;

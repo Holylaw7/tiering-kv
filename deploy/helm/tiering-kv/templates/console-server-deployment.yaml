@@ -20,6 +20,12 @@ spec:
         {{- include "tiering-kv.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: console-server
     spec:
+      {{- if .Values.consoleServer.kubernetes.enabled }}
+      serviceAccountName: {{ default (printf "%s-console-server" $full) .Values.consoleServer.kubernetes.serviceAccountName }}
+      automountServiceAccountToken: true
+      {{- else }}
+      automountServiceAccountToken: false
+      {{- end }}
       terminationGracePeriodSeconds: 30
       {{- with .Values.consoleServer.podSecurityContext }}
       securityContext:
@@ -39,6 +45,14 @@ spec:
           env:
             - name: JAVA_OPTS
               value: {{ .Values.consoleServer.javaOpts | quote }}
+            {{- if .Values.consoleServer.springProfilesActive }}
+            - name: SPRING_PROFILES_ACTIVE
+              value: {{ .Values.consoleServer.springProfilesActive | quote }}
+            {{- end }}
+            - name: SPRINGDOC_API_DOCS_ENABLED
+              value: {{ .Values.consoleServer.springdocEnabled | quote }}
+            - name: SPRINGDOC_SWAGGER_UI_ENABLED
+              value: {{ .Values.consoleServer.springdocEnabled | quote }}
             - name: CONSOLE_DB_URL
               value: {{ include "tiering-kv.consoleDbUrl" . | quote }}
             - name: CONSOLE_DB_USER

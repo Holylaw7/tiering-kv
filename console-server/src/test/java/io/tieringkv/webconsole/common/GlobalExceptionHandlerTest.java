@@ -3,9 +3,13 @@ package io.tieringkv.webconsole.common;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 /**
  * Phase 11 P1：数据库不可用应返回 503，而不是 500；且不泄漏底层细节。
@@ -40,5 +44,21 @@ class GlobalExceptionHandlerTest {
         assertThat(response.getStatusCode().value()).isEqualTo(503);
         String message = response.getBody() == null ? "" : response.getBody().message();
         assertThat(message).doesNotContain("jdbc:", "root", "SQL", "Exception");
+    }
+
+    @Test
+    void asyncStreamClosedExceptionsDoNotFailOrWriteJsonBody() {
+        MockHttpServletRequest sseReq = new MockHttpServletRequest("GET", "/api/v1/stream/dashboard");
+        assertThatCode(() -> handler.handleAsyncStreamClosed(
+                new AsyncRequestNotUsableException("Broken pipe"), sseReq))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> handler.handleAsyncStreamClosed(
+                new AsyncRequestTimeoutException(), sseReq))
+                .doesNotThrowAnyException();
+
+        MockHttpServletResponse committed = new MockHttpServletResponse();
+        committed.setCommitted(true);
+        assertThat(handler.handleOther(new IllegalStateException("stream closed"), sseReq, committed))
+                .isNull();
     }
 }

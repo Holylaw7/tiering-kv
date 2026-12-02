@@ -4,9 +4,7 @@ import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.memory.MemoryManager;
 import io.tieringkv.storage.memory.TimeSource;
-import io.tieringkv.storage.wal.WALEntry;
 import io.tieringkv.storage.wal.WALManager;
-import io.tieringkv.storage.wal.WalWriteException;
 import io.tieringkv.storage.tiering.MigrationScheduler;
 import io.tieringkv.storage.tiering.MigrationTask;
 
@@ -169,12 +167,7 @@ public final class EvictionManager {
                     MigrationResult result = migration.migrate(latest);
                     switch (result) {
                         case SUCCESS -> {
-                            try {
-                                wal.append(WALEntry.delete(now, key, 0));
-                            } catch (WalWriteException e) {
-                                abortCycle.set(true);
-                                return;
-                            }
+                            // v6.5.1 P0-01：热迁冷严禁写用户级 WALEntry.DELETE，仅纯物理淘汰热键
                             if (memTable.removePhysicalIfVersion(key, latest.version())) {
                                 policy.onAccess(new AccessEvent(key, AccessEvent.AccessOperation.EVICT, now, 0));
                             }

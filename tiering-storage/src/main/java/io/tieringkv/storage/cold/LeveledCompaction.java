@@ -89,6 +89,11 @@ public final class LeveledCompaction {
 
     /** 合并完成：清空 fromLevel 输入，输出提升到 fromLevel+1。 */
     public void promote(int fromLevel, SSTableMeta mergedOutput) {
+        promoteMerged(fromLevel, List.of(), mergedOutput);
+    }
+
+    /** 合并完成：清空 fromLevel 输入并移除已参与本次合并的 fromLevel+1 旧表，再加入合并输出（v6.5.1 P1-04）。 */
+    public void promoteMerged(int fromLevel, List<SSTableMeta> consumedTargetTables, SSTableMeta mergedOutput) {
         if (mergedOutput == null) {
             throw new IllegalArgumentException(
                     "mergedOutput required");
@@ -97,8 +102,15 @@ public final class LeveledCompaction {
         if (from != null) {
             from.clear();
         }
-        levels.computeIfAbsent(fromLevel + 1,
-                        ignored -> new ArrayList<>())
-                .add(mergedOutput);
+        List<SSTableMeta> target = levels.computeIfAbsent(fromLevel + 1,
+                ignored -> new ArrayList<>());
+        if (consumedTargetTables != null && !consumedTargetTables.isEmpty()) {
+            java.util.Set<Long> consumedIds = new java.util.HashSet<>(consumedTargetTables.size());
+            for (SSTableMeta meta : consumedTargetTables) {
+                consumedIds.add(meta.id());
+            }
+            target.removeIf(meta -> consumedIds.contains(meta.id()));
+        }
+        target.add(mergedOutput);
     }
 }

@@ -41,12 +41,12 @@ public final class TieringKVReconciler {
         long generation = resource.getMetadata() == null
                 || resource.getMetadata().getGeneration() == null
                 ? 0 : resource.getMetadata().getGeneration();
-        String name = resource.getMetadata() == null
-                || resource.getMetadata().getName() == null
-                ? "default" : resource.getMetadata().getName();
+        // v6.5.1 P1-27：统一使用 namespace + "/" + name 作为状态机索引键，避免跨命名空间同名 CR 状态串扰
+        String machineKey = clusterKey(resource);
 
         if (resource.getMetadata() != null
                 && resource.getMetadata().getDeletionTimestamp() != null) {
+            machines.remove(machineKey);
             K8sTieringKVClusterStatus deleting =
                     new K8sTieringKVClusterStatus();
             deleting.setReadyMetadata(k8sStatus.getReadyMetadata());
@@ -75,11 +75,15 @@ public final class TieringKVReconciler {
                 k8sStatus.getLastAction());
 
         ClusterStateMachine machine = machines.computeIfAbsent(
-                name,
+                machineKey,
                 ignored -> new ClusterStateMachine(
                         ClusterPhase.PENDING));
         int expectedGateway = k8sSpec.effectiveGatewayReplicas();
-        advance(machine, spec, current, generation, expectedGateway);
+        ClusterPhase phaseAfterAdvance;
+        synchronized (machine) {
+            advance(machine, spec, current, generation, expectedGateway);
+            phaseAfterAdvance = machine.current();
+        }
 
         List<OperatorAction> actions = new ArrayList<>(
                 planner.plan(spec, current, generation));
@@ -114,12 +118,33 @@ public final class TieringKVReconciler {
         updated.setReadyGateway(k8sStatus.getReadyGateway());
         updated.setObservedGeneration(generation);
         updated.setLastAction(lastAction);
-        updated.setPhase(machine.current().name());
+        updated.setPhase(phaseAfterAdvance.name());
         updated.setLastBackupJob(k8sStatus.getLastBackupJob());
         updated.setLastBackupStatus(k8sStatus.getLastBackupStatus());
         updated.setLastBackupTime(k8sStatus.getLastBackupTime());
         updated.setMessage(k8sStatus.getMessage());
         return new ReconcileResult(List.copyOf(actions), updated);
+    }
+
+    /** 清理已删除 CR 的内存状态机条目，防止长期运行内存泄漏（v6.5.1 P1-27）。 */
+    public void forget(K8sTieringKVCluster resource) {
+        if (resource != null) {
+            machines.remove(clusterKey(resource));
+        }
+    }
+
+    int trackedMachineCount() {
+        return machines.size();
+    }
+
+    static String clusterKey(K8sTieringKVCluster resource) {
+        if (resource == null || resource.getMetadata() == null) {
+            return "default/default";
+        }
+        String ns = resource.getMetadata().getNamespace();
+        String name = resource.getMetadata().getName();
+        return (ns == null || ns.isBlank() ? "default" : ns)
+                + "/" + (name == null || name.isBlank() ? "default" : name);
     }
 
     private static String backupRequestId(K8sTieringKVCluster resource) {

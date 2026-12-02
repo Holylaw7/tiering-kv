@@ -28,6 +28,7 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     private final ColdStorageEngine cold;
     private final WALStorageEngine walStorage;
+    private final TieringStorageEngine tieringStorage;
 
     public TieringReadStorageEngine(StorageEngine delegate, ColdStorageEngine cold) {
         super(delegate);
@@ -36,6 +37,7 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         }
         this.cold = cold;
         this.walStorage = locateWalStorage(delegate);
+        this.tieringStorage = locateTieringStorage(delegate);
     }
 
     private static WALStorageEngine locateWalStorage(StorageEngine engine) {
@@ -53,12 +55,36 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         return null;
     }
 
+    private static TieringStorageEngine locateTieringStorage(StorageEngine engine) {
+        StorageEngine cursor = engine;
+        while (cursor != null) {
+            if (cursor instanceof TieringStorageEngine tiering) {
+                return tiering;
+            }
+            if (cursor instanceof AbstractStorageDecorator decorator) {
+                cursor = decorator.unwrapDelegate();
+            } else {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** 在获取 L3(keyLock) 之前执行背压等待，杜绝 CRITICAL 持锁死锁（v6.5.1 P0-11）。 */
+    private void ensureWritableBeforeLock(byte[] key) {
+        if (tieringStorage != null
+                && (walStorage == null || !walStorage.walManager().isKeyLockHeldByCurrentThread(key))) {
+            tieringStorage.ensureWritable();
+        }
+    }
+
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
         // 带 TTL 覆盖写时若冷层存在旧版本，需同步写冷层墓碑，防止热层过期后旧值复活；
         // 有 WAL 时在 L3(keyLock) 内原子完成热写与冷层墓碑（L3 -> L4），消除快照切面竞态（ADR-0376）
         if (ttlMillis != NO_TTL) {
             if (walStorage != null) {
+                ensureWritableBeforeLock(key);
                 walStorage.walManager().withKeyLock(key, () -> {
                     if (cold.entry(key) != null) {
                         cold.delete(key);
@@ -199,6 +225,7 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
      */
     private boolean copyUp(byte[] key, long ttlOverride) {
         if (walStorage != null) {
+            ensureWritableBeforeLock(key);
             return walStorage.walManager().withKeyLock(key, () -> copyUpGuarded(key, ttlOverride));
         }
         return copyUpGuarded(key, ttlOverride);
@@ -262,6 +289,7 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
     @Override
     public byte[] getDelete(byte[] key) {
         if (walStorage != null) {
+            ensureWritableBeforeLock(key);
             return walStorage.walManager().withKeyLock(key, () -> getDeleteInternal(key));
         }
         return getDeleteInternal(key);
@@ -282,6 +310,8 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         if (coldEntry == null) {
             return null;
         }
+        // v6.5.1 P0-07：仅在冷层的键被 GETDEL 时必须同步记入 WAL DELETE + 热层墓碑，防止崩溃/PITR 复活
+        delegate.delete(key);
         cold.delete(key);
         return coldEntry.value();
     }
@@ -335,6 +365,14 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public boolean expireAt(byte[] key, long expireAtMillis) {
+        if (walStorage != null) {
+            ensureWritableBeforeLock(key);
+            return walStorage.walManager().withKeyLock(key, () -> expireAtInternal(key, expireAtMillis));
+        }
+        return expireAtInternal(key, expireAtMillis);
+    }
+
+    private boolean expireAtInternal(byte[] key, long expireAtMillis) {
         if (delegate.get(key) == null) {
             if (delegate.hasTombstone(key)) {
                 return false;
@@ -345,6 +383,8 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
             }
             long ttl = expireAtMillis - System.currentTimeMillis();
             if (ttl <= 0) {
+                // v6.5.1 P0-07：仅在冷层的键被 EXPIRE 0 / 过去 EXPIREAT 时必须记入 WAL DELETE + 热层墓碑
+                delegate.delete(key);
                 cold.delete(key);
                 return true;
             }

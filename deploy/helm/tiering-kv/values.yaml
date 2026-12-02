@@ -15,7 +15,7 @@ tieringKv:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv
-    tag: v6.5.0
+    tag: v6.5.1
   # JDK 21 分代 ZGC + Netty 池化内存，保证低尾延迟；
   # 网络传输默认保守采用 auto（epoll -> nio），永不隐式开启 io_uring（ADR-0379）。
   # 如需在 Linux 5.10+（建议 5.15+）节点显式启用 Netty io_uring，可追加：
@@ -84,9 +84,14 @@ consoleServer:
   enabled: true
   # 设为 >=2 时自动启用多副本 HA：CONSOLE_LOGIN_ATTEMPT_STORE=db 并自动渲染 PodDisruptionBudget
   replicaCount: 1
+  # 默认启用 prod profile 以激活 ProductionConfigGuard 启动门禁（v6.5.1 P0-20）；
+  # 仅在本地沙箱/演示且未配置生产 Secret 时可显式覆盖为 "default"
+  springProfilesActive: "prod"
+  # 生产集群默认关闭 Swagger UI 与 /v3/api-docs
+  springdocEnabled: false
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-server
-    tag: v6.5.0
+    tag: v6.5.1
   javaOpts: "-XX:MaxRAMPercentage=75"
   service:
     type: ClusterIP
@@ -144,6 +149,9 @@ consoleServer:
   kubernetes:
     enabled: false
     namespace: ""
+    serviceAccountName: ""
+    rbac:
+      create: true
   pdb:
     enabled: true
     minAvailable: 1
@@ -160,7 +168,7 @@ consoleWeb:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-web
-    tag: v6.5.0
+    tag: v6.5.1
   service:
     type: ClusterIP
     port: 80
@@ -198,7 +206,8 @@ operator:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-operator
-    tag: v6.5.0
+    tag: v6.5.1
+  javaOpts: "-XX:MaxRAMPercentage=70.0"
   healthPort: 8088
   leaderElection: true
   leaseName: tiering-kv-operator-leader
@@ -249,5 +258,11 @@ networkPolicy:
   allowPublicWebhooks: true
   # 可选精确内网 Webhook 网关网段（如 ["10.20.30.40/32"]），严禁配置大网段
   webhookAllowedCidrs: []
-  # 可选 Prometheus 抓取命名空间标签选择器
+  # 允许控制面出站访问集群内及 VPC 联邦 Kubernetes API Server（默认放行 :6443 并硬剔除云元数据/回环，v6.5.1 P0-20）
+  allowK8sApiEgress: true
+  k8sApiPorts:
+    - 6443
+  # 可选限定允许访问的 K8s API Server 网段（如 ["10.96.0.1/32", "10.20.0.0/16"]）；留空则按 k8sApiPorts 剔除元数据/回环放行
+  k8sApiCidrs: []
+  # 可选 Prometheus 抓取命名空间标签选择器（同时作用于 console-server :8080 与 tiering-kv :9100）
   prometheusNamespaceSelector: {}

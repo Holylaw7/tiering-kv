@@ -342,12 +342,22 @@ final class WALShard implements AutoCloseable {
             stagePending = false;
             return;
         }
+        int originalPosition = stageBuffer.position();
         stageBuffer.flip();
         try {
             writer.appendBuffer(stageBuffer);
-        } finally {
             stageBuffer.clear();
             stagePending = false;
+        } catch (IOException ex) {
+            // v6.5.1 P0-14：瞬时 I/O 失败严禁清空尚未落盘的暂存记录，保留未写字节供后续刷新重试
+            if (stageBuffer.position() == 0) {
+                stageBuffer.clear();
+                stageBuffer.position(originalPosition);
+            } else {
+                stageBuffer.compact();
+            }
+            stagePending = stageBuffer.position() > 0;
+            throw ex;
         }
         if (allowRotate) {
             writer.rotateIfNeeded(config.maxSegmentBytes());

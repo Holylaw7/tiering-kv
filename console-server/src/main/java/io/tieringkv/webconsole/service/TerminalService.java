@@ -23,10 +23,23 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /** 在线终端：命令解析、危险命令拦截、执行留痕。 */
 @Service
 public class TerminalService {
+
+    /**
+     * 连接级有状态命令硬拦截集合（v6.5.1 P1-13）：
+     * 在线终端复用共享 {@code RespClientPool}，若放行事务/订阅/鉴权/切库/连接控制命令，
+     * 会污染归还后的连接状态或篡改后续监控/键空间请求的连接身份，不受自定义 blocked-commands 放宽。
+     */
+    private static final Set<String> STATEFUL_BLOCKED_COMMANDS = Set.of(
+            "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
+            "AUTH", "HELLO",
+            "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",
+            "SELECT", "CLIENT"
+    );
 
     private final InstanceService instanceService;
     private final RespGateway gateway;
@@ -51,6 +64,12 @@ public class TerminalService {
             throw BusinessException.badRequest("命令不能为空");
         }
         String head = args.get(0).toUpperCase(Locale.ROOT);
+        if (STATEFUL_BLOCKED_COMMANDS.contains(head)) {
+            auditService.record("TERMINAL_BLOCKED", instance.getName() + "/" + head,
+                    "连接级有状态命令被拦截（防止污染共享连接池）", false);
+            throw BusinessException.badRequest(
+                    "在线终端复用共享连接池，禁止执行连接级有状态命令：" + head);
+        }
         List<String> blocked = properties.getTerminal().getBlockedCommands().stream()
                 .map(cmd -> cmd.trim().toUpperCase(Locale.ROOT)).toList();
         if (blocked.contains(head)) {

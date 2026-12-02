@@ -32,45 +32,47 @@ public final class PubSubBroker {
 
     public int subscribe(String channel, Subscriber subscriber) {
         validate(channel, subscriber);
-        channels.computeIfAbsent(channel,
-                ignored -> new CopyOnWriteArraySet<>())
-                .add(subscriber);
-        return channels.get(channel).size();
+        // v6.5.1 P1-08：使用 ConcurrentHashMap.compute 保证增删、计数与空桶回收原子互斥，避免并发退订吞新订阅或返回 0/NPE
+        int[] count = new int[1];
+        channels.compute(channel, (ignored, existing) -> {
+            Set<Subscriber> set = existing != null ? existing : new CopyOnWriteArraySet<>();
+            set.add(subscriber);
+            count[0] = set.size();
+            return set;
+        });
+        return count[0];
     }
 
     public int unsubscribe(String channel,
                            Subscriber subscriber) {
         validate(channel, subscriber);
-        Set<Subscriber> set = channels.get(channel);
-        if (set == null) {
-            return 0;
-        }
-        set.remove(subscriber);
-        if (set.isEmpty()) {
-            channels.remove(channel);
-        }
+        channels.computeIfPresent(channel, (ignored, existing) -> {
+            existing.remove(subscriber);
+            return existing.isEmpty() ? null : existing;
+        });
         return 0;
     }
 
     public int psubscribe(String pattern,
                           Subscriber subscriber) {
         validate(pattern, subscriber);
-        patterns.computeIfAbsent(pattern,
-                ignored -> new CopyOnWriteArraySet<>())
-                .add(subscriber);
-        return patterns.get(pattern).size();
+        int[] count = new int[1];
+        patterns.compute(pattern, (ignored, existing) -> {
+            Set<Subscriber> set = existing != null ? existing : new CopyOnWriteArraySet<>();
+            set.add(subscriber);
+            count[0] = set.size();
+            return set;
+        });
+        return count[0];
     }
 
     public int punsubscribe(String pattern,
                             Subscriber subscriber) {
         validate(pattern, subscriber);
-        Set<Subscriber> set = patterns.get(pattern);
-        if (set != null) {
-            set.remove(subscriber);
-            if (set.isEmpty()) {
-                patterns.remove(pattern);
-            }
-        }
+        patterns.computeIfPresent(pattern, (ignored, existing) -> {
+            existing.remove(subscriber);
+            return existing.isEmpty() ? null : existing;
+        });
         return 0;
     }
 
@@ -112,17 +114,23 @@ public final class PubSubBroker {
         return set == null ? 0 : set.size();
     }
 
-    /** 退订全部：连接关闭清理（ADR-0288）。 */
+    /** 退订全部：连接关闭清理（ADR-0288 + v6.5.1 P1-08 原子空桶回收）。 */
     public void unsubscribeAll(Subscriber subscriber) {
         if (subscriber == null) {
             return;
         }
-        channels.values().forEach(set -> set.remove(subscriber));
-        patterns.values().forEach(set -> set.remove(subscriber));
-        channels.entrySet().removeIf(entry ->
-                entry.getValue().isEmpty());
-        patterns.entrySet().removeIf(entry ->
-                entry.getValue().isEmpty());
+        for (String channel : channels.keySet()) {
+            channels.computeIfPresent(channel, (ignored, existing) -> {
+                existing.remove(subscriber);
+                return existing.isEmpty() ? null : existing;
+            });
+        }
+        for (String pattern : patterns.keySet()) {
+            patterns.computeIfPresent(pattern, (ignored, existing) -> {
+                existing.remove(subscriber);
+                return existing.isEmpty() ? null : existing;
+            });
+        }
     }
 
     /** 清空全部订阅（测试隔离用）。 */

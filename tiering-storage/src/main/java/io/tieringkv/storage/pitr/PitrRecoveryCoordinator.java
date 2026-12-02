@@ -167,7 +167,8 @@ public final class PitrRecoveryCoordinator {
                     // 未跨越 CLEAR_ALL：按目标参考时钟载入基线 checkpoint.bin
                     CheckpointManager.Checkpoint baseCp = CheckpointManager.read(baseSnapDir);
                     if (baseCp != null) {
-                        restoreCheckpointAtClock(targetMem, baseCp, ttlReferenceTimeMillis);
+                        restoreCheckpointAtClock(
+                                targetMem, targetCold, defaultVectorStore, baseCp, ttlReferenceTimeMillis);
                     }
                 }
 
@@ -772,8 +773,12 @@ public final class PitrRecoveryCoordinator {
         byte[] previousValue = currentLiveValue(key, targetMem, targetCold);
         switch (entry.operation()) {
             case PUT -> {
-                if (entry.ttlMillis() > 0L) {
-                    long expireAt = entry.timestamp() + entry.ttlMillis();
+                if (entry.ttlMillis() == 0L) {
+                    // v6.5.1 P0-08：兼容旧 WAL 中的 ttl=0 立即过期记录，按删除回放，绝不永久复活
+                    applyDeleteReplay(key, previousValue, targetMem, targetCold, defaultVectorStore);
+                } else if (entry.ttlMillis() > 0L) {
+                    long expireAt = entry.timestamp() > Long.MAX_VALUE - entry.ttlMillis()
+                            ? Long.MAX_VALUE : entry.timestamp() + entry.ttlMillis();
                     long remaining = expireAt - ttlRefMillis;
                     if (remaining <= 0L) {
                         // 目标恢复时刻前已过期：写热层与冷层墓碑防旧值复活
@@ -860,11 +865,23 @@ public final class PitrRecoveryCoordinator {
     }
 
     private static void restoreCheckpointAtClock(
-            MemTable targetMem, CheckpointManager.Checkpoint checkpoint, long clockMillis) {
+            MemTable targetMem,
+            ColdStorageEngine targetCold,
+            VectorIndexStore defaultVectorStore,
+            CheckpointManager.Checkpoint checkpoint,
+            long clockMillis) {
         for (KeyValueEntry entry : checkpoint.entries()) {
             if (entry.expireTimestamp() >= 0L) {
                 long remaining = entry.expireTimestamp() - clockMillis;
                 if (remaining <= 0L) {
+                    // v6.5.1 P1-01：基线 Checkpoint 中的带 TTL 键在目标恢复时刻前已过期时，须同步清除冷层旧值与 Path A 向量
+                    targetMem.putTombstone(entry.key());
+                    if (targetCold != null && targetCold.entry(entry.key()) != null) {
+                        targetCold.delete(entry.key());
+                    }
+                    if (defaultVectorStore != null && isVector(entry.value())) {
+                        defaultVectorStore.delete(new String(entry.key(), StandardCharsets.UTF_8));
+                    }
                     continue;
                 }
                 targetMem.put(entry.key(), entry.value(), remaining);

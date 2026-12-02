@@ -90,6 +90,8 @@ spec:
             - name: health
               containerPort: {{ .Values.operator.healthPort }}
           env:
+            - name: JAVA_OPTS
+              value: {{ .Values.operator.javaOpts | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:

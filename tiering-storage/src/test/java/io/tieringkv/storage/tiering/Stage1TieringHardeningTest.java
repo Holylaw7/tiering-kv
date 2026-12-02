@@ -141,18 +141,19 @@ class Stage1TieringHardeningTest {
 
             long deadline = System.currentTimeMillis() + 5_000L;
             while ((controller.metrics().snapshot().migrationSuccess() < 1
-                    || controller.metrics().snapshot().coldPendingEntries() < 1)
+                    || controller.metrics().snapshot().coldSstableCount() < 1)
                     && System.currentTimeMillis() < deadline) {
                 Thread.sleep(20);
             }
+            // v6.5.1 P0-01/P1-03：单键迁移直接 fsync 落盘 SSTable + Manifest，不再滞留易失 cold.pending
             assertThat(controller.metrics().snapshot().migrationSuccess()).isGreaterThanOrEqualTo(1);
-            assertThat(controller.metrics().snapshot().coldPendingEntries()).isGreaterThanOrEqualTo(1);
+            assertThat(controller.metrics().snapshot().coldSstableCount()).isGreaterThanOrEqualTo(1);
 
             walEngine.put(bytes("flush-k"), "x".repeat(300).getBytes(StandardCharsets.UTF_8));
             controller.flushScheduler().scheduleFlush();
             long flushDeadline = System.currentTimeMillis() + 5_000L;
             StorageMetrics.Snapshot snapshot = controller.metrics().snapshot();
-            while ((snapshot.coldSstableCount() < 1
+            while ((snapshot.coldSstableCount() < 2
                     || snapshot.flushCount() < 1
                     || snapshot.flushInProgress() != 0
                     || snapshot.memoryEntryCount() != 0)
@@ -160,8 +161,8 @@ class Stage1TieringHardeningTest {
                 Thread.sleep(20);
                 snapshot = controller.metrics().snapshot();
             }
-            assertThat(snapshot.coldSstableCount()).isGreaterThanOrEqualTo(1);
-            assertThat(snapshot.coldPendingEntries()).isEqualTo(1L);
+            assertThat(snapshot.coldSstableCount()).isGreaterThanOrEqualTo(2);
+            assertThat(snapshot.coldPendingEntries()).isZero();
             assertThat(snapshot.memoryEntryCount()).isEqualTo(memTable.size()).isZero();
 
             // Second migration exceeding pendingThresholdBytes flushes pending into an SSTable and resets pending to 0

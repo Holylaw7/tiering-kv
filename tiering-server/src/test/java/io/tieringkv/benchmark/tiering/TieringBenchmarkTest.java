@@ -97,11 +97,21 @@ class TieringBenchmarkTest {
                                 ? 0 : System.nanoTime() - startNanos;
                     }
                 });
+                // v6.5.1 对齐生产批量迁移路径（单键 submit 在 P0-01/P1-03 后每次独立落盘+fsync SSTable）
+                int batchSize = 1024;
+                java.util.List<MigrationTask> batch = new java.util.ArrayList<>(batchSize);
                 long start = System.nanoTime();
                 for (int i = 0; i < count; i++) {
                     KeyValueEntry entry = memTable.getEntry(key(i));
                     submittedAt.put(ByteBuffer.wrap(entry.key()), System.nanoTime());
-                    scheduler.submit(MigrationTask.pending(entry, "memory", "cold"));
+                    batch.add(MigrationTask.pending(entry, "memory", "cold"));
+                    if (batch.size() >= batchSize) {
+                        scheduler.submitBatch(batch);
+                        batch = new java.util.ArrayList<>(batchSize);
+                    }
+                }
+                if (!batch.isEmpty()) {
+                    scheduler.submitBatch(batch);
                 }
                 assertThat(pool.awaitIdle(120_000)).isTrue();
                 double seconds = (System.nanoTime() - start) / 1_000_000_000.0;

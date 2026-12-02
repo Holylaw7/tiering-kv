@@ -68,7 +68,7 @@ data:
       participant)
         REGION_ID=$(awk -v name="$NODE_ID" '$1 == name {print $2}' /etc/tiering-kv/regions.conf)
         if [ -z "$REGION_ID" ]; then
-          REGION_ID="r${NODE_ID##*-}"
+          REGION_ID="r$(( ${NODE_ID##*-} + 1 ))"
         fi
         exec java $JAVA_OPTS -cp /app/tiering-kv.jar \
           io.tieringkv.runtime.TxnRuntimeMain \

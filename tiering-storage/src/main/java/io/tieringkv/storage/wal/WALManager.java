@@ -840,6 +840,14 @@ public final class WALManager implements AutoCloseable {
         }
     }
 
+    /** 查询当前线程是否已持有指定键对应的 L3 键锁（用于禁止在持 L3 锁期间阻塞等待背压，v6.5.1 P0-11）。 */
+    public boolean isKeyLockHeldByCurrentThread(byte[] key) {
+        if (key == null) {
+            return false;
+        }
+        return keyLocks[WalShardRouter.keyStripe(key)].isHeldByCurrentThread();
+    }
+
     /**
      * 批量按键条带严格升序加锁（DAG 零死锁保证）：
      * 利用 256-bit 位图去重并按 0..255 升序依次加锁；因 16 分片 FNV-1a 与 256 桶同源，

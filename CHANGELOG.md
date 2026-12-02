@@ -5,6 +5,26 @@
 
 ## [Unreleased]
 
+## [6.5.1] - 2026-12-02
+
+### Fixed
+
+- **Fix Wave A — 数据完整性、WAL/Snapshot/PITR 与迁移持久化（18 项，含 `P0-01`–`09`/`14`/`15`/`16`/`18` 与提拔 `P1-01`/`03`/`04`/`06`/`14`）**：
+  - **冷迁移与 SSTable 编解码可靠性**：修复 `MigrationScheduler` 单键迁移仅删热层未同步落盘冷 SSTable 的丢失窗口（`P0-01`）；修复 `SSTableWriter`/`SSTableReader` 空字符串值编解码歧义与新建段父目录 `fsync` 缺失（`P1-03`/`P1-04`）；修复 `LogSegment.append()` 关闭态竞态 NPE 与 `WalArchiver` 磁盘缺号静默跳过问题；
+  - **WAL 分片重分片、Checkpoint 截断与 PITR 闭环**：收紧 `ShardedRecoveryManager` 跨分片序列号归并排序与孤儿 `.log`/跨 `clearEpoch` Fail-Closed 校验（`P0-03`/`P0-04`/`P0-05`）；修复物理快照/PITR 重放对过期键漏写冷墓碑与向量索引残留（`P1-01`）、`S3ArchiveStore` 异常体读取与 SigV4 规范化边界、`SnapshotArchiver` 清单原子性及 `PitrRestoreCli` 恢复前残留清理（`P0-06`–`09`/`14`–`16`/`18`）。
+- **Fix Wave B — 堆外内存安全、并发反压与控制面纵深安全（8 项，含 `P0-10`/`11`/`12`/`13`/`17` 与提拔 `P1-08`/`13`/`16`）**：
+  - **存储堆外 UAF 与 `CRITICAL` 反压防死锁**：`BlockCache.get()` 在锁内将命中数据拷贝至独立堆内字节数组后再释放锁，根治缓冲池回收引发的堆外 UAF（`P0-10`）；重构 `CRITICAL` 内存水位反压，消除持 `L3` 锁等待迁移的三向死锁并补齐 `notifyStateChanged` 唤醒接线（`P0-11`）；
+  - **并发竞态与写批锁序**：修复 `PubSubBroker` 桶锁外读取 `size()` 竞态、`ShardWorker` 批写与 `KeyLock` 锁序/生命周期竞态（`P0-12`/`P0-13`/`P1-08`）；
+  - **SSRF 防护与在线终端隔离**：`OutboundUrlGuard` 与 `K8sEndpointGuard` 补全 IPv6 `::ffff:0:0/96`（IPv4-mapped）、RFC 2765 `::ffff:0:0:0/96`（IPv4-translated）、`64:ff9b::/96`（NAT64）、`fd00:ec2::254/128`（AWS IPv6 IMDS）与 `fe80::/10` 拦截（`P0-17`）；控制台在线终端（`/api/v1/terminal/execute`）显式拒绝 `MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH` 等有状态事务命令，避免在共享连接池上跨用户污染连接状态（`P1-13`）；收紧 `P1-16` 认证与审计边界。
+- **Fix Wave C — 部署配置、Helm/NetworkPolicy、Operator 安全与 Benchmark 门禁对齐（11 项，含 `P0-19`–`22`、提拔 `P1-26`/`27`/`28`/`30`/`31`/`33`、`P2-01` 与发版基准修正）**：
+  - **Docker Compose HA+Prod 与 Nginx/Ingress 一致性**：`docker-compose.prod.yml` 通过 YAML Anchor + `profiles: ["ha"]` 同步覆盖 `console-server` 与 `console-server-2` 生产安全策略，兼顾单副本与 HA+Prod 部署（`P0-21`）；统一 `console-web/nginx.conf`、`deploy/console/nginx-ha.conf` 与 Helm Ingress 对 `/api/v1/stream/` 的无缓冲、禁 gzip、长超时与 CSP 配置（`P0-22`）；
+  - **Helm RBAC 最小权限与 NetworkPolicy**：`console-server-rbac.yaml` 将 `tieringkvclusters` 权限最小化为 `["get", "list", "patch"]`；`networkpolicy.yaml` 在继续锁死回环与云元数据网段的同时放行内网 `:6443` / VPC K8s API 访问（`P1-27`/`P1-28`）；
+  - **Kubernetes Operator 选主与 Pod 安全加固**：修复 `OperatorLeaderElector` 丢租后未立即中止协调循环的脑裂隐患，为 Operator 纳管 Pod 启用 `readOnlyRootFilesystem: true`、`automountServiceAccountToken: false`、`/tmp` `emptyDir` 与角色化 `resources` 限额（`P0-19`/`P0-20`/`P1-30`/`P1-31`），并修复 `KeyLock` 引用计数防解锁前移除竞态（`P1-26`）；
+  - **发版基准门禁对齐**：将 `TieringBenchmarkTest.migrationThroughput` 切换至生产批量迁移 `submitBatch` 并补全 `MigrationScheduler.runBatchInternal` 的 `completionListener` 回调，确保 `release.yml` 全量 Benchmark 稳定 44s 通过。
+- **HA 长跑烟测实测可观测性与 SSE 断连加固（2 项）**：
+  - `ConsoleMetricsBinder` 为 `tieringkv_console_sse_connections_active` 与 `tieringkv_console_jwt_cache_size` 显式启用 `.strongReference(true)`，根治 Micrometer 默认弱引用在首次 Young GC 回收 lambda 后指标永久输出 `NaN` 的生产隐患；
+  - `GlobalExceptionHandler` 新增 `AsyncRequestNotUsableException` / `AsyncRequestTimeoutException` 静默处理并在 `response.isCommitted()` 时跳过 JSON 错误写回，消除 SSE 客户端正常断连时的 `ERROR` 堆栈与二次 `HttpMessageNotWritableException` 告警。
+
 ## [6.5.0] - 2026-12-02
 
 ### Added
@@ -23,7 +43,7 @@
   - 新增面向内网 K8s API Server 的 `K8sEndpointGuard`（强制 HTTPS，双阶段 DNS 解析防 DNS Rebinding，硬拦截回环、云元数据 `169.254.0.0/16` / `100.100.100.200` / `fe80::/10` 及 NAT64/6to4/Teredo/IPv4-mapped IPv6，同时默认放行 RFC1918 VPC 私网）与 `K8sTargetClientCache`（锁定 `Redirect.NEVER` 并修复存量 `HttpClient` 泄漏）；
   - 跨集群清单聚合采用有界线程池 4s 超时并发扇出与单集群故障隔离，落地方案 A（DB 非空即成为唯一权威源）及旧写路由多目标无 `default` 时 Fail-Closed 返回 `400`；严格 `ADMIN` RBAC 保护目标 CRUD 与连通性探测；前端拆分 `K8sFederationPanel.vue` + `K8sTargetDialog.vue`。
 - **控制面 SSE 实时数据流（Wave 4 U1-b，`ADR-0375`）**：
-  - 新增 `/api/v1/monitor/stream` SSE 实时推送通道（支持 HA 备副本平滑追尾与断线配额自动回收），前端总览与看板接入流式实时刷新。
+  - 新增 `/api/v1/stream/dashboard` SSE 实时推送通道（支持 HA 备副本平滑追尾与断线配额自动回收），前端总览与看板接入流式实时刷新。
 - **控制面 JWT 鉴权状态有界短缓存（Wave 4 S5，`ADR-0374`）**：
   - 纯 JDK 有界 5s TTL 缓存降低高频接口与 SSE 请求的 DB `sys_user` 鉴权查询开销，并在登出/改密/禁用/角色变更时立即失效本地条目，同步对齐 HA 跨副本吊销门禁。
 - **高可用持久化告警状态与安全纵深加固（Wave 1 / 2A / 3A / 3C）**：

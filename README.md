@@ -4,7 +4,7 @@
 > 内存/磁盘分层 + 分布式事务 + 多模型值 + 向量检索 + SQL + 云原生运行时，
 > 配套 **Vue 3 + Spring Boot 的 Web 运维管理平台**（前后端分离）。
 
-**版本：v6.5.0（2026-12-02）** · **约 6,800+ 个内核测试方法 + 78 项 Operator 测试 + 307 项控制面测试（JaCoCo 89.33%）+ 88 项 Vitest + 9 组 Playwright E2E + RustFS 真实 S3 PITR 异地恢复冒烟 + Helm/观测包/CycloneDX SBOM 门禁 + 双副本 HA 实时故障转移/探针/Prometheus 指标与跨副本 JWT 吊销门禁 + 真实 kind Operator 6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
+**版本：v6.5.1（2026-12-02）** · **约 6,830+ 个内核测试方法 + 82 项 Operator 测试 + 314 项控制面测试（JaCoCo ≥ 89%）+ 88 项 Vitest + 9 组 Playwright E2E + RustFS 真实 S3 PITR 异地恢复冒烟 + 15 分钟双副本 HA 混合压测（214 万次 RESP / 168 次 SSE / 0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双副本 HA 实时故障转移/探针/Prometheus 指标与跨副本 JWT 吊销门禁 + 真实 kind Operator 6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
 docs/testing/measurement-conventions.md)） ·
 技术债 **全量清零**（含 `TD-085` 关闭、`TD-094 v2` Precision Light 重构、`.trivyignore` `0` 例外） ·
 JDK 21 · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 21/21 门禁全绿
@@ -52,7 +52,7 @@ redis-cli -p 6379 INFO vector        # 可观测性 sections：vector/replicatio
 | 模块 | 能力 |
 | --- | --- |
 | 认证 | JWT + BCrypt + `token_version` 跨副本实时吊销（登出/改密/禁用/变角即时失效）+ 有界 5s 短缓存（`ADR-0374`），ADMIN / OPS / VIEWER 三级角色，用户名 + IP 双维度登录限流（支持受信代理 CIDR），Actuator 细粒度鉴权，登录与写操作全审计 |
-| 总览 | 5s 采集 INFO + `/api/v1/monitor/stream` SSE 实时数据流（HA 备副本平滑追尾 + 配额回收，`ADR-0375`），Precision Light 视觉体系，QPS/延迟/连接数/键数/内存水位趋势图、`ResizeObserver` 自适应重绘与 SSTable 清单抽屉 |
+| 总览 | 5s 采集 INFO + `/api/v1/stream/dashboard` SSE 实时数据流（HA 备副本平滑追尾 + 配额回收，`ADR-0375`），Precision Light 视觉体系，QPS/延迟/连接数/键数/内存水位趋势图、`ResizeObserver` 自适应重绘与 SSTable 清单抽屉 |
 | 拓扑 | `/#/topology` 解析 `# Cluster`/`# Transaction`/`# Persistence` 与 16384 HashSlot ECharts 分布图，多 K8s 集群联邦管理（Flyway V15 + VPC 友好 SSRF 守卫 + `Redirect.NEVER` + AES-256-GCM Token + 有界并发扇出，在线扩缩容、滚动升级、按需备份） |
 | 实例 | 纳管、探测连通性与版本、有界连接池复用、RESP TLS 加密传输与自定义 CA PEM 校验、口令静态加密且不回显 |
 | 键空间 | SCAN 游标分页与批量 Pipeline 元数据/值读取、类型识别（string/hash/list/set/zset/json/stream）、值查看与改写、TTL；内置只读「大键 / 前缀 / TTL 诊断」分析器（Top-N BigKeys、命名空间前缀柱图、TTL 健康度分桶与优化建议） |

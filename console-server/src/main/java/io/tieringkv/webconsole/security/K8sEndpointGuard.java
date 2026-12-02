@@ -74,12 +74,14 @@ public class K8sEndpointGuard {
     };
 
     private static final String[] HARD_BLOCKED_METADATA_IPV6 = {
-            "fe80::/10",
-            "::/96",
-            "64:ff9b::/96",
-            "64:ff9b:1::/48",
-            "2002::/16",
-            "2001::/32"
+            "fd00:ec2::254/128",   // AWS EC2 IPv6 IMDS（位于 fc00::/7 ULA 内，必须显式硬拦截，v6.5.1 P0-17）
+            "fe80::/10",           // Link-local
+            "::/96",               // IPv4-compatible IPv6
+            "::ffff:0:0:0/96",     // RFC 2765 IPv4-translated IPv6（v6.5.1 P0-17）
+            "64:ff9b::/96",        // NAT64 well-known
+            "64:ff9b:1::/48",      // NAT64 local-use
+            "2002::/16",           // 6to4
+            "2001::/32"            // Teredo
     };
 
     /** 除环回与元数据外的其他非法出站段（未指定/多播/保留/广播）。 */

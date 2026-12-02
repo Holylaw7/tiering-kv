@@ -12,7 +12,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 if [[ -n "${TIERING_KV_JAR:-}" && -f "${TIERING_KV_JAR}" ]]; then
   JAR_PATH="${TIERING_KV_JAR}"
 else
-  JAR_PATH="$(find "${REPO_ROOT}/tiering-server/target" -maxdepth 1 -name 'tiering-server-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' 2>/dev/null | head -n 1 || true)"
+  # v6.5.1 P0-18：显式优先匹配带全部依赖的 tiering-server-*-shaded.jar，严禁误选薄包或 -tests.jar
+  JAR_PATH="$(find "${REPO_ROOT}/tiering-server/target" -maxdepth 1 -name 'tiering-server-*-shaded.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' ! -name '*-tests.jar' 2>/dev/null | sort -V | tail -n 1 || true)"
 fi
 
 if [[ -z "${JAR_PATH}" || ! -f "${JAR_PATH}" ]]; then

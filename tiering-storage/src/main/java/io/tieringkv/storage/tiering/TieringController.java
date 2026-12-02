@@ -59,6 +59,8 @@ public final class TieringController implements AutoCloseable {
         this.flushPool = new TierWorkerPool(config.flushWorkers(), "tiering-flush");
         this.migrationPool = new TierWorkerPool(config.migrationWorkers(), "tiering-migration");
         this.watermark = new WatermarkManager(config.watermarks());
+        this.backpressure = new BackPressureController(
+                watermark, memory, memTable::size, metrics::pendingMigrationCount);
         this.flushScheduler = new FlushScheduler(
                 flushPool, memTable, wal, cold, metrics, null,
                 this::notifyStorageStateChanged);
@@ -69,8 +71,6 @@ public final class TieringController implements AutoCloseable {
                 config.maxMigrationRetries(), config.retryBackoffMillis(),
                 0, -1, -1, this::notifyStorageStateChanged);
         cold.setCompactionListener(this::onCompaction);
-        this.backpressure = new BackPressureController(
-                watermark, memory, memTable::size, metrics::pendingMigrationCount);
         this.gaugeRefresher = new StorageGaugeRefresher(
                 cold, metrics, flushScheduler::inProgress,
                 () -> metrics.setMemoryGauges(memory.usedBytes(), memory.maxBytes(), memTable.size()),
@@ -78,10 +78,16 @@ public final class TieringController implements AutoCloseable {
         this.gaugeRefresher.start();
     }
 
-    /** 后台 Flush / 迁移状态变化：立即刷新内存计数并请求冷层 Gauge 异步刷新（修复 G0-5C 指标停滞）。 */
+    /** 后台 Flush / 迁移状态变化：立即刷新内存计数、请求冷层 Gauge 刷新，并在脱离 CRITICAL 时即时唤醒背压写线程（v6.5.1 P0-11）。 */
     private void notifyStorageStateChanged() {
         metrics.setMemoryGauges(memory.usedBytes(), memory.maxBytes(), memTable.size());
-        gaugeRefresher.requestRefresh();
+        StorageGaugeRefresher refresher = this.gaugeRefresher;
+        if (refresher != null) {
+            refresher.requestRefresh();
+        }
+        if (backpressure.currentState() != TierState.CRITICAL) {
+            backpressure.notifyStateChanged();
+        }
     }
 
     /** Compaction 事件 → StorageMetrics（TD-096）。 */
@@ -131,17 +137,23 @@ public final class TieringController implements AutoCloseable {
         refreshGauges();
     }
 
-    /** 写路径完成回调：刷新指标并检查水位（触发异步 Flush）。 */
+    /** 写路径完成回调：刷新指标、检查水位触发异步 Flush，并在脱离 CRITICAL 时唤醒背压等待线程。 */
     public void onWriteCompleted() {
         // F3：写路径只更新 3 个原子值，不做表清单复制与求和
         metrics.setMemoryGauges(memory.usedBytes(), memory.maxBytes(), memTable.size());
         if (watermark.isFlushNeeded(memory.usedBytes(), memory.maxBytes(), memTable.size())) {
             flushScheduler.scheduleFlush();
         }
+        if (backpressure.currentState() != TierState.CRITICAL) {
+            backpressure.notifyStateChanged();
+        }
     }
 
-    /** 写路径入口：CRITICAL 时有界等待，超时返回 false。 */
+    /** 写路径入口：CRITICAL 时触发异步 Flush 兜底并有界等待，超时返回 false。 */
     public boolean awaitWritable() {
+        if (backpressure.currentState() == TierState.CRITICAL) {
+            flushScheduler.scheduleFlush();
+        }
         return backpressure.awaitWritable(config.backpressureTimeoutMillis());
     }
 
