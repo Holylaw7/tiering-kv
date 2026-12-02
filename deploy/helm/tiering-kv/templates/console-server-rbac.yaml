@@ -1,0 +1,43 @@
+{{- if and .Values.consoleServer.enabled .Values.consoleServer.kubernetes.enabled .Values.consoleServer.kubernetes.rbac.create }}
+{{- $full := include "tiering-kv.fullname" . }}
+{{- $saName := default (printf "%s-console-server" $full) .Values.consoleServer.kubernetes.serviceAccountName }}
+{{- $targetNs := default .Release.Namespace .Values.consoleServer.kubernetes.namespace }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $full }}-console-server-k8s-bridge
+  namespace: {{ $targetNs }}
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console-server
+rules:
+  - apiGroups: ["tieringkv.io"]
+    resources: ["tieringkvclusters"]
+    verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $full }}-console-server-k8s-bridge
+  namespace: {{ $targetNs }}
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $full }}-console-server-k8s-bridge
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

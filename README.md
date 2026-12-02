@@ -52,7 +52,7 @@ redis-cli -p 6379 INFO vector        # 可观测性 sections：vector/replicatio
 | 模块 | 能力 |
 | --- | --- |
 | 认证 | JWT + BCrypt + `token_version` 跨副本实时吊销（登出/改密/禁用/变角即时失效）+ 有界 5s 短缓存（`ADR-0374`），ADMIN / OPS / VIEWER 三级角色，用户名 + IP 双维度登录限流（支持受信代理 CIDR），Actuator 细粒度鉴权，登录与写操作全审计 |
-| 总览 | 5s 采集 INFO + `/api/v1/monitor/stream` SSE 实时数据流（HA 备副本平滑追尾 + 配额回收，`ADR-0375`），Precision Light 视觉体系，QPS/延迟/连接数/键数/内存水位趋势图、`ResizeObserver` 自适应重绘与 SSTable 清单抽屉 |
+| 总览 | 5s 采集 INFO + `/api/v1/stream/dashboard` SSE 实时数据流（HA 备副本平滑追尾 + 配额回收，`ADR-0375`），Precision Light 视觉体系，QPS/延迟/连接数/键数/内存水位趋势图、`ResizeObserver` 自适应重绘与 SSTable 清单抽屉 |
 | 拓扑 | `/#/topology` 解析 `# Cluster`/`# Transaction`/`# Persistence` 与 16384 HashSlot ECharts 分布图，多 K8s 集群联邦管理（Flyway V15 + VPC 友好 SSRF 守卫 + `Redirect.NEVER` + AES-256-GCM Token + 有界并发扇出，在线扩缩容、滚动升级、按需备份） |
 | 实例 | 纳管、探测连通性与版本、有界连接池复用、RESP TLS 加密传输与自定义 CA PEM 校验、口令静态加密且不回显 |
 | 键空间 | SCAN 游标分页与批量 Pipeline 元数据/值读取、类型识别（string/hash/list/set/zset/json/stream）、值查看与改写、TTL；内置只读「大键 / 前缀 / TTL 诊断」分析器（Top-N BigKeys、命名空间前缀柱图、TTL 健康度分桶与优化建议） |
