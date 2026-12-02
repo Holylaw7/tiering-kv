@@ -226,6 +226,40 @@ class DashboardSseHubTest {
         assertThat(hub.activeConnectionCount()).isZero();
     }
 
+    @Test
+    void sseAndJwtCacheGaugesRetainStrongReferenceAcrossGc() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        ConsoleMetricsBinder binder = new ConsoleMetricsBinder(
+                registry, mock(RespGateway.class), mock(AlertEventRepository.class));
+        AtomicInteger sseActive = new AtomicInteger(3);
+        AtomicInteger jwtCacheSize = new AtomicInteger(7);
+
+        // 传入临时 lambda / 方法引用，模拟 Spring Bean 初始化后无外部强引用场景
+        binder.registerSseActiveGauge(() -> sseActive.get());
+        binder.registerJwtCacheSizeGauge(() -> jwtCacheSize.get());
+
+        for (int i = 0; i < 6; i++) {
+            System.gc();
+            try {
+                Thread.sleep(15L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        assertThat(registry.get("tieringkv_console_sse_connections_active").gauge().value())
+                .isEqualTo(3.0);
+        assertThat(registry.get("tieringkv_console_jwt_cache_size").gauge().value())
+                .isEqualTo(7.0);
+
+        sseActive.set(0);
+        jwtCacheSize.set(2);
+        assertThat(registry.get("tieringkv_console_sse_connections_active").gauge().value())
+                .isEqualTo(0.0);
+        assertThat(registry.get("tieringkv_console_jwt_cache_size").gauge().value())
+                .isEqualTo(2.0);
+    }
+
     private static MetricPoint samplePoint(Long id, Long instanceId, double qps) {
         MetricPoint p = new MetricPoint();
         p.setId(id);

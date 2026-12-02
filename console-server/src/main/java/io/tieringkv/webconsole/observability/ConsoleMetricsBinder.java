@@ -188,6 +188,7 @@ public class ConsoleMetricsBinder {
         }
         Gauge.builder("tieringkv_console_jwt_cache_size", sizeSupplier, IntSupplier::getAsInt)
                 .description("Current number of entries in the JWT auth state short-cache")
+                .strongReference(true)
                 .register(registry);
     }
 
@@ -207,6 +208,7 @@ public class ConsoleMetricsBinder {
         }
         Gauge.builder("tieringkv_console_sse_connections_active", activeSupplier, IntSupplier::getAsInt)
                 .description("Current active SSE dashboard stream connections on this replica")
+                .strongReference(true)
                 .register(registry);
     }
 

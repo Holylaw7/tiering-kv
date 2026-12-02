@@ -1,6 +1,7 @@
 package io.tieringkv.webconsole.common;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -13,6 +14,8 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 
 import java.util.stream.Collectors;
 
@@ -76,8 +79,28 @@ public class GlobalExceptionHandler {
                 .body(ApiResponse.error(50300, "数据库暂不可用，请稍后重试"));
     }
 
+    /**
+     * SSE 等长连接被客户端正常关闭或异步超时：不再输出 ERROR 堆栈，也不尝试往
+     * {@code text/event-stream} 响应写 JSON {@link ApiResponse}（避免二次 HttpMessageNotWritableException）。
+     */
+    @ExceptionHandler({
+            AsyncRequestNotUsableException.class,
+            AsyncRequestTimeoutException.class
+    })
+    public void handleAsyncStreamClosed(Exception ex, HttpServletRequest request) {
+        log.debug("异步流连接已关闭 {} {}: {}", request.getMethod(), request.getRequestURI(),
+                ex.getClass().getSimpleName());
+    }
+
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<ApiResponse<Void>> handleOther(Exception ex, HttpServletRequest request) {
+    public ResponseEntity<ApiResponse<Void>> handleOther(Exception ex,
+                                                         HttpServletRequest request,
+                                                         HttpServletResponse response) {
+        if (response != null && response.isCommitted()) {
+            log.debug("响应已提交，跳过全局 JSON 错误写回 {} {}: {}",
+                    request.getMethod(), request.getRequestURI(), ex.getMessage());
+            return null;
+        }
         log.error("请求处理失败 {} {}", request.getMethod(), request.getRequestURI(), ex);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(ApiResponse.error(50000, "服务内部错误：" + ex.getMessage()));
