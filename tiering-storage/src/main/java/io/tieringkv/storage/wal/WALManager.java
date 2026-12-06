@@ -54,6 +54,7 @@ public final class WALManager implements AutoCloseable {
     private volatile WALConfig.FsyncPolicy activeFsyncPolicy;
     private volatile boolean closed;
     private volatile boolean archiveGuardEnabled;
+    private volatile WALWriter.DiskIoHook testDiskIoHook;
     private final long[] archivedSequences;
     /** EVERY_SEC 的后台落盘器（TD-103）：逐分片独立刷盘，互不阻塞。 */
     private ScheduledExecutorService flusher;
@@ -130,6 +131,10 @@ public final class WALManager implements AutoCloseable {
                 created[i] = new WALShard(i, shardCfg);
                 if (archiveGuardEnabled) {
                     created[i].enableArchiveGuard(archivedSequences[i]);
+                }
+                WALWriter.DiskIoHook hook = this.testDiskIoHook;
+                if (hook != null) {
+                    created[i].setDiskIoHook(hook);
                 }
             }
             this.shards = created;
@@ -359,6 +364,41 @@ public final class WALManager implements AutoCloseable {
         for (WALShard shard : ensureShardsOpen()) {
             shard.flushAndForce();
         }
+    }
+
+    /**
+     * 屏障外排空全部分片的切面前暂存缓冲并强制 {@code fdatasync}（Wave 5B-2 / P1-07）：
+     * 仅持 {@code L5a(ioLock)} 执行磁盘落盘，不阻塞切面后热写进入新 {@code stageBuffer}。
+     */
+    public void flushPendingCutBuffersAndForce() {
+        if (closed) {
+            throw new WalWriteException("WAL is closed", null);
+        }
+        for (WALShard shard : ensureShardsOpen()) {
+            shard.flushPendingCutBuffersAndForce();
+        }
+    }
+
+    void setDiskIoHookForTesting(WALWriter.DiskIoHook hook) {
+        this.testDiskIoHook = hook;
+        WALShard[] current = this.shards;
+        if (current != null) {
+            for (WALShard shard : current) {
+                shard.setDiskIoHook(hook);
+            }
+        }
+    }
+
+    int totalPendingCutChunksForTesting() {
+        WALShard[] current = this.shards;
+        if (current == null) {
+            return 0;
+        }
+        int total = 0;
+        for (WALShard shard : current) {
+            total += shard.pendingCutChunkCount();
+        }
+        return total;
     }
 
     public void rotate() {
@@ -598,7 +638,7 @@ public final class WALManager implements AutoCloseable {
                     WALShard[] current = ensureShardsOpen();
                     List<WALPosition> positions = new ArrayList<>(current.length);
                     for (WALShard shard : current) {
-                        positions.add(shard.safeCheckpointPosition());
+                        positions.add(shard.captureCutPositionNoIo());
                     }
                     WalCutState walState = new WalCutState(
                             committedClearEpoch.get(),
@@ -627,22 +667,27 @@ public final class WALManager implements AutoCloseable {
     }
 
     /**
-     * 向全部 S 个 WAL 分片严格升序持有 L5(shardLock[0..S-1]) 写入 46B {@code CLEAR_ALL(epoch)} 并强制 {@code fdatasync}。
-     * 若任一分片失败立即抛异常且不更新 {@code committedClearEpoch} / {@code clear.epoch}。
+     * 向全部 S 个 WAL 分片严格升序持有 L5a(ioLock[0..S-1]) -> L5b(shardLock[0..S-1]) 写入 46B {@code CLEAR_ALL(epoch)}
+     * 并强制 {@code fdatasync}。若任一分片失败立即抛异常且不更新 {@code committedClearEpoch} / {@code clear.epoch}。
      */
     ClearBarrierCommit appendClearBarrierAllShards(long timestamp) {
         if (closed) {
             throw new WalWriteException("WAL is closed", null);
         }
         WALShard[] current = ensureShardsOpen();
-        int lockedCount = 0;
+        int ioLockedCount = 0;
+        int shardLockedCount = 0;
         long epoch;
         long[] clearSeqs = new long[current.length];
         List<WALPosition> postPositions = new ArrayList<>(current.length);
         try {
             for (int i = 0; i < current.length; i++) {
+                current[i].lockIo();
+                ioLockedCount++;
+            }
+            for (int i = 0; i < current.length; i++) {
                 current[i].lockShard();
-                lockedCount++;
+                shardLockedCount++;
             }
             if (closed) {
                 throw new WalWriteException("WAL is closed", null);
@@ -654,8 +699,11 @@ public final class WALManager implements AutoCloseable {
                 postPositions.add(pos.postPosition());
             }
         } finally {
-            for (int i = lockedCount - 1; i >= 0; i--) {
+            for (int i = shardLockedCount - 1; i >= 0; i--) {
                 current[i].unlockShard();
+            }
+            for (int i = ioLockedCount - 1; i >= 0; i--) {
+                current[i].unlockIo();
             }
         }
         committedClearEpoch.accumulateAndGet(epoch, Math::max);
