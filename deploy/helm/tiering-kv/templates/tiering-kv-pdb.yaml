@@ -1,0 +1,36 @@
+{{- if and .Values.tieringKv.enabled (eq .Values.tieringKv.mode "cluster") (gt (int .Values.tieringKv.cluster.pdbMinAvailable) 0) }}
+{{- $full := include "tiering-kv.fullname" . }}
+{{- if gt (int .Values.tieringKv.cluster.metadataReplicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-meta
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metadata
+spec:
+  minAvailable: {{ .Values.tieringKv.cluster.pdbMinAvailable }}
+  selector:
+    matchLabels:
+      {{- include "tiering-kv.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: metadata
+{{- end }}
+{{- if and (gt (int .Values.tieringKv.cluster.metadataReplicas) 1) (gt (int .Values.tieringKv.cluster.storageReplicas) 1) }}
+---
+{{- end }}
+{{- if gt (int .Values.tieringKv.cluster.storageReplicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-storage
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+spec:
+  minAvailable: {{ .Values.tieringKv.cluster.pdbMinAvailable }}
+  selector:
+    matchLabels:
+      {{- include "tiering-kv.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: storage
+{{- end }}
+{{- end }}

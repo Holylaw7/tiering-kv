@@ -235,9 +235,10 @@ public final class ConsistentSnapshotManager {
 
                 faultInjector.afterBarrierCaptured(coldPin);
 
-                // Phase 2: 屏障外冲刷 WAL，保证 cut 位点之前的所有 WAL 记录均已落盘 fdatasync
+                // Phase 2: 屏障外按严格 FIFO 排空全部切面前暂存缓冲并强制 fdatasync，
+                // 保证 cut 位点之前的所有 WAL 记录均已落盘固化（Wave 5B-2 / P1-07）
                 if (wal != null) {
-                    wal.flushAndForce();
+                    wal.flushPendingCutBuffersAndForce();
                 }
 
                 Files.createDirectories(tmpDir);

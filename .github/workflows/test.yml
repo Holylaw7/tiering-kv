@@ -191,6 +191,8 @@ jobs:
           helm lint deploy/helm/tiering-kv --strict
 
           helm template tk-standalone deploy/helm/tiering-kv > /tmp/helm-standalone.yaml
+          helm template tk-standalone-nopvc deploy/helm/tiering-kv \
+            --set consoleServer.backup.persistence.enabled=false > /tmp/helm-standalone-nopvc.yaml
           helm template tk-ha deploy/helm/tiering-kv \
             --set consoleServer.replicaCount=2 \
             --set consoleServer.backup.storageType=s3 \
@@ -203,6 +205,24 @@ jobs:
             --set observability.prometheusRule.enabled=true > /tmp/helm-ha.yaml
           helm template tk-cluster deploy/helm/tiering-kv \
             --set tieringKv.mode=cluster > /tmp/helm-cluster.yaml
+          helm template tk-cluster-ephemeral deploy/helm/tiering-kv \
+            --set tieringKv.mode=cluster \
+            --set tieringKv.persistence.enabled=false > /tmp/helm-cluster-ephemeral.yaml
+          helm template tk-s3-pitr deploy/helm/tiering-kv \
+            --set tieringKv.transport=io_uring \
+            --set tieringKv.config.wal.archive.enabled=true \
+            --set tieringKv.config.wal.archive.backend=s3 \
+            --set consoleServer.security.existingSecret=ext-console-sec \
+            --set consoleServer.security.requireEncryptionInProd=true > /tmp/helm-s3-pitr.yaml
+
+          # Negative guard (ADR-0381): HA + local backup without existingClaim MUST fail rendering
+          if helm template tk-ha-bad deploy/helm/tiering-kv \
+            --set consoleServer.replicaCount=2 \
+            --set consoleServer.backup.storageType=local >/tmp/helm-ha-bad.yaml 2>/tmp/helm-ha-bad.err; then
+            echo "ERROR: HA + local backup without existingClaim unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "existingClaim" /tmp/helm-ha-bad.err
 
           python3 - <<'PY'
           import yaml
@@ -214,13 +234,21 @@ jobs:
               return docs
 
           standalone = load_docs("/tmp/helm-standalone.yaml")
+          standalone_nopvc = load_docs("/tmp/helm-standalone-nopvc.yaml")
           ha = load_docs("/tmp/helm-ha.yaml")
           cluster = load_docs("/tmp/helm-cluster.yaml")
+          cluster_ephemeral = load_docs("/tmp/helm-cluster-ephemeral.yaml")
+          s3_pitr = load_docs("/tmp/helm-s3-pitr.yaml")
 
           standalone_kinds = {(d["kind"], d["metadata"]["name"]) for d in standalone}
           assert ("StatefulSet", "tk-standalone-tiering-kv-core") in standalone_kinds
           assert ("Deployment", "tk-standalone-tiering-kv-console-server") in standalone_kinds
           assert ("Deployment", "tk-standalone-tiering-kv-console-web") in standalone_kinds
+          # Single-replica default local backup mounts dedicated PVC (ADR-0381)
+          assert ("PersistentVolumeClaim", "tk-standalone-tiering-kv-console-backups") in standalone_kinds
+          assert not any(d["kind"] == "PersistentVolumeClaim" for d in standalone_nopvc), "persistence.enabled=false must not create PVC"
+          # HA + storageType=s3 MUST NOT create idle PVC even with default persistence.enabled=true
+          assert not any(d["kind"] == "PersistentVolumeClaim" for d in ha), "storageType=s3 must never render idle PVC"
 
           ha_kinds = {d["kind"] for d in ha}
           for expected in ("PodDisruptionBudget", "Ingress", "ServiceMonitor", "PrometheusRule", "ClusterRole", "Role", "RoleBinding", "NetworkPolicy"):
@@ -241,14 +269,39 @@ jobs:
           console_dep = next(d for d in ha if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-console-server"))
           container = console_dep["spec"]["template"]["spec"]["containers"][0]
           envs = {e["name"]: e.get("value") for e in container["env"]}
+          env_refs = {e["name"]: e.get("valueFrom", {}).get("secretKeyRef", {}) for e in container["env"] if "valueFrom" in e}
           assert envs.get("SPRING_PROFILES_ACTIVE") == "prod", f"Expected prod profile, got {envs.get('SPRING_PROFILES_ACTIVE')}"
           assert envs.get("SPRINGDOC_SWAGGER_UI_ENABLED") == "false"
           assert envs.get("CONSOLE_LOGIN_ATTEMPT_STORE") == "db", f"Expected db login store in HA, got {envs.get('CONSOLE_LOGIN_ATTEMPT_STORE')}"
           assert "sslMode=PREFERRED" in (envs.get("CONSOLE_DB_URL") or ""), f"Expected sslMode in CONSOLE_DB_URL, got {envs.get('CONSOLE_DB_URL')}"
+          assert "rewriteBatchedStatements=true" in (envs.get("CONSOLE_DB_URL") or ""), f"Missing rewriteBatchedStatements=true in CONSOLE_DB_URL: {envs.get('CONSOLE_DB_URL')}"
           assert "useSSL=false" not in (envs.get("CONSOLE_DB_URL") or ""), "Hardcoded useSSL=false must not remain"
           assert envs.get("CONSOLE_WEBHOOK_BLOCK_PRIVATE_URLS") == "true"
+          assert envs.get("CONSOLE_JWT_CACHE_TTL_MS") == "5000"
+          assert envs.get("CONSOLE_STREAM_ENABLED") == "true"
+          assert envs.get("CONSOLE_K8S_FANOUT_TIMEOUT_MS") == "4000"
+          assert envs.get("CONSOLE_DB_MAX_POOL_SIZE") == "20"
+          assert envs.get("CONSOLE_SCHEDULING_POOL_SIZE") == "8"
+          assert env_refs["CONSOLE_ADMIN_PASSWORD"].get("optional") is True
+          assert env_refs["CONSOLE_ENCRYPTION_KEY"].get("optional") is True
           assert container["livenessProbe"]["httpGet"]["path"] == "/actuator/health/liveness"
           assert container["readinessProbe"]["httpGet"]["path"] == "/actuator/health/readiness"
+
+          # existingSecret + requireEncryptionInProd=true locks encryption-key optional=false
+          pitr_console = next(d for d in s3_pitr if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-console-server"))
+          pitr_refs = {e["name"]: e.get("valueFrom", {}).get("secretKeyRef", {}) for e in pitr_console["spec"]["template"]["spec"]["containers"][0]["env"] if "valueFrom" in e}
+          assert pitr_refs["CONSOLE_ENCRYPTION_KEY"]["name"] == "ext-console-sec"
+          assert pitr_refs["CONSOLE_ENCRYPTION_KEY"].get("optional") is False
+          assert pitr_refs["CONSOLE_ADMIN_PASSWORD"].get("optional") is True
+
+          # K3 S3 archive + K2-a transport first-class parameters
+          pitr_cm = next(d for d in s3_pitr if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+          assert "backend: s3" in pitr_cm["data"]["application.yaml"]
+          assert any(d["kind"] == "Secret" and d["metadata"]["name"].endswith("-archive-secret") for d in s3_pitr)
+          pitr_core = next(d for d in s3_pitr if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("-core"))
+          pitr_core_envs = {e["name"]: e for e in pitr_core["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert "-Dtieringkv.transport=io_uring" in pitr_core_envs["JAVA_OPTS"]["value"]
+          assert "TIERING_ARCHIVE_S3_ACCESS_KEY" in pitr_core_envs and "TIERING_ARCHIVE_S3_SECRET_KEY" in pitr_core_envs
 
           web_dep = next(d for d in ha if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-console-web"))
           assert web_dep["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] == 8080
@@ -278,7 +331,29 @@ jobs:
           assert ("StatefulSet", "tk-cluster-tiering-kv-meta") in cluster_names
           assert ("StatefulSet", "tk-cluster-tiering-kv-storage") in cluster_names
           assert ("Deployment", "tk-cluster-tiering-kv-gateway") in cluster_names
-          print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)} manifests")
+          # Cluster mode PDBs consume tieringKv.cluster.pdbMinAvailable (ADR-0381)
+          assert ("PodDisruptionBudget", "tk-cluster-tiering-kv-meta") in cluster_names
+          assert ("PodDisruptionBudget", "tk-cluster-tiering-kv-storage") in cluster_names
+          # Cluster mode respects persistence.enabled=false (emptyDir fallback, no volumeClaimTemplates)
+          for doc in cluster_ephemeral:
+              if doc["kind"] == "StatefulSet":
+                  assert not doc["spec"].get("volumeClaimTemplates"), f"{doc['metadata']['name']} must not render volumeClaimTemplates when persistence.enabled=false"
+                  vols = {v["name"]: v for v in doc["spec"]["template"]["spec"]["volumes"]}
+                  assert "data" in vols and "emptyDir" in vols["data"]
+          # Guard against Go float64 scientific notation (e.g., 1.8e+06) & verify writable /app/logs under RO-FS
+          cs_doc = next(d for d in standalone if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-console-server"))
+          cs_env = {e["name"]: e.get("value", "") for e in cs_doc["spec"]["template"]["spec"]["containers"][0]["env"] if "value" in e}
+          assert cs_env["CONSOLE_STREAM_EMITTER_TIMEOUT_MS"] == "1800000", f"Expected plain integer string, got {cs_env['CONSOLE_STREAM_EMITTER_TIMEOUT_MS']!r}"
+          for k, v in cs_env.items():
+              assert "e+0" not in str(v).lower(), f"Scientific notation leaked into env {k}={v!r}"
+          cfg_doc = next(d for d in standalone if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+          app_yaml_text = cfg_doc["data"]["application.yaml"]
+          assert "limit: 1073741824" in app_yaml_text and "max-segment-bytes: 67108864" in app_yaml_text
+          assert "e+0" not in app_yaml_text.lower(), f"Scientific notation leaked into application.yaml: {app_yaml_text}"
+          core_sts = next(d for d in standalone if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("-core"))
+          core_mounts = {m["mountPath"] for m in core_sts["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]}
+          assert "/app/logs" in core_mounts, f"Missing writable /app/logs mount for RO-FS: {core_mounts}"
+          print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)}, s3_pitr={len(s3_pitr)} manifests")
           PY
       - name: Validate Grafana dashboard, Prometheus alert rules and CycloneDX SBOM
         run: |

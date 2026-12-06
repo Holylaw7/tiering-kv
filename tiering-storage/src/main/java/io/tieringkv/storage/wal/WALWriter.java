@@ -13,8 +13,15 @@ import java.util.concurrent.atomic.LongAdder;
  */
 public final class WALWriter implements AutoCloseable {
 
+    /** 同包测试故障/慢盘注入钩子（默认 null，生产热路径零开销）。 */
+    @FunctionalInterface
+    interface DiskIoHook {
+        void beforeIo(String operation) throws IOException;
+    }
+
     private final SegmentManager segments;
     private volatile WALConfig.FsyncPolicy fsyncPolicy;
+    private volatile DiskIoHook diskIoHook;
     private long lastForceMillis;
     /** 自上次 force 以来是否有新写入（TD-106）：空闲时跳过无意义的 fsync。 */
     private volatile boolean dirty;
@@ -30,6 +37,17 @@ public final class WALWriter implements AutoCloseable {
 
     public WALConfig.FsyncPolicy fsyncPolicy() {
         return fsyncPolicy;
+    }
+
+    void setDiskIoHook(DiskIoHook diskIoHook) {
+        this.diskIoHook = diskIoHook;
+    }
+
+    private void invokeIoHook(String operation) throws IOException {
+        DiskIoHook hook = this.diskIoHook;
+        if (hook != null) {
+            hook.beforeIo(operation);
+        }
     }
 
     public void setFsyncPolicy(WALConfig.FsyncPolicy fsyncPolicy) {
@@ -93,6 +111,7 @@ public final class WALWriter implements AutoCloseable {
         if (bytes == 0) {
             return;
         }
+        invokeIoHook("appendBuffer");
         LogSegment segment = segments.current();
         segment.append(encodedBatch);
         bytesWritten.add(bytes);
@@ -123,6 +142,7 @@ public final class WALWriter implements AutoCloseable {
     }
 
     private void forceSegment(LogSegment segment) throws IOException {
+        invokeIoHook("force");
         long start = System.nanoTime();
         segment.force();
         long elapsed = System.nanoTime() - start;
@@ -147,6 +167,7 @@ public final class WALWriter implements AutoCloseable {
 
     public void rotateIfNeeded(long maxSegmentBytes) throws IOException {
         if (segments.current().size() >= maxSegmentBytes) {
+            invokeIoHook("rotate");
             segments.rotate();
         }
     }

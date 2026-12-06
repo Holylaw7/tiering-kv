@@ -5,6 +5,29 @@
 
 ## [Unreleased]
 
+## [6.6.0] - 2026-12-06
+
+### Added
+
+- **Wave 5A-1 — Helm 生产全参数补齐与 Operator 留存接线（`ADR-0381`，关闭 `P1-34`）**：
+  - 新增 `console-server-backup-pvc.yaml`、`tiering-kv-archive-secret.yaml` 与 `tiering-kv-pdb.yaml`：单副本本地备份默认创建 PVC、多副本本地备份无 `existingClaim` 时模板 `fail` 硬阻断、`storageType=s3` 时严禁创建闲置 PVC；
+  - 透出 Wave 4 全能力一等 Helm 入口（`tieringKv.transport`、`wal.*` & S3 归档、`security.jwtCache.*`、`stream.*`、`kubernetes.fanoutTimeoutMs`/`allowedApiCidrs`、`database.maxPoolSize`/`schedulingPoolSize`、`rewriteBatchedStatements=true`、`existingSecret` `optional` 键与集群模式 `persistence.enabled: false`）；
+  - `K8sActionApplier` 将 CRD `spec.backupRetentionHours` 接入备份 `CronJob`/`Job` `ttlSecondsAfterFinished` 并纳入 `isCronJobInSync` 幂等比对；升级 `scripts/version-check.sh` 至 `grep -Fq` 校验 17 份版本文件。
+- **Wave 5A-2 — 真实 `kind` Helm 全生命周期 E2E 门禁（`helm-kind-e2e`，CI 扩至 22/22）**：
+  - 新增 `scripts/helm-kind-e2e.sh` 与并行 CI job `helm-kind-e2e`，覆盖 MySQL 8 → `helm install --wait`（`prod` + RO-FS + PVC + `NetworkPolicy`）→ RESP/BGSAVE + Console 登录/SSE/匿名拦截 → `helm upgrade --wait` 滚动更新验证 → `helm uninstall --wait`。
+- **Wave 5B-1 — `K2-b` 盘侧 `io_uring` FFM PoC 实测与 `NO-GO` 归档（`ADR-0382`）**：
+  - 在真实 Linux `6.18.33` `ext4` 完成含 `O_DIRECT` 控制变量隔离的纯 Java FFM `io_uring` 实测（`docs/benchmark/v6.6.0-disk-iouring-poc-report.md`）；因透明替换 `LogSegment` 缓冲态退化 `9%–58%`、单分片 `O_DIRECT` 未达 `+15%` 门槛且 JDK 21 FFM 仍处 `--enable-preview`，正式裁定 `NO-GO` 留待 `v7.0`（JDK 25 LTS + 跨分片集中式 `O_DIRECT` 提交环）。
+
+### Changed
+
+- **Wave 5B-2 — `P1-07` `L3` 写屏障零磁盘 I/O 重构（`ADR-0376` 演进）**：
+  - `WALShard` 拆分为严格单向 `L5a(ioLock) → L5b(shardLock)` 双锁（保持 7 层无环锁 DAG），`WALManager.runUnderConsistentCutBarrierTimed` 改调 `captureCutPositionNoIo()` 在 `L3[0..255]` 内以 O(1) 零磁盘 I/O 摘离 `stageBuffer` 入严格 FIFO `pendingFlushes` 队列并精确预测跨段滚动 `rotateAfter`；
+  - `ConsistentSnapshotManager` Phase 2 在提交快照前通过 `wal.flushPendingCutBuffersAndForce()` 仅持 `L5a` 按 FIFO 校验 `(expectedSeq, expectedStartOff)` 字节级一致并完成 `fdatasync`；稳态 16 分片并发 `BGSAVE` 写屏障 `42–93 µs`，200ms 模拟慢盘 + 精确跨段边界 + 紧随 `FLUSHALL` 7/7 证伪测试全通（`docs/benchmark/v6.6.0-kernel-io-and-barrier-report.md`）。
+
+### Fixed
+
+- **真实 `kind` Helm E2E 首次实装捕获 3 项生产缺陷**：全量 Helm 模板整数插值收口 `| int64` 根治 Go `float64` 科学计数法（如 `"1.8e+06"` 导致 Spring Boot `Long` 绑定崩溃）；`tiering-kv` StatefulSet 在 `readOnlyRootFilesystem: true` 下补齐可写 `/app/logs` `emptyDir`；`GlobalExceptionHandler` 为 `NoResourceFoundException` / `NoHandlerFoundException` 返回干净 `HTTP 404 (40400)` 消除 `prod` 禁用 springdoc 后 `/v3/api-docs` 误报 `500`；同步修复 `console-web` `dompurify` 传递高危漏洞。
+
 ## [6.5.2] - 2026-12-02
 
 ### Fixed

@@ -21,11 +21,15 @@
 
 采用 **两阶段「微秒级逻辑切面屏障 + 屏障外异步零拷贝物化与原子提交」** 架构：
 
-### 2.1 严格无环锁序与微秒写屏障（Phase 1）
-- 在 `WALManager.captureConsistentCut(...)` 中沿既定 7 层单向 DAG 依次获取：
-  `L1(backgroundTierLock.writeLock) -> L2(checkpointLock) -> L3(keyLocks[0..255]) -> L4(ColdStorageEngine.rwLock.writeLock) -> L6(O(1) COW 标记 / VectorCollectionRegistry 集合管理锁)`
+### 2.1 严格无环锁序与微秒写屏障（Phase 1，v6.6.0 Wave 5B-2 / P1-07 零磁盘 I/O 演进）
+- 在 `WALManager.runUnderConsistentCutBarrierTimed(...)` 中沿既定 7 层单向 DAG 依次获取：
+  `L1(backgroundTierLock.writeLock) -> L2(checkpointLock) -> L3(keyLocks[0..255]) -> L4(ColdStorageEngine.rwLock.writeLock) -> L5b(WALShard.shardLock 内存态短锁) -> L6(O(1) COW 标记 / VectorCollectionRegistry 集合管理锁)`
+- **`L5a(ioLock) -> L5b(shardLock)` 分离与严格 FIFO 切面排空队列（v6.6.0 P1-07）**：
+  - 将 `WALShard` 原单一 `shardLock` 拆分为磁盘 I/O 锁 `L5a(ioLock)` 与内存暂存/逻辑游标锁 `L5b(shardLock)`，全路径严格遵循 `L5a -> L5b` 单向序（永不反向升级）；
+  - Phase 1 写屏障内调用 `WALShard.captureCutPositionNoIo()`，**仅持 `L5b`** 以 O(1) 零磁盘 I/O 将非空 `stageBuffer` 摘离入严格 FIFO `pendingFlushes` 队列，同时基于 `maxSegmentBytes` 精确预测跨段滚动（`rotateAfter`）并推进逻辑游标 `(stageBaseSeq, stageBaseOff)`，绝不触碰 `L5a` 或任何磁盘写/`fdatasync`/段滚动；
+  - Phase 2 释放 `L3[0..255]` 后、在写入 `checkpoint.bin` / `snapshot-manifest.json` 之前，调用 `WALManager.flushPendingCutBuffersAndForce()` 仅持 `L5a` 按严格 FIFO 落盘、校验 `(expectedSeq, expectedStartOff)` 字节级一致、按需滚动并强制 `fdatasync`；所有后续慢路径写、周期刷盘、段滚动、`CLEAR_ALL` 屏障与优雅关闭均在写新数据前先排空 `pendingFlushes`，彻底杜绝切面后热写超车。
 - 屏障内 **严禁任何磁盘 I/O、严禁全表遍历、严禁向量拷贝**，仅执行 4 项 O(1)/O(C)/O(S) 内存动作：
-  1. 采集全部 WAL 分片精确位点 `WALPosition[]` 与 `committedClearEpoch`；
+  1. 摘离各 WAL 分片 `stageBuffer` 入 FIFO 队列并采集精确位点 `WALPosition[]` 与 `committedClearEpoch`；
   2. `MemTable.beginSnapshot()`：记录 `cutVersion = version.current()` 与 `cutTimeMillis`，开启 COW `preImage` 预像记录；
   3. `ColdStorageEngine.acquireSnapshotPin()`：在 `rwLock.writeLock()` 下递增全部当前 `tables` 的 `readerPins`、浅拷贝 `pending.values()` 与 `clearEpoch` 返回 `ColdSnapshotPin`（不调用 `flushPending()`）；
   4. `VectorCollectionRegistry.beginSnapshot()`：持轻量 `registryLock` 捕获当前集合映射并对各 `VectorIndexStore` 开启 COW `preImage` 会话，防止与并发 `VECTOR.ADD / DROP` 竞态。
@@ -56,5 +60,5 @@
 
 - **收益**：消除热/冷/向量跨层撕裂与并发 Compaction/FLUSHALL 竞态；写屏障停顿 `< 1ms`（典型 `< 50µs`）；快照自带全文件 SHA-256 与分片 WAL 位点向量，直接作为 K3-2/K3-3 基座。
 - **代价**：快照进行期间若发生极高比例的热键原地覆盖，COW `preImage` 会暂存被覆盖键的切面旧值，快照结束后立即释放；常态无快照时开销为 0。
-- **实现边界（`v6.5.2` 止损记录 / `P1-07`）**：`WALManager.captureConsistentCut(...)` 在 `L3` 写屏障内采集各分片精确 `WALPosition` 时，会通过 `WALShard.safeCheckpointPosition()` 刷出当片内存 `stageBuffer`（上限 `64 KiB`）以保证切面偏移与落盘边界严格对齐；在常规负载下停顿仍为亚毫秒级，但极端磁盘抖动下可能引入短时尾写延迟。为避免在 `v6.5.x` 稳定化阶段重构 `L1–L3` 锁序引入死锁/恢复一致性风险，该边界显式保持不变并留待后续大版本演进。
+- **实现边界演进（`v6.6.0` Wave 5B-2 已彻底关闭 `P1-07`）**：`v6.5.2` 曾作为止损项在 `L3` 内调用 `WALShard.safeCheckpointPosition()` 刷出 `stageBuffer`（上限 `64 KiB`）；`v6.6.0` 已通过 `L5a(ioLock) -> L5b(shardLock)` 分离、严格 FIFO `pendingFlushes` 队列与 Phase 2 `flushPendingCutBuffersAndForce()` 彻底实现 `L3` 写屏障零磁盘 I/O，即使在 200ms 模拟慢盘及后台刷盘进行期间，`L3` 持锁耗时仍稳定在微秒级（实测 `56–127 µs`）。
 - **非目标**：本 ADR 不包含 WAL 归档上传（K3-2）与 PITR 离线恢复 CLI / 控制台向导（K3-3）。
