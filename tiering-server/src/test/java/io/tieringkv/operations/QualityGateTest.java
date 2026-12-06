@@ -131,7 +131,7 @@ class QualityGateTest {
                 Arguments.of("quality-gates.sh", "coverage-check"),
                 Arguments.of("benchmark-jmh.sh", "echo"),
                 Arguments.of("version-check.sh", "for file"),
-                Arguments.of("version-check.sh", "grep -q"),
+                Arguments.of("version-check.sh", "grep -Fq"),
                 Arguments.of("coverage-check.sh", "lm + lc"),
                 Arguments.of("coverage-check.sh", "pct"),
                 Arguments.of("quality-gates.sh", "report"),
