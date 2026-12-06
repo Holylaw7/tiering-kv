@@ -336,3 +336,50 @@ jobs:
       - name: Cleanup
         if: always()
         run: bash scripts/kind-operator-e2e.sh cleanup
+
+  helm-kind-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Ensure Helm v3 is available
+        run: |
+          if ! command -v helm >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          fi
+          helm version
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: tiering-kv-helm
+          wait: 300s
+      - name: Verify kind cluster
+        run: |
+          for i in $(seq 1 30); do
+            if kubectl cluster-info --request-timeout=10s >/dev/null 2>&1; then
+              echo "kind helm cluster ready"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "kind helm cluster not ready after 150s" >&2
+          exit 1
+      - name: Build and load Tiering-KV, Console Server, and Console Web images
+        run: |
+          for i in 1 2 3; do
+            if docker build -t ghcr.io/holylaw7/tiering-kv:helm-e2e -f deploy/Dockerfile . && \
+               docker build -t ghcr.io/holylaw7/tiering-kv-console-server:helm-e2e console-server && \
+               docker build -t ghcr.io/holylaw7/tiering-kv-console-web:helm-e2e console-web; then
+              kind load docker-image ghcr.io/holylaw7/tiering-kv:helm-e2e --name tiering-kv-helm
+              kind load docker-image ghcr.io/holylaw7/tiering-kv-console-server:helm-e2e --name tiering-kv-helm
+              kind load docker-image ghcr.io/holylaw7/tiering-kv-console-web:helm-e2e --name tiering-kv-helm
+              exit 0
+            fi
+            echo "docker build attempt ${i}/3 failed, retrying in 10s..." >&2
+            sleep 10
+          done
+          exit 1
+      - name: Run Helm Chart full lifecycle E2E (install -> smoke -> upgrade -> uninstall)
+        run: bash scripts/helm-kind-e2e.sh run
+      - name: Cleanup
+        if: always()
+        run: bash scripts/helm-kind-e2e.sh cleanup
