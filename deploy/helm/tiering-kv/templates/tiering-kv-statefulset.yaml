@@ -45,7 +45,7 @@ spec:
             - name: ROLE
               value: metadata
             - name: RPC_PORT
-              value: {{ .Values.tieringKv.ports.raftMetadata | quote }}
+              value: {{ .Values.tieringKv.ports.raftMetadata | int64 | quote }}
             - name: DATA_DIR
               value: /data
           ports:
@@ -61,6 +61,8 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
           readinessProbe:
             tcpSocket:
               port: raft-rpc
@@ -78,6 +80,8 @@ spec:
           configMap:
             name: {{ $full }}-config
         - name: tmp
+          emptyDir: {}
+        - name: logs
           emptyDir: {}
         {{- if not .Values.tieringKv.persistence.enabled }}
         - name: data
@@ -142,7 +146,7 @@ spec:
             - name: ROLE
               value: participant
             - name: RPC_PORT
-              value: {{ .Values.tieringKv.ports.raftStorage | quote }}
+              value: {{ .Values.tieringKv.ports.raftStorage | int64 | quote }}
             - name: DATA_DIR
               value: /data
           ports:
@@ -158,6 +162,8 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
           readinessProbe:
             tcpSocket:
               port: raft-rpc
@@ -175,6 +181,8 @@ spec:
           configMap:
             name: {{ $full }}-config
         - name: tmp
+          emptyDir: {}
+        - name: logs
           emptyDir: {}
         {{- if not .Values.tieringKv.persistence.enabled }}
         - name: data
@@ -238,13 +246,13 @@ spec:
             - name: ROLE
               value: gateway
             - name: RPC_PORT
-              value: {{ .Values.tieringKv.ports.gatewayRpc | quote }}
+              value: {{ .Values.tieringKv.ports.gatewayRpc | int64 | quote }}
             - name: GATEWAY_PORT
-              value: {{ .Values.tieringKv.ports.resp | quote }}
+              value: {{ .Values.tieringKv.ports.resp | int64 | quote }}
             - name: METADATA_SERVICE
               value: {{ $full }}-meta
             - name: METADATA_PORT
-              value: {{ .Values.tieringKv.ports.raftMetadata | quote }}
+              value: {{ .Values.tieringKv.ports.raftMetadata | int64 | quote }}
             - name: REGIONS
               value: "{{- range $i, $_ := until (int .Values.tieringKv.cluster.storageReplicas) }}{{- if gt $i 0 }},{{- end }}r{{ add $i 1 }}@{{ $full }}-storage-{{ $i }}.{{ $full }}-storage:{{ $.Values.tieringKv.ports.raftStorage }}{{- end }}"
           ports:
@@ -268,6 +276,8 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
           resources:
             {{- toYaml .Values.tieringKv.resources | nindent 12 }}
       volumes:
@@ -275,6 +285,8 @@ spec:
           configMap:
             name: {{ $full }}-config
         - name: tmp
+          emptyDir: {}
+        - name: logs
           emptyDir: {}
 {{- else }}
 apiVersion: apps/v1
@@ -354,6 +366,8 @@ spec:
               mountPath: /app/data
             - name: tmp
               mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
           resources:
             {{- toYaml .Values.tieringKv.resources | nindent 12 }}
       volumes:
@@ -361,6 +375,8 @@ spec:
           configMap:
             name: {{ $full }}-config
         - name: tmp
+          emptyDir: {}
+        - name: logs
           emptyDir: {}
         {{- if not .Values.tieringKv.persistence.enabled }}
         - name: data

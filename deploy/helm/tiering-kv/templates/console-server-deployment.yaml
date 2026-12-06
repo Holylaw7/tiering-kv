@@ -64,9 +64,9 @@ spec:
                   name: {{ $secretName }}
                   key: db-password
             - name: CONSOLE_DB_MAX_POOL_SIZE
-              value: {{ .Values.consoleServer.database.maxPoolSize | quote }}
+              value: {{ .Values.consoleServer.database.maxPoolSize | int64 | quote }}
             - name: CONSOLE_SCHEDULING_POOL_SIZE
-              value: {{ .Values.consoleServer.database.schedulingPoolSize | quote }}
+              value: {{ .Values.consoleServer.database.schedulingPoolSize | int64 | quote }}
             - name: CONSOLE_JWT_SECRET
               valueFrom:
                 secretKeyRef:
@@ -89,9 +89,9 @@ spec:
             - name: CONSOLE_REQUIRE_ENCRYPTION_IN_PROD
               value: {{ .Values.consoleServer.security.requireEncryptionInProd | quote }}
             - name: CONSOLE_JWT_CACHE_TTL_MS
-              value: {{ .Values.consoleServer.security.jwtCache.ttlMs | quote }}
+              value: {{ .Values.consoleServer.security.jwtCache.ttlMs | int64 | quote }}
             - name: CONSOLE_JWT_CACHE_MAX_SIZE
-              value: {{ .Values.consoleServer.security.jwtCache.maxSize | quote }}
+              value: {{ .Values.consoleServer.security.jwtCache.maxSize | int64 | quote }}
             - name: CONSOLE_LOGIN_ATTEMPT_STORE
               value: {{ include "tiering-kv.loginAttemptStore" . | quote }}
             - name: CONSOLE_TRUSTED_PROXIES
@@ -135,7 +135,7 @@ spec:
             - name: CONSOLE_K8S_ENABLED
               value: {{ .Values.consoleServer.kubernetes.enabled | quote }}
             - name: CONSOLE_K8S_FANOUT_TIMEOUT_MS
-              value: {{ .Values.consoleServer.kubernetes.fanoutTimeoutMs | quote }}
+              value: {{ .Values.consoleServer.kubernetes.fanoutTimeoutMs | int64 | quote }}
             {{- if .Values.consoleServer.kubernetes.allowedApiCidrs }}
             - name: CONSOLE_K8S_ALLOWED_API_CIDRS
               value: {{ .Values.consoleServer.kubernetes.allowedApiCidrs | quote }}
@@ -147,15 +147,15 @@ spec:
             - name: CONSOLE_STREAM_ENABLED
               value: {{ .Values.consoleServer.stream.enabled | quote }}
             - name: CONSOLE_STREAM_MAX_PER_USER
-              value: {{ .Values.consoleServer.stream.maxConnectionsPerUser | quote }}
+              value: {{ .Values.consoleServer.stream.maxConnectionsPerUser | int64 | quote }}
             - name: CONSOLE_STREAM_MAX_GLOBAL
-              value: {{ .Values.consoleServer.stream.maxGlobalConnections | quote }}
+              value: {{ .Values.consoleServer.stream.maxGlobalConnections | int64 | quote }}
             - name: CONSOLE_STREAM_HEARTBEAT_MS
-              value: {{ .Values.consoleServer.stream.heartbeatIntervalMs | quote }}
+              value: {{ .Values.consoleServer.stream.heartbeatIntervalMs | int64 | quote }}
             - name: CONSOLE_STREAM_STANDBY_POLL_MS
-              value: {{ .Values.consoleServer.stream.standbyPollIntervalMs | quote }}
+              value: {{ .Values.consoleServer.stream.standbyPollIntervalMs | int64 | quote }}
             - name: CONSOLE_STREAM_EMITTER_TIMEOUT_MS
-              value: {{ .Values.consoleServer.stream.emitterTimeoutMs | quote }}
+              value: {{ .Values.consoleServer.stream.emitterTimeoutMs | int64 | quote }}
           startupProbe:
             httpGet:
               path: /actuator/health/liveness

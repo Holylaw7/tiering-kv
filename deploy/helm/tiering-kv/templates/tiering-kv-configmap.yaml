@@ -10,31 +10,31 @@ data:
   application.yaml: |
     server:
       host: 0.0.0.0
-      port: {{ .Values.tieringKv.ports.resp }}
+      port: {{ .Values.tieringKv.ports.resp | int64 }}
       max-clients: 10000
       timeout-seconds: 0
       tls:
         enabled: false
     worker:
-      shard-count: {{ .Values.tieringKv.config.shardCount }}
-      flush-workers: {{ .Values.tieringKv.config.flushWorkers }}
-      migration-workers: {{ .Values.tieringKv.config.migrationWorkers }}
+      shard-count: {{ .Values.tieringKv.config.shardCount | int64 }}
+      flush-workers: {{ .Values.tieringKv.config.flushWorkers | int64 }}
+      migration-workers: {{ .Values.tieringKv.config.migrationWorkers | int64 }}
     memory:
-      limit: {{ .Values.tieringKv.config.memoryLimitBytes }}
+      limit: {{ .Values.tieringKv.config.memoryLimitBytes | int64 }}
     wal:
       fsync-policy: {{ .Values.tieringKv.config.walFsyncPolicy }}
-      max-segment-bytes: {{ .Values.tieringKv.config.wal.maxSegmentBytes }}
-      shards: {{ .Values.tieringKv.config.wal.shards }}
+      max-segment-bytes: {{ .Values.tieringKv.config.wal.maxSegmentBytes | int64 }}
+      shards: {{ .Values.tieringKv.config.wal.shards | int64 }}
       io-mode: {{ .Values.tieringKv.config.wal.ioMode }}
       preallocate: {{ .Values.tieringKv.config.wal.preallocate }}
-      batch-max-entries: {{ .Values.tieringKv.config.wal.batchMaxEntries }}
+      batch-max-entries: {{ .Values.tieringKv.config.wal.batchMaxEntries | int64 }}
       {{- if .Values.tieringKv.config.wal.archive.enabled }}
       archive:
         enabled: true
         backend: {{ .Values.tieringKv.config.wal.archive.backend }}
         archive-snapshots: {{ .Values.tieringKv.config.wal.archive.archiveSnapshots }}
-        poll-interval-ms: {{ .Values.tieringKv.config.wal.archive.pollIntervalMs }}
-        timeout-seconds: {{ .Values.tieringKv.config.wal.archive.timeoutSeconds }}
+        poll-interval-ms: {{ .Values.tieringKv.config.wal.archive.pollIntervalMs | int64 }}
+        timeout-seconds: {{ .Values.tieringKv.config.wal.archive.timeoutSeconds | int64 }}
         {{- if eq .Values.tieringKv.config.wal.archive.backend "local" }}
         local-dir: {{ .Values.tieringKv.config.wal.archive.localDir }}
         {{- else if eq .Values.tieringKv.config.wal.archive.backend "s3" }}
@@ -65,9 +65,9 @@ data:
       critical-watermark: {{ .Values.tieringKv.config.criticalWatermark }}
       max-entry-count: 1000000
     observability:
-      management-port: {{ .Values.tieringKv.ports.management }}
-      slowlog-threshold-micros: {{ .Values.tieringKv.config.slowlogThresholdMicros }}
-      slowlog-max-len: {{ .Values.tieringKv.config.slowlogMaxLen }}
+      management-port: {{ .Values.tieringKv.ports.management | int64 }}
+      slowlog-threshold-micros: {{ .Values.tieringKv.config.slowlogThresholdMicros | int64 }}
+      slowlog-max-len: {{ .Values.tieringKv.config.slowlogMaxLen | int64 }}
 {{- if eq .Values.tieringKv.mode "cluster" }}
   regions.conf: |
     {{- $full := include "tiering-kv.fullname" . }}

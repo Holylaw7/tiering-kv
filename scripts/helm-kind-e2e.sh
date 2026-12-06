@@ -35,8 +35,9 @@ cleanup_pf() {
 
 dump_diagnostics() {
   echo "=== Helm kind E2E Diagnostics ===" >&2
-  helm -n "${NS}" list -a >&2 || true
-  kubectl -n "${NS}" get all,pvc,cm,secret,netpol,events --sort-by=.lastTimestamp >&2 || true
+  helm -n "${NS}" list --all >&2 || true
+  kubectl -n "${NS}" get all,pvc,cm,secret,netpol >&2 || true
+  kubectl -n "${NS}" get events --sort-by=.metadata.creationTimestamp >&2 || true
   for comp in core console-server console-web; do
     echo "--- logs ${comp} ---" >&2
     kubectl -n "${NS}" logs -l "app.kubernetes.io/component=${comp}" --tail=120 >&2 || true
@@ -48,14 +49,17 @@ trap cleanup_pf EXIT INT TERM
 
 smoke_stack() {
   local expected_val="$1"
+  local expected_hb="$2"
   cleanup_pf
   kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-core" 16379:6379 >/tmp/pf-helm-core.log 2>&1 &
+  PF_PIDS+=("$!")
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-server" 18080:8080 >/tmp/pf-helm-api.log 2>&1 &
   PF_PIDS+=("$!")
   kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-web" 18081:80 >/tmp/pf-helm-web.log 2>&1 &
   PF_PIDS+=("$!")
   sleep 3
 
-  python3 - "${ADMIN_PWD}" "${expected_val}" <<'PY'
+  python3 - "${ADMIN_PWD}" "${expected_val}" "${expected_hb}" <<'PY'
 import json
 import socket
 import sys
@@ -64,6 +68,7 @@ import urllib.request
 
 admin_pwd = sys.argv[1]
 expected_val = sys.argv[2]
+expected_hb = int(sys.argv[3])
 
 def resp_cmd(sock, *parts):
     buf = f"*{len(parts)}\r\n".encode()
@@ -88,18 +93,18 @@ with socket.create_connection(("127.0.0.1", 16379), timeout=5) as s:
     assert "io_transport:" in info_reply, f"Missing io_transport in INFO server: {info_reply[:300]!r}"
 print("[helm-e2e] OK: RESP SET/GET/BGSAVE/INFO server")
 
-# 2. Console Web Nginx security headers & Swagger/Actuator blocked
+# 2. Console Web Nginx security headers & Console Server Swagger/Actuator anonymous block
 with urllib.request.urlopen("http://127.0.0.1:18081/", timeout=10) as r:
     assert r.status == 200
     assert r.headers.get("Content-Security-Policy"), "Missing CSP header on console-web"
 
 for blocked in ("/v3/api-docs", "/actuator/prometheus"):
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:18081{blocked}", timeout=5)
+        urllib.request.urlopen(f"http://127.0.0.1:18080{blocked}", timeout=5)
         raise AssertionError(f"Expected {blocked} to be blocked anonymously")
     except urllib.error.HTTPError as e:
         assert e.code in (401, 403, 404), f"Unexpected status {e.code} for {blocked}"
-print("[helm-e2e] OK: CSP header present & /v3/api-docs, /actuator/prometheus blocked")
+print("[helm-e2e] OK: CSP header present & /v3/api-docs, /actuator/prometheus blocked on console-server")
 
 # 3. Console API login + bootstrapped instance + SSE stream
 login_req = urllib.request.Request(
@@ -130,15 +135,19 @@ with urllib.request.urlopen(sse_req, timeout=15) as r:
     assert (r.headers.get("X-Accel-Buffering") or "").lower() == "no", \
         f"Missing X-Accel-Buffering: no header: {dict(r.headers)}"
     got_data = False
+    connected_payload = None
     for _ in range(30):
         line = r.readline()
         if not line:
             break
         if line.startswith(b"data:"):
             got_data = True
+            connected_payload = json.loads(line[len(b"data:"):].decode("utf-8").strip())
             break
-    assert got_data, "Did not receive initial SSE data frame"
-print(f"[helm-e2e] OK: Console login, instanceId={inst_id}, SSE stream with X-Accel-Buffering: no")
+    assert got_data and connected_payload is not None, "Did not receive initial SSE data frame"
+    assert connected_payload.get("heartbeatIntervalMs") == expected_hb, \
+        f"Unexpected SSE heartbeatIntervalMs: {connected_payload}, expected {expected_hb}"
+print(f"[helm-e2e] OK: Console login, instanceId={inst_id}, SSE stream with X-Accel-Buffering: no (hb={expected_hb})")
 PY
   cleanup_pf
 }
@@ -232,7 +241,7 @@ YAML
     echo "[helm-e2e] OK: Backup PVC Bound & ${np_count} NetworkPolicy manifests accepted"
 
     echo "[helm-e2e] 3/5 Running end-to-end RESP + Console + SSE smoke"
-    smoke_stack "init"
+    smoke_stack "init" "20000"
 
     echo "[helm-e2e] 4/5 Running helm upgrade --wait with updated Wave 4 stream & JWT cache parameters"
     helm upgrade "${RELEASE}" deploy/helm/tiering-kv \
@@ -249,7 +258,7 @@ YAML
     test "${hb_env}" = "15000"
     test "${jwt_env}" = "3000"
     echo "[helm-e2e] OK: Upgraded env vars active (heartbeat=${hb_env}, jwtCache=${jwt_env})"
-    smoke_stack "ok-v1"
+    smoke_stack "ok-v1" "15000"
 
     echo "[helm-e2e] 5/5 Uninstalling Helm release cleanly"
     helm uninstall "${RELEASE}" -n "${NS}" --wait

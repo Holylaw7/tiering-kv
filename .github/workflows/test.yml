@@ -340,6 +340,19 @@ jobs:
                   assert not doc["spec"].get("volumeClaimTemplates"), f"{doc['metadata']['name']} must not render volumeClaimTemplates when persistence.enabled=false"
                   vols = {v["name"]: v for v in doc["spec"]["template"]["spec"]["volumes"]}
                   assert "data" in vols and "emptyDir" in vols["data"]
+          # Guard against Go float64 scientific notation (e.g., 1.8e+06) & verify writable /app/logs under RO-FS
+          cs_doc = next(d for d in standalone if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-console-server"))
+          cs_env = {e["name"]: e.get("value", "") for e in cs_doc["spec"]["template"]["spec"]["containers"][0]["env"] if "value" in e}
+          assert cs_env["CONSOLE_STREAM_EMITTER_TIMEOUT_MS"] == "1800000", f"Expected plain integer string, got {cs_env['CONSOLE_STREAM_EMITTER_TIMEOUT_MS']!r}"
+          for k, v in cs_env.items():
+              assert "e+0" not in str(v).lower(), f"Scientific notation leaked into env {k}={v!r}"
+          cfg_doc = next(d for d in standalone if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+          app_yaml_text = cfg_doc["data"]["application.yaml"]
+          assert "limit: 1073741824" in app_yaml_text and "max-segment-bytes: 67108864" in app_yaml_text
+          assert "e+0" not in app_yaml_text.lower(), f"Scientific notation leaked into application.yaml: {app_yaml_text}"
+          core_sts = next(d for d in standalone if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("-core"))
+          core_mounts = {m["mountPath"] for m in core_sts["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]}
+          assert "/app/logs" in core_mounts, f"Missing writable /app/logs mount for RO-FS: {core_mounts}"
           print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)}, s3_pitr={len(s3_pitr)} manifests")
           PY
       - name: Validate Grafana dashboard, Prometheus alert rules and CycloneDX SBOM

@@ -126,7 +126,20 @@ class Wave5A1HelmAndOperatorFalsificationTest {
                 .contains("CONSOLE_JWT_CACHE_TTL_MS")
                 .contains("CONSOLE_STREAM_ENABLED")
                 .contains("CONSOLE_K8S_FANOUT_TIMEOUT_MS")
-                .contains("CONSOLE_DB_MAX_POOL_SIZE");
+                .contains("CONSOLE_DB_MAX_POOL_SIZE")
+                .contains("emitterTimeoutMs | int64 | quote");
+
+        String stsTpl = Files.readString(
+                root.resolve("deploy/helm/tiering-kv/templates/tiering-kv-statefulset.yaml"),
+                StandardCharsets.UTF_8);
+        assertThat(stsTpl).contains("mountPath: /app/logs");
+
+        String cmTpl = Files.readString(
+                root.resolve("deploy/helm/tiering-kv/templates/tiering-kv-configmap.yaml"),
+                StandardCharsets.UTF_8);
+        assertThat(cmTpl)
+                .contains("memoryLimitBytes | int64")
+                .contains("maxSegmentBytes | int64");
 
         // scripts/version-check.sh 必须使用 grep -Fq、覆盖 Helm/Operator 且严格 LF-only
         Path vcPath = root.resolve("scripts/version-check.sh");
