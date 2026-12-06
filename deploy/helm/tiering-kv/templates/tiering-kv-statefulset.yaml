@@ -37,7 +37,7 @@ spec:
           command: ["/bin/sh", "/etc/tiering-kv/start.sh"]
           env:
             - name: JAVA_OPTS
-              value: {{ .Values.tieringKv.javaOpts | quote }}
+              value: {{ include "tiering-kv.tieringKvJavaOpts" . | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -79,6 +79,11 @@ spec:
             name: {{ $full }}-config
         - name: tmp
           emptyDir: {}
+        {{- if not .Values.tieringKv.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+  {{- if .Values.tieringKv.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -91,6 +96,7 @@ spec:
         resources:
           requests:
             storage: {{ .Values.tieringKv.cluster.metadataStorageSize }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -128,7 +134,7 @@ spec:
           command: ["/bin/sh", "/etc/tiering-kv/start.sh"]
           env:
             - name: JAVA_OPTS
-              value: {{ .Values.tieringKv.javaOpts | quote }}
+              value: {{ include "tiering-kv.tieringKvJavaOpts" . | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -170,6 +176,11 @@ spec:
             name: {{ $full }}-config
         - name: tmp
           emptyDir: {}
+        {{- if not .Values.tieringKv.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+  {{- if .Values.tieringKv.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -182,6 +193,7 @@ spec:
         resources:
           requests:
             storage: {{ .Values.tieringKv.cluster.storageSize }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -218,7 +230,7 @@ spec:
           command: ["/bin/sh", "/etc/tiering-kv/start.sh"]
           env:
             - name: JAVA_OPTS
-              value: {{ .Values.tieringKv.javaOpts | quote }}
+              value: {{ include "tiering-kv.tieringKvJavaOpts" . | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -302,7 +314,19 @@ spec:
           workingDir: /app
           env:
             - name: JAVA_OPTS
-              value: {{ .Values.tieringKv.javaOpts | quote }}
+              value: {{ include "tiering-kv.tieringKvJavaOpts" . | quote }}
+            {{- if and .Values.tieringKv.config.wal.archive.enabled (eq .Values.tieringKv.config.wal.archive.backend "s3") }}
+            - name: TIERING_ARCHIVE_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tiering-kv.archiveSecretName" . }}
+                  key: access-key
+            - name: TIERING_ARCHIVE_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tiering-kv.archiveSecretName" . }}
+                  key: secret-key
+            {{- end }}
           ports:
             - name: resp
               containerPort: {{ .Values.tieringKv.ports.resp }}

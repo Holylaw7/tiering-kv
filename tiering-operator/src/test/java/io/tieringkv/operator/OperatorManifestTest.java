@@ -53,7 +53,8 @@ class OperatorManifestTest {
         Map<String, Object> spec = map(doc.get("spec"));
         assertThat(spec.get("metadataReplicas")).isEqualTo(3);
         assertThat(spec.get("storageReplicas")).isEqualTo(3);
-        assertThat(spec.get("image")).isEqualTo("tiering-kv:1.0.0");
+        assertThat(spec.get("image"))
+                .isEqualTo("ghcr.io/holylaw7/tiering-kv:v" + io.tieringkv.ServerVersion.SOURCE_VERSION);
     }
 
     @Test

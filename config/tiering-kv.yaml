@@ -1,19 +1,43 @@
-# Tiering-KV 运行时配置（骨架；键规范 kebab-case）
+# Tiering-KV 运行时配置示例（已对齐 config/application.yaml；默认生效入口为 config/application.yaml）
 server:
   host: 0.0.0.0
   port: 6379
+  max-clients: 10000
+  timeout-seconds: 0
+  tls:
+    enabled: false
 
-storage:
-  engine: memory            # memory | bitcask | lsm（Phase 4/5 启用）
-  data-dir: ./data
+worker:
+  shard-count: 16
+  flush-workers: 1
+  migration-workers: 2
 
 memory:
-  max-bytes: 1073741824     # 热层内存配额，默认 1GiB（Phase 2 生效）
-
-cache:
-  policy: lfu+arc           # ADR-0004（Phase 3 生效）
-  sample-window-ms: 100
+  limit: 1073741824
 
 wal:
-  enabled: false            # Phase 4 启用
-  fsync: everysec           # always | everysec | no
+  fsync-policy: EVERY_SEC
+  max-segment-bytes: 67108864
+  shards: 16
+  io-mode: auto
+  preallocate: true
+  batch-max-entries: 64
+
+cache:
+  block-size: 1024
+  eviction-policy: sampled-lfu
+  eviction-samples: 16
+
+storage:
+  data-dir: ./data
+
+tiering:
+  low-watermark: 0.70
+  high-watermark: 0.85
+  critical-watermark: 0.95
+  max-entry-count: 1000000
+
+observability:
+  management-port: 9100
+  slowlog-threshold-micros: 10000
+  slowlog-max-len: 128

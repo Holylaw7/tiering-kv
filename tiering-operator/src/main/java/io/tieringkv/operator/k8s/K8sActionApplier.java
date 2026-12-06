@@ -350,9 +350,35 @@ public final class K8sActionApplier implements ActionApplier {
         if (!java.util.Objects.equals(existingImage, desiredImage)) {
             return false;
         }
+        Integer existingTtl = cronJobTtlSeconds(existing);
+        Integer desiredTtl = cronJobTtlSeconds(desired);
+        if (!java.util.Objects.equals(existingTtl, desiredTtl)) {
+            return false;
+        }
         Map<String, String> existingLabels = existing.getMetadata() == null ? null : existing.getMetadata().getLabels();
         Map<String, String> desiredLabels = desired.getMetadata() == null ? null : desired.getMetadata().getLabels();
         return java.util.Objects.equals(existingLabels, desiredLabels);
+    }
+
+    private static Integer cronJobTtlSeconds(CronJob cj) {
+        if (cj.getSpec() == null || cj.getSpec().getJobTemplate() == null
+                || cj.getSpec().getJobTemplate().getSpec() == null) {
+            return null;
+        }
+        return cj.getSpec().getJobTemplate().getSpec().getTtlSecondsAfterFinished();
+    }
+
+    /** 将 CRD spec.backupRetentionHours 映射为 Job ttlSecondsAfterFinished（ADR-0381；未配置默认 86400s）。 */
+    static int backupJobTtlSeconds(K8sTieringKVCluster resource) {
+        if (resource == null || resource.getSpec() == null) {
+            return 86400;
+        }
+        long hours = resource.getSpec().getBackupRetentionHours();
+        if (hours <= 0L) {
+            return 86400;
+        }
+        long seconds = hours > (Integer.MAX_VALUE / 3600L) ? Integer.MAX_VALUE : hours * 3600L;
+        return (int) Math.max(60L, seconds);
     }
 
     private static String firstCronJobImage(CronJob cj) {
@@ -562,11 +588,12 @@ public final class K8sActionApplier implements ActionApplier {
     private CronJob backupCronJob(K8sTieringKVCluster resource) {
         Map<String, String> labels = labels(resource, "backup");
         PodTemplateSpec pod = backupPodTemplate(resource, labels, "scheduled");
+        int ttlSeconds = backupJobTtlSeconds(resource);
         JobTemplateSpecBuilder jobTemplate = new JobTemplateSpecBuilder()
                 .withMetadata(new ObjectMetaBuilder().withLabels(labels).build())
                 .withSpec(new JobSpecBuilder()
                         .withBackoffLimit(2)
-                        .withTtlSecondsAfterFinished(86400)
+                        .withTtlSecondsAfterFinished(ttlSeconds)
                         .withTemplate(pod)
                         .build());
         return new CronJobBuilder()
@@ -595,7 +622,7 @@ public final class K8sActionApplier implements ActionApplier {
                 .withMetadata(metadata(jobName, resource, labels))
                 .withSpec(new JobSpecBuilder()
                         .withBackoffLimit(2)
-                        .withTtlSecondsAfterFinished(86400)
+                        .withTtlSecondsAfterFinished(backupJobTtlSeconds(resource))
                         .withTemplate(pod)
                         .build())
                 .build();
