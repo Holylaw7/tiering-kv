@@ -35,7 +35,7 @@ cleanup_pf() {
 
 dump_diagnostics() {
   echo "=== Helm kind E2E Diagnostics ===" >&2
-  helm -n "${NS}" list --all >&2 || true
+  helm -n "${NS}" list >&2 || true
   kubectl -n "${NS}" get all,pvc,cm,secret,netpol >&2 || true
   kubectl -n "${NS}" get events --sort-by=.metadata.creationTimestamp >&2 || true
   for comp in core console-server console-web; do
@@ -145,8 +145,8 @@ with urllib.request.urlopen(sse_req, timeout=15) as r:
             connected_payload = json.loads(line[len(b"data:"):].decode("utf-8").strip())
             break
     assert got_data and connected_payload is not None, "Did not receive initial SSE data frame"
-    assert connected_payload.get("heartbeatIntervalMs") == expected_hb, \
-        f"Unexpected SSE heartbeatIntervalMs: {connected_payload}, expected {expected_hb}"
+    assert connected_payload.get("heartbeatMs") == expected_hb, \
+        f"Unexpected SSE heartbeatMs: {connected_payload}, expected {expected_hb}"
 print(f"[helm-e2e] OK: Console login, instanceId={inst_id}, SSE stream with X-Accel-Buffering: no (hb={expected_hb})")
 PY
   cleanup_pf
