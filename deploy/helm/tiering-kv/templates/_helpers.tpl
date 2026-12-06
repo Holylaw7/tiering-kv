@@ -86,15 +86,71 @@ Default data-plane bootstrap instance address for console-server.
 {{- end }}
 
 {{/*
-Effective console MySQL JDBC URL with configurable sslMode.
+Effective console MySQL JDBC URL with configurable sslMode and rewriteBatchedStatements=true.
 */}}
 {{- define "tiering-kv.consoleDbUrl" -}}
 {{- $url := .Values.consoleServer.database.url -}}
-{{- if or (contains "sslMode=" $url) (contains "useSSL=" $url) -}}
-{{- $url -}}
-{{- else -}}
+{{- if not (or (contains "sslMode=" $url) (contains "useSSL=" $url)) -}}
 {{- $sep := "?" -}}
 {{- if contains "?" $url -}}{{- $sep = "&" -}}{{- end -}}
-{{- printf "%s%ssslMode=%s" $url $sep (default "PREFERRED" .Values.consoleServer.database.sslMode) -}}
+{{- $url = printf "%s%ssslMode=%s" $url $sep (default "PREFERRED" .Values.consoleServer.database.sslMode) -}}
+{{- end -}}
+{{- if not (contains "rewriteBatchedStatements=" $url) -}}
+{{- $sep := "?" -}}
+{{- if contains "?" $url -}}{{- $sep = "&" -}}{{- end -}}
+{{- $url = printf "%s%srewriteBatchedStatements=true" $url $sep -}}
+{{- end -}}
+{{- $url -}}
+{{- end }}
+
+{{/*
+Effective data-plane JAVA_OPTS with first-class tieringKv.transport (-Dtieringkv.transport=...).
+*/}}
+{{- define "tiering-kv.tieringKvJavaOpts" -}}
+{{- $opts := trim (default "" .Values.tieringKv.javaOpts) -}}
+{{- $transport := trim (default "auto" .Values.tieringKv.transport) -}}
+{{- if and $transport (not (contains "-Dtieringkv.transport=" $opts)) -}}
+{{- printf "%s -Dtieringkv.transport=%s" $opts $transport | trim -}}
+{{- else -}}
+{{- $opts -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Data-plane S3 WAL/Snapshot archive credentials Secret name.
+*/}}
+{{- define "tiering-kv.archiveSecretName" -}}
+{{- if .Values.tieringKv.config.wal.archive.s3.existingSecret -}}
+{{- .Values.tieringKv.config.wal.archive.s3.existingSecret -}}
+{{- else -}}
+{{- printf "%s-archive-secret" (include "tiering-kv.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Whether Helm should create a PersistentVolumeClaim for consoleServer local backups.
+Strictly false when storageType=s3 (even if persistence.enabled remains default true) to avoid idle PVCs.
+*/}}
+{{- define "tiering-kv.consoleBackupPvcEnabled" -}}
+{{- if and .Values.consoleServer.enabled (eq .Values.consoleServer.backup.storageType "local") .Values.consoleServer.backup.persistence.enabled (not .Values.consoleServer.backup.persistence.existingClaim) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+Whether console-server Deployment should mount a PVC (created or existingClaim) for backups.
+*/}}
+{{- define "tiering-kv.consoleBackupUsesPvc" -}}
+{{- if and .Values.consoleServer.enabled (eq .Values.consoleServer.backup.storageType "local") (or .Values.consoleServer.backup.persistence.enabled (not (empty .Values.consoleServer.backup.persistence.existingClaim))) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+Fail-closed guard: HA multi-replica console-server cannot run local backup storage without a shared existingClaim.
+*/}}
+{{- define "tiering-kv.validateHaBackup" -}}
+{{- if and .Values.consoleServer.enabled (ge (int .Values.consoleServer.replicaCount) 2) (eq .Values.consoleServer.backup.storageType "local") (empty .Values.consoleServer.backup.persistence.existingClaim) -}}
+{{- fail "consoleServer.replicaCount >= 2 with backup.storageType=local is forbidden without a shared consoleServer.backup.persistence.existingClaim; configure consoleServer.backup.storageType=s3 (recommended) or provide a ReadWriteMany existingClaim" -}}
 {{- end -}}
 {{- end }}

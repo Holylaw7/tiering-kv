@@ -23,7 +23,30 @@ data:
       limit: {{ .Values.tieringKv.config.memoryLimitBytes }}
     wal:
       fsync-policy: {{ .Values.tieringKv.config.walFsyncPolicy }}
-      max-segment-bytes: 67108864
+      max-segment-bytes: {{ .Values.tieringKv.config.wal.maxSegmentBytes }}
+      shards: {{ .Values.tieringKv.config.wal.shards }}
+      io-mode: {{ .Values.tieringKv.config.wal.ioMode }}
+      preallocate: {{ .Values.tieringKv.config.wal.preallocate }}
+      batch-max-entries: {{ .Values.tieringKv.config.wal.batchMaxEntries }}
+      {{- if .Values.tieringKv.config.wal.archive.enabled }}
+      archive:
+        enabled: true
+        backend: {{ .Values.tieringKv.config.wal.archive.backend }}
+        archive-snapshots: {{ .Values.tieringKv.config.wal.archive.archiveSnapshots }}
+        poll-interval-ms: {{ .Values.tieringKv.config.wal.archive.pollIntervalMs }}
+        timeout-seconds: {{ .Values.tieringKv.config.wal.archive.timeoutSeconds }}
+        {{- if eq .Values.tieringKv.config.wal.archive.backend "local" }}
+        local-dir: {{ .Values.tieringKv.config.wal.archive.localDir }}
+        {{- else if eq .Values.tieringKv.config.wal.archive.backend "s3" }}
+        s3:
+          endpoint: {{ .Values.tieringKv.config.wal.archive.s3.endpoint }}
+          region: {{ .Values.tieringKv.config.wal.archive.s3.region }}
+          bucket: {{ .Values.tieringKv.config.wal.archive.s3.bucket }}
+          prefix: {{ .Values.tieringKv.config.wal.archive.s3.prefix }}
+          path-style: {{ .Values.tieringKv.config.wal.archive.s3.pathStyle }}
+          auto-create-bucket: {{ .Values.tieringKv.config.wal.archive.s3.autoCreateBucket }}
+        {{- end }}
+      {{- end }}
     cache:
       block-size: 1024
       hotkey-window-ms: 1000

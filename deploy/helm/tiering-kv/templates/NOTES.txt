@@ -25,5 +25,9 @@ Tiering-KV ({{ .Chart.AppVersion }}) has been deployed to namespace {{ .Release.
 4. High-Availability Mode Active:
    - consoleServer.replicaCount = {{ .Values.consoleServer.replicaCount }}
    - CONSOLE_LOGIN_ATTEMPT_STORE automatically switched to "{{ include "tiering-kv.loginAttemptStore" . }}"
-   - Ensure backup storage is configured with shared S3 (consoleServer.backup.storageType=s3) for cross-replica restores.
+   - Backup storage type: {{ .Values.consoleServer.backup.storageType }}
+{{- end }}
+{{- if and .Values.tieringKv.enabled (eq .Values.tieringKv.transport "io_uring") }}
+5. Netty io_uring Transport Requested (-Dtieringkv.transport=io_uring):
+   - Ensure node kernel >= 5.10 and custom seccompProfile allows io_uring_setup/enter/register; unsupported environments safely degrade to epoll -> nio.
 {{- end }}

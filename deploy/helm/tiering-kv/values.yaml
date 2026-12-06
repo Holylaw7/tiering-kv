@@ -16,15 +16,11 @@ tieringKv:
   image:
     repository: ghcr.io/holylaw7/tiering-kv
     tag: v6.5.2
-  # JDK 21 分代 ZGC + Netty 池化内存，保证低尾延迟；
-  # 网络传输默认保守采用 auto（epoll -> nio），永不隐式开启 io_uring（ADR-0379）。
-  # 如需在 Linux 5.10+（建议 5.15+）节点显式启用 Netty io_uring，可追加：
-  #   -Dtieringkv.transport=io_uring
-  # 前置条件：
-  #   1. 自定义 seccompProfile 放行 io_uring_setup / io_uring_enter / io_uring_register
-  #      （Kubernetes/Docker 默认 RuntimeDefault 通常拦截 io_uring_setup 返回 EPERM，触发自动安全降级至 epoll）；
-  #   2. 确保容器 RLIMIT_MEMLOCK 充足（内核 < 5.12 将 io_uring 环缓冲区计入 memlock，不足时自动安全降级至 epoll -> nio）；
-  #   3. 可通过 RESP `INFO server` 中的 io_transport / io_transport_requested / io_transport_degraded / io_transport_fallback_reason 核验实际生效传输层。
+  # 网络传输一等配置（ADR-0379）：auto（默认，epoll -> nio，永不隐式开启 io_uring）| io_uring | epoll | nio
+  # 模板会自动拼接 -Dtieringkv.transport=<transport> 到 JAVA_OPTS；
+  # 如显式设为 io_uring，需在 Linux 5.10+ 节点配置自定义 seccompProfile 放行 io_uring_setup/enter/register 并核验 RLIMIT_MEMLOCK，
+  # 不满足条件时自动安全降级至 epoll -> nio（可通过 RESP `INFO server` 的 io_transport* 字段核验）。
+  transport: "auto"
   javaOpts: "-XX:+UseZGC -XX:+ZGenerational -Dio.netty.allocator.type=pooled -Xmx1g"
   ports:
     resp: 6379
@@ -45,6 +41,31 @@ tieringKv:
     flushWorkers: 1
     migrationWorkers: 2
     walFsyncPolicy: EVERY_SEC
+    wal:
+      maxSegmentBytes: 67108864
+      shards: 16
+      ioMode: auto
+      preallocate: true
+      batchMaxEntries: 64
+      # WAL 连续归档与异地 S3 PITR（Wave 4 K3-2 / K3-3，ADR-0377 / ADR-0378）
+      archive:
+        enabled: false
+        backend: local
+        localDir: /app/data/archive
+        archiveSnapshots: true
+        pollIntervalMs: 1000
+        timeoutSeconds: 10
+        s3:
+          endpoint: "http://tiering-kv-s3:9000"
+          region: "us-east-1"
+          bucket: "tiering-pitr"
+          prefix: "pitr/"
+          pathStyle: true
+          autoCreateBucket: true
+          # 若使用外部 Secret（需含 access-key / secret-key），填入名称以跳过内置 Secret 渲染
+          existingSecret: ""
+          accessKey: ""
+          secretKey: ""
     lowWatermark: 0.70
     highWatermark: 0.85
     criticalWatermark: 0.95
@@ -97,12 +118,15 @@ consoleServer:
     type: ClusterIP
     port: 8080
   database:
-    url: "jdbc:mysql://tiering-kv-mysql:3306/tiering_console?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true"
+    url: "jdbc:mysql://tiering-kv-mysql:3306/tiering_console?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true"
     # MySQL TLS 模式：PREFERRED | REQUIRED | VERIFY_CA | VERIFY_IDENTITY（生产推荐 REQUIRED 或 VERIFY_IDENTITY）
     sslMode: "PREFERRED"
     username: "root"
     # 生产部署必须通过 --set 或 consoleServer.security.existingSecret 注入真实口令
     password: ""
+    # HikariCP 与 Spring 定时任务池容量（v6.5.2 P1-25 防嵌套事务自死锁与定时任务饿死）
+    maxPoolSize: 20
+    schedulingPoolSize: 8
   security:
     # 若已通过外部 Secret（如 ExternalSecrets / SealedSecrets）创建，请填入 Secret 名称以跳过内置 Secret 渲染
     existingSecret: ""
@@ -113,6 +137,10 @@ consoleServer:
     # 留空兼容开发态明文；生产建议注入 32 字节 Base64 AES-256-GCM 密钥并开启 requireEncryptionInProd
     encryptionKey: ""
     requireEncryptionInProd: false
+    # JWT 用户状态短期缓存（Wave 4 S5 / ADR-0374；ttlMs <= 0 一键回退直查 DB）
+    jwtCache:
+      ttlMs: 5000
+      maxSize: 4096
     # 留空时按 replicaCount 自动决策（>=2 -> db，1 -> memory）；亦可显式设为 db 或 memory
     loginAttemptStore: ""
     trustedProxies: "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
@@ -132,9 +160,17 @@ consoleServer:
       drop:
         - ALL
   backup:
-    # 多副本 HA 强烈建议使用 s3（兼容 RustFS / MinIO / AWS S3）
+    # 多副本 HA（replicaCount >= 2）必须使用 s3 或共享 ReadWriteMany existingClaim，否则模板直接 fail 阻断（ADR-0381）
     storageType: local
     dir: /app/backups
+    # 单副本 local 默认自动创建 PVC 防重启丢备份；当 storageType=s3 时即使 enabled=true 也绝不创建闲置 PVC
+    persistence:
+      enabled: true
+      existingClaim: ""
+      storageClassName: ""
+      accessModes:
+        - ReadWriteOnce
+      size: 10Gi
     s3:
       endpoint: "http://tiering-kv-s3:9000"
       region: "us-east-1"
@@ -150,8 +186,19 @@ consoleServer:
     enabled: false
     namespace: ""
     serviceAccountName: ""
+    # Wave 4 U2 多集群联邦扇出超时与允许的 K8s API CIDR 白名单
+    fanoutTimeoutMs: 4000
+    allowedApiCidrs: ""
     rbac:
       create: true
+  # Wave 4 U1-b SSE 实时推送流配置（ADR-0375）
+  stream:
+    enabled: true
+    maxConnectionsPerUser: 5
+    maxGlobalConnections: 200
+    heartbeatIntervalMs: 20000
+    standbyPollIntervalMs: 2500
+    emitterTimeoutMs: 1800000
   pdb:
     enabled: true
     minAvailable: 1
@@ -211,6 +258,7 @@ operator:
   healthPort: 8088
   leaderElection: true
   leaseName: tiering-kv-operator-leader
+  serviceAccountName: ""
   rbac:
     create: true
   podSecurityContext:

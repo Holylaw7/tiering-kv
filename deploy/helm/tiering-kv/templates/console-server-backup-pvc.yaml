@@ -1,0 +1,19 @@
+{{- if include "tiering-kv.consoleBackupPvcEnabled" . }}
+{{- $full := include "tiering-kv.fullname" . }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $full }}-console-backups
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: console-server
+spec:
+  accessModes:
+    {{- toYaml .Values.consoleServer.backup.persistence.accessModes | nindent 4 }}
+  {{- if .Values.consoleServer.backup.persistence.storageClassName }}
+  storageClassName: {{ .Values.consoleServer.backup.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.consoleServer.backup.persistence.size }}
+{{- end }}
