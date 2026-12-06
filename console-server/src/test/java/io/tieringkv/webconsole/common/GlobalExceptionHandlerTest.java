@@ -1,12 +1,14 @@
 package io.tieringkv.webconsole.common;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpMethod;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -60,5 +62,15 @@ class GlobalExceptionHandlerTest {
         committed.setCommitted(true);
         assertThat(handler.handleOther(new IllegalStateException("stream closed"), sseReq, committed))
                 .isNull();
+    }
+
+    @Test
+    void disabledApiDocsOrMissingRouteReturns404InsteadOf500() {
+        var response = handler.handleNotFound(
+                new NoResourceFoundException(HttpMethod.GET, "/v3/api-docs", "v3/api-docs"));
+
+        assertThat(response.getStatusCode().value()).isEqualTo(404);
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().code()).isEqualTo(40400);
     }
 }

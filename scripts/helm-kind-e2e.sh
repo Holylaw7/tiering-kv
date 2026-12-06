@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 
 # Wave 5A-2（ADR-0381）：真实 kind 集群 Helm Chart 全生命周期 E2E

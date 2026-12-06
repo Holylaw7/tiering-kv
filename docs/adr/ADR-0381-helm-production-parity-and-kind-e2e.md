@@ -46,6 +46,7 @@
 ### 2.4 `Wave 5A-2` 真实 `kind` Helm E2E 门禁与 `NetworkPolicy` 边界透明披露
 - 新增 `scripts/helm-kind-e2e.sh` 与 CI 独立并行 job `helm-kind-e2e`，在真实 `kind` 集群中完成 `helm install`（启用 `prod` profile + `readOnlyRootFilesystem: true` + `networkPolicy.enabled=true`）→ 数据面 RESP/BGSAVE + 控制面登录/SSE 实测 → `helm upgrade --wait` → `helm uninstall`。
 - **关于 `NetworkPolicy` 的诚实边界声明**：`kind` 默认 CNI（`kindnet`）会校验并接纳 `networking.k8s.io/v1` `NetworkPolicy` 对象，但**不会在内核数据面实际执行 L3/L4 阻断**。因此 `helm-kind-e2e` 验证的是清单合法性、Schema 兼容与正常业务可达性，而防火墙规则的精确 CIDR/端口隔离约束仍由 `helm-and-observability-lint` 静态策略断言与生产支持 NetworkPolicy 的 CNI（Cilium/Calico）共同保障，绝不将 `kind` 运行结果误宣称为“已实测三层防火墙拦截”。
-- **首次真实 `kind` 实装即捕获 2 项静态模板检查盲区**：
+- **首次真实 `kind` 实装即捕获 3 项静态检查盲区**：
   1. Go `text/template` 将 YAML 整数 `>= 1000000` 解码为 `float64`，直接 `| quote` 会输出科学计数法（如 `CONSOLE_STREAM_EMITTER_TIMEOUT_MS="1.8e+06"`），导致 Spring Boot `Long` 属性绑定直接崩溃；全部整数模板插值已统一收口为 `| int64` / `| int64 | quote`，并在 `helm-and-observability-lint` 加入防科学计数法回归断言；
-  2. `tiering-kv` StatefulSet 在 `readOnlyRootFilesystem: true` 下缺少可写 `/app/logs` `emptyDir` 挂载导致 Logback `RollingFileAppender` 启动报错，已为单机与集群 4 类容器统一补齐 `/app/logs` `emptyDir`。
+  2. `tiering-kv` StatefulSet 在 `readOnlyRootFilesystem: true` 下缺少可写 `/app/logs` `emptyDir` 挂载导致 Logback `RollingFileAppender` 启动报错，已为单机与集群 4 类容器统一补齐 `/app/logs` `emptyDir`；
+  3. 生产禁用 springdoc 后访问 `/v3/api-docs` 触发 `NoResourceFoundException` 被 `GlobalExceptionHandler` 兜底误报 `HTTP 500` 及错误堆栈，已在 `GlobalExceptionHandler` 显式映射为干净 `HTTP 404`（`40400`）。
