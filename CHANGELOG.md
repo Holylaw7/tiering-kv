@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+## [6.7.0] - 2026-12-07
+
+### Added
+
+- **Wave 6A — Helm 数据面 TLS/mTLS & AUTH 与控制面最小权限 CA 自动引导（`ADR-0383`）**：
+  - `GatewayRuntime` 补齐 `--password / TIERING_PASSWORD` 与 `--tls-* / TIERING_TLS_*`（含 mTLS `ca-path` Fail-Closed 校验）及四参 `startServer` 重载；
+  - Helm Chart 新增 `tieringKv.auth.*`、`tieringKv.tls.*`、`tiering-kv-auth-secret.yaml` 与 `_helpers.tpl` 三重 Fail-Closed 模板守卫（TLS 缺 `existingSecret` / mTLS 缺 `caKey` / AUTH 缺 `existingSecret` 与 `password` 均硬阻断 `fail`），数据面以 `defaultMode: 0440` 挂载 TLS Secret，`console-server` 通过 `secret.items` 最小权限仅挂载公钥 `caKey`；
+  - `BootstrapDataInitializer` 支持非破坏性幂等加密同步引导实例口令、TLS 开关与经 `RespClient.validateCaCertPem` 校验的自定义 CA（未配置环境变量时绝不覆盖管理员手工配置）。
+- **Wave 6B — Operator 零依赖 Prometheus `/metrics`、真实 TLS+AUTH 验证与分布式 `mode=cluster` Helm E2E（`ADR-0384`）**：
+  - 新增 `OperatorMetrics` 并在 `OperatorHealthServer` 注册 `:8088/metrics`（Prometheus 0.0.4），由 `TieringKVOperator` 实时采集调谐成功/失败计数、耗时、选主状态、纳管集群数、活跃锁与动作分类计数；
+  - Helm 补齐 Operator `Service`、`ServiceMonitor` 及 `TieringKVOperatorReconcileErrors` / `TieringKVOperatorNoLeader` 告警规则（同步至 `deploy/observability/prometheus-alerts.yaml`），`kind-operator-e2e.sh` 实测抓取 `:8088/metrics`；
+  - `scripts/helm-kind-e2e.sh` 升级为 RFC 5280 自签 CA + PKCS#8 TLS + AUTH 真集群握手与 `console-server` 最小权限 CA 实测探测（`POST /api/v1/instances/{id}/probe` 返回 `UP`）；
+  - 新增 `scripts/helm-cluster-kind-e2e.sh` 与独立并行 CI Job `helm-cluster-kind-e2e`（`3 Meta + 2 Storage + 1→2 Gateway` + PDB + Gateway TLS/AUTH + 跨 Region 20 键读写与在线扩容）。
+- **Wave 6C — `amd64/arm64` 双架构零 QEMU 编译、OCI Helm Chart 发布与基准门禁加固（`ADR-0385`）**：
+  - 全量 4 套 Dockerfile 启用 `FROM --platform=$BUILDPLATFORM ... AS build` 零 QEMU 编译；
+  - `.github/workflows/test.yml` 新增独立并行 `multiarch-build-check` 干跑 4 镜像 `linux/amd64,linux/arm64`（与单架构 Trivy `container-image-scan` 隔离，总 CI 扩至 24/24）；
+  - `.github/workflows/release.yml` 升级为 `linux/amd64,linux/arm64` 双架构 GHCR Manifest List 推送 + `oci://ghcr.io/holylaw7/charts` Helm Chart 发布 + GitHub Release `.tgz` 资产附带。
+
+### Fixed
+
+- **发版基准门禁防抖**：`DistributedProductionBenchmarkTest` 调整 `LeaderElection(300, 150)` 并新增 `putWithLeaderRetry` 吸收 2-vCPU CI Runner 瞬时 Raft 切主，`release.yml` Benchmark 步骤启用 `-Dsurefire.rerunFailingTestsCount=1`。
+
 ## [6.6.0] - 2026-12-06
 
 ### Added

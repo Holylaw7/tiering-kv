@@ -7,6 +7,6 @@ spec:
   metadataReplicas: 3
   storageReplicas: 3
   regionIds: [r1, r2, r3]
-  image: ghcr.io/holylaw7/tiering-kv:v6.6.0
+  image: ghcr.io/holylaw7/tiering-kv:v6.7.0
   backupScheduleCron: "0 2 * * *"
   backupRetentionHours: 168
