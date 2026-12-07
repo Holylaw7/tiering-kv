@@ -207,8 +207,9 @@ probe_req = urllib.request.Request(
 )
 with urllib.request.urlopen(probe_req, timeout=15) as r:
     probe_body = json.loads(r.read().decode("utf-8"))["data"]
-    assert probe_body.get("status") == "ONLINE", f"Expected ONLINE from TLS+AUTH probe, got {probe_body}"
-print(f"[helm-e2e] OK: Console Server live TLS+CA+AUTH probe succeeded (instanceId={inst_id}, status=ONLINE)")
+    assert probe_body.get("status") == "UP", f"Expected UP from TLS+AUTH probe, got {probe_body}"
+    assert probe_body.get("version"), f"Expected non-empty version from TLS+AUTH probe, got {probe_body}"
+print(f"[helm-e2e] OK: Console Server live TLS+CA+AUTH probe succeeded (instanceId={inst_id}, status=UP, version={probe_body.get('version')})")
 
 sse_req = urllib.request.Request(
     f"http://127.0.0.1:18081/api/v1/stream/dashboard?instanceId={inst_id}",
@@ -357,6 +358,7 @@ YAML
 
     echo "[helm-e2e] 5/5 Uninstalling Helm release cleanly"
     helm uninstall "${RELEASE}" -n "${NS}" --wait
+    kubectl -n "${NS}" wait --for=delete pod -l "app.kubernetes.io/instance=${RELEASE}" --timeout=60s || true
     remaining="$(kubectl -n "${NS}" get pods -l "app.kubernetes.io/instance=${RELEASE}" --no-headers | wc -l | tr -d ' ')"
     test "${remaining}" = "0"
     echo "[helm-e2e] ALL 5 STAGES PASSED!"

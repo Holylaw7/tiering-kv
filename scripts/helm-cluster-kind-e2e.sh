@@ -253,6 +253,7 @@ case "${1:-run}" in
 
     echo "[helm-cluster-e2e] 5/5 Uninstalling distributed Helm release cleanly"
     helm uninstall "${RELEASE}" -n "${NS}" --wait
+    kubectl -n "${NS}" wait --for=delete pod -l "app.kubernetes.io/instance=${RELEASE}" --timeout=60s || true
     remaining="$(kubectl -n "${NS}" get pods -l "app.kubernetes.io/instance=${RELEASE}" --no-headers | wc -l | tr -d ' ')"
     test "${remaining}" = "0"
     echo "[helm-cluster-e2e] ALL 5 STAGES PASSED!"

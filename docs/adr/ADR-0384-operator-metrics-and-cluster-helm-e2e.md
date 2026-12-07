@@ -25,7 +25,7 @@
 2. **`scripts/helm-kind-e2e.sh` 升级为真实 TLS + AUTH + 控制面 CA 探测闭环**：
    - 使用 `openssl` 动态生成带完整集群 Service SAN 与 `localhost / 127.0.0.1` 的自签 CA 与服务端证书 Secret；
    - 断言明文 TCP 失败、TLS 未认证返回 `-NOAUTH`、错误口令返回 `-WRONGPASS`、正确口令读写与 `BGSAVE` 通过；
-   - 断言 `console-server` 容器内仅存在 `/etc/tiering-kv/tls/ca.crt` 而无 `tls.key`，且 `POST /api/v1/instances/{id}/probe` 返回 `ONLINE`。
+   - 断言 `console-server` 容器内仅存在 `/etc/tiering-kv/tls/ca.crt` 而无 `tls.key`，且 `POST /api/v1/instances/{id}/probe` 返回 `UP`（附带真实数据面版本号）。
 3. **新增分布式 `mode=cluster` 独立并行 CI Job（`helm-cluster-kind-e2e`）**：
    - 新增 `scripts/helm-cluster-kind-e2e.sh` 并以独立并行 Job 接入 `.github/workflows/transaction-e2e.yml`（总 CI 23/23）；
    - 为适配 2-vCPU Runner，采用 `metadataReplicas=3`、`storageReplicas=2`、`gatewayReplicas=1`、`persistence.enabled=false` 与紧缩 JVM 堆（`-XX:+UseSerialGC -Xms64m -Xmx160m`），同时开启 Gateway TLS + AUTH；
