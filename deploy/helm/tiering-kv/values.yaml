@@ -29,6 +29,25 @@ tieringKv:
     raftStorage: 7100
     gatewayRpc: 7201
   terminationGracePeriodSeconds: 60
+  # 数据面 RESP AUTH 访问口令（ADR-0383，默认关闭兼容开发演示；开启时若 existingSecret 与 password 同时为空则模板 fail 阻断）
+  auth:
+    enabled: false
+    # 生产推荐提前创建外部 Secret 并填写名称以跳过内置 Secret 渲染
+    existingSecret: ""
+    secretKey: "password"
+    password: ""
+  # 数据面 RESP TLS / mTLS（ADR-0383，默认关闭；开启时必须显式提供 existingSecret，严禁模板自动生成弱自签证书）
+  tls:
+    enabled: false
+    # 需包含 tls.crt / tls.key（及可选 ca.crt，兼容 kubernetes.io/tls 与 cert-manager Secret）
+    existingSecret: ""
+    certKey: "tls.crt"
+    keyKey: "tls.key"
+    # 控制面引导连接与 mTLS 使用的公钥 CA 键名；使用公共 CA（如 Let's Encrypt）且 Secret 无 ca.crt 时可置空 ""
+    caKey: "ca.crt"
+    requireClientAuth: false
+    # 控制面引导实例连数据面时是否校验证书 SAN / 主机名
+    verifyHostname: true
   persistence:
     enabled: true
     storageClassName: ""
@@ -222,12 +241,20 @@ consoleWeb:
   ingress:
     enabled: false
     className: ""
+    # 示例（cert-manager 自动签发 TLS）：
+    # annotations:
+    #   cert-manager.io/cluster-issuer: letsencrypt-prod
     annotations: {}
     hosts:
       - host: tiering-kv.local
         paths:
           - path: /
             pathType: Prefix
+    # 示例（开启 Ingress HTTPS）：
+    # tls:
+    #   - secretName: tiering-kv-console-tls
+    #     hosts:
+    #       - tiering-kv.local
     tls: []
   podSecurityContext:
     runAsNonRoot: true
