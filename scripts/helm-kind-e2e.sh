@@ -62,10 +62,14 @@ trap cleanup_all EXIT INT TERM
 
 generate_tls_secret() {
   TLS_DIR="$(mktemp -d)"
-  # 生成自签 CA（RSA 2048）
+  # 生成符合 RFC 5280 / Python 3.13 VERIFY_X509_STRICT 的自签 CA（RSA 2048 + basicConstraints + keyUsage）
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${TLS_DIR}/ca.key" 2>/dev/null
   openssl req -x509 -new -nodes -key "${TLS_DIR}/ca.key" -sha256 -days 2 \
-    -subj "/CN=Tiering-KV-Helm-E2E-CA" -out "${TLS_DIR}/ca.crt"
+    -subj "/CN=Tiering-KV-Helm-E2E-CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
+    -out "${TLS_DIR}/ca.crt"
 
   # 生成 PKCS#8 服务端私钥（Netty JDK SSL 必须 PKCS#8）与含完整集群 Service + localhost SAN 的证书
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${TLS_DIR}/tls.key" 2>/dev/null

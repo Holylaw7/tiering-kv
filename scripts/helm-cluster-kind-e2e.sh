@@ -57,7 +57,11 @@ generate_tls_secret() {
   TLS_DIR="$(mktemp -d)"
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${TLS_DIR}/ca.key" 2>/dev/null
   openssl req -x509 -new -nodes -key "${TLS_DIR}/ca.key" -sha256 -days 2 \
-    -subj "/CN=Tiering-KV-Cluster-E2E-CA" -out "${TLS_DIR}/ca.crt"
+    -subj "/CN=Tiering-KV-Cluster-E2E-CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
+    -out "${TLS_DIR}/ca.crt"
 
   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${TLS_DIR}/tls.key" 2>/dev/null
   openssl req -new -key "${TLS_DIR}/tls.key" \
