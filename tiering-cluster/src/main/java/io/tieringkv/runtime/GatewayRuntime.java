@@ -20,10 +20,13 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,27 +50,93 @@ public final class GatewayRuntime {
     /** 启动 Netty RESP 网关并阻塞至进程退出。 */
     public static void start(Map<String, String> options,
                              Tracer tracer) throws Exception {
+        String password = resolvePassword(options, System::getenv);
+        ServerConfig.TlsConfig tlsConfig = resolveTlsConfig(options, System::getenv);
         RuntimeCoordinator coordinator = RuntimeCoordinator.start(options);
         int port = TxnRuntimeMain.port(options, "gateway-port", 6379);
-        String password = options.get("password");
-        RunningGateway gateway = startServer(coordinator, port, password);
-        log.info("GatewayRuntime {} ready on {}", coordinator.nodeId(), gateway.port());
+        RunningGateway gateway = startServer(coordinator, port, password, tlsConfig);
+        log.info("GatewayRuntime {} ready on {} (tls={}, auth={})",
+                coordinator.nodeId(), gateway.port(),
+                tlsConfig.enabled(), password != null && !password.isBlank());
         Runtime.getRuntime().addShutdownHook(new Thread(gateway::close));
         gateway.awaitTermination();
     }
 
-    /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator。 */
+    /** 解析网关认证口令：优先 CLI --password，缺省回退 TIERING_PASSWORD 环境变量（ADR-0383）。 */
+    static String resolvePassword(Map<String, String> options, Function<String, String> envLookup) {
+        String fromOpt = options == null ? null : options.get("password");
+        if (fromOpt != null && !fromOpt.isBlank()) {
+            return fromOpt;
+        }
+        String fromEnv = envLookup == null ? null : envLookup.apply("TIERING_PASSWORD");
+        return (fromEnv == null || fromEnv.isBlank()) ? null : fromEnv;
+    }
+
+    /** 解析网关 TLS/mTLS 配置：优先 CLI --tls-*，缺省回退 TIERING_TLS_* 环境变量，启用时 Fail-Closed 校验文件。 */
+    static ServerConfig.TlsConfig resolveTlsConfig(Map<String, String> options, Function<String, String> envLookup) {
+        String enabledRaw = firstNonBlank(options, "tls-enabled", envLookup, "TIERING_TLS_ENABLED");
+        if (!"true".equalsIgnoreCase(enabledRaw)) {
+            return ServerConfig.TlsConfig.disabled();
+        }
+        String certRaw = firstNonBlank(options, "tls-cert-path", envLookup, "TIERING_TLS_CERT_PATH");
+        String keyRaw = firstNonBlank(options, "tls-key-path", envLookup, "TIERING_TLS_KEY_PATH");
+        if (certRaw == null || keyRaw == null) {
+            throw new IllegalArgumentException(
+                    "gateway TLS enabled requires tls-cert-path/TIERING_TLS_CERT_PATH and tls-key-path/TIERING_TLS_KEY_PATH");
+        }
+        Path certPath = requireReadableFile(certRaw, "tls-cert-path");
+        Path keyPath = requireReadableFile(keyRaw, "tls-key-path");
+        boolean requireClientAuth = "true".equalsIgnoreCase(
+                firstNonBlank(options, "tls-require-client-auth", envLookup, "TIERING_TLS_REQUIRE_CLIENT_AUTH"));
+        String caRaw = firstNonBlank(options, "tls-ca-path", envLookup, "TIERING_TLS_CA_PATH");
+        Path caPath = null;
+        if (caRaw != null) {
+            caPath = requireReadableFile(caRaw, "tls-ca-path");
+        } else if (requireClientAuth) {
+            throw new IllegalArgumentException(
+                    "gateway mTLS (require-client-auth=true) requires tls-ca-path/TIERING_TLS_CA_PATH");
+        }
+        return new ServerConfig.TlsConfig(true, certPath, keyPath, caPath, requireClientAuth);
+    }
+
+    private static String firstNonBlank(Map<String, String> options, String optKey,
+                                        Function<String, String> envLookup, String envKey) {
+        String v = options == null ? null : options.get(optKey);
+        if (v != null && !v.isBlank()) {
+            return v.trim();
+        }
+        String e = envLookup == null ? null : envLookup.apply(envKey);
+        return (e == null || e.isBlank()) ? null : e.trim();
+    }
+
+    private static Path requireReadableFile(String rawPath, String label) {
+        Path p = Path.of(rawPath);
+        if (!Files.isRegularFile(p) || !Files.isReadable(p)) {
+            throw new IllegalArgumentException("gateway " + label + " is missing or unreadable: " + p);
+        }
+        return p;
+    }
+
+    /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator（默认关闭 TLS）。 */
     public static RunningGateway startServer(RuntimeCoordinator coordinator,
                                              int port,
                                              String password) throws InterruptedException {
+        return startServer(coordinator, port, password, ServerConfig.TlsConfig.disabled());
+    }
+
+    /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator 并支持 TLS/mTLS（ADR-0383）。 */
+    public static RunningGateway startServer(RuntimeCoordinator coordinator,
+                                             int port,
+                                             String password,
+                                             ServerConfig.TlsConfig tlsConfig) throws InterruptedException {
         CoordinatorStorageEngine storage = new CoordinatorStorageEngine(coordinator);
         AclPolicy aclPolicy = new AclPolicy();
         if (password != null && !password.isBlank()) {
             aclPolicy.configureRequirePass(password);
         }
         MetricsRegistry metrics = new MetricsRegistry();
-        ServerConfig config = new ServerConfig("0.0.0.0", port, 10_000, 0, password,
-                ServerConfig.TlsConfig.disabled());
+        ServerConfig.TlsConfig effectiveTls = tlsConfig == null ? ServerConfig.TlsConfig.disabled() : tlsConfig;
+        ServerConfig config = new ServerConfig("0.0.0.0", port, 10_000, 0, password, effectiveTls);
         TieringKvServer.RuntimeOptions options =
                 new TieringKvServer.RuntimeOptions(config.maxClients(), config.idleTimeoutSeconds());
         RuntimeConfigBridge runtimeConfig = RuntimeConfigBridge.builder()

@@ -1,5 +1,6 @@
 {{- if .Values.consoleServer.enabled }}
 {{- include "tiering-kv.validateHaBackup" . -}}
+{{- include "tiering-kv.validateDataPlaneSecurity" . -}}
 {{- $full := include "tiering-kv.fullname" . }}
 {{- $secretName := include "tiering-kv.consoleSecretName" . }}
 apiVersion: apps/v1
@@ -132,6 +133,23 @@ spec:
             {{- end }}
             - name: CONSOLE_BOOTSTRAP_INSTANCE
               value: {{ include "tiering-kv.bootstrapInstance" . | quote }}
+            {{- if and .Values.tieringKv.enabled .Values.tieringKv.auth.enabled }}
+            - name: CONSOLE_BOOTSTRAP_INSTANCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tiering-kv.authSecretName" . }}
+                  key: {{ .Values.tieringKv.auth.secretKey }}
+            {{- end }}
+            {{- if and .Values.tieringKv.enabled .Values.tieringKv.tls.enabled }}
+            - name: CONSOLE_BOOTSTRAP_INSTANCE_TLS_ENABLED
+              value: "true"
+            - name: CONSOLE_BOOTSTRAP_INSTANCE_TLS_VERIFY_HOSTNAME
+              value: {{ .Values.tieringKv.tls.verifyHostname | quote }}
+            {{- if .Values.tieringKv.tls.caKey }}
+            - name: CONSOLE_BOOTSTRAP_INSTANCE_TLS_CA_CERT_PATH
+              value: "/etc/tiering-kv/tls/{{ .Values.tieringKv.tls.caKey }}"
+            {{- end }}
+            {{- end }}
             - name: CONSOLE_K8S_ENABLED
               value: {{ .Values.consoleServer.kubernetes.enabled | quote }}
             - name: CONSOLE_K8S_FANOUT_TIMEOUT_MS
@@ -184,6 +202,11 @@ spec:
               mountPath: {{ .Values.consoleServer.backup.dir }}
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.tieringKv.enabled .Values.tieringKv.tls.enabled .Values.tieringKv.tls.caKey }}
+            - name: tiering-kv-ca
+              mountPath: /etc/tiering-kv/tls
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.consoleServer.resources | nindent 12 }}
       volumes:
@@ -196,4 +219,13 @@ spec:
           {{- end }}
         - name: tmp
           emptyDir: {}
+        {{- if and .Values.tieringKv.enabled .Values.tieringKv.tls.enabled .Values.tieringKv.tls.caKey }}
+        - name: tiering-kv-ca
+          secret:
+            secretName: {{ .Values.tieringKv.tls.existingSecret }}
+            defaultMode: 0444
+            items:
+              - key: {{ .Values.tieringKv.tls.caKey }}
+                path: {{ .Values.tieringKv.tls.caKey }}
+        {{- end }}
 {{- end }}

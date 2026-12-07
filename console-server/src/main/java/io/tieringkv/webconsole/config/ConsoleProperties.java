@@ -60,9 +60,17 @@ public class ConsoleProperties {
         return stream;
     }
 
-    /** 启动引导：{@code name@host:port}，为空则沿用数据库中的实例。 */
+    /** 启动引导：{@code name@host:port}，为空则沿用数据库中的实例；可选口令与 TLS/CA 仅在显式提供时同步（ADR-0383）。 */
     public static class Bootstrap {
         private String instance;
+        /** 引导实例 RESP AUTH 访问口令（CONSOLE_BOOTSTRAP_INSTANCE_PASSWORD）；为空时不覆盖既有实例口令。 */
+        private String instancePassword;
+        /** 引导实例是否启用 TLS（CONSOLE_BOOTSTRAP_INSTANCE_TLS_ENABLED）；null 时不覆盖既有实例配置。 */
+        private Boolean instanceTlsEnabled;
+        /** 引导实例 TLS 主机名校验开关（CONSOLE_BOOTSTRAP_INSTANCE_TLS_VERIFY_HOSTNAME）；null 时不覆盖既有配置。 */
+        private Boolean instanceTlsVerifyHostname;
+        /** 引导实例自定义 CA PEM 文件路径（CONSOLE_BOOTSTRAP_INSTANCE_TLS_CA_CERT_PATH）；为空时不覆盖既有 CA。 */
+        private String instanceTlsCaCertPath;
         /** 生产环境必须显式提供的初始管理员口令（ADR-0368）；dev/test 为空时用默认值。 */
         private String adminPassword;
         /** 初始管理员用户名，默认 admin。 */
@@ -74,6 +82,38 @@ public class ConsoleProperties {
 
         public void setInstance(String instance) {
             this.instance = instance;
+        }
+
+        public String getInstancePassword() {
+            return instancePassword;
+        }
+
+        public void setInstancePassword(String instancePassword) {
+            this.instancePassword = instancePassword;
+        }
+
+        public Boolean getInstanceTlsEnabled() {
+            return instanceTlsEnabled;
+        }
+
+        public void setInstanceTlsEnabled(Boolean instanceTlsEnabled) {
+            this.instanceTlsEnabled = instanceTlsEnabled;
+        }
+
+        public Boolean getInstanceTlsVerifyHostname() {
+            return instanceTlsVerifyHostname;
+        }
+
+        public void setInstanceTlsVerifyHostname(Boolean instanceTlsVerifyHostname) {
+            this.instanceTlsVerifyHostname = instanceTlsVerifyHostname;
+        }
+
+        public String getInstanceTlsCaCertPath() {
+            return instanceTlsCaCertPath;
+        }
+
+        public void setInstanceTlsCaCertPath(String instanceTlsCaCertPath) {
+            this.instanceTlsCaCertPath = instanceTlsCaCertPath;
         }
 
         public String getAdminPassword() {
