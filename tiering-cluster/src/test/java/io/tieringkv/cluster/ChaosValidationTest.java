@@ -175,12 +175,12 @@ class ChaosValidationTest {
             ClusterNode leader = awaitLeader(fixture.nodes, null, 8000);
             ClusterNode follower = firstFollower(fixture.nodes, leader.id());
             for (int i = 0; i < 10; i++) {
-                leader.put(key(i), value(i));
+                putThroughLeader(fixture, key(i), value(i));
             }
             awaitAllSee(fixture.nodes, key(9), 8000);
             kill(follower);
             for (int i = 10; i < 20; i++) {
-                leader.put(key(i), value(i));
+                putThroughLeader(fixture, key(i), value(i));
             }
             awaitSee(fixture.nodes, activeIds(fixture.nodes, follower.id()), key(19), 8000);
             restart(fixture, follower.id());
