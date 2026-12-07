@@ -1,6 +1,7 @@
 package io.tieringkv.runtime;
 
 import io.tieringkv.ServerVersion;
+import io.tieringkv.command.Command;
 import io.tieringkv.command.CommandEngine;
 import io.tieringkv.command.CommandRegistry;
 import io.tieringkv.command.RuntimeConfigBridge;
@@ -12,9 +13,13 @@ import io.tieringkv.network.tcp.TieringKvServer;
 import io.tieringkv.observability.ServerInfoProvider;
 import io.tieringkv.observability.SlowLog;
 import io.tieringkv.observability.tracing.Tracer;
+import io.tieringkv.protocol.RespBulkString;
+import io.tieringkv.protocol.RespError;
+import io.tieringkv.protocol.RespValue;
 import io.tieringkv.runtime.CoordinatorRuntime.RegionEndpoint;
 import io.tieringkv.runtime.CoordinatorRuntime.RuntimeCoordinator;
 import io.tieringkv.security.AclPolicy;
+import io.tieringkv.storage.StorageEngine;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -23,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -152,20 +158,27 @@ public final class GatewayRuntime {
                 null, null, null, snapshotCoordinator);
         Supplier<String> clusterSection = () -> renderClusterSection(coordinator);
         Supplier<String> txnSection = () -> coordinator.metrics().sectionText();
+        Supplier<String> pitrSection = () -> renderPitrSection(coordinator);
         Map<String, Supplier<String>> infoSections = new LinkedHashMap<>(info.sections());
         infoSections.put("cluster", clusterSection);
         infoSections.put("transaction", txnSection);
         infoSections.put("txn", txnSection);
+        infoSections.put("pitr", pitrSection);
         Supplier<String> fullInfo = () -> info.render()
                 + clusterSection.get()
-                + txnSection.get();
+                + txnSection.get()
+                + pitrSection.get();
+        List<Command> gatewayCommands = List.of(
+                createClusterTsoCommand(coordinator),
+                createClusterPitrFlushCommand(coordinator));
         KeyShardExecutor executor = new KeyShardExecutor(
                 Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors())),
                 "gateway-resp-" + coordinator.nodeId());
         CommandEngine engine = new CommandEngine(
                 CommandRegistry.createDefaultWithRuntime(
                         fullInfo, Map.copyOf(infoSections), null, null, null,
-                        aclPolicy, runtimeConfig, slowLog, snapshotCoordinator),
+                        aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, null,
+                        gatewayCommands),
                 storage, executor, null, aclPolicy, slowLog);
         TieringKvServer server = new TieringKvServer(config, engine, metrics, options);
         server.start();
@@ -185,6 +198,61 @@ public final class GatewayRuntime {
                     .append(ep.host()).append(':').append(ep.port()).append("\r\n");
         }
         return sb.toString();
+    }
+
+    private static String renderPitrSection(RuntimeCoordinator coordinator) {
+        ClusterArchiveConfig cfg = coordinator.archiveConfig();
+        boolean enabled = cfg != null && cfg.enabled() && coordinator.archiveStore() != null;
+        StringBuilder sb = new StringBuilder("# PITR\r\n");
+        sb.append("cluster_pitr_enabled:").append(enabled ? 1 : 0).append("\r\n");
+        sb.append("cluster_pitr_backend:").append(enabled ? cfg.backend() : "disabled").append("\r\n");
+        sb.append("cluster_pitr_cluster_id:").append(cfg == null ? "default" : cfg.clusterId()).append("\r\n");
+        sb.append("cluster_tso_last:").append(coordinator.lastTsoAllocated()).append("\r\n");
+        return sb.toString();
+    }
+
+    private static Command createClusterTsoCommand(RuntimeCoordinator coordinator) {
+        return new Command() {
+            @Override
+            public String name() {
+                return "cluster.tso";
+            }
+
+            @Override
+            public RespValue execute(List<byte[]> args, StorageEngine storage) {
+                if (!args.isEmpty()) {
+                    return RespError.wrongArity(name());
+                }
+                try {
+                    long ts = coordinator.oracle().nextTimestamp();
+                    return new RespBulkString(Long.toString(ts).getBytes(StandardCharsets.UTF_8));
+                } catch (RuntimeException ex) {
+                    return new RespError("ERR cluster TSO failed: " + ex.getMessage());
+                }
+            }
+        };
+    }
+
+    private static Command createClusterPitrFlushCommand(RuntimeCoordinator coordinator) {
+        return new Command() {
+            @Override
+            public String name() {
+                return "cluster.pitr.flush";
+            }
+
+            @Override
+            public RespValue execute(List<byte[]> args, StorageEngine storage) {
+                if (!args.isEmpty()) {
+                    return RespError.wrongArity(name());
+                }
+                try {
+                    String summary = coordinator.flushPitrArchives();
+                    return new RespBulkString(summary.getBytes(StandardCharsets.UTF_8));
+                } catch (IOException | RuntimeException ex) {
+                    return new RespError("ERR cluster PITR flush failed: " + ex.getMessage());
+                }
+            }
+        };
     }
 
     public static final class RunningGateway implements AutoCloseable {

@@ -114,6 +114,11 @@ public final class RegionTxnClient {
         return client.checkpoint(request);
     }
 
+    /** TXN_PITR_FLUSH（Wave 7B / ADR-0387）：强制封口并归档增量提交日志。 */
+    public CompletableFuture<TxnMessages.Response> pitrFlush() {
+        return client.pitrFlush();
+    }
+
     public CompletableFuture<TxnMessages.Response> heartbeat(
             String txnId, long startTS, long ttlMillis) {
         return client.heartbeat(new TxnMessages.Heartbeat(

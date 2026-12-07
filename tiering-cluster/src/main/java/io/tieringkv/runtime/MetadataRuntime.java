@@ -5,7 +5,9 @@ import io.tieringkv.cluster.rpc.RpcFrame;
 import io.tieringkv.cluster.rpc.RpcMessageType;
 import io.tieringkv.cluster.rpc.TxnRpcHandler;
 import io.tieringkv.mvcc.HybridLogicalClock;
+import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.transaction.metadata.TxnMetaCodec;
+import io.tieringkv.transaction.metadata.TxnMetaCommand;
 import io.tieringkv.transaction.metadata.TransactionMetadataService;
 import io.tieringkv.transaction.rpc.TxnMessages;
 import io.tieringkv.transaction.rpc.TxnRpcCodec;
@@ -56,34 +58,95 @@ public final class MetadataRuntime {
         Files.createDirectories(dir);
         Path logPath = dir.resolve("txn-meta.log");
         Path tsoPath = dir.resolve("tso.state");
-        TransactionMetadataService service = TransactionMetadataService.recover(
-                logPath, command -> CompletableFuture.completedFuture(1L));
-        PersistentTsoAllocator tso = new PersistentTsoAllocator(tsoPath);
-
-        MultiRaftEndpoint endpoint = new MultiRaftEndpoint(nodeId, rpcPort,
-                Map.of(nodeId, new InetSocketAddress("0.0.0.0", rpcPort)));
-        endpoint.registerTxnHandler("meta", new TxnRpcHandler() {
-            @Override
-            public RpcFrame handle(RpcFrame request, String groupId,
-                                   byte[] payload) {
-                if (request.type() == RpcMessageType.TXN_TSO) {
-                    long ts = tso.allocateOne();
-                    return new RpcFrame(request.requestId(),
-                            RpcMessageType.TXN_TSO_RESPONSE,
-                            TxnRpcCodec.encodeTsoResponse(ts));
-                }
-                if (request.type() != RpcMessageType.TXN_METADATA) {
-                    throw new IllegalArgumentException(
-                            "expected TXN_METADATA or TXN_TSO, got " + request.type());
-                }
-                service.applyLocal(TxnMetaCodec.decode(payload));
-                return new RpcFrame(request.requestId(),
-                        RpcMessageType.TXN_METADATA_RESPONSE,
-                        TxnRpcCodec.encodeResponse(TxnMessages.Response.ok()));
+        ClusterArchiveConfig archiveConfig = ClusterArchiveConfig.fromOptionsAndEnv(options);
+        ArchiveStore archiveStore = archiveConfig.openStore();
+        MetadataDecisionArchiver decisionArchiver = null;
+        TransactionMetadataService service = null;
+        try {
+            service = TransactionMetadataService.recover(
+                    logPath, command -> CompletableFuture.completedFuture(1L));
+            PersistentTsoAllocator tso = new PersistentTsoAllocator(tsoPath);
+            if (archiveStore != null) {
+                decisionArchiver = new MetadataDecisionArchiver(
+                        dir.resolve("metadata-archive"), archiveConfig, archiveStore);
+                decisionArchiver.start();
             }
-        });
-        endpoint.start();
-        return new RunningMetadata(nodeId, dataDir, endpoint, service, tso);
+            final TransactionMetadataService activeService = service;
+            final MetadataDecisionArchiver activeArchiver = decisionArchiver;
+
+            MultiRaftEndpoint endpoint = new MultiRaftEndpoint(nodeId, rpcPort,
+                    Map.of(nodeId, new InetSocketAddress("0.0.0.0", rpcPort)));
+            endpoint.registerTxnHandler("meta", new TxnRpcHandler() {
+                @Override
+                public RpcFrame handle(RpcFrame request, String groupId,
+                                       byte[] payload) {
+                    if (request.type() == RpcMessageType.TXN_TSO) {
+                        long ts = tso.allocateOne();
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_TSO_RESPONSE,
+                                TxnRpcCodec.encodeTsoResponse(ts));
+                    }
+                    if (request.type() == RpcMessageType.TXN_PITR_FLUSH) {
+                        if (activeArchiver == null) {
+                            return new RpcFrame(request.requestId(),
+                                    RpcMessageType.TXN_PITR_FLUSH_RESPONSE,
+                                    TxnRpcCodec.encodeResponse(new TxnMessages.Response(
+                                            TxnMessages.Status.OK, "archived=0\nmaxCommitTs=0")));
+                        }
+                        try {
+                            MetadataDecisionArchiver.FlushResult res = activeArchiver.flushAndArchiveNow();
+                            return new RpcFrame(request.requestId(),
+                                    RpcMessageType.TXN_PITR_FLUSH_RESPONSE,
+                                    TxnRpcCodec.encodeResponse(new TxnMessages.Response(
+                                            TxnMessages.Status.OK,
+                                            "archived=" + res.archivedSegments()
+                                                    + "\nmaxCommitTs=" + res.maxArchivedCommitTs())));
+                        } catch (IOException ex) {
+                            return new RpcFrame(request.requestId(),
+                                    RpcMessageType.TXN_PITR_FLUSH_RESPONSE,
+                                    TxnRpcCodec.encodeResponse(TxnMessages.Response.error(
+                                            "metadata decision flush failed: " + ex.getMessage())));
+                        }
+                    }
+                    if (request.type() != RpcMessageType.TXN_METADATA) {
+                        throw new IllegalArgumentException(
+                                "expected TXN_METADATA, TXN_TSO or TXN_PITR_FLUSH, got " + request.type());
+                    }
+                    TxnMetaCommand cmd = TxnMetaCodec.decode(payload);
+                    activeService.applyLocal(cmd);
+                    if (activeArchiver != null
+                            && (cmd.type() == TxnMetaCommand.Type.PREPARE
+                            || cmd.type() == TxnMetaCommand.Type.COMMIT)) {
+                        activeArchiver.recordDecision(activeService.state().get(cmd.txnId()));
+                    }
+                    return new RpcFrame(request.requestId(),
+                            RpcMessageType.TXN_METADATA_RESPONSE,
+                            TxnRpcCodec.encodeResponse(TxnMessages.Response.ok()));
+                }
+            });
+            endpoint.start();
+            return new RunningMetadata(nodeId, dataDir, endpoint, service, tso,
+                    archiveStore, decisionArchiver);
+        } catch (Exception ex) {
+            if (decisionArchiver != null) {
+                decisionArchiver.close();
+            }
+            if (service != null) {
+                try {
+                    service.close();
+                } catch (IOException ignored) {
+                    // 清理句柄
+                }
+            }
+            if (archiveStore != null) {
+                try {
+                    archiveStore.close();
+                } catch (IOException ignored) {
+                    // 清理句柄
+                }
+            }
+            throw ex;
+        }
     }
 
     /**
@@ -172,14 +235,19 @@ public final class MetadataRuntime {
         private final MultiRaftEndpoint endpoint;
         private final TransactionMetadataService service;
         private final PersistentTsoAllocator tso;
+        private final ArchiveStore archiveStore;
+        private final MetadataDecisionArchiver decisionArchiver;
 
         RunningMetadata(String nodeId, String dataDir, MultiRaftEndpoint endpoint,
-                        TransactionMetadataService service, PersistentTsoAllocator tso) {
+                        TransactionMetadataService service, PersistentTsoAllocator tso,
+                        ArchiveStore archiveStore, MetadataDecisionArchiver decisionArchiver) {
             this.nodeId = nodeId;
             this.dataDir = dataDir;
             this.endpoint = endpoint;
             this.service = service;
             this.tso = tso;
+            this.archiveStore = archiveStore;
+            this.decisionArchiver = decisionArchiver;
         }
 
         public String nodeId() {
@@ -206,8 +274,15 @@ public final class MetadataRuntime {
             return service;
         }
 
+        public MetadataDecisionArchiver decisionArchiver() {
+            return decisionArchiver;
+        }
+
         @Override
         public void close() {
+            if (decisionArchiver != null) {
+                decisionArchiver.close();
+            }
             try {
                 endpoint.close();
             } catch (Exception ignored) {
@@ -217,6 +292,13 @@ public final class MetadataRuntime {
                 service.close();
             } catch (Exception ignored) {
                 // 停机路径尽力关闭
+            }
+            if (archiveStore != null) {
+                try {
+                    archiveStore.close();
+                } catch (Exception ignored) {
+                    // 停机路径尽力关闭
+                }
             }
         }
     }
