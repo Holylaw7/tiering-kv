@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+## [7.0.0] - 2026-12-07
+
+### Changed (Breaking)
+
+- **Wave 9A — JDK 25 LTS 运行基线跃迁与 JEP 519 数据驱动评估（`ADR-0392`）**：
+  - 最低 Java 运行与构建基线由 JDK 21 升级至 **JDK 25 LTS（Classfile v69）**（JDK 21 存量用户长期维护分支已从 `v6.9.0` 切出至 `release/6.9`）；
+  - 全仓工具链升级至 Classfile v69 兼容版本：`jacoco-maven-plugin 0.8.15`、`spotbugs-maven-plugin 4.9.8.5`（保持 `spotbugs-high` 零豁免）、`maven-shade-plugin 3.6.2`、`maven-compiler-plugin 3.16.0`、`maven-surefire-plugin 3.6.1`、`maven-dependency-plugin 3.10.0`；
+  - 全量容器基础镜像升级为双架构 `maven:3.9-eclipse-temurin-25` / `eclipse-temurin:25-jre`（显式补装 `curl` 保持健康检查兼容并维持 Trivy 0-CVE 零例外）；全仓移除已废弃的 `-XX:+ZGenerational` 并显式声明 `--enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow`；
+  - 完成 JEP 519（`-XX:+UseCompactObjectHeaders`）630K 键 `MemTable`（ZGC `-5.0%` 堆 / `+16.6%` PUT / `+4.8%` GET）与 `console-server`（G1GC `-7.8%` 堆 / `+4.1%` 启动耗时）控制变量实测（[v7.0.0-jdk25-compact-headers-report.md](docs/benchmark/v7.0.0-jdk25-compact-headers-report.md)），依门禁保持默认关闭（Opt-in）。
+
+### Added
+
+- **Wave 9B — 纯标准 Java 25 FFM 跨分片集中式 `O_DIRECT` `io_uring` WAL 引擎（`ADR-0393`）**：
+  - 零第三方 native 依赖、零 `--enable-preview` 实现双架构（`linux/amd64` `O_DIRECT=0x4000` + `linux/aarch64` `O_DIRECT=0x10000`，SQ/CQ 环 `VarHandle.getAcquire`/`setRelease` 内存屏障）`IoUringNative` 与集中式零锁 `L6` 提交环 `IoUringWalSubmitter`；
+  - 显式 Opt-in（`wal.io-mode: io_uring_direct`，默认保持 `auto`），启动期执行 Level 1（OS/架构/Native 权限/`io_uring_setup` `ENOSYS`/`EPERM`/`ENOMEM`/`mmap`）与 Level 2（伪直写 FS 检测 + 真实 4 KiB `O_DIRECT + RWF_DSYNC` 探针写清理）两级校验，不满足时清理全部原生资源、单条结构化 `WARN` 无感降级标准 NIO；
+  - 环线程 `finally` 反永久挂起守卫确保任意异常或关闭时唤醒全部在途与排队分片写线程；`ALWAYS` 合并为单 SQE `IORING_OP_WRITE(RWF_DSYNC)` 原子落盘，100% 兼容 `L5a/L5b`、`P1-07` 零 I/O 写屏障、`WALReader` 与 `WalArchiver` 零尾剥离；
+  - `INFO persistence` 与 Prometheus `/metrics` 新增 `wal_io_mode_configured`、`wal_io_mode_active`、`wal_io_fallback_reason`、`wal_iouring_submissions_total`、`wal_iouring_sqes_total`、`wal_iouring_avg_batch_size`、`wal_iouring_ring_depth` 指标；
+  - 真实 Linux `ext4` 16 分片 `WALManager ALWAYS` 3 轮交替压测达成 **`17,002 ops/s`**（相对 NIO `4,412 ops/s` **`+285.4%` / `3.85×`**，P50 **`-75.3%`**、P99 **`-69.4%`**，平均批聚合 `12.96 SQE/enter`，见 [v7.0.0-iouring-wal-benchmark-report.md](docs/benchmark/v7.0.0-iouring-wal-benchmark-report.md)）。
+
 ## [6.9.0] - 2026-12-07
 
 ### Added
