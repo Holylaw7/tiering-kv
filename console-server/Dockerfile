@@ -5,9 +5,13 @@ WORKDIR /build
 COPY maven-settings.xml /tmp/maven-settings.xml
 COPY pom.xml .
 COPY src ./src
-# BuildKit 缓存挂载：重复构建不再重新下载依赖
+# BuildKit 缓存挂载：重复构建不再重新下载依赖；在构建期解压 Spring Boot JAR（jarmode=tools）
+# 以消除嵌套 JAR 类加载开销并为 JDK 25 JEP 514 AOT Cache（-XX:AOTCache）做好开箱即用准备（零 QEMU 跨架构安全）
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -s /tmp/maven-settings.xml -B -q -DskipTests package
+    mvn -s /tmp/maven-settings.xml -B -q -DskipTests package \
+    && cp /build/target/tiering-kv-console-*.jar /tmp/console.jar \
+    && java -Djarmode=tools -jar /tmp/console.jar extract --destination /build/extracted \
+    && rm -f /tmp/console.jar
 
 FROM eclipse-temurin:25-jre
 WORKDIR /app
@@ -19,7 +23,7 @@ RUN apt-get update \
     && useradd -r -u 10001 -g 10001 console \
     && mkdir -p /app/backups \
     && chown -R 10001:10001 /app
-COPY --from=build --chown=10001:10001 /build/target/tiering-kv-console-*.jar /app/console.jar
+COPY --from=build --chown=10001:10001 /build/extracted /app
 USER 10001:10001
 EXPOSE 8080
 ENV JAVA_OPTS="-XX:MaxRAMPercentage=75"
