@@ -33,6 +33,10 @@ public class BusinessException extends RuntimeException {
         return new BusinessException(401, 40100, message);
     }
 
+    public static BusinessException forbidden(String message) {
+        return new BusinessException(403, 40300, message);
+    }
+
     public static BusinessException upstream(String message) {
         return new BusinessException(502, 50200, message);
     }
