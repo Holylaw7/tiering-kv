@@ -74,9 +74,13 @@ final class WALShard implements AutoCloseable {
     private final AtomicLong pendingPruneFloor = new AtomicLong();
 
     WALShard(int shardId, WALConfig shardConfig) throws IOException {
+        this(shardId, shardConfig, null);
+    }
+
+    WALShard(int shardId, WALConfig shardConfig, IoUringWalSubmitter ioUringSubmitter) throws IOException {
         this.shardId = shardId;
         this.config = shardConfig;
-        this.segments = new SegmentManager(shardConfig);
+        this.segments = new SegmentManager(shardConfig, ioUringSubmitter);
         this.writer = new WALWriter(segments, shardConfig.fsyncPolicy());
         this.stageBaseSeq = writer.currentSequence();
         this.stageBaseOff = writer.currentSize();

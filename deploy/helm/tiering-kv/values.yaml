@@ -63,6 +63,7 @@ tieringKv:
     wal:
       maxSegmentBytes: 67108864
       shards: 16
+      # auto | nio | direct | io_uring_direct（默认 auto；io_uring_direct 需 Linux 5.10+ 放行 io_uring 与直写存储卷，不满足时自动降级 NIO）
       ioMode: auto
       preallocate: true
       batchMaxEntries: 64

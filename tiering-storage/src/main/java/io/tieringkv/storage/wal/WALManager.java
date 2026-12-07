@@ -42,6 +42,8 @@ public final class WALManager implements AutoCloseable {
 
     private final WALConfig config;
     private final int shardCount;
+    private final IoUringWalSubmitter ioUringSubmitter;
+    private final String ioUringFallbackReason;
     private final Object shardsLifecycleLock = new Object();
     private volatile WALShard[] shards;
     /** L1 后台分层任务屏障：FlushManager / MigrationScheduler.runBatch 持读锁，clear() 持写锁；热写路径永不触碰。 */
@@ -65,16 +67,32 @@ public final class WALManager implements AutoCloseable {
         this.archivedSequences = new long[this.shardCount];
         this.activeFsyncPolicy = config.fsyncPolicy();
         Files.createDirectories(config.directory());
-        long persistedEpoch = readClearEpochFile(config.directory());
-        if (persistedEpoch > 0L) {
-            committedClearEpoch.set(persistedEpoch);
-            nextClearEpochFloor.set(persistedEpoch);
+        if (config.ioMode() == WALConfig.IoMode.IO_URING_DIRECT) {
+            IoUringWalSubmitter.ProbeResult probe =
+                    IoUringWalSubmitter.tryCreate(config.directory(), this.shardCount);
+            this.ioUringSubmitter = probe.submitter();
+            this.ioUringFallbackReason = probe.fallbackReason();
+        } else {
+            this.ioUringSubmitter = null;
+            this.ioUringFallbackReason = IoUringWalSubmitter.FALLBACK_NONE;
         }
-        if (!hasPendingMigrationOrReshard()) {
-            openShardsLocked();
-        }
-        if (config.fsyncPolicy() == WALConfig.FsyncPolicy.EVERY_SEC) {
-            ensureFlusherStarted();
+        try {
+            long persistedEpoch = readClearEpochFile(config.directory());
+            if (persistedEpoch > 0L) {
+                committedClearEpoch.set(persistedEpoch);
+                nextClearEpochFloor.set(persistedEpoch);
+            }
+            if (!hasPendingMigrationOrReshard()) {
+                openShardsLocked();
+            }
+            if (config.fsyncPolicy() == WALConfig.FsyncPolicy.EVERY_SEC) {
+                ensureFlusherStarted();
+            }
+        } catch (IOException | RuntimeException ex) {
+            if (this.ioUringSubmitter != null) {
+                this.ioUringSubmitter.close();
+            }
+            throw ex;
         }
     }
 
@@ -122,13 +140,17 @@ public final class WALManager implements AutoCloseable {
                 ShardedRecoveryManager.writeMeta(config.directory(), shardCount);
             }
             WALConfig.FsyncPolicy policy = this.activeFsyncPolicy;
+            WALConfig.IoMode effectiveIoMode =
+                    config.ioMode() == WALConfig.IoMode.IO_URING_DIRECT && this.ioUringSubmitter == null
+                            ? WALConfig.IoMode.NIO
+                            : config.ioMode();
             for (int i = 0; i < shardCount; i++) {
                 WALConfig shardCfg = config.forShard(i);
-                if (shardCfg.fsyncPolicy() != policy) {
+                if (shardCfg.fsyncPolicy() != policy || shardCfg.ioMode() != effectiveIoMode) {
                     shardCfg = new WALConfig(shardCfg.directory(), shardCfg.maxSegmentBytes(),
-                            policy, 1, shardCfg.ioMode(), shardCfg.preallocateSegments());
+                            policy, 1, effectiveIoMode, shardCfg.preallocateSegments());
                 }
-                created[i] = new WALShard(i, shardCfg);
+                created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter);
                 if (archiveGuardEnabled) {
                     created[i].enableArchiveGuard(archivedSequences[i]);
                 }
@@ -349,7 +371,55 @@ public final class WALManager implements AutoCloseable {
 
     public String activeIoBackend() {
         WALShard[] current = this.shards;
-        return (current != null && current.length > 0) ? current[0].activeIoBackend() : "nio";
+        if (current != null && current.length > 0) {
+            return current[0].activeIoBackend();
+        }
+        return ioUringSubmitter != null ? "io_uring-direct" : "nio";
+    }
+
+    public WALConfig.IoMode configuredIoMode() {
+        return config.ioMode();
+    }
+
+    public String activeIoMode() {
+        String backend = activeIoBackend();
+        if ("io_uring-direct".equals(backend)) {
+            return "io_uring_direct";
+        }
+        if ("nio-direct".equals(backend)) {
+            return "direct";
+        }
+        return "nio";
+    }
+
+    public String ioFallbackReason() {
+        if (config.ioMode() == WALConfig.IoMode.IO_URING_DIRECT) {
+            return ioUringFallbackReason;
+        }
+        if (config.ioMode() == WALConfig.IoMode.DIRECT && !"nio-direct".equals(activeIoBackend())) {
+            return "fs_direct_unsupported";
+        }
+        return IoUringWalSubmitter.FALLBACK_NONE;
+    }
+
+    public boolean isIoUringActive() {
+        return ioUringSubmitter != null && "io_uring-direct".equals(activeIoBackend());
+    }
+
+    public long ioUringSubmissionsTotal() {
+        return ioUringSubmitter == null ? 0L : ioUringSubmitter.submissionsTotal();
+    }
+
+    public long ioUringSqesTotal() {
+        return ioUringSubmitter == null ? 0L : ioUringSubmitter.sqesTotal();
+    }
+
+    public int ioUringRingDepth() {
+        return ioUringSubmitter == null ? 0 : ioUringSubmitter.ringDepth();
+    }
+
+    IoUringWalSubmitter ioUringSubmitterForTesting() {
+        return ioUringSubmitter;
     }
 
     public boolean preallocateEnabled() {
@@ -978,8 +1048,14 @@ public final class WALManager implements AutoCloseable {
         if (executorToStop != null) {
             executorToStop.shutdownNow();
         }
-        synchronized (shardsLifecycleLock) {
-            closeShardsLocked();
+        try {
+            synchronized (shardsLifecycleLock) {
+                closeShardsLocked();
+            }
+        } finally {
+            if (ioUringSubmitter != null) {
+                ioUringSubmitter.close();
+            }
         }
     }
 

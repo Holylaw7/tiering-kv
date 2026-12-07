@@ -112,7 +112,7 @@ public final class Main {
                 config.wal().maxSegmentBytes(),
                 WALConfig.FsyncPolicy.valueOf(config.wal().fsyncPolicy().trim().toUpperCase(java.util.Locale.ROOT)),
                 config.wal().shardCount(),
-                WALConfig.IoMode.valueOf(config.wal().ioMode().trim().toUpperCase(java.util.Locale.ROOT)),
+                WALConfig.IoMode.parse(config.wal().ioMode()),
                 config.wal().preallocate());
         WALManager walManager = new WALManager(walConfig);
         CheckpointManager.Checkpoint checkpoint = walManager.loadCheckpoint();
