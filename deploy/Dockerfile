@@ -24,10 +24,10 @@ RUN set -e; \
 
 FROM eclipse-temurin:25-jre
 WORKDIR /app
-# tc netem 混沌注入（ADR-0343）：真实网络故障演练需要 iproute2；默认以非 root（10001:10001）运行。
+# tc netem 混沌注入（ADR-0343）：真实网络故障演练需要 iproute2；eclipse-temurin:25-jre 不再预装 curl，显式安装供容器健康检查与运维探测；默认以非 root（10001:10001）运行。
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends iproute2 \
+    && apt-get install -y --no-install-recommends iproute2 curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r -g 10001 tieringkv \
     && useradd -r -u 10001 -g 10001 tieringkv \

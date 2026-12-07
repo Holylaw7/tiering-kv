@@ -28,7 +28,7 @@
 | `maven-surefire-plugin` | `3.2.5` | **`3.6.1`** | 与 Spring Boot 4.2.0 统一 |
 | `maven-dependency-plugin` | `3.7.1` | **`3.10.0`** | 升级 ASM 支持 `dependency:analyze` 解析 v69 |
 | `Spring Boot` / `ByteBuddy` | `4.2.0` (`1.18.17`) | 保持 **`4.2.0`** | 已原生支持 Java 25 v69 |
-| 容器基础镜像 | `maven:3.9-eclipse-temurin-21`<br>`eclipse-temurin:21-jre` | **`maven:3.9-eclipse-temurin-25`**<br>**`eclipse-temurin:25-jre`** | 双架构（`linux/amd64` + `linux/arm64`）官方镜像，维持 `--platform=$BUILDPLATFORM` 零 QEMU 编译 |
+| 容器基础镜像 | `maven:3.9-eclipse-temurin-21`<br>`eclipse-temurin:21-jre` | **`maven:3.9-eclipse-temurin-25`**<br>**`eclipse-temurin:25-jre`** | 双架构（`linux/amd64` + `linux/arm64`）官方镜像，维持 `--platform=$BUILDPLATFORM` 零 QEMU 编译；因 `25-jre` 精简移除了预装 `curl`，在 `deploy/Dockerfile` 与 `console-server/Dockerfile` 显式 `--no-install-recommends` 安装 `curl` 供容器健康检查与运维探测 |
 
 ---
 

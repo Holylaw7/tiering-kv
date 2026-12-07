@@ -13,6 +13,7 @@ FROM eclipse-temurin:25-jre
 WORKDIR /app
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r -g 10001 console \
     && useradd -r -u 10001 -g 10001 console \
