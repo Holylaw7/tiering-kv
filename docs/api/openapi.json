@@ -888,6 +888,21 @@
         },
         "type" : "object"
       },
+      "ApiResponseOidcPublicConfig" : {
+        "properties" : {
+          "code" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/OidcPublicConfig"
+          },
+          "message" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
       "ApiResponseOverviewView" : {
         "properties" : {
           "code" : {
@@ -2710,6 +2725,20 @@
         },
         "type" : "object"
       },
+      "OidcPublicConfig" : {
+        "properties" : {
+          "enabled" : {
+            "type" : "boolean"
+          },
+          "localLoginEnabled" : {
+            "type" : "boolean"
+          },
+          "providerName" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
       "OpLog" : {
         "properties" : {
           "action" : {
@@ -3951,6 +3980,10 @@
       },
       "UserView" : {
         "properties" : {
+          "authSource" : {
+            "enum" : [ "LOCAL", "OIDC" ],
+            "type" : "string"
+          },
           "createdAt" : {
             "format" : "date-time",
             "type" : "string"
@@ -4826,6 +4859,83 @@
           }
         },
         "tags" : [ "auth-controller" ]
+      }
+    },
+    "/api/v1/auth/oidc/authorize" : {
+      "get" : {
+        "operationId" : "authorize",
+        "parameters" : [ {
+          "in" : "query",
+          "name" : "redirect",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "oidc-controller" ]
+      }
+    },
+    "/api/v1/auth/oidc/callback" : {
+      "get" : {
+        "operationId" : "callback",
+        "parameters" : [ {
+          "in" : "query",
+          "name" : "code",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "state",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "error",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "error_description",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "oidc-controller" ]
+      }
+    },
+    "/api/v1/auth/oidc/config" : {
+      "get" : {
+        "operationId" : "config",
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseOidcPublicConfig"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "oidc-controller" ]
       }
     },
     "/api/v1/auth/password" : {

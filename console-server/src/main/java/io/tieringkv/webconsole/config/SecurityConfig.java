@@ -3,6 +3,7 @@ package io.tieringkv.webconsole.config;
 import tools.jackson.databind.ObjectMapper;
 import io.tieringkv.webconsole.common.ApiResponse;
 import io.tieringkv.webconsole.security.ApiKeyScopeEnforcementFilter;
+import io.tieringkv.webconsole.security.CookieCsrfFilter;
 import io.tieringkv.webconsole.security.JwtAuthenticationFilter;
 import io.tieringkv.webconsole.service.AuditService;
 import jakarta.servlet.DispatcherType;
@@ -50,6 +51,7 @@ public class SecurityConfig {
                                                    ObjectProvider<AuditService> auditServiceProvider) throws Exception {
         ApiKeyScopeEnforcementFilter apiKeyScopeFilter =
                 new ApiKeyScopeEnforcementFilter(auditServiceProvider.getIfAvailable(), objectMapper);
+        CookieCsrfFilter cookieCsrfFilter = new CookieCsrfFilter(objectMapper);
         http
                 .csrf(AbstractHttpConfigurer::disable)
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
@@ -58,6 +60,10 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/login").permitAll()
+                        .requestMatchers(HttpMethod.GET,
+                                "/api/v1/auth/oidc/config",
+                                "/api/v1/auth/oidc/authorize",
+                                "/api/v1/auth/oidc/callback").permitAll()
                         .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
                         .requestMatchers("/actuator/info", "/actuator/metrics/**", "/actuator/prometheus")
                         .hasAnyAuthority("ROLE_ADMIN", "SCOPE_metrics:read")
@@ -74,7 +80,8 @@ public class SecurityConfig {
                                 writeJson(response, HttpServletResponse.SC_FORBIDDEN,
                                         ApiResponse.error(40300, "权限不足"))))
                 .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)
-                .addFilterAfter(apiKeyScopeFilter, JwtAuthenticationFilter.class);
+                .addFilterAfter(apiKeyScopeFilter, JwtAuthenticationFilter.class)
+                .addFilterAfter(cookieCsrfFilter, ApiKeyScopeEnforcementFilter.class);
         return http.build();
     }
 

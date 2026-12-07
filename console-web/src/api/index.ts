@@ -1,13 +1,14 @@
-import http from './http'
+import http, { type ConsoleRequestConfig } from './http'
 import type {
-  AlertChannelView, AlertEvent, AlertRule, AnalyzeKeyspaceRequest, BackupRecord,
+  AlertChannelView, AlertEvent, AlertRule, AnalyzeKeyspaceRequest,
+  ApiKeyCreateResponse, ApiKeyScopeView, ApiKeyView, BackupRecord,
   BackupScheduleRequest, BackupScheduleRunResult, BackupScheduleView, BackupVerifyResult,
-  CheckpointResult, CheckpointStatusView, ClusterTopologyView,
+  CheckpointResult, CheckpointStatusView, ClusterTopologyView, CreateApiKeyRequest,
   InstanceView, JsonKeysView, JsonQueryView,
   K8sBackupTriggerResult, K8sClusterListView, K8sClusterSummary,
   K8sTargetCreateRequest, K8sTargetTestResult, K8sTargetUpdateRequest, K8sTargetView,
   KeyDetail, KeyScanPage, KeyspaceAnalysisView,
-  LoginResponse, OpLog, OverviewView, PageResult,
+  LoginResponse, OidcPublicConfig, OpLog, OverviewView, PageResult,
   PitrPlanApproveRequest, PitrPlanView, PitrPreviewRequest, PitrPreviewView, PitrWindowView,
   RestorePreviewView, RestoreRequest, SlowLogView, SnapshotVerifyView,
   SstableTableView, SystemInfo, TerminalHistory,
@@ -19,9 +20,21 @@ export const authApi = {
   login: (username: string, password: string) =>
     http.post<unknown, LoginResponse>('/auth/login', { username, password }),
   me: () => http.get<unknown, UserView>('/auth/me'),
+  probeSession: () =>
+    http.get<unknown, UserView>('/auth/me', { skipAuthHandler: true } as ConsoleRequestConfig),
+  oidcConfig: () =>
+    http.get<unknown, OidcPublicConfig>('/auth/oidc/config', { skipAuthHandler: true } as ConsoleRequestConfig),
   changePassword: (oldPassword: string, newPassword: string) =>
     http.post<unknown, void>('/auth/password', { oldPassword, newPassword }),
   logout: () => http.post<unknown, void>('/auth/logout')
+}
+
+export const apiKeyApi = {
+  scopes: () => http.get<unknown, ApiKeyScopeView[]>('/api-keys/scopes'),
+  list: () => http.get<unknown, ApiKeyView[]>('/api-keys'),
+  create: (payload: CreateApiKeyRequest) =>
+    http.post<unknown, ApiKeyCreateResponse>('/api-keys', payload),
+  revoke: (id: number) => http.delete<unknown, void>(`/api-keys/${id}`)
 }
 
 export const userApi = {
