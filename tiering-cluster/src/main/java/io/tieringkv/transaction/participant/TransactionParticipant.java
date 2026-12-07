@@ -26,37 +26,56 @@ public final class TransactionParticipant {
         int execute(Map<byte[], byte[]> snapshot) throws java.io.IOException;
     }
 
+    /** Safe-TS 一致快照落盘与可选 S3 归档回调（Wave 7A / ADR-0386）。 */
+    @FunctionalInterface
+    public interface SafeCheckpointAction {
+        TxnMessages.CheckpointReceipt execute(String snapshotId,
+                                              long safeTs,
+                                              Map<byte[], byte[]> snapshot,
+                                              boolean archiveToS3) throws java.io.IOException;
+    }
+
     private final String regionId;
     private final MvccStorageEngine engine;
     private final LockTable locks;
     private final long lockTtlMillis;
     private final PersistentTxnJournal journal;
     private final CheckpointAction checkpointAction;
+    private final SafeCheckpointAction safeCheckpointAction;
     private final Map<String, TxnMessages.ParticipantState> states =
             new ConcurrentHashMap<>();
     private final Map<String, Object> txnLocks = new ConcurrentHashMap<>();
 
     public TransactionParticipant(String regionId, MvccStorageEngine engine,
                                   LockTable locks, long lockTtlMillis) {
-        this(regionId, engine, locks, lockTtlMillis, null, null);
+        this(regionId, engine, locks, lockTtlMillis, null, null, null);
     }
 
     public TransactionParticipant(String regionId, MvccStorageEngine engine,
                                   LockTable locks, long lockTtlMillis,
                                   PersistentTxnJournal journal) {
-        this(regionId, engine, locks, lockTtlMillis, journal, null);
+        this(regionId, engine, locks, lockTtlMillis, journal, null, null);
     }
 
     public TransactionParticipant(String regionId, MvccStorageEngine engine,
                                   LockTable locks, long lockTtlMillis,
                                   PersistentTxnJournal journal,
                                   CheckpointAction checkpointAction) {
+        this(regionId, engine, locks, lockTtlMillis, journal, checkpointAction, null);
+    }
+
+    public TransactionParticipant(String regionId, MvccStorageEngine engine,
+                                  LockTable locks, long lockTtlMillis,
+                                  PersistentTxnJournal journal,
+                                  CheckpointAction checkpointAction,
+                                  SafeCheckpointAction safeCheckpointAction) {
         this.regionId = regionId;
         this.engine = engine;
         this.locks = locks;
         this.lockTtlMillis = lockTtlMillis;
         this.journal = journal;
         this.checkpointAction = checkpointAction;
+        this.safeCheckpointAction = safeCheckpointAction;
     }
 
     public String regionId() {
@@ -241,9 +260,55 @@ public final class TransactionParticipant {
         return entries;
     }
 
-    /** TXN_CHECKPOINT：将本 Region 当前已提交快照原子落盘（供网关 BGSAVE 协调）。 */
+    /** TXN_CHECKPOINT（兼容旧无参调用）：以无界时间戳落盘。 */
     public TxnMessages.Response checkpoint() {
-        Map<byte[], byte[]> live = engine.scan(null, null, Long.MAX_VALUE);
+        return checkpoint(TxnMessages.CheckpointRequest.legacyUnbounded());
+    }
+
+    /**
+     * TXN_CHECKPOINT（Wave 7A / ADR-0386）：
+     * <ol>
+     *   <li>若 {@code safeTs < Long.MAX_VALUE}，有界等待 {@link LockTable} 中所有
+     *       {@code startTS <= safeTs} 的在途锁排空（不阻塞 {@code startTS > safeTs} 的新写）；
+     *       超时未排空则 Fail-Closed 返回 {@code LOCK_WAIT_TIMEOUT}，绝不产出撕裂快照；</li>
+     *   <li>在 {@code safeTs} 执行 MVCC 一致扫描 {@code engine.scan(null, null, safeTs)}；</li>
+     *   <li>调用 {@link SafeCheckpointAction} 原子写 {@code TKVS v2} 并按需流式归档至 S3。</li>
+     * </ol>
+     */
+    public TxnMessages.Response checkpoint(TxnMessages.CheckpointRequest request) {
+        TxnMessages.CheckpointRequest req = request == null
+                ? TxnMessages.CheckpointRequest.legacyUnbounded() : request;
+        long safeTs = req.safeTs();
+        if (safeTs < Long.MAX_VALUE) {
+            long waitMillis = req.lockWaitTimeoutMillis() > 0L ? req.lockWaitTimeoutMillis() : 5_000L;
+            long deadline = System.nanoTime() + waitMillis * 1_000_000L;
+            while (hasBlockingLockAtOrBefore(safeTs)) {
+                if (System.nanoTime() >= deadline) {
+                    return TxnMessages.Response.error(
+                            "LOCK_WAIT_TIMEOUT: active lock with startTS <= safeTs=" + safeTs
+                                    + " on region=" + regionId);
+                }
+                try {
+                    Thread.sleep(5L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return TxnMessages.Response.error("checkpoint interrupted while draining safeTs locks");
+                }
+            }
+        }
+        Map<byte[], byte[]> live = engine.scan(null, null, safeTs);
+        if (safeCheckpointAction != null) {
+            try {
+                TxnMessages.CheckpointReceipt receipt = safeCheckpointAction.execute(
+                        req.snapshotId(), safeTs, live, req.archiveToS3());
+                return new TxnMessages.Response(TxnMessages.Status.OK,
+                        io.tieringkv.transaction.rpc.TxnRpcCodec.encodeCheckpointReceiptMessage(receipt));
+            } catch (java.io.IOException | RuntimeException ex) {
+                String msg = ex.getMessage() == null
+                        ? ex.getClass().getSimpleName() : ex.getMessage();
+                return TxnMessages.Response.error("checkpoint failed: " + msg);
+            }
+        }
         if (checkpointAction == null) {
             return new TxnMessages.Response(TxnMessages.Status.OK,
                     "entries=" + live.size());
@@ -257,6 +322,16 @@ public final class TransactionParticipant {
                     ? ex.getClass().getSimpleName() : ex.getMessage();
             return TxnMessages.Response.error("checkpoint failed: " + msg);
         }
+    }
+
+    /** 是否存在可能影响 {@code safeTs} 切面的活跃锁（{@code lock.startTS() <= safeTs}）。 */
+    public boolean hasBlockingLockAtOrBefore(long safeTs) {
+        for (LockRecord lock : locks.snapshot().values()) {
+            if (lock.startTS() <= safeTs) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void journal(TxnStateRecord.State state, String txnId,
