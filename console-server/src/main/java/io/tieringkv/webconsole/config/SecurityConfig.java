@@ -2,9 +2,12 @@ package io.tieringkv.webconsole.config;
 
 import tools.jackson.databind.ObjectMapper;
 import io.tieringkv.webconsole.common.ApiResponse;
+import io.tieringkv.webconsole.security.ApiKeyScopeEnforcementFilter;
 import io.tieringkv.webconsole.security.JwtAuthenticationFilter;
+import io.tieringkv.webconsole.service.AuditService;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -43,7 +46,10 @@ public class SecurityConfig {
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
-                                                   JwtAuthenticationFilter jwtFilter) throws Exception {
+                                                   JwtAuthenticationFilter jwtFilter,
+                                                   ObjectProvider<AuditService> auditServiceProvider) throws Exception {
+        ApiKeyScopeEnforcementFilter apiKeyScopeFilter =
+                new ApiKeyScopeEnforcementFilter(auditServiceProvider.getIfAvailable(), objectMapper);
         http
                 .csrf(AbstractHttpConfigurer::disable)
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
@@ -54,7 +60,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/login").permitAll()
                         .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
                         .requestMatchers("/actuator/info", "/actuator/metrics/**", "/actuator/prometheus")
-                        .hasRole("ADMIN")
+                        .hasAnyAuthority("ROLE_ADMIN", "SCOPE_metrics:read")
                         // OpenAPI 契约与文档页（TD-088）：只读、无敏感数据；prod 下通过 springdoc.*.enabled=false 关闭
                         .requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html")
                         .permitAll()
@@ -67,7 +73,8 @@ public class SecurityConfig {
                         .accessDeniedHandler((request, response, ex) ->
                                 writeJson(response, HttpServletResponse.SC_FORBIDDEN,
                                         ApiResponse.error(40300, "权限不足"))))
-                .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterAfter(apiKeyScopeFilter, JwtAuthenticationFilter.class);
         return http.build();
     }
 

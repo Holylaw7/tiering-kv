@@ -46,6 +46,16 @@ public class User {
     @Column(name = "token_version", nullable = false)
     private long tokenVersion = 0L;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "auth_source", nullable = false, length = 16)
+    private AuthSource authSource = AuthSource.LOCAL;
+
+    @Column(name = "external_issuer", length = 255)
+    private String externalIssuer;
+
+    @Column(name = "external_subject", length = 191)
+    private String externalSubject;
+
     @Column(name = "last_login_at")
     private LocalDateTime lastLoginAt;
 
@@ -133,6 +143,30 @@ public class User {
 
     public void bumpTokenVersion() {
         this.tokenVersion += 1L;
+    }
+
+    public AuthSource getAuthSource() {
+        return authSource == null ? AuthSource.LOCAL : authSource;
+    }
+
+    public void setAuthSource(AuthSource authSource) {
+        this.authSource = authSource == null ? AuthSource.LOCAL : authSource;
+    }
+
+    public String getExternalIssuer() {
+        return externalIssuer;
+    }
+
+    public void setExternalIssuer(String externalIssuer) {
+        this.externalIssuer = externalIssuer;
+    }
+
+    public String getExternalSubject() {
+        return externalSubject;
+    }
+
+    public void setExternalSubject(String externalSubject) {
+        this.externalSubject = externalSubject;
     }
 
     public LocalDateTime getLastLoginAt() {
