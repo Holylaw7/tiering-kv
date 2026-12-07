@@ -82,17 +82,33 @@ class ConcurrencyBenchmarkTest {
     void shardedBeatsSingleExecutor() throws Exception {
         MemTable memTable = MemTable.createForTest(
                 new MutableClock(0), new MemoryManager(1 << 30));
+        int keySpace = 16_384;
+        byte[][] keys = new byte[keySpace][];
+        byte[] val = new byte[64];
+        for (int i = 0; i < keySpace; i++) {
+            keys[i] = key(i);
+            memTable.put(keys[i], val);
+        }
+        int cpus = Math.max(2, Runtime.getRuntime().availableProcessors());
+        int shards = Math.min(8, cpus);
+        int clients = Math.min(4, cpus);
         // 预热：降低 JIT/线程池冷启动对 single/sharded 对比的干扰
-        measureThroughput(memTable, 1, 10_000, 8);
-        measureThroughput(memTable, 8, 10_000, 8);
-        double single = measureThroughput(memTable, 1, 100_000, 8);
-        double sharded = measureThroughput(memTable, 8, 100_000, 8);
+        measureThroughput(memTable, keys, 1, 20_000, clients);
+        measureThroughput(memTable, keys, shards, 20_000, clients);
+        double[] singleRounds = new double[3];
+        double[] shardedRounds = new double[3];
+        for (int r = 0; r < 3; r++) {
+            singleRounds[r] = measureThroughput(memTable, keys, 1, 120_000, clients);
+            shardedRounds[r] = measureThroughput(memTable, keys, shards, 120_000, clients);
+        }
+        Arrays.sort(singleRounds);
+        Arrays.sort(shardedRounds);
+        double single = singleRounds[1];
+        double sharded = shardedRounds[1];
         System.out.printf(Locale.ROOT,
-                "CONC-BENCH SHARD single=%.0f ops/s sharded=%.0f ops/s speedup=%.2fx%n",
-                single, sharded, sharded / single);
-        // warmup 后真实 runner 实测 speedup≈0.84x（52ad4eb run）；
-        // 0.8 下限保留病态退化防护，实际 speedup 保留在输出中人工审阅。
-        assertThat(sharded).isGreaterThanOrEqualTo(single * 0.8);
+                "CONC-BENCH SHARD cpus=%d shards=%d clients=%d single=%.0f ops/s sharded=%.0f ops/s speedup=%.2fx%n",
+                cpus, shards, clients, single, sharded, sharded / single);
+        assertThat(sharded).isGreaterThanOrEqualTo(single * 0.9);
     }
 
     private static void runWorkload(
@@ -165,8 +181,9 @@ class ConcurrencyBenchmarkTest {
     }
 
     private static double measureThroughput(
-            MemTable memTable, int shards, int ops, int clientThreads) throws Exception {
+            MemTable memTable, byte[][] keys, int shards, int ops, int clientThreads) throws Exception {
         int perClient = ops / clientThreads;
+        int keyMask = keys.length - 1;
         try (KeyShardExecutor executor = new KeyShardExecutor(shards, "shard-compare")) {
             ExecutorService clients = Executors.newFixedThreadPool(clientThreads);
             try {
@@ -177,7 +194,7 @@ class ConcurrencyBenchmarkTest {
                         try {
                             start.await();
                             for (int i = 0; i < perClient; i++) {
-                                byte[] k = key((threadId * perClient + i) & 0xffff);
+                                byte[] k = keys[(threadId * perClient + i) & keyMask];
                                 executor.submit(k, () -> memTable.get(k));
                             }
                         } catch (InterruptedException e) {

@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HexFormat;
@@ -85,7 +86,33 @@ public final class RegionCommitLog implements AutoCloseable {
     private long activeMinWallMs;
     private long activeMaxWallMs;
     private long activeLastSeq;
-    private boolean closed;
+    private volatile boolean closed;
+    private final Object commitQueueLock = new Object();
+    private final ArrayDeque<CommitTicket> pendingCommits = new ArrayDeque<>();
+    private boolean flushing;
+
+    private static final class CommitTicket {
+        final String txnId;
+        final long startTS;
+        final long commitTS;
+        final List<String> involvedRegions;
+        final List<TxnMessages.Mutation> mutations;
+        CommitRecord result;
+        Throwable error;
+        boolean done;
+
+        CommitTicket(String txnId,
+                     long startTS,
+                     long commitTS,
+                     List<String> involvedRegions,
+                     List<TxnMessages.Mutation> mutations) {
+            this.txnId = txnId;
+            this.startTS = startTS;
+            this.commitTS = commitTS;
+            this.involvedRegions = involvedRegions;
+            this.mutations = mutations;
+        }
+    }
 
     private RegionCommitLog(Path dir, String regionId, long lastSeq, long nextSegmentSeq) {
         this.dir = dir;
@@ -134,57 +161,130 @@ public final class RegionCommitLog implements AutoCloseable {
         return activeOut == null ? -1L : activeSegmentSeq;
     }
 
-    /** 追加一条已提交事务记录并立即 {@code fsync} 落盘。 */
-    public synchronized CommitRecord appendCommitted(String txnId,
-                                                     long startTS,
-                                                     long commitTS,
-                                                     List<String> involvedRegions,
-                                                     List<TxnMessages.Mutation> mutations) throws IOException {
-        if (closed) {
-            throw new IOException("commit log is closed for region=" + regionId);
-        }
+    /** 追加一条已提交事务记录并经 Leader-Follower Group Commit 批量 {@code fsync} 落盘（v7.0.1）。 */
+    public CommitRecord appendCommitted(String txnId,
+                                        long startTS,
+                                        long commitTS,
+                                        List<String> involvedRegions,
+                                        List<TxnMessages.Mutation> mutations) throws IOException {
         Objects.requireNonNull(txnId, "txnId");
         List<String> effectiveRegions = (involvedRegions == null || involvedRegions.isEmpty())
                 ? List.of(regionId) : List.copyOf(involvedRegions);
         List<TxnMessages.Mutation> effectiveMutations = mutations == null ? List.of() : List.copyOf(mutations);
+        CommitTicket ticket = new CommitTicket(txnId, startTS, commitTS, effectiveRegions, effectiveMutations);
+        synchronized (commitQueueLock) {
+            if (closed) {
+                throw new IOException("commit log is closed for region=" + regionId);
+            }
+            pendingCommits.addLast(ticket);
+            while (!ticket.done && flushing) {
+                try {
+                    commitQueueLock.wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("commit log append interrupted for region=" + regionId, e);
+                }
+            }
+            if (ticket.done) {
+                return unwrapTicket(ticket);
+            }
+            flushing = true;
+        }
+        List<CommitTicket> batch;
+        synchronized (commitQueueLock) {
+            batch = new ArrayList<>(pendingCommits.size());
+            while (!pendingCommits.isEmpty()) {
+                batch.add(pendingCommits.pollFirst());
+            }
+        }
+        Throwable failure = null;
+        try {
+            flushCommitBatchLocked(batch);
+        } catch (Throwable t) {
+            failure = t;
+        } finally {
+            synchronized (commitQueueLock) {
+                for (int i = 0; i < batch.size(); i++) {
+                    CommitTicket t = batch.get(i);
+                    if (failure != null) {
+                        t.error = failure;
+                    }
+                    t.done = true;
+                }
+                flushing = false;
+                commitQueueLock.notifyAll();
+            }
+        }
+        return unwrapTicket(ticket);
+    }
+
+    private synchronized void flushCommitBatchLocked(List<CommitTicket> batch) throws IOException {
+        if (closed) {
+            throw new IOException("commit log is closed for region=" + regionId);
+        }
         if (activeOut == null) {
             openNewActiveSegment();
         }
-        long seq = ++lastSeq;
-        long wallMs = commitTS >= HLC_LOGICAL_MODULO
-                ? commitTS / HLC_LOGICAL_MODULO : System.currentTimeMillis();
-        CommitRecord record = new CommitRecord(
-                seq, regionId, txnId, startTS, commitTS, wallMs, effectiveRegions, effectiveMutations);
-        byte[] payload = encodeRecordPayload(record);
-        int crc = crc32(payload);
-        activeOut.writeInt(payload.length);
-        activeOut.writeInt(crc);
-        activeOut.write(payload);
+        for (int i = 0; i < batch.size(); i++) {
+            CommitTicket t = batch.get(i);
+            long seq = ++lastSeq;
+            long wallMs = t.commitTS >= HLC_LOGICAL_MODULO
+                    ? t.commitTS / HLC_LOGICAL_MODULO : System.currentTimeMillis();
+            CommitRecord record = new CommitRecord(
+                    seq, regionId, t.txnId, t.startTS, t.commitTS, wallMs,
+                    t.involvedRegions, t.mutations);
+            byte[] payload = encodeRecordPayload(record);
+            int crc = crc32(payload);
+            activeOut.writeInt(payload.length);
+            activeOut.writeInt(crc);
+            activeOut.write(payload);
+            t.result = record;
+        }
         activeOut.flush();
         activeFos.getFD().sync();
 
-        if (activeRecordCount == 0) {
-            activeMinCommitTs = commitTS;
-            activeMaxCommitTs = commitTS;
-            activeMinWallMs = wallMs;
-            activeMaxWallMs = wallMs;
-        } else {
-            if (commitTS < activeMinCommitTs) {
+        for (int i = 0; i < batch.size(); i++) {
+            CommitRecord record = batch.get(i).result;
+            long commitTS = record.commitTS();
+            long wallMs = record.wallMillis();
+            if (activeRecordCount == 0) {
                 activeMinCommitTs = commitTS;
-            }
-            if (commitTS > activeMaxCommitTs) {
                 activeMaxCommitTs = commitTS;
-            }
-            if (wallMs < activeMinWallMs) {
                 activeMinWallMs = wallMs;
-            }
-            if (wallMs > activeMaxWallMs) {
                 activeMaxWallMs = wallMs;
+            } else {
+                if (commitTS < activeMinCommitTs) {
+                    activeMinCommitTs = commitTS;
+                }
+                if (commitTS > activeMaxCommitTs) {
+                    activeMaxCommitTs = commitTS;
+                }
+                if (wallMs < activeMinWallMs) {
+                    activeMinWallMs = wallMs;
+                }
+                if (wallMs > activeMaxWallMs) {
+                    activeMaxWallMs = wallMs;
+                }
             }
+            activeRecordCount++;
+            activeLastSeq = record.seq();
         }
-        activeRecordCount++;
-        activeLastSeq = seq;
-        return record;
+    }
+
+    private static CommitRecord unwrapTicket(CommitTicket ticket) throws IOException {
+        if (ticket.error != null) {
+            if (ticket.error instanceof IOException io) {
+                throw io;
+            }
+            if (ticket.error instanceof Error err) {
+                throw err;
+            }
+            if (ticket.error instanceof RuntimeException rt) {
+                throw rt;
+            }
+            throw new IOException("commit log append failed", ticket.error);
+        }
+        return ticket.result;
     }
 
     /** 封口当前活跃段并返回不可变元数据（若无未封口记录返回 {@code null}）。 */
@@ -492,17 +592,31 @@ public final class RegionCommitLog implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() throws IOException {
-        closed = true;
-        if (activeOut != null) {
-            try {
-                activeOut.flush();
-                activeFos.getFD().sync();
-            } finally {
-                activeOut.close();
-                activeOut = null;
-                activeFos = null;
-                activePath = null;
+    public void close() throws IOException {
+        synchronized (commitQueueLock) {
+            closed = true;
+            while (flushing || !pendingCommits.isEmpty()) {
+                try {
+                    commitQueueLock.wait(50L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            commitQueueLock.notifyAll();
+        }
+        synchronized (this) {
+            closed = true;
+            if (activeOut != null) {
+                try {
+                    activeOut.flush();
+                    activeFos.getFD().sync();
+                } finally {
+                    activeOut.close();
+                    activeOut = null;
+                    activeFos = null;
+                    activePath = null;
+                }
             }
         }
     }

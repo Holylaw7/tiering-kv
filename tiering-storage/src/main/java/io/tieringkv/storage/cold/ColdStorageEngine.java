@@ -42,6 +42,10 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
+    /** BlockCache 块未命中哨兵（区分“块未命中需读盘”与“块命中但目标键不在块内返回 null”）。 */
+    private static final KeyValueEntry CACHE_MISS =
+            KeyValueEntry.fromOwned(new byte[0], null, 0L, 0L, -1L, 0L, true);
+
     private final Config config;
     /** B3 读写分离锁：并发冷点查共享读锁无阻塞，flush/compaction/元数据变更持写锁。 */
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
@@ -570,7 +574,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
-    /** BlockCache 路径（B3 优化）：命中跳过重复 CRC 与整块解码；未命中先校验查找再回填缓存。 */
+    /** BlockCache 路径（B3 + v7.0.1 零拷贝优化）：命中锁内直接查找省去整块堆拷贝；未命中先校验查找再回填缓存。 */
     private KeyValueEntry readEntryWithCache(SSTableMeta meta, byte[] key) {
         try {
             SSTableReader reader = readerFor(meta);
@@ -579,12 +583,15 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
             BlockIndex.IndexEntry blockEntry = reader.locateBlock(key);
             CacheKey cacheKey = new CacheKey(meta.id(), blockEntry.offset());
-            ByteBuffer cached = blockCache.get(cacheKey);
-            if (cached != null) {
+            KeyValueEntry cached = blockCache.query(
+                    cacheKey,
+                    buf -> Block.findEntry(buf, key, false),
+                    CACHE_MISS);
+            if (cached != CACHE_MISS) {
                 if (ioStats != null) {
                     ioStats.recordCacheHit();
                 }
-                return Block.findEntry(cached, key, false);
+                return cached;
             }
             if (ioStats != null) {
                 ioStats.recordCacheMiss();

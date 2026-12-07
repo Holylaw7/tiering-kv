@@ -5,6 +5,23 @@
 
 ## [Unreleased]
 
+## [7.0.1] - 2026-12-07
+
+### Performance
+
+- **JFR 画像驱动五项单点热点优化（真实 Linux 6.18 `ext4` 三轮交替 A/B 实证，完整报告见 [v7.0.1-jfr-optimization-report.md](docs/benchmark/v7.0.1-jfr-optimization-report.md)）**：
+  - **`ConnectionContext` 线程本地 `Holder` 复用**（`tiering-server`）：消除每命令 `ThreadLocal.remove()/set()` 引发的 `ThreadLocalMap$Entry` 分配风暴（`12.3% / 1,616 MB → 0.0%`，Self CPU `3.2% → 0.0%`，整机总分配 `-8.8%`）；
+  - **`HotKey` 热路径零分配探针与同窗无锁原位递增**（`tiering-storage`）：新增 `HotKeyBytes` 线程本地探针 + AVX2 缓存哈希、`HotKeyEntry` 同窗 `AtomicLong` 原位递增、`AccessCounter` 无锁 `CHM.get` 快路径（严守 `maxEntries` 上限）、消除 `HotKeyReadCache.get()` 重复 `isHot` 查询与 `isEmpty` 短路；`HeapByteBuffer` 分配 `14.2%+ → 0.0%`，单请求总分配 `-24.9%`，`HotKeyReadCache` 净 CPU 降 `55.1%`，`MIX50 c=64 P=16` 吞吐 `+21.0%`（峰值 `842k ops/s`，背压误拒归零），`GET c=64 P=16` 峰值达 `1.118M ops/s`；
+  - **冷读零拷贝 `BlockCache.query` + `KeyValueEntry.fromOwned`**（`tiering-storage`）：分片锁内直接对池化 `DirectByteBuffer` 只读视图执行 `Block.findEntry`（池化堆外缓冲绝不逃逸分片锁边界，100% 保留 `v6.5.1 P0-10` 零 UAF 保证）并消除 `Block.findEntry/decode` 二次 `clone`；场景 2 整机分配 `-58.4%`（`11,350 → 4,719 MB`），`BlockCache.get` 分配 `34.1% → 0.0%`，ZGC 停顿次数 `-52.9%`，冷读 CPU `-54.4%`，`MIX80` P99.9 `-28.7%`；
+  - **分布式集群 `RpcMessageType` O(1) 查找表 + 异步 `fsync` RPC + 双侧 Group Commit**（`tiering-cluster`）：`RpcMessageType.fromWire()` 静态数组替换 `values()` 枚举克隆（Participant `23.0%` / Gateway `10.3%` / Metadata `8.3%` 分配全部清零）；`MultiRaftEndpoint` 将 `TXN_METADATA`/`TXN_COMMIT` 卸载出 Netty EventLoop；`TransactionMetadataService` 与 `RegionCommitLog` 双侧实现严格 Leader-Follower Group Commit 合并单次 `fsync`（100% 保持返回即落盘与 `ADR-0350` `ENOSPC` 真实失败语义）；四节点分布式 `SET c=16` 吞吐 `+77.7%`（`157 → 279 ops/s`，P50 `-47.4%`）、`MIX50 c=16` `+92.7%`（`301 → 580 ops/s`，P50 `-53.6%`）；
+  - **`console-server` `jarmode=tools` 解压布局与 JDK 25 JEP 514 AOT Cache 就绪**（`console-server/Dockerfile`）：在 `$BUILDPLATFORM` 构建期解压 Spring Boot JAR（零 QEMU 跨架构安全），即刻降低稳态 `VmRSS -4.3%`，且生产环境无需重打镜像即可通过 `JAVA_OPTS` 启用 JEP 514 AOT Cache 实现冷启动 `-48.1%`（`6.66s → 3.45s`）与 RSS `-8.2%`。
+
+### Fixed & Verified
+
+- **根治 `ConcurrencyBenchmarkTest.shardedBeatsSingleExecutor` 4-vCPU 抖动**：改为预填充 16K 键 + 预编码键表 + 按 CPU 核数自适应分片与 3 轮中位数对比（实测恢复至 `1.23x`）；
+- **完成 `v7.0.0` 跨特性组合栈 A/B 零 Mock 全链路验收**（[v7.0.0-combo-connectivity-report.md](docs/testing/v7.0.0-combo-connectivity-report.md)）：实证 TLSv1.3 + AUTH + Dex OIDC PKCE + HA Nginx SSE + `tkv_` API Key RBAC + `io_uring_direct` WAL + RustFS S3 PITR 毁容恢复 100% 字节一致、默认 Docker Seccomp 双栈静默降级、跨副本 `1,290 ms` 主动踢断活跃 SSE；
+- **网络传输选型实证备注**：Linux 6.18 高并发流水线（`GET c=64 P=16`）压测再次印证网络层默认 `epoll`（稳跑 `1.04M–1.11M ops/s`、`0` 错误）为最优稳态选择，`netty-incubator-transport-native-io_uring` 继续保持显式 Opt-in（WAL 持久化层则采用纯标准 Java 25 FFM `wal.io-mode=io_uring_direct`）。
+
 ## [7.0.0] - 2026-12-07
 
 ### Changed (Breaking)
