@@ -588,6 +588,26 @@ jobs:
           trivyignores: .trivyignore
           severity: "CRITICAL,HIGH"
 
+  multiarch-build-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up QEMU (arm64 runtime stage only; zero QEMU mvn/npm compile)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Dry-run multi-arch (linux/amd64,linux/arm64) build across all 4 images
+        run: |
+          set -euo pipefail
+          # 不带 --load / --push：buildx --load 仅支持单平台，此处校验双架构全量分层组装不回归且不污染 GHCR（ADR-0385）
+          docker buildx build --platform linux/amd64,linux/arm64 -t tiering-kv:multiarch-check -f deploy/Dockerfile .
+          docker buildx build --platform linux/amd64,linux/arm64 -t tiering-kv-operator:multiarch-check -f deploy/Dockerfile.operator .
+          docker buildx build --platform linux/amd64,linux/arm64 -t tiering-kv-console-server:multiarch-check -f console-server/Dockerfile console-server
+          docker buildx build --platform linux/amd64,linux/arm64 -t tiering-kv-console-web:multiarch-check -f console-web/Dockerfile console-web
+
   docker-compose-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 25

@@ -1,4 +1,4 @@
-FROM maven:3.9-eclipse-temurin-21 AS build
+FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /build
 # 构建期走阿里云镜像：本机网络直连 Maven Central 返回 403（CDN 限流）
 COPY deploy/maven-settings.xml /tmp/maven-settings.xml

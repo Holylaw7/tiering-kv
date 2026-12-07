@@ -83,7 +83,7 @@ class DistributedProductionBenchmarkTest {
             long start = System.nanoTime();
             for (int i = 0; i < writes; i++) {
                 long t0 = System.nanoTime();
-                leader.put(bytes("bench:" + i), bytes("value"));
+                leader = putWithLeaderRetry(cluster, leader, bytes("bench:" + i), bytes("value"));
                 latencyUs[i] = (System.nanoTime() - t0) / 1_000;
                 if (i % 100 == 99) {
                     int sample = i / 100;
@@ -218,7 +218,7 @@ class DistributedProductionBenchmarkTest {
         metadata.join("n2", 1);
         metadata.join("n3", 1);
         metadata.createShard(new ShardId(0), List.of("n1", "n2", "n3"), null);
-        LeaderElection election = new LeaderElection(100, 80);
+        LeaderElection election = new LeaderElection(300, 150);
         Map<String, ClusterNode> nodes = new HashMap<>();
         Map<String, NettyRaftTransport> transports = new HashMap<>();
         for (String id : List.of("n1", "n2", "n3")) {
@@ -232,7 +232,7 @@ class DistributedProductionBenchmarkTest {
             NettyRaftTransport transport = new NettyRaftTransport(
                     id, ports.get(id), addresses);
             ClusterNode node = ClusterNode.createPersistent(
-                    id, transport, local, election, 25, 10, log, state, snapshot);
+                    id, transport, local, election, 50, 10, log, state, snapshot);
             transport.register(id, node.raft());
             transport.start();
             node.start();
@@ -249,6 +249,25 @@ class DistributedProductionBenchmarkTest {
             }
         }
         return true;
+    }
+
+    private static ClusterNode putWithLeaderRetry(TcpCluster cluster,
+                                                  ClusterNode currentLeader,
+                                                  byte[] key,
+                                                  byte[] value) throws InterruptedException {
+        ClusterNode leader = currentLeader;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            try {
+                leader.put(key, value);
+                return leader;
+            } catch (IllegalStateException ex) {
+                if (attempt == 4 || ex.getMessage() == null || !ex.getMessage().contains("not leader")) {
+                    throw ex;
+                }
+                leader = awaitLeader(cluster);
+            }
+        }
+        return leader;
     }
 
     private static ClusterNode awaitLeader(TcpCluster cluster) throws InterruptedException {

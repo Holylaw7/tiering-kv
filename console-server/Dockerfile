@@ -1,5 +1,5 @@
 # 控制面后端（Spring Boot 4.2 / JDK 21）
-FROM maven:3.9-eclipse-temurin-21 AS build
+FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /build
 # 构建期走阿里云镜像：本机网络直连 Maven Central 返回 403
 COPY maven-settings.xml /tmp/maven-settings.xml
