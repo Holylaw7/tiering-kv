@@ -185,3 +185,108 @@ Fail-closed guards for data-plane TLS and AUTH (ADR-0383):
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+Authoritative single-node TSO endpoint for mode=cluster (ADR-0386 / ADR-0388).
+Defaults to <fullname>-meta-0.<fullname>-meta so multi-replica metadata StatefulSets never split-brain TSO allocation.
+*/}}
+{{- define "tiering-kv.clusterTsoNode" -}}
+{{- if .Values.tieringKv.cluster.tsoNode -}}
+{{- .Values.tieringKv.cluster.tsoNode -}}
+{{- else -}}
+{{- $full := include "tiering-kv.fullname" . -}}
+{{- printf "%s-meta-0.%s-meta" $full $full -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Cluster PITR logical clusterId (defaults to release fullname).
+*/}}
+{{- define "tiering-kv.clusterPitrClusterId" -}}
+{{- if .Values.tieringKv.cluster.pitr.clusterId -}}
+{{- .Values.tieringKv.cluster.pitr.clusterId -}}
+{{- else -}}
+{{- include "tiering-kv.fullname" . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Cluster PITR S3 credentials Secret name.
+*/}}
+{{- define "tiering-kv.clusterPitrSecretName" -}}
+{{- if .Values.tieringKv.cluster.pitr.s3.existingSecret -}}
+{{- .Values.tieringKv.cluster.pitr.s3.existingSecret -}}
+{{- else -}}
+{{- printf "%s-cluster-pitr-secret" (include "tiering-kv.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Fail-closed guards for distributed mode=cluster PITR (Wave 7C / ADR-0388):
+1) backend=s3 requires endpoint, bucket, and either existingSecret or both accessKey and secretKey;
+2) backend=local requires localDir;
+3) any other backend fails template rendering.
+*/}}
+{{- define "tiering-kv.validateClusterPitr" -}}
+{{- if and .Values.tieringKv.enabled (eq .Values.tieringKv.mode "cluster") .Values.tieringKv.cluster.pitr.enabled -}}
+{{- $pitr := .Values.tieringKv.cluster.pitr -}}
+{{- if eq $pitr.backend "s3" -}}
+{{- if empty $pitr.s3.endpoint -}}
+{{- fail "tieringKv.cluster.pitr.enabled=true with backend=s3 requires non-empty tieringKv.cluster.pitr.s3.endpoint" -}}
+{{- end -}}
+{{- if empty $pitr.s3.bucket -}}
+{{- fail "tieringKv.cluster.pitr.enabled=true with backend=s3 requires non-empty tieringKv.cluster.pitr.s3.bucket" -}}
+{{- end -}}
+{{- if and (empty $pitr.s3.existingSecret) (or (empty $pitr.s3.accessKey) (empty $pitr.s3.secretKey)) -}}
+{{- fail "tieringKv.cluster.pitr.enabled=true with backend=s3 requires either tieringKv.cluster.pitr.s3.existingSecret or both accessKey and secretKey" -}}
+{{- end -}}
+{{- else if eq $pitr.backend "local" -}}
+{{- if empty $pitr.localDir -}}
+{{- fail "tieringKv.cluster.pitr.enabled=true with backend=local requires non-empty tieringKv.cluster.pitr.localDir" -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "unsupported tieringKv.cluster.pitr.backend: %s (expected s3 or local)" $pitr.backend) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Shared cluster PITR environment variables injected into meta, storage and gateway containers.
+*/}}
+{{- define "tiering-kv.clusterPitrEnv" -}}
+- name: TIERING_CLUSTER_PITR_ENABLED
+  value: "true"
+- name: TIERING_CLUSTER_ID
+  value: {{ include "tiering-kv.clusterPitrClusterId" . | quote }}
+- name: TIERING_CLUSTER_PITR_BACKEND
+  value: {{ .Values.tieringKv.cluster.pitr.backend | quote }}
+- name: TIERING_CLUSTER_PITR_TIMEOUT_SECONDS
+  value: {{ .Values.tieringKv.cluster.pitr.timeoutSeconds | int64 | quote }}
+{{- if eq .Values.tieringKv.cluster.pitr.backend "local" }}
+- name: TIERING_CLUSTER_PITR_LOCAL_DIR
+  value: {{ .Values.tieringKv.cluster.pitr.localDir | quote }}
+{{- else if eq .Values.tieringKv.cluster.pitr.backend "s3" }}
+- name: TIERING_CLUSTER_PITR_S3_ENDPOINT
+  value: {{ .Values.tieringKv.cluster.pitr.s3.endpoint | quote }}
+- name: TIERING_CLUSTER_PITR_S3_REGION
+  value: {{ .Values.tieringKv.cluster.pitr.s3.region | quote }}
+- name: TIERING_CLUSTER_PITR_S3_BUCKET
+  value: {{ .Values.tieringKv.cluster.pitr.s3.bucket | quote }}
+- name: TIERING_CLUSTER_PITR_S3_PREFIX
+  value: {{ .Values.tieringKv.cluster.pitr.s3.prefix | quote }}
+- name: TIERING_CLUSTER_PITR_S3_PATH_STYLE
+  value: {{ .Values.tieringKv.cluster.pitr.s3.pathStyle | quote }}
+- name: TIERING_CLUSTER_PITR_S3_AUTO_CREATE_BUCKET
+  value: {{ .Values.tieringKv.cluster.pitr.s3.autoCreateBucket | quote }}
+- name: TIERING_CLUSTER_PITR_S3_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "tiering-kv.clusterPitrSecretName" . }}
+      key: access-key
+- name: TIERING_CLUSTER_PITR_S3_SECRET_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "tiering-kv.clusterPitrSecretName" . }}
+      key: secret-key
+{{- end }}
+{{- end }}

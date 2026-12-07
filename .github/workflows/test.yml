@@ -263,6 +263,39 @@ jobs:
           fi
           grep -Fq "caKey" /tmp/helm-mtls-bad.err
 
+          # Wave 7C (ADR-0388): Distributed cluster PITR positive profile & fail-closed negative guards
+          helm template tk-cluster-pitr deploy/helm/tiering-kv \
+            --set tieringKv.mode=cluster \
+            --set tieringKv.cluster.pitr.enabled=true \
+            --set tieringKv.cluster.pitr.clusterId=prod-cluster \
+            --set tieringKv.cluster.pitr.backend=s3 \
+            --set tieringKv.cluster.pitr.s3.endpoint=http://rustfs:9000 \
+            --set tieringKv.cluster.pitr.s3.bucket=tiering-pitr \
+            --set tieringKv.cluster.pitr.s3.accessKey=ak-demo \
+            --set tieringKv.cluster.pitr.s3.secretKey=sk-demo \
+            --set consoleServer.enabled=false \
+            --set consoleWeb.enabled=false >/tmp/helm-cluster-pitr.yaml
+          if helm template tk-cluster-pitr-bad-creds deploy/helm/tiering-kv \
+            --set tieringKv.mode=cluster \
+            --set tieringKv.cluster.pitr.enabled=true \
+            --set tieringKv.cluster.pitr.backend=s3 \
+            --set tieringKv.cluster.pitr.s3.endpoint=http://rustfs:9000 \
+            --set tieringKv.cluster.pitr.s3.bucket=tiering-pitr >/tmp/helm-cluster-pitr-bad.yaml 2>/tmp/helm-cluster-pitr-bad.err; then
+            echo "ERROR: cluster PITR s3 without credentials unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "existingSecret" /tmp/helm-cluster-pitr-bad.err
+          if helm template tk-cluster-pitr-bad-bucket deploy/helm/tiering-kv \
+            --set tieringKv.mode=cluster \
+            --set tieringKv.cluster.pitr.enabled=true \
+            --set tieringKv.cluster.pitr.backend=s3 \
+            --set tieringKv.cluster.pitr.s3.endpoint=http://rustfs:9000 \
+            --set tieringKv.cluster.pitr.s3.existingSecret=ext-s3 >/tmp/helm-cluster-pitr-bad2.yaml 2>/tmp/helm-cluster-pitr-bad2.err; then
+            echo "ERROR: cluster PITR s3 without bucket unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "bucket" /tmp/helm-cluster-pitr-bad2.err
+
           python3 - <<'PY'
           import yaml
 
@@ -433,7 +466,23 @@ jobs:
           assert gw_envs["TIERING_TLS_ENABLED"]["value"] == "true"
           assert gw_envs["TIERING_TLS_CERT_PATH"]["value"] == "/etc/tiering-kv/tls/tls.crt"
           assert gw_envs["TIERING_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"] == "dp-auth-sec"
-          print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)}, s3_pitr={len(s3_pitr)}, tls={len(tls_docs)}, cluster_tls={len(cluster_tls_docs)} manifests")
+          assert gw_envs["TSO_NODE"]["value"] == "tk-cluster-tls-tiering-kv-meta-0.tk-cluster-tls-tiering-kv-meta"
+
+          # Wave 7C (ADR-0388): Cluster PITR Secret + meta/storage/gateway env injection + TSO_NODE routing
+          cluster_pitr_docs = load_docs("/tmp/helm-cluster-pitr.yaml")
+          assert any(d["kind"] == "Secret" and d["metadata"]["name"] == "tk-cluster-pitr-tiering-kv-cluster-pitr-secret" for d in cluster_pitr_docs)
+          for suffix in ("-meta", "-storage", "-gateway"):
+              wl = next(d for d in cluster_pitr_docs if d["kind"] in ("StatefulSet", "Deployment") and d["metadata"]["name"].endswith(suffix))
+              w_envs = {e["name"]: e for e in wl["spec"]["template"]["spec"]["containers"][0]["env"]}
+              assert w_envs["TIERING_CLUSTER_PITR_ENABLED"]["value"] == "true", f"{suffix} missing TIERING_CLUSTER_PITR_ENABLED"
+              assert w_envs["TIERING_CLUSTER_ID"]["value"] == "prod-cluster", f"{suffix} missing TIERING_CLUSTER_ID"
+              assert w_envs["TIERING_CLUSTER_PITR_S3_ENDPOINT"]["value"] == "http://rustfs:9000"
+              assert w_envs["TIERING_CLUSTER_PITR_S3_ACCESS_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "tk-cluster-pitr-tiering-kv-cluster-pitr-secret"
+              assert w_envs["TIERING_CLUSTER_PITR_S3_SECRET_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "tk-cluster-pitr-tiering-kv-cluster-pitr-secret"
+          pitr_cm = next(d for d in cluster_pitr_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+          assert "--tso-node" in pitr_cm["data"]["start.sh"]
+          assert "sk-demo" not in pitr_cm["data"]["start.sh"], "S3 secretKey must never leak into ConfigMap"
+          print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)}, s3_pitr={len(s3_pitr)}, tls={len(tls_docs)}, cluster_tls={len(cluster_tls_docs)}, cluster_pitr={len(cluster_pitr_docs)} manifests")
           PY
       - name: Validate Grafana dashboard, Prometheus alert rules and CycloneDX SBOM
         run: |
