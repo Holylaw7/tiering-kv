@@ -235,18 +235,18 @@ onMounted(async () => {
     </div>
 
     <div class="kpi-grid">
-      <StatCard label="规则总数" :value="rules.length" :hint="`已启用 ${enabledRuleCount} 条`" />
-      <StatCard label="累计告警事件" :value="total" hint="按时间倒序分页" />
+      <StatCard label="规则总数" :value="rules.length" tone="accent" :hint="`已启用 ${enabledRuleCount} 条`" />
+      <StatCard label="累计告警事件" :value="total" tone="indigo" hint="按时间倒序分页" />
       <StatCard
         label="当前页触发中"
         :value="firingInPage"
-        :tone="firingInPage > 0 ? 'danger' : 'default'"
+        :tone="firingInPage > 0 ? 'danger' : 'success'"
         hint="FIRING 状态事件"
       />
       <StatCard
         label="当前页严重级别"
         :value="critInPage"
-        :tone="critInPage > 0 ? 'warn' : 'default'"
+        :tone="critInPage > 0 ? 'warn' : 'terracotta'"
         hint="CRIT 级告警"
       />
     </div>

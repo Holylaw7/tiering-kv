@@ -534,14 +534,14 @@ onUnmounted(stopPolling)
     </div>
 
     <div class="kpi-grid">
-      <StatCard label="备份记录" :value="rows.length" :hint="`成功 ${successCount} 份`" />
+      <StatCard label="备份记录" :value="rows.length" tone="accent" :hint="`成功 ${successCount} 份`" />
       <StatCard
         label="异常 / 运行"
         :value="failedCount"
-        :tone="failedCount > 0 ? 'danger' : 'default'"
+        :tone="failedCount > 0 ? 'danger' : 'terracotta'"
         :hint="rows.some((r) => r.status === 'RUNNING') ? '存在执行中导出任务' : '当前无失败阻塞'"
       />
-      <StatCard label="累计备份体积" :value="formatBytes(totalBackupBytes)" hint="Gzip / JSONL 导出文件" />
+      <StatCard label="累计备份体积" :value="formatBytes(totalBackupBytes)" tone="indigo" hint="Gzip / JSONL 导出文件" />
       <StatCard
         label="物理快照状态"
         :value="
@@ -660,8 +660,8 @@ onUnmounted(stopPolling)
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding: 12px 16px;
-  margin-bottom: 14px;
+  padding: 14px 20px;
+  margin-bottom: 18px;
 }
 
 .checkpoint-meta {
