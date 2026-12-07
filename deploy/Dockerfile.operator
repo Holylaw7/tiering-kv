@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-21 AS build
+FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-25 AS build
 WORKDIR /build
 COPY deploy/maven-settings.xml /tmp/maven-settings.xml
 COPY pom.xml .
@@ -20,7 +20,7 @@ RUN set -e; \
     test -n "$jar"; \
     cp "$jar" /tmp/tiering-operator.jar
 
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:25-jre
 WORKDIR /app
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \

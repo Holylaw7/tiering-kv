@@ -1,6 +1,8 @@
 package io.tieringkv.storage.wal;
 
 import java.io.IOException;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -40,6 +42,10 @@ public final class LogSegment implements AutoCloseable {
     private final int blockSize;
     private final ByteBuffer tailPage;
     private final ByteBuffer directStaging;
+    private final IoUringWalSubmitter ioUringSubmitter;
+    private final long stagingBaseAddr;
+    private Arena directArena;
+    private int directFd;
     private FileChannel channel;
     private long logicalSize;
     private long allocatedSize;
@@ -49,6 +55,10 @@ public final class LogSegment implements AutoCloseable {
             long sequence,
             Path path,
             FileChannel channel,
+            IoUringWalSubmitter ioUringSubmitter,
+            int directFd,
+            Arena directArena,
+            long stagingBaseAddr,
             long logicalSize,
             long allocatedSize,
             boolean directIo,
@@ -60,6 +70,10 @@ public final class LogSegment implements AutoCloseable {
         this.sequence = sequence;
         this.path = path;
         this.channel = channel;
+        this.ioUringSubmitter = ioUringSubmitter;
+        this.directFd = directFd;
+        this.directArena = directArena;
+        this.stagingBaseAddr = stagingBaseAddr;
         this.logicalSize = logicalSize;
         this.allocatedSize = allocatedSize;
         this.directIo = directIo;
@@ -71,7 +85,7 @@ public final class LogSegment implements AutoCloseable {
     }
 
     public static LogSegment openOrCreate(Path directory, long sequence) throws IOException {
-        return openOrCreate(directory, sequence, WALConfig.IoMode.NIO, 0L);
+        return openOrCreate(directory, sequence, WALConfig.IoMode.NIO, 0L, null);
     }
 
     public static LogSegment openOrCreate(
@@ -79,14 +93,24 @@ public final class LogSegment implements AutoCloseable {
             long sequence,
             WALConfig.IoMode ioMode,
             long preallocateBytes) throws IOException {
+        return openOrCreate(directory, sequence, ioMode, preallocateBytes, null);
+    }
+
+    static LogSegment openOrCreate(
+            Path directory,
+            long sequence,
+            WALConfig.IoMode ioMode,
+            long preallocateBytes,
+            IoUringWalSubmitter ioUringSubmitter) throws IOException {
         Path path = directory.resolve(String.format("%06d.log", sequence));
         boolean existed = Files.exists(path);
         long physicalSize = existed ? Files.size(path) : 0L;
 
         int blockSize = probeBlockSize(directory);
+        boolean wantIoUring = ioMode == WALConfig.IoMode.IO_URING_DIRECT && ioUringSubmitter != null;
         // AUTO 默认采用 NIO FileChannel + 预分配 + fdatasync（实测 ALWAYS 下较 O_DIRECT 快 1.8x，
         // EVERY_SEC 吞吐最优）；显式配置 ioMode=DIRECT 时启用 Linux O_DIRECT 4KB 对齐写（最优长尾毛刺）
-        boolean wantDirect = ioMode == WALConfig.IoMode.DIRECT && DIRECT_OPEN_OPTION != null;
+        boolean wantDirect = !wantIoUring && ioMode == WALConfig.IoMode.DIRECT && DIRECT_OPEN_OPTION != null;
 
         // 先计算既有文件的逻辑有效末尾（若曾预分配或 O_DIRECT 写过零尾，避免把零填充算作有效偏移）
         long logicalSize = physicalSize > 0 ? findLogicalEnd(path, physicalSize) : 0L;
@@ -100,6 +124,36 @@ public final class LogSegment implements AutoCloseable {
                 physicalSize = targetBytes;
             }
             didPreallocate = true;
+        }
+
+        if (wantIoUring) {
+            Arena directArena = Arena.ofShared();
+            int directFd = -1;
+            boolean opened = false;
+            try {
+                MemorySegment stagingSeg = directArena.allocate(DIRECT_STAGING_CAPACITY, blockSize);
+                ByteBuffer staging = stagingSeg.asByteBuffer();
+                ByteBuffer tailPage = ByteBuffer.allocateDirect(blockSize);
+                int tailLen = (int) (logicalSize & (blockSize - 1));
+                if (tailLen > 0) {
+                    loadTailPage(path, logicalSize - tailLen, tailLen, tailPage);
+                }
+                directFd = ioUringSubmitter.openDirectWrite(path);
+                boolean metaSynced = existed || didPreallocate;
+                LogSegment segment = new LogSegment(
+                        sequence, path, null, ioUringSubmitter, directFd, directArena, stagingSeg.address(),
+                        logicalSize, physicalSize, true, didPreallocate,
+                        blockSize, tailPage, staging, metaSynced);
+                opened = true;
+                return segment;
+            } finally {
+                if (!opened) {
+                    if (directFd >= 0) {
+                        ioUringSubmitter.closeFd(directFd);
+                    }
+                    directArena.close();
+                }
+            }
         }
 
         FileChannel ch = null;
@@ -159,8 +213,13 @@ public final class LogSegment implements AutoCloseable {
         }
         boolean metaSynced = existed || didPreallocate || !effectiveDirect;
         return new LogSegment(
-                sequence, path, ch, logicalSize, physicalSize, effectiveDirect, didPreallocate,
+                sequence, path, ch, null, -1, null, 0L,
+                logicalSize, physicalSize, effectiveDirect, didPreallocate,
                 blockSize, tailPage, staging, metaSynced);
+    }
+
+    boolean supportsAtomicDsyncWrite() {
+        return ioUringSubmitter != null;
     }
 
     public void append(byte[] record) throws IOException {
@@ -169,10 +228,24 @@ public final class LogSegment implements AutoCloseable {
 
     /** 零拷贝追加写（接受堆外 DirectByteBuffer 或堆内 ByteBuffer，写入 [position, limit) 全部字节）。 */
     public void append(ByteBuffer src) throws IOException {
+        appendInternal(src, false);
+    }
+
+    /** 原子写盘并持久化（io_uring_direct 模式下单 SQE IORING_OP_WRITE + RWF_DSYNC，零额外 FSYNC）。 */
+    void appendAndSync(ByteBuffer src) throws IOException {
+        if (ioUringSubmitter != null) {
+            appendInternal(src, true);
+        } else {
+            appendInternal(src, false);
+            force();
+        }
+    }
+
+    private void appendInternal(ByteBuffer src, boolean dsync) throws IOException {
         if (!src.hasRemaining()) {
             return;
         }
-        if (channel == null) {
+        if (channel == null && directFd < 0) {
             throw new java.nio.channels.ClosedChannelException();
         }
         if (preallocated && logicalSize + src.remaining() > allocatedSize) {
@@ -183,7 +256,7 @@ public final class LogSegment implements AutoCloseable {
             metadataSynced = true;
         }
         if (directIo) {
-            appendDirect(src);
+            appendDirect(src, dsync);
             return;
         }
         long pos = logicalSize;
@@ -204,7 +277,7 @@ public final class LogSegment implements AutoCloseable {
         }
     }
 
-    private void appendDirect(ByteBuffer src) throws IOException {
+    private void appendDirect(ByteBuffer src, boolean dsync) throws IOException {
         int mask = blockSize - 1;
         while (src.hasRemaining()) {
             int chunkStart = src.position();
@@ -234,12 +307,30 @@ public final class LogSegment implements AutoCloseable {
 
             long writePos = alignedBase;
             try {
-                while (directStaging.hasRemaining()) {
-                    int written = channel.write(directStaging, writePos);
-                    if (written <= 0) {
-                        throw new IOException("WAL O_DIRECT short write (0 bytes) for " + path);
+                if (ioUringSubmitter != null) {
+                    boolean chunkDsync = dsync && !src.hasRemaining();
+                    int offset = 0;
+                    while (offset < paddedLen) {
+                        int written = ioUringSubmitter.writeDirect(
+                                directFd,
+                                stagingBaseAddr + offset,
+                                paddedLen - offset,
+                                writePos,
+                                chunkDsync);
+                        if (written <= 0) {
+                            throw new IOException("WAL io_uring O_DIRECT short write (0 bytes) for " + path);
+                        }
+                        offset += written;
+                        writePos += written;
                     }
-                    writePos += written;
+                } else {
+                    while (directStaging.hasRemaining()) {
+                        int written = channel.write(directStaging, writePos);
+                        if (written <= 0) {
+                            throw new IOException("WAL O_DIRECT short write (0 bytes) for " + path);
+                        }
+                        writePos += written;
+                    }
                 }
             } catch (IOException ex) {
                 src.position(chunkStart);
@@ -265,6 +356,18 @@ public final class LogSegment implements AutoCloseable {
 
     /** 持久化刷盘：段元数据已固化时走 fdatasync（force(false)），减少文件系统日志写放大。 */
     public void force() throws IOException {
+        if (ioUringSubmitter != null) {
+            if (directFd < 0) {
+                throw new java.nio.channels.ClosedChannelException();
+            }
+            if (!metadataSynced) {
+                ioUringSubmitter.fsync(directFd, false);
+                metadataSynced = true;
+            } else {
+                ioUringSubmitter.fsync(directFd, true);
+            }
+            return;
+        }
         if (!metadataSynced) {
             channel.force(true);
             metadataSynced = true;
@@ -275,6 +378,14 @@ public final class LogSegment implements AutoCloseable {
 
     /** 强制含元数据完整 fsync（段滚动/关闭前使用）。 */
     public void forceMetadata() throws IOException {
+        if (ioUringSubmitter != null) {
+            if (directFd < 0) {
+                throw new java.nio.channels.ClosedChannelException();
+            }
+            ioUringSubmitter.fsync(directFd, false);
+            metadataSynced = true;
+            return;
+        }
         channel.force(true);
         metadataSynced = true;
     }
@@ -301,6 +412,9 @@ public final class LogSegment implements AutoCloseable {
     }
 
     public String ioBackendName() {
+        if (ioUringSubmitter != null) {
+            return "io_uring-direct";
+        }
         return directIo ? "nio-direct" : "nio";
     }
 
@@ -309,6 +423,14 @@ public final class LogSegment implements AutoCloseable {
         if (channel != null) {
             channel.close();
             channel = null;
+        }
+        if (directFd >= 0 && ioUringSubmitter != null) {
+            ioUringSubmitter.closeFd(directFd);
+            directFd = -1;
+        }
+        if (directArena != null) {
+            directArena.close();
+            directArena = null;
         }
     }
 

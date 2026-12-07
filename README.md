@@ -4,10 +4,10 @@
 > 内存/磁盘分层 + 分布式事务 + 多模型值 + 向量检索 + SQL + 云原生运行时，
 > 配套 **Vue 3 + Spring Boot 的 Web 运维管理平台**（前后端分离）。
 
-**版本：v6.9.0（2026-12-07）** · **约 6,880+ 个内核测试方法 + 95+ 项 Operator 测试 + 343 项控制面测试（JaCoCo 分支覆盖率 ≥ 72%）+ 94 项 Vitest + 9 组 Playwright E2E + 真实 CNCF Dex `v2.45.1` OIDC PKCE & API Key E2E + RustFS 真实 S3 单机 & 分布式跨 Region PITR 灾难恢复 E2E + 双副本 HA 混合压测与跨副本 SSE 吊销实测（0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双架构 `amd64/arm64` Buildx 门禁 + 真实 kind Helm（TLS/AUTH/CA 探测）& 分布式 `mode=cluster`（含 RustFS S3 PITR 灾难恢复 Job）全生命周期 E2E + 真实 kind Operator（含 `:8088/metrics`）6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
+**版本：v7.0.0（2026-12-07）** · **约 6,890+ 个内核测试方法 + 95+ 项 Operator 测试 + 343 项控制面测试（JaCoCo 分支覆盖率 ≥ 72%）+ 94 项 Vitest + 9 组 Playwright E2E + 纯 Java 25 FFM 跨分片集中式 `O_DIRECT` `io_uring` WAL（16 分片 `ALWAYS` 实测 `3.85×` / P50 `-75.3%` + 两级探针无感降级）+ 真实 CNCF Dex `v2.45.1` OIDC PKCE & API Key E2E + RustFS 真实 S3 单机 & 分布式跨 Region PITR 灾难恢复 E2E + 双副本 HA 混合压测与跨副本 SSE 吊销实测（0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双架构 `amd64/arm64` Buildx 门禁 + 真实 kind Helm（TLS/AUTH/CA 探测）& 分布式 `mode=cluster`（含 RustFS S3 PITR 灾难恢复 Job）全生命周期 E2E + 真实 kind Operator（含 `:8088/metrics`）6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
 docs/testing/measurement-conventions.md)） ·
 技术债 **全量清零**（含 `TD-085` 关闭、`TD-094 v2` Precision Light 重构、`.trivyignore` `0` 例外） ·
-JDK 21 · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 26/26 门禁全绿
+JDK 25 LTS（JDK 21 维护分支：`release/6.9`） · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 26/26 门禁全绿
 （build / test（三分片 + `docker-compose-oidc-e2e` 真实 Dex + `helm-and-observability-lint` + `security-scan` 零例外 Trivy + `container-image-scan` 4 镜像 0 CVE + `multiarch-build-check` `amd64/arm64`）/ transaction-e2e（含 `helm-kind-e2e`、`helm-cluster-kind-e2e`、`helm-cluster-pitr-kind-e2e` 与 `operator-kind-e2e`）/
 release：Benchmark + Trivy 零例外 0 漏洞 + 4 套 `amd64/arm64` 双架构 GHCR 镜像 + `oci://ghcr.io/holylaw7/charts` Helm Chart + CycloneDX 1.5 SBOM 发布）
 
@@ -21,7 +21,7 @@ release：Benchmark + Trivy 零例外 0 漏洞 + 4 套 `amd64/arm64` 双架构 G
 
 ## 快速开始
 
-前置：JDK 21 + Maven 3.9。
+前置：JDK 25 LTS + Maven 3.9（JDK 21 存量环境请使用 `release/6.9` 维护分支）。
 
 ```bash
 # 全量测试（benchmark 组由 release 门禁显式执行）

@@ -25,7 +25,7 @@ wal:
   max-segment-bytes: 67108864
   # v6.5.0 Sharded WAL + 批聚合 + 预分配/fdatasync/O_DIRECT 配置
   shards: 16
-  io-mode: auto        # auto | nio | direct（auto 走预分配+fdatasync 最优均衡；direct 启用 Linux O_DIRECT 4KB 对齐写）
+  io-mode: auto        # auto | nio | direct | io_uring_direct（auto 默认预分配+fdatasync；io_uring_direct 启用跨分片集中式 O_DIRECT io_uring 环并支持两级无感降级）
   preallocate: true    # 预分配段文件以消除追加写变更 inode.i_size 引发的元数据刷盘
   batch-max-entries: 64
   # Wave 4 K3-2 / K3-3 WAL 与基线快照双后端连续归档配置（ADR-0377 / ADR-0378，默认关闭）

@@ -15,13 +15,13 @@ tieringKv:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv
-    tag: v6.9.0
+    tag: v7.0.0
   # 网络传输一等配置（ADR-0379）：auto（默认，epoll -> nio，永不隐式开启 io_uring）| io_uring | epoll | nio
   # 模板会自动拼接 -Dtieringkv.transport=<transport> 到 JAVA_OPTS；
   # 如显式设为 io_uring，需在 Linux 5.10+ 节点配置自定义 seccompProfile 放行 io_uring_setup/enter/register 并核验 RLIMIT_MEMLOCK，
   # 不满足条件时自动安全降级至 epoll -> nio（可通过 RESP `INFO server` 的 io_transport* 字段核验）。
   transport: "auto"
-  javaOpts: "-XX:+UseZGC -XX:+ZGenerational -Dio.netty.allocator.type=pooled -Xmx1g"
+  javaOpts: "-XX:+UseZGC -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow -Xmx1g"
   ports:
     resp: 6379
     management: 9100
@@ -63,6 +63,7 @@ tieringKv:
     wal:
       maxSegmentBytes: 67108864
       shards: 16
+      # auto | nio | direct | io_uring_direct（默认 auto；io_uring_direct 需 Linux 5.10+ 放行 io_uring 与直写存储卷，不满足时自动降级 NIO）
       ioMode: auto
       preallocate: true
       batchMaxEntries: 64
@@ -152,7 +153,7 @@ consoleServer:
   springdocEnabled: false
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-server
-    tag: v6.9.0
+    tag: v7.0.0
   javaOpts: "-XX:MaxRAMPercentage=75"
   service:
     type: ClusterIP
@@ -279,7 +280,7 @@ consoleWeb:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-web
-    tag: v6.9.0
+    tag: v7.0.0
   service:
     type: ClusterIP
     port: 80
@@ -325,7 +326,7 @@ operator:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-operator
-    tag: v6.9.0
+    tag: v7.0.0
   javaOpts: "-XX:MaxRAMPercentage=70.0"
   healthPort: 8088
   leaderElection: true

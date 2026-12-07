@@ -82,6 +82,16 @@ public record WALConfig(
         /** 标准 FileChannel 堆外 DirectByteBuffer 直写。 */
         NIO,
         /** 显式启用 Linux ExtendedOpenOption.DIRECT 4KB 对齐直写（极致长尾抖动收敛），不支持时自动回退 NIO。 */
-        DIRECT
+        DIRECT,
+        /** 显式启用跨分片集中式 O_DIRECT + io_uring 批量提交环（Linux 5.10+，自动两级无感降级 NIO，ADR-0393）。 */
+        IO_URING_DIRECT;
+
+        /** 解析配置字符串（同时接受 {@code io_uring_direct} 与 {@code io-uring-direct}）。 */
+        public static IoMode parse(String raw) {
+            if (raw == null || raw.isBlank()) {
+                throw new IllegalArgumentException("wal.io-mode cannot be blank");
+            }
+            return IoMode.valueOf(raw.trim().toUpperCase(Locale.ROOT).replace('-', '_'));
+        }
     }
 }

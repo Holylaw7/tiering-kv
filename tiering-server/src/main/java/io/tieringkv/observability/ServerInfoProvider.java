@@ -330,8 +330,20 @@ public final class ServerInfoProvider {
             long batches = walManager.groupCommitBatches();
             long records = walManager.groupCommitRecords();
             double avgBatch = batches == 0 ? 0.0 : (double) records / batches;
+            long ringSubs = walManager.ioUringSubmissionsTotal();
+            long ringSqes = walManager.ioUringSqesTotal();
+            double ringAvgBatch = ringSubs == 0 ? 0.0 : (double) ringSqes / ringSubs;
             sb.append("wal_shards:").append(walManager.shardCount()).append("\r\n")
                     .append("wal_io_backend:").append(walManager.activeIoBackend()).append("\r\n")
+                    .append("wal_io_mode_configured:")
+                    .append(walManager.configuredIoMode().name().toLowerCase(Locale.ROOT)).append("\r\n")
+                    .append("wal_io_mode_active:").append(walManager.activeIoMode()).append("\r\n")
+                    .append("wal_io_fallback_reason:").append(walManager.ioFallbackReason()).append("\r\n")
+                    .append("wal_iouring_submissions_total:").append(ringSubs).append("\r\n")
+                    .append("wal_iouring_sqes_total:").append(ringSqes).append("\r\n")
+                    .append("wal_iouring_avg_batch_size:")
+                    .append(String.format(Locale.ROOT, "%.2f", ringAvgBatch)).append("\r\n")
+                    .append("wal_iouring_ring_depth:").append(walManager.ioUringRingDepth()).append("\r\n")
                     .append("wal_preallocate:").append(walManager.preallocateEnabled() ? 1 : 0).append("\r\n")
                     .append("wal_fsync_policy:").append(walManager.fsyncPolicy().name()).append("\r\n")
                     .append("wal_write_batches:").append(batches).append("\r\n")

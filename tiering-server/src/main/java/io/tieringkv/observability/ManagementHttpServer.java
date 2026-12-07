@@ -135,6 +135,17 @@ public final class ManagementHttpServer implements AutoCloseable {
             sb.append("# TYPE tieringkv_wal_io_backend gauge\n");
             sb.append("tieringkv_wal_io_backend{backend=\"").append(walManager.activeIoBackend())
                     .append("\",preallocate=\"").append(walManager.preallocateEnabled()).append("\"} 1\n");
+            gauge(sb, "tieringkv_wal_iouring_active", "Whether centralized io_uring_direct WAL ring is active",
+                    walManager.isIoUringActive() ? 1L : 0L);
+            counter(sb, "tieringkv_wal_iouring_submissions_total",
+                    "Total io_uring_enter batch submissions from centralized WAL ring",
+                    walManager.ioUringSubmissionsTotal());
+            counter(sb, "tieringkv_wal_iouring_sqes_total",
+                    "Total io_uring SQEs submitted across all WAL shards",
+                    walManager.ioUringSqesTotal());
+            gauge(sb, "tieringkv_wal_iouring_ring_depth",
+                    "Configured SQ/CQ ring depth of centralized WAL io_uring submitter",
+                    walManager.ioUringRingDepth());
             counter(sb, "tieringkv_wal_write_batches_total", "Total WAL write batches submitted", batches);
             counter(sb, "tieringkv_wal_write_records_total", "Total WAL records written", records);
             gauge(sb, "tieringkv_wal_avg_batch_size", "Average WAL records per write batch", avgBatch);

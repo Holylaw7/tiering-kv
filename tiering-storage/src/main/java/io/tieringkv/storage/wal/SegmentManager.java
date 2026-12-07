@@ -20,29 +20,44 @@ public final class SegmentManager implements AutoCloseable {
     private final Path directory;
     private final WALConfig.IoMode ioMode;
     private final long preallocateBytes;
+    private final IoUringWalSubmitter ioUringSubmitter;
     private LogSegment current;
     private long nextSequence;
 
     public SegmentManager(Path directory) throws IOException {
-        this(directory, WALConfig.IoMode.NIO, 0L);
+        this(directory, WALConfig.IoMode.NIO, 0L, null);
     }
 
     public SegmentManager(WALConfig shardConfig) throws IOException {
+        this(shardConfig, null);
+    }
+
+    SegmentManager(WALConfig shardConfig, IoUringWalSubmitter ioUringSubmitter) throws IOException {
         this(shardConfig.directory(),
                 shardConfig.ioMode(),
                 shardConfig.preallocateSegments()
                         ? Math.min(shardConfig.maxSegmentBytes(), MAX_PREALLOC_BYTES)
-                        : 0L);
+                        : 0L,
+                ioUringSubmitter);
     }
 
     public SegmentManager(Path directory, WALConfig.IoMode ioMode, long preallocateBytes) throws IOException {
+        this(directory, ioMode, preallocateBytes, null);
+    }
+
+    SegmentManager(
+            Path directory,
+            WALConfig.IoMode ioMode,
+            long preallocateBytes,
+            IoUringWalSubmitter ioUringSubmitter) throws IOException {
         this.directory = directory;
         this.ioMode = ioMode == null ? WALConfig.IoMode.NIO : ioMode;
         this.preallocateBytes = Math.max(0L, preallocateBytes);
+        this.ioUringSubmitter = ioUringSubmitter;
         Files.createDirectories(directory);
         List<Long> existing = listSegments();
         long start = existing.isEmpty() ? 1 : existing.get(existing.size() - 1);
-        this.current = LogSegment.openOrCreate(directory, start, this.ioMode, this.preallocateBytes);
+        this.current = LogSegment.openOrCreate(directory, start, this.ioMode, this.preallocateBytes, ioUringSubmitter);
         this.nextSequence = start + 1;
     }
 
@@ -54,7 +69,7 @@ public final class SegmentManager implements AutoCloseable {
     public void rotate() throws IOException {
         current.forceMetadata();
         current.close();
-        current = LogSegment.openOrCreate(directory, nextSequence++, ioMode, preallocateBytes);
+        current = LogSegment.openOrCreate(directory, nextSequence++, ioMode, preallocateBytes, ioUringSubmitter);
     }
 
     public List<Long> listSegments() throws IOException {
