@@ -42,6 +42,7 @@ public final class TieringKVOperator implements AutoCloseable {
     private final ActionApplier applier;
     private final String watchNamespace;
     private final OperatorLeaderElector leaderElector;
+    private final OperatorMetrics metrics;
     private final ConcurrentHashMap<String, KeyLock> resourceLocks =
             new ConcurrentHashMap<>();
     private final CountDownLatch stopped = new CountDownLatch(1);
@@ -86,6 +87,21 @@ public final class TieringKVOperator implements AutoCloseable {
                 ? null : watchNamespace.trim();
         this.leaderElector = leaderElector;
         this.reconciler = new TieringKVReconciler();
+        this.metrics = new OperatorMetrics(
+                this::isLeaderActive,
+                this.reconciler::trackedMachineCount,
+                this::trackedLockCount);
+    }
+
+    public OperatorMetrics metrics() {
+        return metrics;
+    }
+
+    private boolean isLeaderActive() {
+        if (closed.get()) {
+            return false;
+        }
+        return leaderElector == null ? watching.get() : leaderElector.isLeader();
     }
 
     public String watchNamespace() {
@@ -220,6 +236,7 @@ public final class TieringKVOperator implements AutoCloseable {
     /** 同步 reconcile（每 CR 串行互斥）：计划 → 执行动作 → 状态回写。 */
     public K8sTieringKVCluster reconcileNow(
             K8sTieringKVCluster resource) {
+        long startNanos = System.nanoTime();
         String key = lockKey(resource);
         KeyLock keyLock = acquireKeyLock(key);
         boolean deleting = false;
@@ -235,6 +252,7 @@ public final class TieringKVOperator implements AutoCloseable {
             for (io.tieringkv.operator.OperatorAction action :
                     result.actions()) {
                 applier.apply(resource, action);
+                metrics.recordAction(action.type().name());
             }
             resource.setStatus(result.status());
             if (isDeleting(resource)) {
@@ -245,7 +263,11 @@ public final class TieringKVOperator implements AutoCloseable {
             } else if (!statusEquals(previousStatus, result.status())) {
                 client.updateStatus(resource);
             }
+            metrics.recordReconcileSuccess(System.nanoTime() - startNanos);
             return resource;
+        } catch (RuntimeException | Error ex) {
+            metrics.recordReconcileError(System.nanoTime() - startNanos);
+            throw ex;
         } finally {
             // v6.5.1 P1-28：严格先 unlock() 再在 computeIfPresent 中按引用计数归零安全摘除锁条目
             keyLock.lock.unlock();
@@ -461,7 +483,7 @@ public final class TieringKVOperator implements AutoCloseable {
                     watchNs,
                     elector);
             healthServer = healthPort > 0
-                    ? new OperatorHealthServer(healthPort, operator::isReady)
+                    ? new OperatorHealthServer(healthPort, operator::isReady, operator.metrics()::renderPrometheus)
                     : null;
             TieringKVOperator hookOperator = operator;
             OperatorHealthServer hookHealth = healthServer;

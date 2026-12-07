@@ -293,6 +293,16 @@ jobs:
           for expected in ("PodDisruptionBudget", "Ingress", "ServiceMonitor", "PrometheusRule", "ClusterRole", "Role", "RoleBinding", "NetworkPolicy"):
               assert expected in ha_kinds, f"Missing {expected} in HA Helm output"
 
+          # Wave 6B (ADR-0384): Operator Service, ServiceMonitor & PrometheusRule alerts
+          ha_names = {(d["kind"], d["metadata"]["name"]) for d in ha}
+          assert ("Service", "tk-ha-tiering-kv-operator") in ha_names, "Missing Operator Service in HA profile"
+          assert ("ServiceMonitor", "tk-ha-tiering-kv-operator") in ha_names, "Missing Operator ServiceMonitor in HA profile"
+          op_sm = next(d for d in ha if d["kind"] == "ServiceMonitor" and d["metadata"]["name"] == "tk-ha-tiering-kv-operator")
+          assert op_sm["spec"]["endpoints"][0]["port"] == "health" and op_sm["spec"]["endpoints"][0]["path"] == "/metrics"
+          prom_rule = next(d for d in ha if d["kind"] == "PrometheusRule")
+          alert_names = {r["alert"] for r in prom_rule["spec"]["groups"][0]["rules"]}
+          assert "TieringKVOperatorReconcileErrors" in alert_names and "TieringKVOperatorNoLeader" in alert_names
+
           # Verify Wave 3A S2/S3 hardening across all workloads
           for doc in ha:
               if doc["kind"] in ("Deployment", "StatefulSet"):
@@ -443,7 +453,9 @@ jobs:
           with open("deploy/observability/prometheus-alerts.yaml", encoding="utf-8") as f:
               alerts = yaml.safe_load(f)
           groups = alerts.get("groups", [])
-          assert groups and len(groups[0].get("rules", [])) >= 8
+          assert groups and len(groups[0].get("rules", [])) >= 12
+          rule_names = {r.get("alert") for r in groups[0]["rules"]}
+          assert "TieringKVOperatorReconcileErrors" in rule_names and "TieringKVOperatorNoLeader" in rule_names
           for rule in groups[0]["rules"]:
               assert rule.get("alert") and rule.get("expr")
               assert rule.get("labels", {}).get("severity") in ("warning", "critical")

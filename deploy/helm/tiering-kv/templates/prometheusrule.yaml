@@ -90,4 +90,20 @@ spec:
           annotations:
             summary: "控制台同时存在 >= 5 条活跃告警"
             description: "请及时登录 Tiering-KV Operations Console 排查未确认的告警事件。"
+        - alert: TieringKVOperatorReconcileErrors
+          expr: increase(tieringkv_operator_reconcile_total{result="error"}[10m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Tiering-KV Operator 调谐持续发生错误"
+            description: "近 10 分钟内 Operator reconcile 出现失败计数，请查看 Operator 日志与目标 TieringKVCluster 状态。"
+        - alert: TieringKVOperatorNoLeader
+          expr: sum(tieringkv_operator_leader_active) == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Tiering-KV Operator 失去活跃 Leader"
+            description: "持续 2 分钟未检测到任何活跃的 Operator Leader，CRD 调谐与自动恢复处于暂停状态。"
 {{- end }}

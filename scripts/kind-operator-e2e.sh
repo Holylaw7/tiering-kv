@@ -96,6 +96,30 @@ case "${1:-run}" in
     '
     smoke_resp 16379
 
+    echo "[operator-e2e] 2b/6 Verify Operator Prometheus /metrics endpoint (:8088)"
+    kubectl -n "$NS" port-forward deployment/tiering-kv-operator 18088:8088 >/tmp/pf-operator-metrics.log 2>&1 &
+    ACTIVE_PF_PID=$!
+    sleep 2
+    python3 - <<'PY'
+import re
+import urllib.request
+
+with urllib.request.urlopen("http://127.0.0.1:18088/metrics", timeout=10) as resp:
+    assert resp.status == 200, f"Unexpected status {resp.status}"
+    ctype = resp.headers.get("Content-Type", "")
+    assert "text/plain" in ctype and "0.0.4" in ctype, f"Unexpected Content-Type: {ctype!r}"
+    body = resp.read().decode("utf-8")
+
+assert "tieringkv_operator_leader_active 1" in body, f"Expected leader_active 1 in:\n{body}"
+assert "tieringkv_operator_managed_clusters 1" in body, f"Expected managed_clusters 1 in:\n{body}"
+m_ok = re.search(r'^tieringkv_operator_reconcile_total\{result="success"\}\s+(\d+)$', body, re.M)
+assert m_ok and int(m_ok.group(1)) >= 1, f"Expected >=1 reconcile success in:\n{body}"
+m_cnt = re.search(r'^tieringkv_operator_reconcile_duration_seconds_count\s+(\d+)$', body, re.M)
+assert m_cnt and int(m_cnt.group(1)) >= 1, f"Expected >=1 timed reconcile in:\n{body}"
+print(f"[operator-e2e] OK: /metrics verified (reconcile_success={m_ok.group(1)}, timed={m_cnt.group(1)})")
+PY
+    cleanup_pf
+
     echo "[operator-e2e] 3/6 Online scale storageReplicas 2 -> 3"
     kubectl -n "$NS" patch tkc "$CR_NAME" --type=merge -p '{"spec":{"storageReplicas":3}}'
     wait_cr_condition "CR demo scaled to storage=3 and READY" 180 '
