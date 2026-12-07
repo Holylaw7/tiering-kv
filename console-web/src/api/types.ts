@@ -1,4 +1,5 @@
 export type Role = 'ADMIN' | 'OPS' | 'VIEWER'
+export type AuthSource = 'LOCAL' | 'OIDC'
 
 export interface UserView {
   id: number
@@ -9,12 +10,56 @@ export interface UserView {
   status: number
   lastLoginAt?: string
   createdAt?: string
+  authSource?: AuthSource
 }
 
 export interface LoginResponse {
   token: string
   expiresInSeconds: number
   user: UserView
+}
+
+export interface OidcPublicConfig {
+  enabled: boolean
+  providerName: string
+  localLoginEnabled: boolean
+}
+
+export interface ApiKeyView {
+  id: number
+  name: string
+  description?: string
+  keyPrefix: string
+  scopes: string[]
+  ownerUserId: number
+  ownerUsername: string
+  status: number
+  expired: boolean
+  expiresAt?: string
+  lastUsedAt?: string
+  lastUsedIp?: string
+  revokedAt?: string
+  revokedBy?: string
+  createdAt: string
+}
+
+export interface ApiKeyCreateResponse {
+  key: ApiKeyView
+  plaintextKey: string
+}
+
+export interface ApiKeyScopeView {
+  code: string
+  minRole: Role
+  description: string
+  allowedForCurrentUser: boolean
+}
+
+export interface CreateApiKeyRequest {
+  name: string
+  description?: string
+  scopes: string[]
+  expiresInDays?: number
 }
 
 export type InstanceStatus = 'UP' | 'DOWN' | 'UNKNOWN'

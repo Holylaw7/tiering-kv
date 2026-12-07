@@ -137,4 +137,46 @@ describe('http interceptors & 401 unauthorized storm debounce', () => {
     await expect(http.get('/boom', { adapter: serverErrAdapter })).rejects.toBeDefined()
     expect(errorSpy).toHaveBeenCalledWith('内部服务异常')
   })
+
+  it('sends X-XSRF-TOKEN on mutating requests from XSRF-TOKEN cookie, omits on GET, and supports skipAuthHandler', async () => {
+    vi.stubGlobal('document', { cookie: 'foo=bar; XSRF-TOKEN=csrf-secret-123' })
+    let postXsrf: unknown
+    let postWithCreds: unknown
+    let getXsrf: unknown
+
+    const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig) => {
+      if (config.method === 'post') {
+        postXsrf = config.headers?.['X-XSRF-TOKEN']
+        postWithCreds = config.withCredentials
+      } else {
+        getXsrf = config.headers?.['X-XSRF-TOKEN']
+      }
+      return {
+        data: { code: 0, message: 'ok', data: { ok: true } },
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      }
+    }
+
+    await http.post('/api-keys', { name: 'k' }, { adapter })
+    await http.get('/api-keys', { adapter })
+    expect(postWithCreds).toBe(true)
+    expect(postXsrf).toBe('csrf-secret-123')
+    expect(getXsrf).toBeUndefined()
+
+    // skipAuthHandler silences 401 toast & logout during initial Cookie probe
+    const unauthAdapter: AxiosAdapter = (config) =>
+      Promise.reject({
+        config,
+        response: { status: 401, data: { message: '未登录' } },
+        message: '401'
+      })
+    await expect(
+      http.get('/auth/me', { adapter: unauthAdapter, skipAuthHandler: true } as Record<string, unknown>)
+    ).rejects.toBeDefined()
+    expect(logoutSpy).not.toHaveBeenCalled()
+    expect(warningSpy).not.toHaveBeenCalled()
+  })
 })

@@ -1,9 +1,31 @@
-import axios, { type AxiosInstance } from 'axios'
+import axios, { type AxiosInstance, type AxiosRequestConfig } from 'axios'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '../stores/auth'
 
 export const TOKEN_KEY = 'tk_console_token'
 export const USER_KEY = 'tk_console_user'
+export const XSRF_COOKIE_NAME = 'XSRF-TOKEN'
+export const XSRF_HEADER_NAME = 'X-XSRF-TOKEN'
+
+const MUTATING_METHODS = new Set(['post', 'put', 'patch', 'delete'])
+
+export interface ConsoleRequestConfig extends AxiosRequestConfig {
+  skipAuthHandler?: boolean
+}
+
+export function readCookie(name: string): string {
+  if (typeof document === 'undefined' || !document.cookie) {
+    return ''
+  }
+  const target = `${name}=`
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trim()
+    if (trimmed.startsWith(target)) {
+      return decodeURIComponent(trimmed.slice(target.length))
+    }
+  }
+  return ''
+}
 
 const UNAUTHORIZED_COOLDOWN_MS = 1500
 let handlingUnauthorized = false
@@ -20,7 +42,8 @@ export function resetUnauthorizedGuard() {
 
 const http: AxiosInstance = axios.create({
   baseURL: '/api/v1',
-  timeout: 20000
+  timeout: 20000,
+  withCredentials: true
 })
 
 http.interceptors.request.use((config) => {
@@ -28,6 +51,14 @@ http.interceptors.request.use((config) => {
   if (token) {
     config.headers = config.headers ?? {}
     config.headers.Authorization = 'Bearer ' + token
+  }
+  const method = (config.method ?? 'get').toLowerCase()
+  if (MUTATING_METHODS.has(method)) {
+    const xsrf = readCookie(XSRF_COOKIE_NAME)
+    if (xsrf) {
+      config.headers = config.headers ?? {}
+      config.headers[XSRF_HEADER_NAME] = xsrf
+    }
   }
   return config
 })
@@ -45,9 +76,13 @@ http.interceptors.response.use(
     return body
   },
   (error) => {
+    const cfg = error?.config as ConsoleRequestConfig | undefined
     const status = error?.response?.status
     const message = error?.response?.data?.message || error.message || '网络异常'
     if (status === 401) {
+      if (cfg?.skipAuthHandler) {
+        return Promise.reject(error)
+      }
       if (!handlingUnauthorized) {
         handlingUnauthorized = true
         try {
@@ -65,7 +100,7 @@ http.interceptors.response.use(
           unauthorizedTimer = null
         }, UNAUTHORIZED_COOLDOWN_MS)
       }
-    } else {
+    } else if (!cfg?.skipAuthHandler) {
       ElMessage.error(message)
     }
     return Promise.reject(error)

@@ -1,6 +1,8 @@
 package io.tieringkv.webconsole.service;
 
 import io.tieringkv.webconsole.common.BusinessException;
+import io.tieringkv.webconsole.config.ConsoleProperties;
+import io.tieringkv.webconsole.domain.AuthSource;
 import io.tieringkv.webconsole.domain.User;
 import io.tieringkv.webconsole.repository.UserRepository;
 import io.tieringkv.webconsole.security.JwtService;
@@ -30,6 +32,7 @@ public class AuthService {
     private final LoginAttemptGuard attemptGuard;
     private UserAuthStateCache authStateCache;
     private DashboardSseHub sseHub;
+    private ConsoleProperties properties;
 
     public AuthService(UserRepository userRepository, PasswordEncoder passwordEncoder,
                        JwtService jwtService, AuditService auditService,
@@ -51,6 +54,11 @@ public class AuthService {
         this.sseHub = sseHub;
     }
 
+    @Autowired(required = false)
+    void setProperties(ConsoleProperties properties) {
+        this.properties = properties;
+    }
+
     @Transactional
     public LoginResponse login(LoginRequest request) {
         return login(request, null);
@@ -58,6 +66,11 @@ public class AuthService {
 
     @Transactional
     public LoginResponse login(LoginRequest request, String clientIp) {
+        if (properties != null && properties.getOidc() != null
+                && properties.getOidc().isEnabled()
+                && !properties.getOidc().isLocalLoginEnabled()) {
+            throw BusinessException.forbidden("已禁用本地口令登录，请使用企业单点登录（SSO）");
+        }
         String username = request.username().trim();
         if (attemptGuard.blockedIp(clientIp)) {
             auditService.record("LOGIN", username, "来源 IP(" + clientIp + ") 失败次数过多，已限流", false);
@@ -78,6 +91,10 @@ public class AuthService {
         if (user.getStatus() != 1) {
             auditService.record("LOGIN", user.getUsername(), "账号已禁用", false);
             throw BusinessException.unauthorized("账号已被禁用，请联系管理员");
+        }
+        if (user.getAuthSource() == AuthSource.OIDC) {
+            auditService.record("LOGIN", user.getUsername(), "OIDC 账号禁止本地口令登录", false);
+            throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (!passwordEncoder.matches(request.password(), user.getPassword())) {
             attemptGuard.recordFailure(username);
@@ -102,6 +119,9 @@ public class AuthService {
         UserPrincipal principal = SecurityUtils.currentUser();
         User user = userRepository.findById(principal.id())
                 .orElseThrow(() -> BusinessException.unauthorized("用户不存在"));
+        if (user.getAuthSource() == AuthSource.OIDC) {
+            throw BusinessException.badRequest("SSO 账号请前往身份提供商修改密码");
+        }
         if (!passwordEncoder.matches(request.oldPassword(), user.getPassword())) {
             auditService.record("PASSWORD_CHANGE", user.getUsername(), "原口令错误", false);
             throw BusinessException.badRequest("原口令不正确");

@@ -138,6 +138,27 @@ console:
     heartbeat-interval-ms: ${CONSOLE_STREAM_HEARTBEAT_MS:20000}
     standby-poll-interval-ms: ${CONSOLE_STREAM_STANDBY_POLL_MS:2500}
     emitter-timeout-ms: ${CONSOLE_STREAM_EMITTER_TIMEOUT_MS:1800000}
+  oidc:
+    # 企业级 OIDC/OAuth2 SSO（Wave 8B / ADR-0390，默认关闭保持 100% 向后兼容）
+    enabled: ${CONSOLE_OIDC_ENABLED:false}
+    provider-name: ${CONSOLE_OIDC_PROVIDER_NAME:SSO}
+    issuer-uri: ${CONSOLE_OIDC_ISSUER_URI:}
+    authorization-endpoint: ${CONSOLE_OIDC_AUTHORIZATION_ENDPOINT:}
+    token-endpoint: ${CONSOLE_OIDC_TOKEN_ENDPOINT:}
+    jwks-uri: ${CONSOLE_OIDC_JWKS_URI:}
+    client-id: ${CONSOLE_OIDC_CLIENT_ID:}
+    client-secret: ${CONSOLE_OIDC_CLIENT_SECRET:}
+    redirect-uri: ${CONSOLE_OIDC_REDIRECT_URI:}
+    scopes: ${CONSOLE_OIDC_SCOPES:openid,profile,email,groups}
+    groups-claim: ${CONSOLE_OIDC_GROUPS_CLAIM:groups}
+    username-claim: ${CONSOLE_OIDC_USERNAME_CLAIM:preferred_username}
+    admin-groups: ${CONSOLE_OIDC_ADMIN_GROUPS:}
+    ops-groups: ${CONSOLE_OIDC_OPS_GROUPS:}
+    viewer-groups: ${CONSOLE_OIDC_VIEWER_GROUPS:}
+    unmapped-role-policy: ${CONSOLE_OIDC_UNMAPPED_ROLE_POLICY:DENY}
+    local-login-enabled: ${CONSOLE_OIDC_LOCAL_LOGIN_ENABLED:true}
+    allow-insecure-http: ${CONSOLE_OIDC_ALLOW_INSECURE_HTTP:false}
+    frontend-callback-url: ${CONSOLE_OIDC_FRONTEND_CALLBACK_URL:/#/dashboard}
 
 management:
   endpoints:

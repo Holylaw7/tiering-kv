@@ -74,6 +74,7 @@ public class ProductionConfigGuard implements InitializingBean {
         checkEncryptionKey(out);
         checkWebhookSsrf(out);
         checkKubernetesSecurity(out);
+        checkOidc(out);
         checkSpringDoc(out);
         checkBackupStorage(out);
         if (out.stream().noneMatch(f -> "FATAL".equals(f.level()))) {
@@ -219,6 +220,24 @@ public class ProductionConfigGuard implements InitializingBean {
         if (k8s.isAllowLoopback()) {
             out.add(new Finding("FATAL", "console.kubernetes.allow-loopback",
                     "生产环境禁止放行 Kubernetes API Server 环回地址（请关闭 CONSOLE_K8S_ALLOW_LOOPBACK）"));
+        }
+    }
+
+    private void checkOidc(List<Finding> out) {
+        ConsoleProperties.Oidc oidc = properties.getOidc();
+        if (oidc == null || !oidc.isEnabled()) {
+            return;
+        }
+        if (oidc.isAllowInsecureHttp()) {
+            out.add(new Finding("FATAL", "console.oidc.allow-insecure-http",
+                    "生产环境严禁允许明文 http:// 连接 OIDC IdP（请关闭 CONSOLE_OIDC_ALLOW_INSECURE_HTTP）"));
+        }
+        List<String> errors = OidcConfigValidator.validate(oidc);
+        for (String err : errors) {
+            out.add(new Finding("FATAL", "console.oidc", err));
+        }
+        if (errors.isEmpty() && !oidc.isAllowInsecureHttp()) {
+            out.add(new Finding("INFO", "console.oidc", "OIDC 已通过安全校验"));
         }
     }
 

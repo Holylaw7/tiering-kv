@@ -4,6 +4,7 @@ import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.User;
 import io.tieringkv.webconsole.repository.UserRepository;
 import io.tieringkv.webconsole.service.ApiKeyService;
+import io.tieringkv.webconsole.web.OidcController;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -35,6 +36,7 @@ import java.util.Optional;
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     public static final String API_KEY_HEADER = "X-API-Key";
+    public static final String SESSION_COOKIE = "tk_console_session";
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final JwtService jwtService;
@@ -83,7 +85,12 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 if (token.startsWith(ApiKeyService.KEY_MAGIC_PREFIX)) {
                     authenticateApiKey(token, request);
                 } else {
-                    authenticateJwt(token, request);
+                    authenticateJwt(token, UserPrincipal.AuthMethod.JWT, request);
+                }
+            } else {
+                String cookieToken = OidcController.readCookie(request, SESSION_COOKIE);
+                if (cookieToken != null && !cookieToken.isBlank()) {
+                    authenticateJwt(cookieToken.trim(), UserPrincipal.AuthMethod.COOKIE, request);
                 }
             }
         }
@@ -107,9 +114,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         });
     }
 
-    private void authenticateJwt(String token, HttpServletRequest request) {
+    private void authenticateJwt(String token, UserPrincipal.AuthMethod authMethod, HttpServletRequest request) {
         jwtService.parse(token)
                 .flatMap(this::verifyActivePrincipal)
+                .map(principal -> principal.withAuthMethod(authMethod))
                 .ifPresent(principal -> {
                     var authentication = new UsernamePasswordAuthenticationToken(
                             principal, null,
