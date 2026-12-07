@@ -11,9 +11,9 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_3"];
+        get: operations["list_4"];
         put?: never;
-        post: operations["create_4"];
+        post: operations["create_5"];
         delete?: never;
         options?: never;
         head?: never;
@@ -116,6 +116,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/api-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_3"];
+        put?: never;
+        post: operations["create_4"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/api-keys/scopes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["scopes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/api-keys/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_6"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/api-keys/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["revoke"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/audit": {
         parameters: {
             query?: never;
@@ -188,6 +252,54 @@ export interface paths {
             cookie?: never;
         };
         get: operations["me"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/oidc/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["authorize"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/oidc/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["callback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/oidc/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["config"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1115,7 +1227,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: operations["list_4"];
+        get: operations["list_5"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1361,6 +1473,41 @@ export interface components {
             /** Format: int32 */
             topN?: number;
         };
+        ApiKeyCreateResponse: {
+            key?: components["schemas"]["ApiKeyView"];
+            plaintextKey?: string;
+        };
+        ApiKeyScopeView: {
+            allowedForCurrentUser?: boolean;
+            code?: string;
+            description?: string;
+            /** @enum {string} */
+            minRole?: "ADMIN" | "OPS" | "VIEWER";
+        };
+        ApiKeyView: {
+            /** Format: date-time */
+            createdAt?: string;
+            description?: string;
+            expired?: boolean;
+            /** Format: date-time */
+            expiresAt?: string;
+            /** Format: int64 */
+            id?: number;
+            keyPrefix?: string;
+            /** Format: date-time */
+            lastUsedAt?: string;
+            lastUsedIp?: string;
+            name?: string;
+            /** Format: int64 */
+            ownerUserId?: number;
+            ownerUsername?: string;
+            /** Format: date-time */
+            revokedAt?: string;
+            revokedBy?: string;
+            scopes?: string[];
+            /** Format: int32 */
+            status?: number;
+        };
         ApiResponseAlertChannelView: {
             /** Format: int32 */
             code?: number;
@@ -1371,6 +1518,18 @@ export interface components {
             /** Format: int32 */
             code?: number;
             data?: components["schemas"]["AlertRule"];
+            message?: string;
+        };
+        ApiResponseApiKeyCreateResponse: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["ApiKeyCreateResponse"];
+            message?: string;
+        };
+        ApiResponseApiKeyView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["ApiKeyView"];
             message?: string;
         };
         ApiResponseBackupRecord: {
@@ -1505,6 +1664,18 @@ export interface components {
             data?: components["schemas"]["AlertRule"][];
             message?: string;
         };
+        ApiResponseListApiKeyScopeView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["ApiKeyScopeView"][];
+            message?: string;
+        };
+        ApiResponseListApiKeyView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["ApiKeyView"][];
+            message?: string;
+        };
         ApiResponseListBackupRecord: {
             /** Format: int32 */
             code?: number;
@@ -1552,6 +1723,12 @@ export interface components {
             code?: number;
             /** Format: int64 */
             data?: number;
+            message?: string;
+        };
+        ApiResponseOidcPublicConfig: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["OidcPublicConfig"];
             message?: string;
         };
         ApiResponseOverviewView: {
@@ -1877,6 +2054,13 @@ export interface components {
             totalSlots?: number;
             transaction?: components["schemas"]["TransactionMetricsView"];
             version?: string;
+        };
+        CreateApiKeyRequest: {
+            description?: string;
+            /** Format: int32 */
+            expiresInDays?: number;
+            name: string;
+            scopes: string[];
         };
         HashFieldRequest: {
             field: string;
@@ -2241,6 +2425,11 @@ export interface components {
             maxJvmHeapBytes?: number;
             /** Format: int64 */
             usedBytes?: number;
+        };
+        OidcPublicConfig: {
+            enabled?: boolean;
+            localLoginEnabled?: boolean;
+            providerName?: string;
         };
         OpLog: {
             action?: string;
@@ -2748,6 +2937,8 @@ export interface components {
             status?: number;
         };
         UserView: {
+            /** @enum {string} */
+            authSource?: "LOCAL" | "OIDC";
             /** Format: date-time */
             createdAt?: string;
             email?: string;
@@ -2831,7 +3022,7 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
-    list_3: {
+    list_4: {
         parameters: {
             query?: never;
             header?: never;
@@ -2851,7 +3042,7 @@ export interface operations {
             };
         };
     };
-    create_4: {
+    create_5: {
         parameters: {
             query?: never;
             header?: never;
@@ -3083,6 +3274,117 @@ export interface operations {
             };
         };
     };
+    list_3: {
+        parameters: {
+            query?: {
+                ownerUserId?: number;
+                includeRevoked?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseListApiKeyView"];
+                };
+            };
+        };
+    };
+    create_4: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateApiKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseApiKeyCreateResponse"];
+                };
+            };
+        };
+    };
+    scopes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseListApiKeyScopeView"];
+                };
+            };
+        };
+    };
+    delete_6: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseApiKeyView"];
+                };
+            };
+        };
+    };
+    revoke: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseApiKeyView"];
+                };
+            };
+        };
+    };
     page_1: {
         parameters: {
             query?: {
@@ -3199,6 +3501,69 @@ export interface operations {
                 };
                 content: {
                     "*/*": components["schemas"]["ApiResponseUserView"];
+                };
+            };
+        };
+    };
+    authorize: {
+        parameters: {
+            query?: {
+                redirect?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    callback: {
+        parameters: {
+            query?: {
+                code?: string;
+                state?: string;
+                error?: string;
+                error_description?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseOidcPublicConfig"];
                 };
             };
         };
@@ -4775,7 +5140,7 @@ export interface operations {
             };
         };
     };
-    list_4: {
+    list_5: {
         parameters: {
             query: {
                 instanceId: number;

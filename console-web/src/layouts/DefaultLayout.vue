@@ -12,6 +12,7 @@ import {
   Files,
   Fold,
   Grid,
+  Key,
   Menu,
   Monitor,
   Odometer,
@@ -39,6 +40,7 @@ const NAV_ICONS: Record<string, Component> = {
   Document,
   Setting,
   Share,
+  Key,
   User,
   Menu
 }
@@ -69,6 +71,7 @@ const GROUP_OF: Record<string, string> = {
   '/backups': '运维',
   '/audit': '运维',
   '/system': '系统',
+  '/api-keys': '系统',
   '/users': '系统'
 }
 
@@ -217,7 +220,7 @@ function goAlerts() {
         >
           <el-icon><component :is="collapsed ? Expand : Fold" /></el-icon>
         </button>
-        <span v-if="!collapsed" class="version mono">v6.8.0</span>
+        <span v-if="!collapsed" class="version mono">v6.9.0</span>
       </div>
     </aside>
 
@@ -298,14 +301,14 @@ function goAlerts() {
               <span class="avatar">{{ auth.displayName.slice(0, 1).toUpperCase() }}</span>
               <span class="who">
                 <span class="name">{{ auth.displayName }}</span>
-                <span class="role">{{ auth.user?.role }}</span>
+                <span class="role">{{ auth.user?.role }}<template v-if="auth.isOidcUser"> · SSO</template></span>
               </span>
               <el-icon class="chev"><CaretBottom /></el-icon>
             </button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="password">修改口令</el-dropdown-item>
-                <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
+                <el-dropdown-item v-if="!auth.isOidcUser" command="password">修改口令</el-dropdown-item>
+                <el-dropdown-item command="logout" :divided="!auth.isOidcUser">退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>

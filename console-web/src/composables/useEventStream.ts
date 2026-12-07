@@ -10,7 +10,7 @@ export interface SseMessage {
 export interface UseEventStreamOptions {
   /** 返回目标流地址（返回 null 表示当前暂不连接；严禁在 URL 中携带 token） */
   url: () => string | null
-  /** 返回当前 Bearer JWT，仅通过 Authorization 请求头发送 */
+  /** 返回当前 Bearer JWT（本地登录），Cookie SSO 模式下允许返回空串，由同源 HttpOnly Cookie 鉴权 */
   getToken: () => string
   /** 收到完整 SSE 业务事件回调 */
   onEvent: (message: SseMessage) => void
@@ -157,7 +157,7 @@ export function useEventStream(options: UseEventStreamOptions): EventStreamHandl
     }
     const targetUrl = options.url()
     const token = options.getToken()
-    if (!targetUrl || !token || typeof fetchFn !== 'function') {
+    if (!targetUrl || typeof fetchFn !== 'function') {
       status.value = 'fallback'
       setFallback(true)
       return
@@ -169,12 +169,16 @@ export function useEventStream(options: UseEventStreamOptions): EventStreamHandl
     status.value = consecutiveFailures > 0 ? 'reconnecting' : 'connecting'
 
     try {
+      const headers: Record<string, string> = {
+        Accept: 'text/event-stream, application/json'
+      }
+      if (token) {
+        headers.Authorization = `Bearer ${token}`
+      }
       const response = await fetchFn(targetUrl, {
         method: 'GET',
-        headers: {
-          Accept: 'text/event-stream, application/json',
-          Authorization: `Bearer ${token}`
-        },
+        credentials: 'same-origin',
+        headers,
         cache: 'no-store',
         signal: localController.signal
       })

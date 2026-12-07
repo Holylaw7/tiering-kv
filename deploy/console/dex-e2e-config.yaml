@@ -1,0 +1,50 @@
+# CNCF Dex (ghcr.io/dexidp/dex:v2.45.1) 端到端 OIDC PKCE (S256) 测试配置（Wave 8C / ADR-0391）
+# 三名静态测试用户均使用口令 "password" 的 bcrypt 散列，分别验证 ADMIN / VIEWER / DENY 三条角色映射分支。
+issuer: http://127.0.0.1:5556/dex
+
+storage:
+  type: memory
+
+web:
+  http: 0.0.0.0:5556
+
+oauth2:
+  skipApprovalScreen: true
+
+enablePasswordDB: true
+
+staticClients:
+  - id: tiering-kv-console
+    secret: dex-e2e-client-secret
+    name: "Tiering-KV Console"
+    redirectURIs:
+      - "http://127.0.0.1:8081/api/v1/auth/oidc/callback"
+
+staticPasswords:
+  - email: "admin@corp.local"
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: "dex-admin"
+    name: "Dex Admin"
+    preferredUsername: "dex-admin"
+    emailVerified: true
+    userID: "08a8684b-db88-4b73-90a9-3cd1661f5466"
+    groups:
+      - "tiering-admins"
+  - email: "viewer@corp.local"
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: "dex-viewer"
+    name: "Dex Viewer"
+    preferredUsername: "dex-viewer"
+    emailVerified: true
+    userID: "19b9795c-ec99-5c84-81b0-4de2772f6577"
+    groups:
+      - "tiering-viewers"
+  - email: "outsider@corp.local"
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: "dex-outsider"
+    name: "Dex Outsider"
+    preferredUsername: "dex-outsider"
+    emailVerified: true
+    userID: "2ac08a6d-fd00-6d95-92c1-5ef388307688"
+    groups:
+      - "unmapped-team"

@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, type FormInstance } from 'element-plus'
+import { authApi } from '@/api'
+import type { OidcPublicConfig } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 
 const router = useRouter()
@@ -9,6 +11,37 @@ const route = useRoute()
 const auth = useAuthStore()
 const formRef = ref<FormInstance>()
 const loading = ref(false)
+const oidc = ref<OidcPublicConfig>({
+  enabled: false,
+  providerName: 'SSO',
+  localLoginEnabled: true
+})
+
+const oidcErrorMessage = computed(() => {
+  const err = route.query.oidc_error
+  if (!err || typeof err !== 'string') return ''
+  if (err === 'unmapped_role') {
+    return '您的企业单点登录账号未命中任何已授权角色组，访问已被拒绝，请联系管理员分配角色。'
+  }
+  return '企业单点登录未完成或校验失败，请重新尝试。'
+})
+
+const showLocalForm = computed(() => !oidc.value.enabled || oidc.value.localLoginEnabled)
+
+function loginWithSso() {
+  const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
+    ? route.query.redirect
+    : '/dashboard'
+  window.location.assign(`/api/v1/auth/oidc/authorize?redirect=${encodeURIComponent(redirect)}`)
+}
+
+onMounted(async () => {
+  try {
+    oidc.value = await authApi.oidcConfig()
+  } catch {
+    // 后端未开启或网络异常时保持默认本地登录可见
+  }
+})
 // 生产构建默认完全裁剪演示凭据与按钮文案，避免默认口令残留至 dist 产物
 const demoFillAction =
   import.meta.env.VITE_DEMO_MODE === 'true' ||
@@ -103,10 +136,41 @@ async function submit() {
       <section class="auth-card">
         <div class="auth-head">
           <h2>登录控制台</h2>
-          <p>请使用管理员分配的角色账号认证接入。</p>
+          <p>{{ oidc.enabled ? '支持企业单点登录（OIDC/OAuth2 PKCE）或角色账号接入。' : '请使用管理员分配的角色账号认证接入。' }}</p>
         </div>
 
-        <el-form ref="formRef" :model="form" :rules="rules" label-position="top" @keyup.enter="submit">
+        <el-alert
+          v-if="oidcErrorMessage"
+          :title="oidcErrorMessage"
+          type="error"
+          show-icon
+          :closable="false"
+          class="oidc-alert"
+        />
+
+        <div v-if="oidc.enabled" class="sso-section">
+          <el-button
+            :type="showLocalForm ? 'default' : 'primary'"
+            size="large"
+            class="sso-btn"
+            data-testid="oidc-login-btn"
+            @click="loginWithSso"
+          >
+            使用 {{ oidc.providerName }} 单点登录
+          </el-button>
+          <div v-if="showLocalForm" class="sso-divider">
+            <span>或使用本地账号</span>
+          </div>
+        </div>
+
+        <el-form
+          v-if="showLocalForm"
+          ref="formRef"
+          :model="form"
+          :rules="rules"
+          label-position="top"
+          @keyup.enter="submit"
+        >
           <el-form-item prop="username" label="用户名">
             <el-input
               v-model="form.username"
@@ -139,7 +203,7 @@ async function submit() {
           </el-button>
         </el-form>
 
-        <div class="demo-bar">
+        <div v-if="showLocalForm" class="demo-bar">
           <span class="hint">首次登录后请于右上角及时更新默认口令</span>
           <button v-if="demoFillAction" type="button" class="demo-fill" @click="demoFillAction">
             {{ demoFillLabel }}
@@ -150,7 +214,7 @@ async function submit() {
 
     <footer class="foot">
       <span>Tiering-KV Operations Console</span>
-      <span class="mono">Spring Boot 4 · Vue 3 · v6.8.0</span>
+      <span class="mono">Spring Boot 4 · Vue 3 · v6.9.0</span>
     </footer>
   </div>
 </template>
@@ -357,6 +421,37 @@ async function submit() {
   width: 100%;
   margin-top: 6px;
   height: 38px;
+}
+
+.oidc-alert {
+  margin-bottom: 16px;
+}
+
+.sso-section {
+  margin-bottom: 16px;
+}
+
+.sso-btn {
+  width: 100%;
+  height: 40px;
+  font-weight: 500;
+}
+
+.sso-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0 4px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
+.sso-divider::before,
+.sso-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line-soft);
 }
 
 .demo-bar {

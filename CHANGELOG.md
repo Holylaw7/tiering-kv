@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+## [6.9.0] - 2026-12-07
+
+### Added
+
+- **Wave 8A — 细粒度零明文 API Key RBAC 与全量审计（`ADR-0389`）**：
+  - 新增 Flyway `V17__oidc_and_api_keys.sql`（`sys_api_key`、`sys_oidc_auth_state` 及 `sys_user` OIDC 联邦列，兼容 MySQL 8 / H2）；
+  - API Key 采用 `tkv_<8B62>_<43B64U>`（256-bit CSPRNG），仅创建瞬间返回一次明文，库内仅存前缀与单向 SHA-256 哈希并以常量时间 `MessageDigest.isEqual` 校验；
+  - 新增 Default-Deny `ApiKeyScopeEnforcementFilter` 覆盖全量 17 组 Controller 与 `/actuator/prometheus`（放行 `SCOPE_metrics:read`），对 `/api/v1/users/**`、`/api/v1/api-keys/**`、`/api/v1/auth/password`/`logout`/`oidc/**` 永久硬阻断（`40301`），支持即时吊销、属主降权/禁用联动与全量审计（`API_KEY_CREATE`/`REVOKE`/`DENIED`）。
+- **Wave 8B — 零新增依赖 OIDC/OAuth2 PKCE (S256) SSO、`HttpOnly` Cookie 严格边界 CSRF 与控制台 UI（`ADR-0390`）**：
+  - 基于纯 JDK 21 `HttpClient` + 既有 `jjwt 0.13.0` / Jackson 3 实现 `OidcClient`（保持 Trivy 0-CVE 零例外），强校验非对称签名白名单（拒 `alg=none` 与 `HS*` 算法混淆）、`iss`/`aud`/`azp`/`exp`/`nonce`、单飞 JWKS 轮换刷新及嵌套点分 `groupsClaim`；
+  - `OidcAuthService` / `OidcController` 实现多副本 DB 原子单次消费 `state`、`tk_oidc_tx` 防 Login CSRF、默认 `unmapped-role-policy=DENY`、防撞名劫持本地账号、角色变更即时吊销令牌与 SSE，以及 `OidcConfigValidator` + `ProductionConfigGuard` Fail-Closed 启动门禁；
+  - 回调签发 `HttpOnly; SameSite=Lax` `tk_console_session` + `XSRF-TOKEN`（URL 与 `localStorage` 全程零令牌）；`CookieCsrfFilter` 严格仅对 Cookie 认证写请求执行双重提交校验（`40302`），对 `Bearer` 与 `X-API-Key` 免除；
+  - `console-web` 补齐 `withCredentials` + `X-XSRF-TOKEN`、`useEventStream` Cookie 模式 SSE、`LoginView` SSO 动态入口及 Precision Light 风格 `ApiKeysView`（343 项后端测试 JaCoCo 全门禁 + SpotBugs 0 High + 94 项 Vitest）。
+- **Wave 8C — Helm OIDC Fail-Closed 门禁与真实 CNCF Dex `v2.45.1` 端到端 CI（`ADR-0391`）**：
+  - Helm Chart 新增 `consoleServer.oidc.*`、`console-oidc-secret.yaml`、`CONSOLE_OIDC_CLIENT_SECRET` 强制 `secretKeyRef` 注入及 `_helpers.tpl` 四重 Fail-Closed 模板守卫（`helm-and-observability-lint` 全覆盖）；
+  - 新增 `deploy/console/dex-e2e-config.yaml`、`docker-compose.oidc-e2e.yml`、`scripts/console-oidc-apikey-e2e.sh` 与并行 CI Job `docker-compose-oidc-e2e`（真实 CNCF Dex `v2.45.1` 全栈验证，总 CI 扩至 26/26）。
+
+### Fixed
+
+- **混沌测试切主防抖**：`ChaosValidationTest.replicaRestartCatchesUp` 改用 `putThroughLeader` 消除 2-vCPU CI Runner 持久化 fsync 导致的瞬时 `not leader` 抖动。
+
 ## [6.8.0] - 2026-12-07
 
 ### Added

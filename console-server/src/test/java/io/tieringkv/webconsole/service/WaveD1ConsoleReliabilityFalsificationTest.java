@@ -520,7 +520,7 @@ class WaveD1ConsoleReliabilityFalsificationTest {
                 .map(Object::toString)
                 .toList();
         assertThat(versions).contains("15", "16");
-        assertThat(versions.get(versions.size() - 1)).isEqualTo("16");
+        assertThat(Integer.parseInt(versions.get(versions.size() - 1))).isGreaterThanOrEqualTo(16);
 
         String v1Ddl = Files.readString(
                 Path.of("src", "main", "resources", "db", "migration", "V1__init.sql"), StandardCharsets.UTF_8);

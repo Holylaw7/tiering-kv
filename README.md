@@ -4,11 +4,11 @@
 > 内存/磁盘分层 + 分布式事务 + 多模型值 + 向量检索 + SQL + 云原生运行时，
 > 配套 **Vue 3 + Spring Boot 的 Web 运维管理平台**（前后端分离）。
 
-**版本：v6.8.0（2026-12-07）** · **约 6,880+ 个内核测试方法 + 95+ 项 Operator 测试 + 334 项控制面测试（JaCoCo 分支覆盖率 ≥ 72%）+ 91 项 Vitest + 9 组 Playwright E2E + RustFS 真实 S3 单机 & 分布式跨 Region PITR 灾难恢复 E2E + 双副本 HA 混合压测与跨副本 SSE 吊销实测（0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双架构 `amd64/arm64` Buildx 门禁 + 真实 kind Helm（TLS/AUTH/CA 探测）& 分布式 `mode=cluster`（含 RustFS S3 PITR 灾难恢复 Job）全生命周期 E2E + 真实 kind Operator（含 `:8088/metrics`）6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
+**版本：v6.9.0（2026-12-07）** · **约 6,880+ 个内核测试方法 + 95+ 项 Operator 测试 + 343 项控制面测试（JaCoCo 分支覆盖率 ≥ 72%）+ 94 项 Vitest + 9 组 Playwright E2E + 真实 CNCF Dex `v2.45.1` OIDC PKCE & API Key E2E + RustFS 真实 S3 单机 & 分布式跨 Region PITR 灾难恢复 E2E + 双副本 HA 混合压测与跨副本 SSE 吊销实测（0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双架构 `amd64/arm64` Buildx 门禁 + 真实 kind Helm（TLS/AUTH/CA 探测）& 分布式 `mode=cluster`（含 RustFS S3 PITR 灾难恢复 Job）全生命周期 E2E + 真实 kind Operator（含 `:8088/metrics`）6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
 docs/testing/measurement-conventions.md)） ·
 技术债 **全量清零**（含 `TD-085` 关闭、`TD-094 v2` Precision Light 重构、`.trivyignore` `0` 例外） ·
-JDK 21 · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 25/25 门禁全绿
-（build / test（三分片 + `helm-and-observability-lint` + `security-scan` 零例外 Trivy + `container-image-scan` 4 镜像 0 CVE + `multiarch-build-check` `amd64/arm64`）/ transaction-e2e（含 `helm-kind-e2e`、`helm-cluster-kind-e2e`、`helm-cluster-pitr-kind-e2e` 与 `operator-kind-e2e`）/
+JDK 21 · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 26/26 门禁全绿
+（build / test（三分片 + `docker-compose-oidc-e2e` 真实 Dex + `helm-and-observability-lint` + `security-scan` 零例外 Trivy + `container-image-scan` 4 镜像 0 CVE + `multiarch-build-check` `amd64/arm64`）/ transaction-e2e（含 `helm-kind-e2e`、`helm-cluster-kind-e2e`、`helm-cluster-pitr-kind-e2e` 与 `operator-kind-e2e`）/
 release：Benchmark + Trivy 零例外 0 漏洞 + 4 套 `amd64/arm64` 双架构 GHCR 镜像 + `oci://ghcr.io/holylaw7/charts` Helm Chart + CycloneDX 1.5 SBOM 发布）
 
 ## 项目定位
@@ -51,7 +51,7 @@ redis-cli -p 6379 INFO vector        # 可观测性 sections：vector/replicatio
 
 | 模块 | 能力 |
 | --- | --- |
-| 认证 | JWT + BCrypt + `token_version` 跨副本实时吊销（登出/改密/禁用/变角即时失效）+ 有界 5s 短缓存（`ADR-0374`），ADMIN / OPS / VIEWER 三级角色，用户名 + IP 双维度登录限流（支持受信代理 CIDR），Actuator 细粒度鉴权，登录与写操作全审计 |
+| 认证 | 企业级 OIDC/OAuth2 PKCE (S256) SSO（零新增依赖 JWKS 非对称验签 + `HttpOnly; SameSite=Lax` 会话 Cookie + 严格边界双重提交 CSRF + 默认 `DENY` Claim→RBAC 映射，兼容 Keycloak/Dex/Okta/Entra ID，`ADR-0390`/`0391`）、细粒度零明文 API Key（`tkv_` 前缀 + SHA-256 常量时间比对 + Default-Deny Scope 白名单 + Prometheus `metrics:read`，`ADR-0389`）、JWT + BCrypt + `token_version` 跨副本实时吊销 + 有界 5s 短缓存（`ADR-0374`）、ADMIN / OPS / VIEWER 三级角色、双维度限流与全量审计 |
 | 总览 | 5s 采集 INFO + `/api/v1/stream/dashboard` SSE 实时数据流（HA 备副本平滑追尾 + 配额回收，`ADR-0375`），Precision Light 视觉体系，QPS/延迟/连接数/键数/内存水位趋势图、`ResizeObserver` 自适应重绘与 SSTable 清单抽屉 |
 | 拓扑 | `/#/topology` 解析 `# Cluster`/`# Transaction`/`# Persistence` 与 16384 HashSlot ECharts 分布图，多 K8s 集群联邦管理（Flyway V15 + VPC 友好 SSRF 守卫 + `Redirect.NEVER` + AES-256-GCM Token + 有界并发扇出，在线扩缩容、滚动升级、按需备份） |
 | 实例 | 纳管、探测连通性与版本、有界连接池复用、RESP TLS 加密传输与自定义 CA PEM 校验、口令静态加密且不回显 |

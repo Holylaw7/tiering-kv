@@ -296,6 +296,67 @@ jobs:
           fi
           grep -Fq "bucket" /tmp/helm-cluster-pitr-bad2.err
 
+          # Wave 8C (ADR-0391): Console OIDC positive profiles & fail-closed negative guards
+          helm template tk-oidc deploy/helm/tiering-kv \
+            --set consoleServer.database.password=DbPass!2026 \
+            --set consoleServer.security.jwtSecret=JwtSecretAtLeast32CharactersLong!2026 \
+            --set consoleServer.oidc.enabled=true \
+            --set consoleServer.oidc.providerName="Corp Dex" \
+            --set consoleServer.oidc.issuerUri=https://idp.corp.example.com/dex \
+            --set consoleServer.oidc.clientId=tiering-kv-console \
+            --set consoleServer.oidc.clientSecret=OidcSecret!2026 \
+            --set consoleServer.oidc.redirectUri=https://console.corp.example.com/api/v1/auth/oidc/callback \
+            --set consoleServer.oidc.adminGroups=tiering-admins \
+            --set consoleServer.oidc.unmappedRolePolicy=DENY >/tmp/helm-oidc.yaml
+          helm template tk-oidc-ext deploy/helm/tiering-kv \
+            --set consoleServer.database.password=DbPass!2026 \
+            --set consoleServer.security.jwtSecret=JwtSecretAtLeast32CharactersLong!2026 \
+            --set consoleServer.oidc.enabled=true \
+            --set consoleServer.oidc.issuerUri=https://idp.corp.example.com/dex \
+            --set consoleServer.oidc.clientId=tiering-kv-console \
+            --set consoleServer.oidc.existingSecret=ext-oidc-sec \
+            --set consoleServer.oidc.redirectUri=https://console.corp.example.com/api/v1/auth/oidc/callback \
+            --set consoleServer.oidc.unmappedRolePolicy=VIEWER >/tmp/helm-oidc-ext.yaml
+          if helm template tk-oidc-bad-secret deploy/helm/tiering-kv \
+            --set consoleServer.oidc.enabled=true \
+            --set consoleServer.oidc.issuerUri=https://idp.corp.example.com/dex \
+            --set consoleServer.oidc.clientId=tiering-kv-console \
+            --set consoleServer.oidc.redirectUri=https://console.corp.example.com/api/v1/auth/oidc/callback \
+            --set consoleServer.oidc.adminGroups=tiering-admins >/tmp/helm-oidc-bad1.yaml 2>/tmp/helm-oidc-bad1.err; then
+            echo "ERROR: consoleServer.oidc.enabled=true without secret unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "existingSecret" /tmp/helm-oidc-bad1.err
+          if helm template tk-oidc-bad-policy deploy/helm/tiering-kv \
+            --set consoleServer.oidc.enabled=true \
+            --set consoleServer.oidc.issuerUri=https://idp.corp.example.com/dex \
+            --set consoleServer.oidc.clientId=tiering-kv-console \
+            --set consoleServer.oidc.existingSecret=ext-oidc-sec \
+            --set consoleServer.oidc.redirectUri=https://console.corp.example.com/api/v1/auth/oidc/callback \
+            --set consoleServer.oidc.unmappedRolePolicy=ADMIN >/tmp/helm-oidc-bad2.yaml 2>/tmp/helm-oidc-bad2.err; then
+            echo "ERROR: consoleServer.oidc.unmappedRolePolicy=ADMIN unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "DENY or VIEWER" /tmp/helm-oidc-bad2.err
+          if helm template tk-oidc-bad-groups deploy/helm/tiering-kv \
+            --set consoleServer.oidc.enabled=true \
+            --set consoleServer.oidc.issuerUri=https://idp.corp.example.com/dex \
+            --set consoleServer.oidc.clientId=tiering-kv-console \
+            --set consoleServer.oidc.existingSecret=ext-oidc-sec \
+            --set consoleServer.oidc.redirectUri=https://console.corp.example.com/api/v1/auth/oidc/callback \
+            --set consoleServer.oidc.unmappedRolePolicy=DENY >/tmp/helm-oidc-bad3.yaml 2>/tmp/helm-oidc-bad3.err; then
+            echo "ERROR: unmappedRolePolicy=DENY with empty groups unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "adminGroups" /tmp/helm-oidc-bad3.err
+          if helm template tk-oidc-bad-lockout deploy/helm/tiering-kv \
+            --set consoleServer.oidc.enabled=false \
+            --set consoleServer.oidc.localLoginEnabled=false >/tmp/helm-oidc-bad4.yaml 2>/tmp/helm-oidc-bad4.err; then
+            echo "ERROR: disabling both OIDC and local login unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "localLoginEnabled=false" /tmp/helm-oidc-bad4.err
+
           python3 - <<'PY'
           import yaml
 
@@ -482,7 +543,26 @@ jobs:
           pitr_cm = next(d for d in cluster_pitr_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
           assert "--tso-node" in pitr_cm["data"]["start.sh"]
           assert "sk-demo" not in pitr_cm["data"]["start.sh"], "S3 secretKey must never leak into ConfigMap"
-          print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)}, s3_pitr={len(s3_pitr)}, tls={len(tls_docs)}, cluster_tls={len(cluster_tls_docs)}, cluster_pitr={len(cluster_pitr_docs)} manifests")
+
+          # Wave 8C (ADR-0391): Console OIDC Secret & secretKeyRef injection
+          oidc_docs = load_docs("/tmp/helm-oidc.yaml")
+          assert any(d["kind"] == "Secret" and d["metadata"]["name"] == "tk-oidc-tiering-kv-console-oidc-secret" for d in oidc_docs)
+          oidc_cs = next(d for d in oidc_docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-console-server"))
+          oidc_envs = {e["name"]: e for e in oidc_cs["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert oidc_envs["CONSOLE_OIDC_ENABLED"]["value"] == "true"
+          assert oidc_envs["CONSOLE_OIDC_ISSUER_URI"]["value"] == "https://idp.corp.example.com/dex"
+          assert oidc_envs["CONSOLE_OIDC_UNMAPPED_ROLE_POLICY"]["value"] == "DENY"
+          assert "value" not in oidc_envs["CONSOLE_OIDC_CLIENT_SECRET"], "OIDC client secret must never be plain env value"
+          assert oidc_envs["CONSOLE_OIDC_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"] == {
+              "name": "tk-oidc-tiering-kv-console-oidc-secret",
+              "key": "oidc-client-secret",
+          }
+          oidc_ext_docs = load_docs("/tmp/helm-oidc-ext.yaml")
+          assert not any(d["kind"] == "Secret" and d["metadata"]["name"].endswith("-console-oidc-secret") for d in oidc_ext_docs)
+          oidc_ext_cs = next(d for d in oidc_ext_docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-console-server"))
+          oidc_ext_envs = {e["name"]: e for e in oidc_ext_cs["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert oidc_ext_envs["CONSOLE_OIDC_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"] == "ext-oidc-sec"
+          print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)}, s3_pitr={len(s3_pitr)}, tls={len(tls_docs)}, cluster_tls={len(cluster_tls_docs)}, cluster_pitr={len(cluster_pitr_docs)}, oidc={len(oidc_docs)} manifests")
           PY
       - name: Validate Grafana dashboard, Prometheus alert rules and CycloneDX SBOM
         run: |
@@ -952,3 +1032,35 @@ jobs:
         if: always()
         working-directory: deploy/console
         run: docker compose -f docker-compose.yml -f docker-compose.ha.yml --profile s3 down -v
+
+  docker-compose-oidc-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Start full-stack compose with real CNCF Dex OIDC provider (Wave 8C)
+        working-directory: deploy/console
+        run: docker compose -f docker-compose.yml -f docker-compose.oidc-e2e.yml up -d --build
+      - name: Wait for Dex and console stack readiness
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5556/dex/.well-known/openid-configuration >/dev/null && \
+               curl -fsS http://127.0.0.1:8081/healthz >/dev/null && \
+               curl -fsS http://127.0.0.1:8081/api/v1/auth/oidc/config | grep -q '"enabled":true'; then
+              echo "Dex + OIDC Console stack ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Timed out waiting for Dex + OIDC Console stack readiness"
+          exit 1
+      - name: Run real Dex OIDC PKCE + Cookie CSRF + Fine-Grained API Key E2E
+        run: bash scripts/console-oidc-apikey-e2e.sh
+      - name: Dump OIDC compose logs on failure
+        if: failure()
+        working-directory: deploy/console
+        run: docker compose -f docker-compose.yml -f docker-compose.oidc-e2e.yml logs --tail=200
+      - name: Tear down OIDC compose stack
+        if: always()
+        working-directory: deploy/console
+        run: docker compose -f docker-compose.yml -f docker-compose.oidc-e2e.yml down -v

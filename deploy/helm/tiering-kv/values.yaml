@@ -15,7 +15,7 @@ tieringKv:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv
-    tag: v6.8.0
+    tag: v6.9.0
   # 网络传输一等配置（ADR-0379）：auto（默认，epoll -> nio，永不隐式开启 io_uring）| io_uring | epoll | nio
   # 模板会自动拼接 -Dtieringkv.transport=<transport> 到 JAVA_OPTS；
   # 如显式设为 io_uring，需在 Linux 5.10+ 节点配置自定义 seccompProfile 放行 io_uring_setup/enter/register 并核验 RLIMIT_MEMLOCK，
@@ -152,7 +152,7 @@ consoleServer:
   springdocEnabled: false
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-server
-    tag: v6.8.0
+    tag: v6.9.0
   javaOpts: "-XX:MaxRAMPercentage=75"
   service:
     type: ClusterIP
@@ -239,6 +239,30 @@ consoleServer:
     heartbeatIntervalMs: 20000
     standbyPollIntervalMs: 2500
     emitterTimeoutMs: 1800000
+  # 企业级 OIDC/OAuth2 PKCE (S256) 单点登录（Wave 8C / ADR-0391）
+  # 开启时模板强制 Fail-Closed 校验 issuerUri / clientId / redirectUri / (existingSecret 或 clientSecret)
+  # 及 unmappedRolePolicy（仅允许 DENY 或 VIEWER）
+  oidc:
+    enabled: false
+    providerName: "SSO"
+    issuerUri: ""
+    authorizationEndpoint: ""
+    tokenEndpoint: ""
+    jwksUri: ""
+    clientId: ""
+    clientSecret: ""
+    existingSecret: ""
+    secretKey: "oidc-client-secret"
+    redirectUri: ""
+    scopes: "openid,profile,email,groups"
+    groupsClaim: "groups"
+    usernameClaim: "preferred_username"
+    adminGroups: ""
+    opsGroups: ""
+    viewerGroups: ""
+    unmappedRolePolicy: "DENY"
+    localLoginEnabled: true
+    allowInsecureHttp: false
   pdb:
     enabled: true
     minAvailable: 1
@@ -255,7 +279,7 @@ consoleWeb:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-web
-    tag: v6.8.0
+    tag: v6.9.0
   service:
     type: ClusterIP
     port: 80
@@ -301,7 +325,7 @@ operator:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-operator
-    tag: v6.8.0
+    tag: v6.9.0
   javaOpts: "-XX:MaxRAMPercentage=70.0"
   healthPort: 8088
   leaderElection: true
@@ -334,7 +358,7 @@ observability:
     interval: 15s
     scrapeTimeout: 10s
     labels: {}
-    # 若 Prometheus 抓取需要 JWT 认证的 /actuator/prometheus，可配置挂载 ADMIN Bearer Token 的 Secret
+    # 若 Prometheus 抓取 /actuator/prometheus，推荐挂载仅含 metrics:read Scope 的最小权限 API Key (tkv_...) Secret（亦兼容 ADMIN Bearer JWT）
     consoleBearerTokenSecret: {}
   prometheusRule:
     enabled: false

@@ -3,12 +3,14 @@ import { createPinia, setActivePinia } from 'pinia'
 
 const loginMock = vi.fn()
 const meMock = vi.fn()
+const probeSessionMock = vi.fn()
 const logoutMock = vi.fn()
 
 vi.mock('@/api', () => ({
   authApi: {
     login: (...args: unknown[]) => loginMock(...args),
     me: (...args: unknown[]) => meMock(...args),
+    probeSession: (...args: unknown[]) => probeSessionMock(...args),
     logout: (...args: unknown[]) => logoutMock(...args)
   }
 }))
@@ -41,6 +43,7 @@ describe('useAuthStore', () => {
     setActivePinia(createPinia())
     loginMock.mockReset()
     meMock.mockReset()
+    probeSessionMock.mockReset()
     logoutMock.mockReset()
   })
 
@@ -127,5 +130,32 @@ describe('useAuthStore', () => {
     expect(logoutMock).toHaveBeenCalledTimes(2)
     expect(store2.isLoggedIn).toBe(false)
     expect(storage.getItem(TOKEN_KEY)).toBeNull()
+  })
+
+  it('hydrates OIDC Cookie session without touching localStorage and revokes via server logout', async () => {
+    setActivePinia(createPinia())
+    const store = useAuthStore()
+    probeSessionMock.mockResolvedValueOnce({
+      id: 9,
+      username: 'alice',
+      nickname: 'Alice SSO',
+      role: 'ADMIN',
+      status: 1,
+      authSource: 'OIDC'
+    })
+
+    await store.hydrateFromCookie()
+    expect(store.hydrated).toBe(true)
+    expect(store.isLoggedIn).toBe(true)
+    expect(store.isOidcUser).toBe(true)
+    expect(store.token).toBe('')
+    expect(storage.getItem(TOKEN_KEY)).toBeNull()
+    expect(storage.getItem(USER_KEY)).toBeNull()
+
+    logoutMock.mockResolvedValueOnce(undefined)
+    await store.logoutAndRevoke()
+    expect(logoutMock).toHaveBeenCalledTimes(1)
+    expect(store.isLoggedIn).toBe(false)
+    expect(store.hydrated).toBe(false)
   })
 })

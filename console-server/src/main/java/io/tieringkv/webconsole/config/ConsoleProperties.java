@@ -19,6 +19,7 @@ public class ConsoleProperties {
     private final Security security = new Security();
     private final Kubernetes kubernetes = new Kubernetes();
     private final Stream stream = new Stream();
+    private final Oidc oidc = new Oidc();
 
     public Jwt getJwt() {
         return jwt;
@@ -58,6 +59,10 @@ public class ConsoleProperties {
 
     public Stream getStream() {
         return stream;
+    }
+
+    public Oidc getOidc() {
+        return oidc;
     }
 
     /** 启动引导：{@code name@host:port}，为空则沿用数据库中的实例；可选口令与 TLS/CA 仅在显式提供时同步（ADR-0383）。 */
@@ -573,6 +578,101 @@ public class ConsoleProperties {
         public long getEmitterTimeoutMs() { return emitterTimeoutMs; }
         public void setEmitterTimeoutMs(long emitterTimeoutMs) {
             this.emitterTimeoutMs = emitterTimeoutMs;
+        }
+    }
+
+    /** 企业级 OIDC/OAuth2 SSO 配置（Wave 8B / ADR-0390，纯 JDK HttpClient + jjwt 零新增依赖）。 */
+    public static class Oidc {
+        private boolean enabled = false;
+        private String providerName = "SSO";
+        private String issuerUri;
+        private String authorizationEndpoint;
+        private String tokenEndpoint;
+        private String jwksUri;
+        private String clientId;
+        private String clientSecret;
+        private String redirectUri;
+        private List<String> scopes = new ArrayList<>(List.of("openid", "profile", "email", "groups"));
+        private String groupsClaim = "groups";
+        private String usernameClaim = "preferred_username";
+        private List<String> adminGroups = new ArrayList<>();
+        private List<String> opsGroups = new ArrayList<>();
+        private List<String> viewerGroups = new ArrayList<>();
+        /** 未命中任何映射组时的兜底策略：DENY（默认，严格 Fail-Closed）| VIEWER（仅显式允许最低只读）。 */
+        private String unmappedRolePolicy = "DENY";
+        /** 是否保留本地用户名口令登录（默认 true 作为应急管理员通道）。 */
+        private boolean localLoginEnabled = true;
+        /** 是否允许非 TLS http:// IdP 端点（默认 false，仅限本地/CI 测试容器；prod 下启动门禁硬阻断）。 */
+        private boolean allowInsecureHttp = false;
+        private String frontendCallbackUrl = "/#/dashboard";
+        private int connectTimeoutMs = 3000;
+        private int readTimeoutMs = 5000;
+        private long jwksCacheSeconds = 300;
+        private long stateTtlSeconds = 300;
+        private long clockSkewSeconds = 30;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getProviderName() { return providerName; }
+        public void setProviderName(String providerName) { this.providerName = providerName; }
+        public String getIssuerUri() { return issuerUri; }
+        public void setIssuerUri(String issuerUri) { this.issuerUri = issuerUri; }
+        public String getAuthorizationEndpoint() { return authorizationEndpoint; }
+        public void setAuthorizationEndpoint(String authorizationEndpoint) { this.authorizationEndpoint = authorizationEndpoint; }
+        public String getTokenEndpoint() { return tokenEndpoint; }
+        public void setTokenEndpoint(String tokenEndpoint) { this.tokenEndpoint = tokenEndpoint; }
+        public String getJwksUri() { return jwksUri; }
+        public void setJwksUri(String jwksUri) { this.jwksUri = jwksUri; }
+        public String getClientId() { return clientId; }
+        public void setClientId(String clientId) { this.clientId = clientId; }
+        public String getClientSecret() { return clientSecret; }
+        public void setClientSecret(String clientSecret) { this.clientSecret = clientSecret; }
+        public String getRedirectUri() { return redirectUri; }
+        public void setRedirectUri(String redirectUri) { this.redirectUri = redirectUri; }
+        public List<String> getScopes() { return scopes; }
+        public void setScopes(List<String> scopes) {
+            this.scopes = scopes == null ? new ArrayList<>() : new ArrayList<>(scopes);
+        }
+        public String getGroupsClaim() { return groupsClaim; }
+        public void setGroupsClaim(String groupsClaim) { this.groupsClaim = groupsClaim; }
+        public String getUsernameClaim() { return usernameClaim; }
+        public void setUsernameClaim(String usernameClaim) { this.usernameClaim = usernameClaim; }
+        public List<String> getAdminGroups() { return adminGroups; }
+        public void setAdminGroups(List<String> adminGroups) {
+            this.adminGroups = adminGroups == null ? new ArrayList<>() : new ArrayList<>(adminGroups);
+        }
+        public List<String> getOpsGroups() { return opsGroups; }
+        public void setOpsGroups(List<String> opsGroups) {
+            this.opsGroups = opsGroups == null ? new ArrayList<>() : new ArrayList<>(opsGroups);
+        }
+        public List<String> getViewerGroups() { return viewerGroups; }
+        public void setViewerGroups(List<String> viewerGroups) {
+            this.viewerGroups = viewerGroups == null ? new ArrayList<>() : new ArrayList<>(viewerGroups);
+        }
+        public String getUnmappedRolePolicy() { return unmappedRolePolicy; }
+        public void setUnmappedRolePolicy(String unmappedRolePolicy) { this.unmappedRolePolicy = unmappedRolePolicy; }
+        public boolean isLocalLoginEnabled() { return localLoginEnabled; }
+        public void setLocalLoginEnabled(boolean localLoginEnabled) { this.localLoginEnabled = localLoginEnabled; }
+        public boolean isAllowInsecureHttp() { return allowInsecureHttp; }
+        public void setAllowInsecureHttp(boolean allowInsecureHttp) { this.allowInsecureHttp = allowInsecureHttp; }
+        public String getFrontendCallbackUrl() { return frontendCallbackUrl; }
+        public void setFrontendCallbackUrl(String frontendCallbackUrl) { this.frontendCallbackUrl = frontendCallbackUrl; }
+        public int getConnectTimeoutMs() { return connectTimeoutMs; }
+        public void setConnectTimeoutMs(int connectTimeoutMs) { this.connectTimeoutMs = connectTimeoutMs; }
+        public int getReadTimeoutMs() { return readTimeoutMs; }
+        public void setReadTimeoutMs(int readTimeoutMs) { this.readTimeoutMs = readTimeoutMs; }
+        public long getJwksCacheSeconds() { return jwksCacheSeconds; }
+        public void setJwksCacheSeconds(long jwksCacheSeconds) { this.jwksCacheSeconds = jwksCacheSeconds; }
+        public long getStateTtlSeconds() { return stateTtlSeconds; }
+        public void setStateTtlSeconds(long stateTtlSeconds) { this.stateTtlSeconds = stateTtlSeconds; }
+        public long getClockSkewSeconds() { return clockSkewSeconds; }
+        public void setClockSkewSeconds(long clockSkewSeconds) { this.clockSkewSeconds = clockSkewSeconds; }
+
+        @Override
+        public String toString() {
+            return "Oidc{enabled=" + enabled + ", providerName=" + providerName
+                    + ", issuerUri=" + issuerUri + ", clientId=" + clientId
+                    + ", unmappedRolePolicy=" + unmappedRolePolicy + "}";
         }
     }
 }

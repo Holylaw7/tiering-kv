@@ -187,6 +187,38 @@ describe('useEventStream & parseSseBuffer', () => {
     scope.stop()
   })
 
+  it('supports HttpOnly Cookie SSO mode without localStorage token using credentials same-origin', async () => {
+    const received: SseMessage[] = []
+    let capturedCredentials: RequestCredentials | undefined
+    let hasAuthHeader = true
+
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedCredentials = init?.credentials
+      const headers = new Headers(init?.headers)
+      hasAuthHeader = headers.has('Authorization')
+      return makeStreamResponse(['event: connected\ndata: {"mode":"cookie-sse"}\n\n'])
+    })
+
+    const scope = effectScope()
+    const stream = scope.run(() =>
+      useEventStream({
+        url: () => '/api/v1/stream/dashboard?instanceId=1',
+        getToken: () => '',
+        onEvent: (msg) => received.push(msg),
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        pauseWhenHidden: false
+      })
+    )!
+
+    stream.start()
+    await vi.advanceTimersByTimeAsync(10)
+
+    expect(capturedCredentials).toBe('same-origin')
+    expect(hasAuthHeader).toBe(false)
+    expect(received).toEqual([{ event: 'connected', data: '{"mode":"cookie-sse"}' }])
+    scope.stop()
+  })
+
   it('publishes valid non-negative firingAlertHint values cleanly', () => {
     publishFiringAlertHint(3)
     expect(firingAlertHint.value).toBe(3)
