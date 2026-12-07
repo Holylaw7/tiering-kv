@@ -231,7 +231,7 @@ function goAlerts() {
         </button>
         <template v-else>
           <span class="cluster-foot">
-            <span class="foot-ver">v7.0.1</span>
+            <span class="foot-ver">v7.0.2</span>
             <span class="foot-online num">{{ instanceStore.upCount }}/{{ instanceStore.list.length }} 在线</span>
           </span>
         </template>

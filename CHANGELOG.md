@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+## [7.0.2] - 2026-12-07
+
+### Changed (`console-web`)
+
+- **管理台全面视觉重构（Stitch 方案 B · Warm Studio Enterprise 现代企业浅色设计系统，规范见 [console-web/DESIGN.md](console-web/DESIGN.md)）**：
+  - **暖调现代 Bento 体系**：以雪花石膏暖白画布（`#FAF9F6`）+ `14px` 微阴影悬浮 Bento 卡片替代旧版硬框网格，主操作按钮与交互选中态统一升级为经典钴蓝（`#2563EB`），移除所有纯黑按钮与 AI 模板装饰元素；
+  - **标准无衬线排版与零外部字体**：全站常规界面与 ECharts 坐标轴切回 0 KB 本地标准无衬线系统栈 + `tabular-nums`（100% 满足 `nginx.conf` `font-src 'self'` CSP），仅在线终端与原始代码框保留等宽字体；
+  - **6 维大地宝石语义指标色与丰富微可视化**：运行总览升级为 3×2 多色雕塑感 Bento KPI 卡片（钴蓝 QPS 微折线、翡翠绿 P50/P99 分位微标签、暖琥珀内存水位条、陶土橙实时 SVG 环形缓存命中率仪、靛蓝键空间热冷占比条与零错误指示）、三色无框冷热分层存储内卡（含 Flush / Compaction / 冷迁后台任务摘要）与 4 组异色 ECharts 趋势图；
+  - **全站 14 个路由视图一致升级**：居中现代登录卡片（保留 OIDC PKCE 单点登录与全量 `data-testid`）、集群拓扑 6 色 Percolator 2PC 实时事务卡与 K8s 联邦固定操作列、备份与恢复 4 色 PITR 时间窗摘要、API Key 读写分色 Scope 标签与底部最小角色参考矩阵；
+  - **严格工程与双分辨率验收**：`eslint` 零警告、`vue-tsc` 零报错、`Vitest` 94/94 全绿（含 35/35 WCAG 2.1 AA `≥ 4.5:1` 令牌对比度与 `≥ 12px` 字号下限、`chartTheme.ts` 1:1 同步）、`echarts` 产物 `537.62 kB < 600 kB`、真机浏览器 `1440×900` & `1280×800` 双分辨率实渲染走查零溢出，以及远端 26/26 CI（含 9 套 Playwright E2E 与 Trivy 0-CVE）一次全绿。
+
 ## [7.0.1] - 2026-12-07
 
 ### Performance

@@ -23,7 +23,7 @@ spec:
         runAsGroup: 10001
       containers:
         - name: operator
-          image: ghcr.io/holylaw7/tiering-kv-operator:v7.0.1
+          image: ghcr.io/holylaw7/tiering-kv-operator:v7.0.2
           imagePullPolicy: IfNotPresent
           ports:
             - name: health
