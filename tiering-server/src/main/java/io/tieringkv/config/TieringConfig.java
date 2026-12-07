@@ -319,7 +319,7 @@ public record TieringConfig(
                     "wal.shards must be a power of two in [1, " + WALConfig.MAX_SHARDS + "], got: " + wal.shardCount());
         }
         try {
-            WALConfig.IoMode.valueOf(wal.ioMode().trim().toUpperCase(Locale.ROOT));
+            WALConfig.IoMode.parse(wal.ioMode());
         } catch (IllegalArgumentException | NullPointerException e) {
             throw new IllegalArgumentException("invalid wal.io-mode: " + wal.ioMode(), e);
         }

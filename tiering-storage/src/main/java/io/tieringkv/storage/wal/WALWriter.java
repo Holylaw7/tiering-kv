@@ -82,12 +82,14 @@ public final class WALWriter implements AutoCloseable {
             return;
         }
         LogSegment segment = segments.current();
+        ByteBuffer payload;
+        int total;
         if (encodedRecords.size() == 1) {
             byte[] only = encodedRecords.get(0);
-            segment.append(only);
-            bytesWritten.add(only.length);
+            payload = ByteBuffer.wrap(only);
+            total = only.length;
         } else {
-            int total = 0;
+            total = 0;
             for (int i = 0; i < encodedRecords.size(); i++) {
                 total += encodedRecords.get(i).length;
             }
@@ -96,15 +98,21 @@ public final class WALWriter implements AutoCloseable {
                 merged.put(encodedRecords.get(i));
             }
             merged.flip();
-            segment.append(merged);
-            bytesWritten.add(total);
+            payload = merged;
         }
+        if (this.fsyncPolicy == WALConfig.FsyncPolicy.ALWAYS && segment.supportsAtomicDsyncWrite()) {
+            appendAtomicDsync(segment, payload, total);
+            return;
+        }
+        segment.append(payload);
+        bytesWritten.add(total);
         applyFsyncAfterAppend(segment);
     }
 
     /**
-     * 零拷贝堆外缓冲区整批追加（v6.5.0 Phase 1/2 核心热路径）：
-     * 直接将 [position, limit) 写入当前段文件（1 次 write 系统调用 + ≤1 次 fdatasync）。
+     * 零拷贝堆外缓冲区整批追加（v6.5.0 Phase 1/2 核心热路径 + v7.0.0 io_uring_direct 原子 RWF_DSYNC）：
+     * 直接将 [position, limit) 写入当前段文件（1 次 write 系统调用 + ≤1 次 fdatasync；
+     * {@code io_uring_direct + ALWAYS} 下合并为单 SQE {@code IORING_OP_WRITE(RWF_DSYNC)}）。
      */
     void appendBuffer(ByteBuffer encodedBatch) throws IOException {
         int bytes = encodedBatch.remaining();
@@ -113,6 +121,10 @@ public final class WALWriter implements AutoCloseable {
         }
         invokeIoHook("appendBuffer");
         LogSegment segment = segments.current();
+        if (this.fsyncPolicy == WALConfig.FsyncPolicy.ALWAYS && segment.supportsAtomicDsyncWrite()) {
+            appendAtomicDsync(segment, encodedBatch, bytes);
+            return;
+        }
         segment.append(encodedBatch);
         bytesWritten.add(bytes);
         applyFsyncAfterAppend(segment);
@@ -120,9 +132,25 @@ public final class WALWriter implements AutoCloseable {
 
     private void appendRecord(byte[] record) throws IOException {
         LogSegment segment = segments.current();
+        if (this.fsyncPolicy == WALConfig.FsyncPolicy.ALWAYS && segment.supportsAtomicDsyncWrite()) {
+            appendAtomicDsync(segment, ByteBuffer.wrap(record), record.length);
+            return;
+        }
         segment.append(record);
         bytesWritten.add(record.length);
         applyFsyncAfterAppend(segment);
+    }
+
+    private void appendAtomicDsync(LogSegment segment, ByteBuffer payload, int bytes) throws IOException {
+        invokeIoHook("force");
+        long start = System.nanoTime();
+        segment.appendAndSync(payload);
+        long elapsed = System.nanoTime() - start;
+        bytesWritten.add(bytes);
+        dirty = false;
+        fsyncCount.increment();
+        fsyncTotalNanos.add(elapsed);
+        fsyncMaxNanos.accumulateAndGet(elapsed, Math::max);
     }
 
     private void applyFsyncAfterAppend(LogSegment segment) throws IOException {

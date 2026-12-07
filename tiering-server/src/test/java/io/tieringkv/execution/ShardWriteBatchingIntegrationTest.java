@@ -193,12 +193,23 @@ class ShardWriteBatchingIntegrationTest {
                 assertThat(persistence)
                         .contains("wal_shards:4")
                         .contains("wal_io_backend:nio")
+                        .contains("wal_io_mode_configured:nio")
+                        .contains("wal_io_mode_active:nio")
+                        .contains("wal_io_fallback_reason:none")
+                        .contains("wal_iouring_submissions_total:0")
+                        .contains("wal_iouring_sqes_total:0")
+                        .contains("wal_iouring_avg_batch_size:0.00")
+                        .contains("wal_iouring_ring_depth:0")
                         .contains("wal_write_records:");
                 String prom = mgmt.renderPrometheus();
                 assertThat(prom)
                         .contains("tieringkv_wal_shards 4")
                         .contains("tieringkv_wal_write_batches_total ")
-                        .contains("tieringkv_wal_io_backend{backend=\"nio\"");
+                        .contains("tieringkv_wal_io_backend{backend=\"nio\"")
+                        .contains("tieringkv_wal_iouring_active 0")
+                        .contains("tieringkv_wal_iouring_submissions_total 0")
+                        .contains("tieringkv_wal_iouring_sqes_total 0")
+                        .contains("tieringkv_wal_iouring_ring_depth 0");
             }
         }
     }
@@ -221,6 +232,20 @@ class ShardWriteBatchingIntegrationTest {
         assertThat(loaded.wal().ioMode()).isEqualTo("auto");
         assertThat(loaded.wal().preallocate()).isTrue();
         assertThat(loaded.wal().batchMaxEntries()).isEqualTo(64);
+
+        TieringConfig ioUringCfg = new TieringConfig(
+                loaded.server(), loaded.workers(), loaded.memory(),
+                new TieringConfig.Wal("ALWAYS", 1 << 20, 16, "io_uring_direct", true, 64),
+                loaded.cache(), loaded.tiering(), loaded.gc(), loaded.txn(),
+                loaded.storage(), loaded.vector(), loaded.observability());
+        ioUringCfg.validate();
+
+        TieringConfig ioUringHyphenCfg = new TieringConfig(
+                loaded.server(), loaded.workers(), loaded.memory(),
+                new TieringConfig.Wal("ALWAYS", 1 << 20, 16, "io-uring-direct", true, 64),
+                loaded.cache(), loaded.tiering(), loaded.gc(), loaded.txn(),
+                loaded.storage(), loaded.vector(), loaded.observability());
+        ioUringHyphenCfg.validate();
 
         TieringConfig badShards = new TieringConfig(
                 loaded.server(), loaded.workers(), loaded.memory(),
