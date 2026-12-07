@@ -86,7 +86,7 @@ const slotChartOption = computed<EChartsOption>(() => {
       xAxis: {
         type: 'value',
         name: 'HashSlots',
-        nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 10 },
+        nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 12 },
         axisLabel: CHART_AXIS_LABEL,
         splitLine: CHART_SPLIT_LINE,
         axisLine: { show: false }
@@ -119,11 +119,11 @@ const slotChartOption = computed<EChartsOption>(() => {
       ...CHART_TOOLTIP,
       axisPointer: { type: 'shadow' }
     },
-    grid: { left: 60, right: 20, top: 28, bottom: 40 },
+    grid: { left: 52, right: 16, top: 28, bottom: 44 },
     xAxis: {
       type: 'category',
       data: regions.map((r) => `${r.regionId}\n${r.host}:${r.port}`),
-      axisLabel: { ...CHART_AXIS_LABEL, lineHeight: 15, interval: 0 },
+      axisLabel: { ...CHART_AXIS_LABEL, lineHeight: 16, interval: 0, hideOverlap: false },
       axisLine: CHART_AXIS_LINE,
       axisTick: { show: false }
     },
@@ -376,23 +376,25 @@ onMounted(load)
       <StatCard
         label="运行模式"
         :value="topology ? topology.mode : '—'"
-        :tone="topology?.distributed ? 'accent' : 'default'"
+        :tone="topology?.distributed ? 'accent' : 'indigo'"
         :hint="topology ? `节点 ${topology.nodeId || topology.instanceName} · v${topology.version || '-'}` : '请选择实例'"
       />
       <StatCard
         label="Region 分片"
         :value="topology ? `${topology.regionCount} 个` : '—'"
+        tone="indigo"
         :hint="topology ? `覆盖 ${topology.totalSlots.toLocaleString()} HashSlots` : '16384 槽位路由'"
       />
       <StatCard
         label="集群活跃键"
         :value="topology ? topology.totalKeys.toLocaleString() : '—'"
+        tone="terracotta"
         :hint="topology?.persistence ? `最近快照：${lastSaveText}` : '实时 Keyspace 聚合'"
       />
       <StatCard
         label="K8s 多集群联邦"
         :value="k8sView?.enabled ? `${k8sView.clusters.length} 套集群` : '未接入'"
-        :tone="k8sView?.enabled ? 'success' : 'default'"
+        :tone="k8sView?.enabled ? 'success' : 'warn'"
         :hint="federationHint"
       />
     </div>
@@ -416,23 +418,23 @@ onMounted(load)
               <EmptyState title="暂无 Region 数据" description="请确保当前选中实例在线并支持 INFO 命令。" />
             </div>
           </template>
-          <el-table-column prop="regionId" label="Region" width="112">
+          <el-table-column prop="regionId" label="Region" width="96">
             <template #default="{ row }">
               <StatusBadge :label="row.regionId" :tone="topology?.distributed ? 'accent' : 'neutral'" mono />
             </template>
           </el-table-column>
-          <el-table-column label="节点地址" min-width="176" show-overflow-tooltip>
+          <el-table-column label="节点地址" min-width="136" show-overflow-tooltip>
             <template #default="{ row }">
               <span class="mono addr-text">{{ row.host }}:{{ row.port }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="槽位数" width="90" align="right">
+          <el-table-column label="槽位数" width="76" align="right">
             <template #default="{ row }"><span class="num">{{ row.slotCount }}</span></template>
           </el-table-column>
-          <el-table-column label="占比" width="148">
+          <el-table-column label="占比" width="126">
             <template #default="{ row }">
               <div class="pct-cell">
-                <el-progress :percentage="Math.round(row.slotPercent)" :stroke-width="6" :show-text="false" style="width: 72px" />
+                <el-progress :percentage="Math.round(row.slotPercent)" :stroke-width="6" :show-text="false" style="width: 50px" />
                 <span class="mono num muted">{{ row.slotPercent.toFixed(1) }}%</span>
               </div>
             </template>
@@ -447,29 +449,29 @@ onMounted(load)
         <span class="code-chip"># Transaction</span>
       </div>
       <div class="txn-grid">
-        <div class="metric-box">
+        <div class="metric-box tone-cobalt">
           <span class="metric-label">累计提交</span>
-          <strong class="metric-val mono num">{{ topology.transaction.committedTxn }}</strong>
+          <strong class="metric-val num">{{ topology.transaction.committedTxn }}</strong>
         </div>
-        <div class="metric-box">
+        <div class="metric-box tone-indigo">
           <span class="metric-label">活跃事务</span>
-          <strong class="metric-val mono num">{{ topology.transaction.activeTxn }}</strong>
+          <strong class="metric-val num">{{ topology.transaction.activeTxn }}</strong>
         </div>
-        <div class="metric-box">
+        <div class="metric-box tone-amber">
           <span class="metric-label">冲突 / 回滚</span>
-          <strong class="metric-val mono num">{{ topology.transaction.conflictTxn }} / {{ topology.transaction.rollbackTxn }}</strong>
+          <strong class="metric-val num">{{ topology.transaction.conflictTxn }} / {{ topology.transaction.rollbackTxn }}</strong>
         </div>
-        <div class="metric-box">
+        <div class="metric-box tone-emerald">
           <span class="metric-label">平均提交延迟</span>
-          <strong class="metric-val mono num">{{ topology.transaction.commitLatencyMs.toFixed(3) }} ms</strong>
+          <strong class="metric-val num">{{ topology.transaction.commitLatencyMs.toFixed(3) }} ms</strong>
         </div>
-        <div class="metric-box">
+        <div class="metric-box tone-terracotta">
           <span class="metric-label">平均 Prewrite 延迟</span>
-          <strong class="metric-val mono num">{{ topology.transaction.prepareLatencyMs.toFixed(3) }} ms</strong>
+          <strong class="metric-val num">{{ topology.transaction.prepareLatencyMs.toFixed(3) }} ms</strong>
         </div>
-        <div class="metric-box">
+        <div class="metric-box tone-stone">
           <span class="metric-label">锁持有 / 网络重试</span>
-          <strong class="metric-val mono num">{{ topology.transaction.lockCount }} / {{ topology.transaction.networkRetry }}</strong>
+          <strong class="metric-val num">{{ topology.transaction.lockCount }} / {{ topology.transaction.networkRetry }}</strong>
         </div>
       </div>
     </section>
@@ -601,28 +603,76 @@ onMounted(load)
 
 .txn-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 1360px) {
+  .txn-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .txn-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .metric-box {
-  padding: 11px 14px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
+  padding: 14px 16px;
+  border-radius: 12px;
   background: var(--surface-2);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+}
+
+.metric-box.tone-cobalt {
+  background: var(--accent-soft);
+}
+.metric-box.tone-cobalt .metric-val {
+  color: var(--accent);
+}
+
+.metric-box.tone-indigo {
+  background: var(--metric-indigo-soft);
+}
+.metric-box.tone-indigo .metric-val {
+  color: var(--metric-indigo);
+}
+
+.metric-box.tone-amber {
+  background: var(--tier-hot-soft);
+}
+.metric-box.tone-amber .metric-val {
+  color: var(--tier-hot-text);
+}
+
+.metric-box.tone-emerald {
+  background: var(--success-soft);
+}
+.metric-box.tone-emerald .metric-val {
+  color: var(--success);
+}
+
+.metric-box.tone-terracotta {
+  background: var(--metric-terracotta-soft);
+}
+.metric-box.tone-terracotta .metric-val {
+  color: var(--metric-terracotta);
 }
 
 .metric-label {
   font-size: var(--text-xs);
-  color: var(--text-3);
+  font-weight: 500;
+  color: var(--text-2);
 }
 
 .metric-val {
-  font-size: 15px;
-  font-weight: 600;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   color: var(--text);
 }
 

@@ -227,7 +227,7 @@ function backupKey(row: K8sClusterSummary): string {
           description="请确认目标集群已部署 Tiering-KV Operator 并创建了 TieringKVCluster 资源，或检查目标连通状态。"
         />
       </template>
-      <el-table-column label="联邦目标 / 区域" min-width="156" show-overflow-tooltip>
+      <el-table-column label="联邦目标 / 区域" min-width="138" show-overflow-tooltip>
         <template #default="{ row }">
           <div class="target-cell">
             <span class="name-strong">{{ row.targetName || row.targetKey || 'default' }}</span>
@@ -237,12 +237,12 @@ function backupKey(row: K8sClusterSummary): string {
           </div>
         </template>
       </el-table-column>
-      <el-table-column prop="name" label="集群名称" min-width="130" show-overflow-tooltip>
+      <el-table-column prop="name" label="集群名称" min-width="118" show-overflow-tooltip>
         <template #default="{ row }">
           <span class="mono name-strong">{{ row.name }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="状态" width="110">
+      <el-table-column label="状态" width="96">
         <template #default="{ row }">
           <StatusBadge
             :label="row.phase"
@@ -252,7 +252,7 @@ function backupKey(row: K8sClusterSummary): string {
           />
         </template>
       </el-table-column>
-      <el-table-column label="副本就绪 (Meta / Storage / GW)" width="204">
+      <el-table-column label="副本 (Meta/Stor/GW)" width="150">
         <template #default="{ row }">
           <span class="mono num">
             {{ row.readyMetadata }}/{{ row.metadataReplicas }} ·
@@ -261,12 +261,12 @@ function backupKey(row: K8sClusterSummary): string {
           </span>
         </template>
       </el-table-column>
-      <el-table-column prop="image" label="运行镜像" min-width="200" show-overflow-tooltip>
+      <el-table-column prop="image" label="运行镜像" min-width="148" show-overflow-tooltip>
         <template #default="{ row }">
           <span class="mono muted">{{ row.image || '—' }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="最近备份" width="136">
+      <el-table-column label="最近备份" width="108">
         <template #default="{ row }">
           <StatusBadge
             v-if="row.lastBackupStatus"
@@ -277,7 +277,7 @@ function backupKey(row: K8sClusterSummary): string {
           <span v-else class="muted">—</span>
         </template>
       </el-table-column>
-      <el-table-column label="云原生操作" width="240" align="right">
+      <el-table-column label="云原生操作" width="212" align="right" fixed="right">
         <template #default="{ row }">
           <el-button v-if="isAdmin" link type="primary" size="small" @click="emit('scale', row as K8sClusterSummary)">
             <el-icon><Setting /></el-icon> 扩缩容
@@ -315,19 +315,20 @@ function backupKey(row: K8sClusterSummary): string {
   justify-content: center;
   align-items: flex-start;
   gap: 4px;
-  padding: 10px 14px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line-card);
   background: var(--surface-2);
   color: var(--text);
   cursor: pointer;
-  min-width: 112px;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  min-width: 116px;
+  transition: border-color 0.16s var(--ease), background-color 0.16s var(--ease), box-shadow 0.16s var(--ease);
 }
 
 .target-pill.active {
-  border-color: var(--accent);
+  border-color: var(--accent-line);
   background: var(--accent-soft);
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.08);
 }
 
 .pill-title {
@@ -345,20 +346,21 @@ function backupKey(row: K8sClusterSummary): string {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 6px;
-  padding: 10px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line-card);
   background: var(--surface-2);
   min-width: 248px;
   max-width: 340px;
   flex: 1 1 256px;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 0.16s var(--ease), background-color 0.16s var(--ease), box-shadow 0.16s var(--ease);
 }
 
 .target-card.active {
-  border-color: var(--accent);
+  border-color: var(--accent-line);
   background: var(--accent-soft);
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.08);
 }
 
 .target-card.unreachable {

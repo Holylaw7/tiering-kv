@@ -7,6 +7,7 @@ import type { ApiKeyScopeView, ApiKeyView } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import EmptyState from '@/components/EmptyState.vue'
 import PageToolbar from '@/components/PageToolbar.vue'
+import StatCard from '@/components/StatCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 
 const auth = useAuthStore()
@@ -63,6 +64,20 @@ const filteredRows = computed(() => {
 })
 
 const activeCount = computed(() => rows.value.filter((item) => item.status === 1 && !item.expired).length)
+const inactiveCount = computed(() => rows.value.length - activeCount.value)
+const expiringSoonCount = computed(() => {
+  const now = Date.now()
+  const horizon = now + 14 * 24 * 3600 * 1000
+  return rows.value.filter((item) => {
+    if (item.status !== 1 || item.expired || !item.expiresAt) return false
+    const ts = Date.parse(item.expiresAt.replace(' ', 'T'))
+    return Number.isFinite(ts) && ts > now && ts <= horizon
+  }).length
+})
+
+function isWriteScope(code: string): boolean {
+  return /:(write|admin|delete|manage|exec)$/i.test(code)
+}
 
 async function load() {
   loading.value = true
@@ -149,19 +164,25 @@ onMounted(load)
       </el-button>
     </div>
 
-    <div class="policy-strip">
-      <div class="policy-item">
-        <StatusBadge label="零明文落库" tone="accent" />
-        <span>固定 <code>tkv_</code> 前缀 + 256-bit CSPRNG，服务端仅保存前缀索引与单向 SHA-256 哈希。</span>
-      </div>
-      <div class="policy-item">
-        <StatusBadge label="Default-Deny" tone="success" />
-        <span>严格按 Scope 白名单放行接口；用户管理、API Key 管理与修改密码端点对所有 API Key 永久封禁。</span>
-      </div>
-      <div class="policy-item">
-        <StatusBadge label="认证方式" tone="neutral" />
-        <span>支持 <code>X-API-Key: tkv_...</code> 或 <code>Authorization: Bearer tkv_...</code>（Prometheus 需 <code>metrics:read</code>）。</span>
-      </div>
+    <div class="kpi-grid">
+      <StatCard label="API Key 总数" :value="rows.length" tone="accent" hint="固定 tkv_ 前缀 · SHA-256 散列" />
+      <StatCard label="生效中凭证" :value="activeCount" tone="success" hint="默认拒绝（Default-Deny）白名单" />
+      <StatCard
+        label="即将过期 / 已失效"
+        :value="expiringSoonCount > 0 ? expiringSoonCount : inactiveCount"
+        :tone="expiringSoonCount > 0 ? 'warn' : 'terracotta'"
+        :hint="expiringSoonCount > 0 ? '14 天内到期，建议提前轮换' : `已吊销或过期 ${inactiveCount} 个`"
+      />
+      <StatCard label="细粒度权限 Scope" :value="scopes.length" tone="indigo" hint="高危管理接口对所有密钥永久封禁" />
+    </div>
+
+    <div class="auth-banner">
+      <StatusBadge label="安全策略" tone="accent" />
+      <span>
+        请求头携带 <code class="code-mono">X-API-Key: tkv_...</code> 或
+        <code class="code-mono">Authorization: Bearer tkv_...</code>（Prometheus 抓取需
+        <code class="code-mono">metrics:read</code>）；用户管理、API Key 管理与修改密码端点永久封禁。
+      </span>
     </div>
 
     <div class="panel">
@@ -194,7 +215,7 @@ onMounted(load)
               />
             </div>
           </template>
-          <el-table-column label="名称" min-width="160">
+          <el-table-column label="名称" min-width="150">
             <template #default="{ row }">
               <div class="key-name-cell">
                 <span class="name-strong">{{ row.name }}</span>
@@ -202,34 +223,41 @@ onMounted(load)
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="前缀" width="142">
+          <el-table-column label="前缀" width="116">
             <template #default="{ row }">
               <span class="mono prefix-chip">{{ row.keyPrefix }}…</span>
             </template>
           </el-table-column>
-          <el-table-column label="权限 Scope" min-width="210">
+          <el-table-column label="权限 Scope" min-width="156">
             <template #default="{ row }">
               <div class="scope-tags">
-                <span v-for="sc in row.scopes" :key="sc" class="mono scope-pill">{{ sc }}</span>
+                <span
+                  v-for="sc in row.scopes"
+                  :key="sc"
+                  class="scope-pill"
+                  :class="{ 'is-write': isWriteScope(sc) }"
+                >
+                  {{ sc }}
+                </span>
               </div>
             </template>
           </el-table-column>
-          <el-table-column v-if="auth.isAdmin" label="属主" width="120">
+          <el-table-column v-if="auth.isAdmin" label="属主" width="90">
             <template #default="{ row }">
               <span class="mono muted">{{ row.ownerUsername }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="状态" width="96">
+          <el-table-column label="状态" width="102">
             <template #default="{ row }">
               <StatusBadge :label="statusMeta(row as ApiKeyView).label" :tone="statusMeta(row as ApiKeyView).tone" dot />
             </template>
           </el-table-column>
-          <el-table-column label="过期时间" width="166">
+          <el-table-column label="过期时间" width="144">
             <template #default="{ row }">
               <span class="mono num muted">{{ row.expiresAt || '永不过期' }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="最近使用" width="184">
+          <el-table-column label="最近使用" width="150">
             <template #default="{ row }">
               <div v-if="row.lastUsedAt" class="used-cell">
                 <span class="mono num">{{ row.lastUsedAt }}</span>
@@ -238,7 +266,7 @@ onMounted(load)
               <span v-else class="muted">尚未使用</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="96" align="right">
+          <el-table-column label="操作" width="74" align="right" fixed="right">
             <template #default="{ row }">
               <el-button
                 v-if="row.status === 1"
@@ -255,6 +283,38 @@ onMounted(load)
         </el-table>
       </div>
     </div>
+
+    <section v-if="scopes.length > 0" class="panel flush scope-matrix">
+      <div class="matrix-head">
+        <h3 class="matrix-title">权限 Scope 与最小签发角色参考</h3>
+        <span class="matrix-hint">遵循最小权限原则，签发人角色不可低于对应 Scope 要求</span>
+      </div>
+      <el-table :data="scopes" size="small">
+        <el-table-column label="Scope 标识" width="180">
+          <template #default="{ row }">
+            <span class="scope-pill" :class="{ 'is-write': isWriteScope(row.code) }">{{ row.code }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="最低角色" width="116">
+          <template #default="{ row }">
+            <StatusBadge
+              :label="row.minRole"
+              :tone="row.minRole === 'ADMIN' ? 'accent' : row.minRole === 'OPS' ? 'warn' : 'success'"
+            />
+          </template>
+        </el-table-column>
+        <el-table-column label="当前账号可签发" width="136">
+          <template #default="{ row }">
+            <StatusBadge
+              :label="row.allowedForCurrentUser ? '允许签发' : '权限不足'"
+              :tone="row.allowedForCurrentUser ? 'success' : 'neutral'"
+              dot
+            />
+          </template>
+        </el-table-column>
+        <el-table-column prop="description" label="能力范围说明" min-width="260" />
+      </el-table>
+    </section>
 
     <el-dialog v-model="createVisible" title="新建 API Key" width="540px" append-to-body>
       <el-form ref="formRef" :model="form" :rules="rules" label-width="96px">
@@ -342,33 +402,50 @@ onMounted(load)
 </template>
 
 <style scoped>
-.policy-strip {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.policy-item {
+.auth-banner {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
+  align-items: center;
+  gap: 12px;
+  padding: 12px 18px;
+  margin-bottom: 18px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
   font-size: var(--text-xs);
-  line-height: 1.55;
-  color: var(--text-2);
+  line-height: 1.6;
+  color: var(--text-1);
 }
 
-.policy-item code {
-  padding: 1px 4px;
+.auth-banner code {
+  padding: 1px 6px;
   border-radius: var(--radius-xs);
-  background: var(--surface-2);
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--accent);
+}
+
+.scope-matrix {
+  margin-top: 18px;
+}
+
+.matrix-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 22px 12px;
+  flex-wrap: wrap;
+}
+
+.matrix-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
   color: var(--text);
-  font-family: var(--font-mono);
+}
+
+.matrix-hint {
+  font-size: var(--text-xs);
+  color: var(--text-3);
 }
 
 .key-name-cell {
@@ -403,12 +480,17 @@ onMounted(load)
 }
 
 .scope-pill {
-  padding: 1px 6px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--accent-line);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent);
   font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.scope-pill.is-write {
+  background: var(--tier-hot-soft);
+  color: var(--tier-hot-text);
 }
 
 .used-cell {
@@ -504,8 +586,9 @@ onMounted(load)
 }
 
 @media (max-width: 960px) {
-  .policy-strip {
-    grid-template-columns: 1fr;
+  .auth-banner {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }
 </style>

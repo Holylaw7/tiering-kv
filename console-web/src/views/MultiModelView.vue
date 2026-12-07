@@ -85,19 +85,19 @@ onMounted(loadOverview)
       <StatCard
         label="向量索引总量"
         :value="vectorInfo?.supported === false ? '不支持' : (vectorInfo?.totalVectors ?? 0)"
-        :tone="vectorInfo?.supported === false ? 'warn' : 'default'"
+        :tone="vectorInfo?.supported === false ? 'warn' : 'accent'"
         :hint="vectorInfo?.supported ? `${vectorInfo.collections.length} 个 HNSW 集合` : 'VECTOR.* 命令族'"
       />
       <StatCard
         label="时序指标序列"
         :value="tsKeysInfo?.supported === false ? '不支持' : (tsKeysInfo?.series.length ?? 0)"
-        :tone="tsKeysInfo?.supported === false ? 'warn' : 'default'"
+        :tone="tsKeysInfo?.supported === false ? 'warn' : 'indigo'"
         :hint="tsKeysInfo?.supported ? '支持 AVG/SUM/MIN/MAX/COUNT 降采样' : 'TS.* 命令族'"
       />
       <StatCard
         label="JSON 文档键"
         :value="jsonKeysInfo?.supported === false ? '不支持' : (jsonKeysInfo?.keys.length ?? 0)"
-        :tone="jsonKeysInfo?.supported === false ? 'warn' : 'default'"
+        :tone="jsonKeysInfo?.supported === false ? 'warn' : 'terracotta'"
         :hint="jsonKeysInfo?.supported ? '支持 JSONPath 路径读写与数值自增' : 'JSON.* 命令族'"
       />
       <StatCard

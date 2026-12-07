@@ -3,14 +3,17 @@ defineProps<{
   label: string
   value: string | number
   hint?: string
-  tone?: 'default' | 'accent' | 'success' | 'warn' | 'danger'
+  tone?: 'default' | 'accent' | 'success' | 'warn' | 'danger' | 'indigo' | 'terracotta'
 }>()
 </script>
 
 <template>
   <div class="stat" :class="tone && tone !== 'default' ? 'is-' + tone : undefined">
     <div class="stat-top">
-      <span class="label">{{ label }}</span>
+      <span class="label">
+        <span class="label-dot" aria-hidden="true"></span>
+        <span>{{ label }}</span>
+      </span>
       <slot name="badge" />
     </div>
     <div class="value num">{{ value }}</div>
@@ -23,16 +26,16 @@ defineProps<{
   position: relative;
   overflow: hidden;
   background: var(--surface);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-card);
   border-radius: var(--radius);
-  padding: 14px 16px 13px;
+  padding: 18px 20px 16px;
   box-shadow: var(--shadow-card);
-  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+  transition: box-shadow 0.2s var(--ease), transform 0.2s var(--ease), border-color 0.2s var(--ease);
 }
 
 .stat:hover {
-  border-color: var(--line-strong);
   box-shadow: var(--shadow-raised);
+  transform: translateY(-1px);
 }
 
 .stat-top {
@@ -43,24 +46,33 @@ defineProps<{
 }
 
 .label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   font-size: var(--text-xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text-3);
-  text-transform: uppercase;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.label-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex: none;
 }
 
 .value {
-  margin-top: 8px;
-  font-size: 23px;
+  margin-top: 10px;
+  font-size: 24px;
   font-weight: 600;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.02em;
   color: var(--text);
-  line-height: 1.18;
+  line-height: 1.2;
 }
 
 .hint {
-  margin-top: 6px;
+  margin-top: 8px;
   font-size: var(--text-xs);
   color: var(--text-3);
   overflow: hidden;
@@ -68,43 +80,24 @@ defineProps<{
   white-space: nowrap;
 }
 
-/* 语义色顶缘细指示条（仅在非默认 tone 时出现，克制凸显状态） */
-.is-accent::before,
-.is-success::before,
-.is-warn::before,
-.is-danger::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-}
-
-.is-accent::before {
+/* 6 维大地宝石语义色区分（柔和不刺眼，对比度全部 >= 4.5:1） */
+.is-accent .label-dot {
   background: var(--accent);
 }
-
 .is-accent .value {
   color: var(--accent);
 }
 
-.is-success::before {
+.is-success .label-dot {
   background: var(--success);
 }
-
 .is-success .value {
   color: var(--success);
 }
 
-.is-warn {
-  border-color: var(--warn-line);
+.is-warn .label-dot {
+  background: var(--tier-hot);
 }
-
-.is-warn::before {
-  background: var(--warn);
-}
-
 .is-warn .value {
   color: var(--warn);
 }
@@ -112,12 +105,24 @@ defineProps<{
 .is-danger {
   border-color: var(--danger-line);
 }
-
-.is-danger::before {
+.is-danger .label-dot {
   background: var(--danger);
 }
-
 .is-danger .value {
   color: var(--danger);
+}
+
+.is-indigo .label-dot {
+  background: var(--metric-indigo);
+}
+.is-indigo .value {
+  color: var(--metric-indigo);
+}
+
+.is-terracotta .label-dot {
+  background: var(--metric-terracotta);
+}
+.is-terracotta .value {
+  color: var(--metric-terracotta);
 }
 </style>

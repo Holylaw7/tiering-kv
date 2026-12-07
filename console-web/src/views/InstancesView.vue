@@ -131,15 +131,15 @@ onMounted(load)
     </div>
 
     <div class="kpi-grid">
-      <StatCard label="纳管实例总数" :value="rows.length" hint="RESP 协议直连" />
+      <StatCard label="纳管实例总数" :value="rows.length" tone="accent" hint="RESP 协议直连" />
       <StatCard label="在线 (UP)" :value="onlineCount" tone="success" hint="最近探测可达" />
       <StatCard
         label="离线 / 异常"
         :value="rows.length - onlineCount"
-        :tone="rows.length - onlineCount > 0 ? 'danger' : 'default'"
+        :tone="rows.length - onlineCount > 0 ? 'danger' : 'terracotta'"
         hint="请检查网络或口令"
       />
-      <StatCard label="已配置认证口令" :value="passwordCount" hint="控制台加密托管" />
+      <StatCard label="已配置认证口令" :value="passwordCount" tone="indigo" hint="控制台加密托管" />
     </div>
 
     <div class="panel">

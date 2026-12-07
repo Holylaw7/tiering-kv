@@ -138,17 +138,18 @@ onMounted(load)
     />
 
     <div class="kpi-grid">
-      <StatCard label="环形缓冲总计" :value="view?.totalLen ?? 0" hint="内核 SLOWLOG LEN" />
-      <StatCard label="当前检索展示" :value="filteredRows.length" :hint="`拉取上限 ${limit} 条`" />
+      <StatCard label="环形缓冲总计" :value="view?.totalLen ?? 0" tone="accent" hint="内核 SLOWLOG LEN" />
+      <StatCard label="当前检索展示" :value="filteredRows.length" tone="indigo" :hint="`拉取上限 ${limit} 条`" />
       <StatCard
         label="当前最慢耗时"
         :value="filteredRows.length ? formatDuration(maxDurationMicros) : '—'"
-        :tone="maxDurationMicros >= 50000 ? 'danger' : maxDurationMicros >= 10000 ? 'warn' : 'default'"
+        :tone="maxDurationMicros >= 50000 ? 'danger' : maxDurationMicros >= 10000 ? 'warn' : 'success'"
         hint="≥ 10 ms 预警 · ≥ 50 ms 高危"
       />
       <StatCard
         label="筛选样本均耗"
         :value="filteredRows.length ? formatDuration(avgDurationMicros) : '—'"
+        tone="terracotta"
         hint="仅统计已展示条目"
       />
     </div>

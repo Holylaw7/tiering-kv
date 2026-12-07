@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-export type BadgeTone = 'neutral' | 'accent' | 'success' | 'warn' | 'danger' | 'cache'
+export type BadgeTone =
+  | 'neutral'
+  | 'accent'
+  | 'success'
+  | 'warn'
+  | 'danger'
+  | 'cache'
+  | 'indigo'
+  | 'terracotta'
 
 const props = withDefaults(
   defineProps<{
@@ -35,18 +43,17 @@ const toneClass = computed(() => `tone-${props.tone}`)
   height: 22px;
   padding: 0 8px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--line);
-  background: var(--surface-2);
+  border: 1px solid transparent;
+  background: var(--surface-3);
   color: var(--text-2);
   font-size: var(--text-xs);
   font-weight: 500;
-  letter-spacing: 0.01em;
   line-height: 1;
   white-space: nowrap;
 }
 
 .status-badge.is-mono {
-  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: var(--text-xs);
 }
 
@@ -60,31 +67,36 @@ const toneClass = computed(() => `tone-${props.tone}`)
 
 .tone-accent {
   background: var(--accent-soft);
-  border-color: var(--accent-line);
   color: var(--accent);
 }
 
 .tone-success {
   background: var(--success-soft);
-  border-color: var(--success-line);
   color: var(--success);
 }
 
 .tone-warn {
   background: var(--warn-soft);
-  border-color: var(--warn-line);
   color: var(--warn);
 }
 
 .tone-danger {
   background: var(--danger-soft);
-  border-color: var(--danger-line);
   color: var(--danger);
 }
 
 .tone-cache {
   background: var(--tier-cache-soft);
-  border-color: var(--tier-cache-line);
   color: var(--tier-cache-text);
+}
+
+.tone-indigo {
+  background: var(--metric-indigo-soft);
+  color: var(--metric-indigo);
+}
+
+.tone-terracotta {
+  background: var(--metric-terracotta-soft);
+  color: var(--metric-terracotta);
 }
 </style>

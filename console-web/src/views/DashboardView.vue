@@ -18,10 +18,10 @@ import TrendChartsGrid from '@/components/dashboard/TrendChartsGrid.vue'
 import SstableInventoryDrawer from '@/components/dashboard/SstableInventoryDrawer.vue'
 
 const TIME_RANGES = [
-  { value: 5, label: '5m', title: '近 5 分钟' },
-  { value: 30, label: '30m', title: '近 30 分钟' },
-  { value: 60, label: '1h', title: '近 1 小时' },
-  { value: 180, label: '3h', title: '近 3 小时' }
+  { value: 5, label: '5分钟', title: '近 5 分钟' },
+  { value: 30, label: '30分钟', title: '近 30 分钟' },
+  { value: 60, label: '1小时', title: '近 1 小时' },
+  { value: 180, label: '3小时', title: '近 3 小时' }
 ] as const
 
 const router = useRouter()
@@ -158,7 +158,7 @@ const eventStream = useEventStream({
 
 const liveToggleLabel = computed(() => {
   if (!autoRefresh.value) return '已暂停'
-  return eventStream.status.value === 'open' ? '实时推送' : '自动刷新'
+  return eventStream.status.value === 'open' ? 'SSE 实时推送' : '自动刷新'
 })
 
 watch(() => instanceStore.selectedId, async () => {
@@ -194,7 +194,7 @@ onMounted(async () => {
     <div class="page-header">
       <div>
         <h2 class="page-title">运行总览</h2>
-        <p class="page-subtitle">实时读取内核 INFO 指标（采集周期 5 秒，后台标签页自动暂停），按所选实例聚合。</p>
+        <p class="page-subtitle">实时读取内核 INFO 指标（SSE 推送，后台标签页自动暂停），按当前选中实例聚合展示。</p>
       </div>
       <div class="actions">
         <div class="segmented" role="group" aria-label="趋势时间窗">
@@ -202,7 +202,7 @@ onMounted(async () => {
             v-for="item in TIME_RANGES"
             :key="item.value"
             type="button"
-            class="seg-btn mono"
+            class="seg-btn"
             :class="{ 'is-active': minutes === item.value }"
             :aria-pressed="minutes === item.value"
             :title="item.title"
@@ -218,7 +218,7 @@ onMounted(async () => {
           <span class="switch-label">{{ liveToggleLabel }}</span>
         </div>
 
-        <el-button size="small" class="refresh-btn" aria-label="手动刷新" @click="load()">
+        <el-button class="refresh-btn" aria-label="手动刷新" @click="load()">
           <el-icon><Refresh /></el-icon>
           <span>刷新</span>
         </el-button>
@@ -243,10 +243,10 @@ onMounted(async () => {
     <section class="panel flush list-panel">
       <div class="list-head">
         <div class="list-head-left">
-          <h3 class="list-title">纳管实例</h3>
-          <span class="list-count num">共 {{ instances.length }} 个</span>
+          <h3 class="list-title">纳管实例状态</h3>
+          <span class="list-pill num">{{ instanceStore.upCount }} / {{ instances.length }} 在线</span>
         </div>
-        <span class="list-meta num">在线 {{ instanceStore.upCount }} / {{ instances.length }}</span>
+        <button type="button" class="manage-link" @click="router.push('/instances')">管理全部实例 →</button>
       </div>
       <el-table :data="instances" size="small">
         <template #empty>
@@ -257,29 +257,28 @@ onMounted(async () => {
             />
           </div>
         </template>
-        <el-table-column prop="name" label="名称" min-width="150">
+        <el-table-column prop="name" label="实例名称" min-width="150">
           <template #default="{ row }">
             <span class="inst-name">{{ row.name }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="地址" min-width="180">
+        <el-table-column label="节点地址" min-width="180">
           <template #default="{ row }">
-            <span class="mono inst-addr">{{ row.host }}:{{ row.port }}</span>
+            <span class="inst-addr num">{{ row.host }}:{{ row.port }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="118">
+        <el-table-column label="状态" width="124">
           <template #default="{ row }">
             <StatusBadge
-              :label="row.status"
+              :label="row.status === 'UP' ? '运行中' : row.status === 'DOWN' ? '异常' : row.status"
               :tone="row.status === 'UP' ? 'success' : row.status === 'DOWN' ? 'danger' : 'neutral'"
               dot
-              mono
             />
           </template>
         </el-table-column>
         <el-table-column label="版本" width="110">
           <template #default="{ row }">
-            <span class="mono muted">{{ row.version || '—' }}</span>
+            <span class="muted num">{{ row.version || '—' }}</span>
           </template>
         </el-table-column>
         <el-table-column label="运行时长" width="130">
@@ -289,10 +288,10 @@ onMounted(async () => {
         </el-table-column>
         <el-table-column prop="lastProbeAt" label="最近探测" width="184">
           <template #default="{ row }">
-            <span class="mono dim">{{ row.lastProbeAt || '—' }}</span>
+            <span class="dim num">{{ row.lastProbeAt || '—' }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="96" align="right">
+        <el-table-column label="操作" width="104" align="right">
           <template #default="{ row }">
             <el-button link size="small" @click="probe(row.id)">探测</el-button>
           </template>
@@ -313,72 +312,62 @@ onMounted(async () => {
   flex: none;
 }
 
-/* 时间窗分段控件 */
+/* 现代胶囊槽时间窗选择器（Scheme B） */
 .segmented {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-sm);
+  padding: 3px;
+  border-radius: var(--radius-pill);
   background: var(--surface-3);
-  border: 1px solid var(--line);
 }
 
 .seg-btn {
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-xs);
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-2);
   font-size: var(--text-xs);
   font-weight: 500;
   cursor: pointer;
   transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease),
-    border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+    box-shadow var(--dur) var(--ease);
 }
 
 .seg-btn:hover {
   color: var(--text);
 }
 
-.seg-btn:focus-visible {
-  position: relative;
-  z-index: 1;
-}
-
 .seg-btn.is-active {
-  background: var(--surface);
-  border-color: var(--line);
-  color: var(--text);
+  background: var(--accent);
+  color: var(--text-inverse);
   font-weight: 600;
-  box-shadow: var(--shadow-card);
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.24);
 }
 
-/* 自动刷新胶囊 */
 .live-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--line-card);
+  border-radius: var(--radius-pill);
   background: var(--surface);
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.03);
 }
 
 .live-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--text-4);
-  flex: none;
-  transition: background-color var(--dur) var(--ease);
 }
 
 .live-toggle.is-live .live-dot {
   background: var(--success);
-  box-shadow: 0 0 0 2px var(--success-soft);
 }
 
 .switch-label {
@@ -389,14 +378,7 @@ onMounted(async () => {
 }
 
 .refresh-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-/* 纳管实例面板 */
-.list-panel {
-  padding-bottom: 4px;
+  border-radius: var(--radius-pill) !important;
 }
 
 .list-head {
@@ -404,47 +386,59 @@ onMounted(async () => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px 12px;
+  padding: 18px 22px 14px;
 }
 
 .list-head-left {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
 }
 
 .list-title {
   margin: 0;
-  font-size: var(--text-base);
+  font-size: var(--text-md);
   font-weight: 600;
-  letter-spacing: -0.01em;
   color: var(--text);
 }
 
-.list-count {
-  font-size: var(--text-xs);
-  color: var(--text-3);
-}
-
-.list-meta {
-  font-size: var(--text-xs);
-  color: var(--text-3);
-  padding: 2px 8px;
+.list-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
-  background: var(--surface-2);
-  border: 1px solid var(--line-soft);
+  background: var(--success-soft);
+  color: var(--success);
+  font-size: var(--text-xs);
+  font-weight: 600;
 }
 
-.table-empty-pad {
-  padding: 12px 18px;
+.manage-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.manage-link:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
 }
 
 .inst-name {
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text);
 }
 
 .inst-addr {
   color: var(--text-2);
+}
+
+.table-empty-pad {
+  padding: 20px 0;
 }
 </style>

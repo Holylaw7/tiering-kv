@@ -286,31 +286,28 @@ onMounted(load)
   position: relative;
   overflow: hidden;
   background: var(--surface);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-card);
   border-radius: var(--radius);
-  padding: 14px 16px;
+  padding: 16px 18px;
   box-shadow: var(--shadow-card);
+  transition: box-shadow 0.2s var(--ease), transform 0.2s var(--ease);
 }
 
-.rbac-card::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
+.rbac-card:hover {
+  box-shadow: var(--shadow-raised);
+  transform: translateY(-1px);
 }
 
-.rbac-card.is-admin::before {
-  background: var(--accent);
+.rbac-card.is-admin {
+  background: linear-gradient(180deg, var(--accent-soft) 0%, var(--surface) 48%);
 }
 
-.rbac-card.is-ops::before {
-  background: var(--success);
+.rbac-card.is-ops {
+  background: linear-gradient(180deg, var(--success-soft) 0%, var(--surface) 48%);
 }
 
-.rbac-card.is-viewer::before {
-  background: var(--line-strong);
+.rbac-card.is-viewer {
+  background: linear-gradient(180deg, var(--surface-2) 0%, var(--surface) 48%);
 }
 
 .rbac-head {
