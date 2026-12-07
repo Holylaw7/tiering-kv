@@ -243,10 +243,18 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         }
     }
 
-    /** 异步入口（ADR-0099 + ADR-0386/0387）：META_PROPOSE 与阻塞型 TXN_CHECKPOINT/TXN_PITR_FLUSH 走异步，严禁阻塞 Netty EventLoop。 */
+    /**
+     * 异步入口（ADR-0099 + ADR-0386/0387 + v7.0.1）：
+     * META_PROPOSE 与所有含磁盘 fsync / 阻塞 I/O 的事务 RPC（TXN_CHECKPOINT / TXN_PITR_FLUSH /
+     * TXN_METADATA / TXN_COMMIT）均派发至 {@code blockingRpcExecutor}，严禁阻塞 Netty EventLoop，
+     * 并使并发写入能够进入底层 Leader-Follower Group Commit 合并单次 fsync。
+     */
     private CompletableFuture<RpcFrame> handleAsync(RpcFrame frame) {
-        if (frame.type() == RpcMessageType.TXN_CHECKPOINT
-                || frame.type() == RpcMessageType.TXN_PITR_FLUSH) {
+        RpcMessageType type = frame.type();
+        if (type == RpcMessageType.TXN_CHECKPOINT
+                || type == RpcMessageType.TXN_PITR_FLUSH
+                || type == RpcMessageType.TXN_METADATA
+                || type == RpcMessageType.TXN_COMMIT) {
             return CompletableFuture.supplyAsync(() -> {
                 try {
                     return handle(frame);

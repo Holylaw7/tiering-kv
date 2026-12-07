@@ -88,6 +88,15 @@ public final class KeyValueEntry {
                 expireTimestamp, version, false, sizeOf(key, value), lfuDecayMillis);
     }
 
+    /** 所有权转移工厂（v7.0.1）：供 SSTable Block 解码等调用方刚分配的独占数组使用，避免二次 clone。 */
+    public static KeyValueEntry fromOwned(byte[] key, byte[] value,
+                                          long createTimestamp, long updateTimestamp,
+                                          long expireTimestamp, long version,
+                                          boolean deleted) {
+        return new KeyValueEntry(key, value, createTimestamp, updateTimestamp,
+                expireTimestamp, version, deleted, sizeOf(key, value), DEFAULT_LFU_DECAY_MILLIS);
+    }
+
     private static long computeExpireTimestamp(long nowMillis, long ttlMillis) {
         if (ttlMillis <= 0) {
             return -1L;

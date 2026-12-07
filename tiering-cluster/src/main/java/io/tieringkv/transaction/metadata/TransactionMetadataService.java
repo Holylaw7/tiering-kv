@@ -13,7 +13,7 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +31,20 @@ public final class TransactionMetadataService implements AutoCloseable {
     private final Path logPath;
     private final DataOutputStream log;
     private final FileOutputStream fileOut;
+    private final Object commitQueueLock = new Object();
+    private final ArrayDeque<LogAppendTicket> pendingAppends = new ArrayDeque<>();
+    private boolean flushing;
+    private volatile boolean closed;
+
+    private static final class LogAppendTicket {
+        final byte[] payload;
+        boolean done;
+        Throwable error;
+
+        LogAppendTicket(byte[] payload) {
+            this.payload = payload;
+        }
+    }
 
     public TransactionMetadataService(
             java.util.function.Function<byte[], CompletableFuture<Long>>
@@ -154,24 +168,84 @@ public final class TransactionMetadataService implements AutoCloseable {
         }
     }
 
+    /**
+     * Leader-Follower Group Commit（ADR-0350 + v7.0.1）：
+     * 并发写入合并为单次 {@code flush + fsync}，严格保持“返回即落盘、ENOSPC 真实失败不静默”语义。
+     */
     private void appendLog(byte[] payload) {
         if (log == null) {
             return;
         }
+        LogAppendTicket ticket = new LogAppendTicket(payload);
+        synchronized (commitQueueLock) {
+            if (closed) {
+                throw new IllegalStateException("metadata log append failed",
+                        new IOException("metadata log is closed"));
+            }
+            pendingAppends.addLast(ticket);
+            while (!ticket.done && flushing) {
+                try {
+                    commitQueueLock.wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("metadata log append interrupted", e);
+                }
+            }
+            if (ticket.done) {
+                rethrowIfFailed(ticket.error);
+                return;
+            }
+            flushing = true;
+        }
+        List<LogAppendTicket> batch;
+        synchronized (commitQueueLock) {
+            batch = new ArrayList<>(pendingAppends.size());
+            while (!pendingAppends.isEmpty()) {
+                batch.add(pendingAppends.pollFirst());
+            }
+        }
+        Throwable failure = null;
         try {
             synchronized (log) {
-                log.writeInt(payload.length);
-                log.write(payload);
+                for (int i = 0; i < batch.size(); i++) {
+                    byte[] p = batch.get(i).payload;
+                    log.writeInt(p.length);
+                    log.write(p);
+                }
                 log.flush();
                 // ADR-0350 容器级演练发现：ext4 delayed allocation 下
                 // write() 可能只进 page cache，ENOSPC 延迟到落盘；
                 // 强制 fsync 使磁盘满时 append 真实失败（不静默成功），
-                // 同时保证元数据日志持久化语义。
+                // 同时保证全批元数据日志持久化语义。
                 fileOut.getFD().sync();
             }
-        } catch (IOException e) {
-            throw new IllegalStateException("metadata log append failed", e);
+        } catch (Throwable t) {
+            failure = t;
+        } finally {
+            synchronized (commitQueueLock) {
+                for (int i = 0; i < batch.size(); i++) {
+                    LogAppendTicket t = batch.get(i);
+                    t.error = failure;
+                    t.done = true;
+                }
+                flushing = false;
+                commitQueueLock.notifyAll();
+            }
         }
+        rethrowIfFailed(failure);
+    }
+
+    private static void rethrowIfFailed(Throwable error) {
+        if (error == null) {
+            return;
+        }
+        if (error instanceof Error err) {
+            throw err;
+        }
+        if (error instanceof RuntimeException rt) {
+            throw rt;
+        }
+        throw new IllegalStateException("metadata log append failed", error);
     }
 
     private static List<TxnMetaCommand> readLog(Path path) throws IOException {
@@ -206,8 +280,22 @@ public final class TransactionMetadataService implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        synchronized (commitQueueLock) {
+            closed = true;
+            while (flushing || !pendingAppends.isEmpty()) {
+                try {
+                    commitQueueLock.wait(50L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            commitQueueLock.notifyAll();
+        }
         if (log != null) {
-            log.close();
+            synchronized (log) {
+                log.close();
+            }
         }
     }
 }

@@ -51,4 +51,30 @@ class BlockCacheTest {
         cache.clear();
         assertThat(cache.size()).isZero();
     }
+
+    @Test
+    void queryDistinguishesMissFromNullHitAndProvidesReadOnlyView() {
+        MemoryPool pool = new MemoryPool();
+        BlockCache cache = new BlockCache(new CachePolicy(10), pool);
+        CacheKey key = new CacheKey(1, 200);
+        String miss = "MISS";
+
+        // 1. 块未命中返回 missSentinel
+        assertThat(cache.query(key, buf -> "FOUND", miss)).isSameAs(miss);
+        assertThat(cache.statistics().snapshot().misses()).isEqualTo(1);
+
+        // 2. 块命中：提供只读视图且允许 reader 合法返回 null（区别于 missSentinel）
+        cache.put(key, ByteBuffer.wrap("block-payload".getBytes(StandardCharsets.UTF_8)));
+        String payload = cache.query(key, buf -> {
+            assertThat(buf.isReadOnly()).isTrue();
+            byte[] out = new byte[buf.remaining()];
+            buf.get(out);
+            return new String(out, StandardCharsets.UTF_8);
+        }, miss);
+        assertThat(payload).isEqualTo("block-payload");
+
+        String absentInHitBlock = cache.query(key, buf -> null, miss);
+        assertThat(absentInHitBlock).isNull();
+        assertThat(cache.statistics().snapshot().hits()).isEqualTo(2);
+    }
 }

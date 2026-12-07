@@ -46,6 +46,21 @@ public enum RpcMessageType {
     TXN_PITR_FLUSH(42),
     TXN_PITR_FLUSH_RESPONSE(43);
 
+    private static final RpcMessageType[] BY_WIRE;
+
+    static {
+        int max = 0;
+        for (RpcMessageType type : values()) {
+            if (type.wireValue > max) {
+                max = type.wireValue;
+            }
+        }
+        BY_WIRE = new RpcMessageType[max + 1];
+        for (RpcMessageType type : values()) {
+            BY_WIRE[type.wireValue] = type;
+        }
+    }
+
     private final int wireValue;
 
     RpcMessageType(int wireValue) {
@@ -57,8 +72,9 @@ public enum RpcMessageType {
     }
 
     public static RpcMessageType fromWire(int value) {
-        for (RpcMessageType type : values()) {
-            if (type.wireValue == value) {
+        if (value >= 0 && value < BY_WIRE.length) {
+            RpcMessageType type = BY_WIRE[value];
+            if (type != null) {
                 return type;
             }
         }

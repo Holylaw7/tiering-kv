@@ -1,14 +1,16 @@
 package io.tieringkv.concurrency.hotkey;
 
-/** 单键访问计数（ADR-0025）：窗口 + 计数（不可变，随窗重置）。 */
+import java.util.concurrent.atomic.AtomicLong;
+
+/** 单键访问计数（ADR-0025 / v7.0.1）：同窗无锁原位递增，跨窗同步重置，消除热路径对象分配。 */
 final class HotKeyEntry {
 
-    private final long window;
-    private final long count;
+    private volatile long window;
+    private final AtomicLong count;
 
     HotKeyEntry(long window, long count) {
         this.window = window;
-        this.count = count;
+        this.count = new AtomicLong(count);
     }
 
     long window() {
@@ -16,10 +18,22 @@ final class HotKeyEntry {
     }
 
     long count() {
-        return count;
+        return count.get();
     }
 
-    HotKeyEntry increment() {
-        return new HotKeyEntry(window, count + 1);
+    long record(long currentWindow) {
+        if (this.window == currentWindow) {
+            return count.incrementAndGet();
+        }
+        return rolloverAndRecord(currentWindow);
+    }
+
+    private synchronized long rolloverAndRecord(long currentWindow) {
+        if (this.window != currentWindow) {
+            this.window = currentWindow;
+            count.set(1L);
+            return 1L;
+        }
+        return count.incrementAndGet();
     }
 }

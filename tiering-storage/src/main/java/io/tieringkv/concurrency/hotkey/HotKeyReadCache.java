@@ -16,7 +16,7 @@ public final class HotKeyReadCache {
     private final HotKeyPolicy policy;
     private final StorageEngine storage;
     private final RequestCoalescer coalescer = new RequestCoalescer();
-    private final ConcurrentHashMap<ByteBuffer, CachedValue> cache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<HotKeyBytes, CachedValue> cache = new ConcurrentHashMap<>();
 
     public HotKeyReadCache(HotKeyDetector detector, HotKeyPolicy policy, StorageEngine storage) {
         this.detector = detector;
@@ -25,12 +25,10 @@ public final class HotKeyReadCache {
     }
 
     public byte[] get(byte[] key, long nowMillis) {
-        detector.recordAndCheck(key, nowMillis);
-        if (!detector.isHot(key)) {
+        if (!detector.recordAndCheck(key, nowMillis)) {
             return storage.get(key);
         }
-        ByteBuffer wrapped = ByteBuffer.wrap(key);
-        CachedValue cached = cache.get(wrapped);
+        CachedValue cached = getCached(key);
         long currentVersion = storage.versionOf(key);
         if (cached != null) {
             // 版本一致即新鲜（消除 TTL 陈旧窗口，ADR-0328）；
@@ -42,10 +40,11 @@ public final class HotKeyReadCache {
             }
         }
         long preVersion = storage.versionOf(key);
+        ByteBuffer wrapped = ByteBuffer.wrap(key);
         byte[] value = coalescer.coalesce(wrapped, () -> storage.get(key));
         if (value != null) {
             evictIfNeeded(nowMillis);
-            cache.put(wrapped, new CachedValue(value,
+            cache.put(HotKeyBytes.copyOf(key), new CachedValue(value,
                     nowMillis + policy.cacheTtlMillis(),
                     preVersion));
         }
@@ -59,7 +58,7 @@ public final class HotKeyReadCache {
         }
         cache.entrySet().removeIf(e -> e.getValue().expireAt() < nowMillis);
         if (cache.size() >= maxEntries) {
-            java.util.Iterator<ByteBuffer> it = cache.keySet().iterator();
+            java.util.Iterator<HotKeyBytes> it = cache.keySet().iterator();
             while (cache.size() >= maxEntries && it.hasNext()) {
                 it.next();
                 it.remove();
@@ -77,9 +76,26 @@ public final class HotKeyReadCache {
 
     public void invalidate(byte[] key) {
         if (!cache.isEmpty()) {
-            cache.remove(ByteBuffer.wrap(key));
+            HotKeyBytes lookup = HotKeyBytes.borrowLookup(key);
+            try {
+                cache.remove(lookup);
+            } finally {
+                lookup.release();
+            }
         }
         detector.invalidate(key);
+    }
+
+    private CachedValue getCached(byte[] key) {
+        if (cache.isEmpty()) {
+            return null;
+        }
+        HotKeyBytes lookup = HotKeyBytes.borrowLookup(key);
+        try {
+            return cache.get(lookup);
+        } finally {
+            lookup.release();
+        }
     }
 
     private record CachedValue(byte[] value, long expireAt,

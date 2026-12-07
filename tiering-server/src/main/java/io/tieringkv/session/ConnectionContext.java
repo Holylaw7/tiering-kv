@@ -17,8 +17,12 @@ import java.util.List;
  */
 public final class ConnectionContext {
 
-    private static final ThreadLocal<ConnectionContext> CURRENT =
-            new ThreadLocal<>();
+    private static final class Holder {
+        ConnectionContext value;
+    }
+
+    private static final ThreadLocal<Holder> CURRENT =
+            ThreadLocal.withInitial(Holder::new);
     private static final PubSubBroker SHARED_BROKER =
             new PubSubBroker();
 
@@ -32,16 +36,16 @@ public final class ConnectionContext {
 
     public static ConnectionContext enter() {
         ConnectionContext context = new ConnectionContext();
-        CURRENT.set(context);
+        CURRENT.get().value = context;
         return context;
     }
 
     public static ConnectionContext current() {
-        return CURRENT.get();
+        return CURRENT.get().value;
     }
 
     public static void exit() {
-        CURRENT.remove();
+        CURRENT.get().value = null;
     }
 
     /** 将指定上下文绑定到当前线程（异步 worker 用）。 */
@@ -51,20 +55,16 @@ public final class ConnectionContext {
             throw new IllegalArgumentException(
                     "context required");
         }
-        CURRENT.set(context);
+        CURRENT.get().value = context;
         return context;
     }
 
     public static void detach() {
-        CURRENT.remove();
+        CURRENT.get().value = null;
     }
 
     public static void restore(ConnectionContext previous) {
-        if (previous == null) {
-            CURRENT.remove();
-        } else {
-            CURRENT.set(previous);
-        }
+        CURRENT.get().value = previous;
     }
 
     public static PubSubBroker sharedBroker() {
