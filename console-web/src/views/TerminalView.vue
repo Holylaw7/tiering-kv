@@ -271,9 +271,10 @@ onMounted(() => {
   height: 468px;
   scroll-behavior: smooth;
   overflow-y: auto;
-  padding: 15px 16px;
+  padding: 16px 18px;
   color: var(--term-text);
-  font-size: 12.5px;
+  font-family: var(--font-mono);
+  font-size: 13px;
   line-height: 1.65;
 }
 

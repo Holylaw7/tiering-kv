@@ -15,7 +15,7 @@ tieringKv:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv
-    tag: v7.0.1
+    tag: v7.0.2
   # 网络传输一等配置（ADR-0379）：auto（默认，epoll -> nio，永不隐式开启 io_uring）| io_uring | epoll | nio
   # 模板会自动拼接 -Dtieringkv.transport=<transport> 到 JAVA_OPTS；
   # 如显式设为 io_uring，需在 Linux 5.10+ 节点配置自定义 seccompProfile 放行 io_uring_setup/enter/register 并核验 RLIMIT_MEMLOCK，
@@ -153,7 +153,7 @@ consoleServer:
   springdocEnabled: false
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-server
-    tag: v7.0.1
+    tag: v7.0.2
   javaOpts: "-XX:MaxRAMPercentage=75"
   service:
     type: ClusterIP
@@ -280,7 +280,7 @@ consoleWeb:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-web
-    tag: v7.0.1
+    tag: v7.0.2
   service:
     type: ClusterIP
     port: 80
@@ -326,7 +326,7 @@ operator:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-operator
-    tag: v7.0.1
+    tag: v7.0.2
   javaOpts: "-XX:MaxRAMPercentage=70.0"
   healthPort: 8088
   leaderElection: true

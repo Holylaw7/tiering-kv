@@ -24,7 +24,7 @@ const times = computed(() => props.trends.map((item) => item.time.slice(11, 19))
 
 const qpsOption = computed<Record<string, unknown>>(() => ({
   backgroundColor: 'transparent',
-  grid: { left: 56, right: 16, top: 14, bottom: 24 },
+  grid: { left: 56, right: 16, top: 16, bottom: 26 },
   tooltip: CHART_TOOLTIP,
   xAxis: {
     type: 'category',
@@ -45,19 +45,19 @@ const qpsOption = computed<Record<string, unknown>>(() => ({
     {
       name: 'QPS',
       type: 'line',
-      smooth: 0.25,
+      smooth: 0.35,
       showSymbol: false,
       data: props.trends.map((item) => Number(item.qps.toFixed(2))),
-      lineStyle: { width: 1.75, color: CHART_COLORS.accent },
+      lineStyle: { width: 2.2, color: CHART_COLORS.accent },
       itemStyle: { color: CHART_COLORS.accent },
-      areaStyle: { color: areaGradient(CHART_COLORS.accent, 0.11) }
+      areaStyle: { color: areaGradient(CHART_COLORS.accent, 0.14) }
     }
   ]
 }))
 
 const latencyOption = computed<Record<string, unknown>>(() => ({
   backgroundColor: 'transparent',
-  grid: { left: 48, right: 16, top: 14, bottom: 24 },
+  grid: { left: 48, right: 16, top: 16, bottom: 26 },
   tooltip: { ...CHART_TOOLTIP, valueFormatter: (value: number) => Number(value).toFixed(3) + ' ms' },
   xAxis: {
     type: 'category',
@@ -78,19 +78,19 @@ const latencyOption = computed<Record<string, unknown>>(() => ({
     {
       name: '平均延迟',
       type: 'line',
-      smooth: 0.25,
+      smooth: 0.35,
       showSymbol: false,
       data: props.trends.map((item) => Number(item.avgLatencyMs.toFixed(3))),
-      lineStyle: { width: 1.75, color: CHART_COLORS.hot },
-      itemStyle: { color: CHART_COLORS.hot },
-      areaStyle: { color: areaGradient(CHART_COLORS.hot, 0.11) }
+      lineStyle: { width: 2.2, color: CHART_COLORS.success },
+      itemStyle: { color: CHART_COLORS.success },
+      areaStyle: { color: areaGradient(CHART_COLORS.success, 0.14) }
     }
   ]
 }))
 
 const memoryOption = computed<Record<string, unknown>>(() => ({
   backgroundColor: 'transparent',
-  grid: { left: 66, right: 56, top: 28, bottom: 24 },
+  grid: { left: 66, right: 56, top: 32, bottom: 26 },
   tooltip: CHART_TOOLTIP,
   legend: CHART_LEGEND,
   xAxis: {
@@ -114,31 +114,31 @@ const memoryOption = computed<Record<string, unknown>>(() => ({
     {
       name: '已用内存',
       type: 'line',
-      smooth: 0.25,
+      smooth: 0.35,
       showSymbol: false,
       data: props.trends.map((item) => item.usedMemory),
-      lineStyle: { width: 1.75, color: CHART_COLORS.cold },
-      itemStyle: { color: CHART_COLORS.cold },
-      areaStyle: { color: areaGradient(CHART_COLORS.cold, 0.11) }
+      lineStyle: { width: 2.2, color: CHART_COLORS.hot },
+      itemStyle: { color: CHART_COLORS.hot },
+      areaStyle: { color: areaGradient(CHART_COLORS.hot, 0.14) }
     },
     {
       name: '键总数',
       type: 'line',
       yAxisIndex: 1,
-      smooth: 0.25,
+      smooth: 0.35,
       showSymbol: false,
       data: props.trends.map((item) => item.totalKeys),
-      lineStyle: { width: 1.6, color: CHART_COLORS.success, type: 'dashed' },
-      itemStyle: { color: CHART_COLORS.success }
+      lineStyle: { width: 2, color: CHART_COLORS.indigo, type: 'dashed' },
+      itemStyle: { color: CHART_COLORS.indigo }
     }
   ]
 }))
 
 const activityOption = computed<Record<string, unknown>>(() => ({
   backgroundColor: 'transparent',
-  grid: { left: 48, right: 44, top: 38, bottom: 24 },
+  grid: { left: 48, right: 46, top: 44, bottom: 26 },
   tooltip: CHART_TOOLTIP,
-  legend: { ...CHART_LEGEND, top: 0, right: 4 },
+  legend: { ...CHART_LEGEND, top: 0, left: 'center', right: undefined },
   xAxis: {
     type: 'category',
     data: times.value,
@@ -151,8 +151,8 @@ const activityOption = computed<Record<string, unknown>>(() => ({
     {
       type: 'value',
       name: '连接',
-      nameGap: 10,
-      nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 10, align: 'left' },
+      nameGap: 12,
+      nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 12, align: 'left' },
       minInterval: 1,
       axisLabel: CHART_AXIS_LABEL,
       splitLine: CHART_SPLIT_LINE,
@@ -161,8 +161,8 @@ const activityOption = computed<Record<string, unknown>>(() => ({
     {
       type: 'value',
       name: '错误',
-      nameGap: 10,
-      nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 10, align: 'right' },
+      nameGap: 12,
+      nameTextStyle: { color: CHART_COLORS.textMuted, fontSize: 12, align: 'right' },
       minInterval: 1,
       axisLabel: CHART_AXIS_LABEL,
       splitLine: { show: false },
@@ -173,12 +173,12 @@ const activityOption = computed<Record<string, unknown>>(() => ({
     {
       name: '活跃连接',
       type: 'line',
-      smooth: 0.25,
+      smooth: 0.35,
       showSymbol: false,
       data: props.trends.map((item) => item.connections),
-      lineStyle: { width: 1.75, color: CHART_COLORS.cache },
-      itemStyle: { color: CHART_COLORS.cache },
-      areaStyle: { color: areaGradient(CHART_COLORS.cache, 0.11) }
+      lineStyle: { width: 2.2, color: CHART_COLORS.terracotta },
+      itemStyle: { color: CHART_COLORS.terracotta },
+      areaStyle: { color: areaGradient(CHART_COLORS.terracotta, 0.13) }
     },
     {
       name: '累计错误',
@@ -187,7 +187,7 @@ const activityOption = computed<Record<string, unknown>>(() => ({
       smooth: false,
       showSymbol: false,
       data: props.trends.map((item) => item.errors),
-      lineStyle: { width: 1.6, color: CHART_COLORS.danger },
+      lineStyle: { width: 2, color: CHART_COLORS.danger },
       itemStyle: { color: CHART_COLORS.danger }
     }
   ]
@@ -196,9 +196,9 @@ const activityOption = computed<Record<string, unknown>>(() => ({
 
 <template>
   <div class="charts">
-    <ChartPanel title="吞吐" hint="QPS" :option="qpsOption" />
+    <ChartPanel title="吞吐趋势" hint="QPS (ops/s)" :option="qpsOption" />
     <ChartPanel
-      title="延迟"
+      title="响应延迟趋势"
       :hint="
         offline
           ? '平均耗时 (ms)'
@@ -206,8 +206,8 @@ const activityOption = computed<Record<string, unknown>>(() => ({
       "
       :option="latencyOption"
     />
-    <ChartPanel title="内存与键空间" hint="已用内存 / 键总数" :option="memoryOption" />
-    <ChartPanel title="连接与错误趋势" hint="活跃连接数 / 累计错误" :option="activityOption" />
+    <ChartPanel title="内存水位与键空间" hint="已用内存 / 键总数" :option="memoryOption" />
+    <ChartPanel title="活跃连接与错误" hint="连接数 / 累计错误" :option="activityOption" />
   </div>
 </template>
 
@@ -215,8 +215,8 @@ const activityOption = computed<Record<string, unknown>>(() => ({
 .charts {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-  margin-bottom: 18px;
+  gap: 16px;
+  margin-bottom: 20px;
 }
 
 @media (max-width: 1100px) {

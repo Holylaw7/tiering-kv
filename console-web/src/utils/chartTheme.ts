@@ -1,9 +1,10 @@
 /**
- * Tiering-KV 控制台统一 ECharts 浅色工程主题（运行时读取 CSS 令牌，兼容 Canvas 渲染与按需打包）。
+ * Tiering-KV 控制台统一 ECharts 暖调现代工程主题（Stitch Scheme B · 运行时读取 CSS 令牌）。
  *
  * 与 src/styles/tokens.css 保持单源一致：
- *   - 浏览器环境通过 getComputedStyle(document.documentElement) 动态读取 CSS 变量（为后续暗色模式铺路）；
- *   - SSR / 测试环境回退至 CHART_COLOR_FALLBACKS，且由 Vitest 单测强制校验二者与 tokens.css 逐项一致。
+ *   - 浏览器环境通过 getComputedStyle(document.documentElement) 动态读取 CSS 变量；
+ *   - SSR / 测试环境回退至 CHART_COLOR_FALLBACKS，且由 Vitest 单测强制校验二者与 tokens.css 逐项一致；
+ *   - 坐标轴与图例统一采用标准无衬线字体（CHART_FONT_SANS），彻底去除代码等宽体与斜杠零。
  */
 
 export const TKV_CHART_THEME_NAME = 'tkv'
@@ -16,6 +17,8 @@ export const CHART_TOKEN_MAP = {
   success: '--success',
   warn: '--warn',
   danger: '--danger',
+  terracotta: '--metric-terracotta',
+  indigo: '--metric-indigo',
   text: '--text-1',
   textSecondary: '--text-2',
   textMuted: '--text-3',
@@ -32,24 +35,26 @@ export const CHART_TOKEN_MAP = {
 export type ChartColorKey = keyof typeof CHART_TOKEN_MAP
 
 export const CHART_COLOR_FALLBACKS: Record<ChartColorKey, string> = {
-  accent: '#2b5fd9',
-  cold: '#3b5bd9',
-  hot: '#d9622b',
-  cache: '#0f8a7e',
-  success: '#16794a',
-  warn: '#a8530c',
-  danger: '#c8322b',
-  text: '#1f1f24',
-  textSecondary: '#55555f',
-  textMuted: '#676771',
-  axisLine: '#e6e6ea',
-  splitLine: '#efeff2',
+  accent: '#2563eb',
+  cold: '#2563eb',
+  hot: '#d97706',
+  cache: '#059669',
+  success: '#047857',
+  warn: '#9a440a',
+  danger: '#be2a25',
+  terracotta: '#c2410c',
+  indigo: '#4338ca',
+  text: '#1c1917',
+  textSecondary: '#57534e',
+  textMuted: '#615c56',
+  axisLine: '#e7e5e4',
+  splitLine: '#f0efea',
   surface: '#ffffff',
-  pointer: '#d4d4da',
-  ttlNone: '#475569',
-  ttlShort: '#9bb7f0',
-  ttlMid: '#5f88e3',
-  ttlLong: '#2b5fd9'
+  pointer: '#d6d3d1',
+  ttlNone: '#57534e',
+  ttlShort: '#93c5fd',
+  ttlMid: '#4f46e5',
+  ttlLong: '#2563eb'
 }
 
 /** 运行时从根元素 CSS 自定义属性解析图表色板；未挂载样式表时回退至静态默认令牌 */
@@ -76,23 +81,23 @@ export const CHART_COLORS: Readonly<Record<ChartColorKey, string>> = resolveChar
 
 export const CHART_PALETTE = [
   CHART_COLORS.accent,
-  CHART_COLORS.hot,
-  CHART_COLORS.cache,
   CHART_COLORS.success,
-  CHART_COLORS.warn,
+  CHART_COLORS.hot,
+  CHART_COLORS.terracotta,
+  CHART_COLORS.indigo,
   CHART_COLORS.danger,
-  '#6366f1'
+  '#0284c7'
 ] as const
 
 export const CHART_FONT_SANS =
-  "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif"
+  "Inter, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', 'Noto Sans SC', sans-serif"
 
 export const CHART_FONT_MONO =
   "'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, Consolas, monospace"
 
 export const CHART_AXIS_LABEL = {
   fontSize: 12,
-  fontFamily: CHART_FONT_MONO,
+  fontFamily: CHART_FONT_SANS,
   color: CHART_COLORS.textMuted,
   hideOverlap: true
 } as const
@@ -110,7 +115,7 @@ export const CHART_TOOLTIP = {
   backgroundColor: CHART_COLORS.surface,
   borderColor: CHART_COLORS.axisLine,
   borderWidth: 1,
-  padding: [8, 12] as number[],
+  padding: [10, 14] as number[],
   textStyle: {
     color: CHART_COLORS.text,
     fontSize: 12,
@@ -124,16 +129,16 @@ export const CHART_TOOLTIP = {
     }
   },
   extraCssText:
-    'box-shadow: 0 1px 2px rgba(15,15,18,.06), 0 10px 24px -6px rgba(15,15,18,.14); border-radius: 8px;'
+    'box-shadow: 0 2px 6px rgba(28,25,23,.05), 0 12px 28px -6px rgba(28,25,23,.12); border-radius: 10px;'
 }
 
 export const CHART_LEGEND = {
   top: 0,
   right: 4,
-  icon: 'roundRect',
-  itemWidth: 10,
-  itemHeight: 3,
-  itemGap: 14,
+  icon: 'circle',
+  itemWidth: 8,
+  itemHeight: 8,
+  itemGap: 16,
   textStyle: {
     color: CHART_COLORS.textSecondary,
     fontSize: 12,
@@ -148,12 +153,12 @@ export function buildTkvEchartsTheme(
   return {
     color: [
       colors.accent,
-      colors.hot,
-      colors.cache,
       colors.success,
-      colors.warn,
+      colors.hot,
+      colors.terracotta,
+      colors.indigo,
       colors.danger,
-      '#6366f1'
+      '#0284c7'
     ],
     backgroundColor: 'transparent',
     textStyle: {
@@ -161,38 +166,38 @@ export function buildTkvEchartsTheme(
       fontFamily: CHART_FONT_SANS
     },
     title: {
-      textStyle: { color: colors.text, fontWeight: 600, fontSize: 13 },
+      textStyle: { color: colors.text, fontWeight: 600, fontSize: 14 },
       subtextStyle: { color: colors.textMuted, fontSize: 12 }
     },
     line: {
-      smooth: 0.25,
+      smooth: 0.35,
       symbol: 'circle',
-      symbolSize: 5,
-      lineStyle: { width: 1.75 }
+      symbolSize: 6,
+      lineStyle: { width: 2 }
     },
     bar: {
-      itemStyle: { borderRadius: [4, 4, 0, 0] }
+      itemStyle: { borderRadius: [6, 6, 0, 0] }
     },
     categoryAxis: {
       axisLine: { show: true, lineStyle: { color: colors.axisLine } },
       axisTick: { show: false },
-      axisLabel: { color: colors.textMuted, fontSize: 12, fontFamily: CHART_FONT_MONO },
+      axisLabel: { color: colors.textMuted, fontSize: 12, fontFamily: CHART_FONT_SANS },
       splitLine: { show: false }
     },
     valueAxis: {
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: colors.textMuted, fontSize: 12, fontFamily: CHART_FONT_MONO },
+      axisLabel: { color: colors.textMuted, fontSize: 12, fontFamily: CHART_FONT_SANS },
       splitLine: { show: true, lineStyle: { color: colors.splitLine, type: 'dashed' } }
     },
     legend: {
-      textStyle: { color: colors.textSecondary, fontSize: 12 }
+      textStyle: { color: colors.textSecondary, fontSize: 12, fontFamily: CHART_FONT_SANS }
     },
     tooltip: {
       backgroundColor: colors.surface,
       borderColor: colors.axisLine,
       borderWidth: 1,
-      textStyle: { color: colors.text, fontSize: 12 }
+      textStyle: { color: colors.text, fontSize: 12, fontFamily: CHART_FONT_SANS }
     }
   }
 }
@@ -219,7 +224,7 @@ export function resetChartThemeRegistration(): void {
 }
 
 /** 将 #rrggbb 转为低饱和垂直区域填充渐变 */
-export function areaGradient(hex: string, topOpacity = 0.12) {
+export function areaGradient(hex: string, topOpacity = 0.14) {
   const clean = hex.replace('#', '')
   const r = parseInt(clean.slice(0, 2), 16)
   const g = parseInt(clean.slice(2, 4), 16)

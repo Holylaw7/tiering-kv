@@ -91,21 +91,21 @@ function snapshotLocationLabel(localAvailable: boolean, archivedInStore: boolean
 
     <template v-else-if="window">
       <div class="window-summary">
-        <div class="window-metric">
+        <div class="window-metric tone-cobalt">
           <span class="window-label">最早可用基线</span>
-          <strong class="window-val mono num">{{ formatEpochMs(window.earliestTimestampMillis) }}</strong>
+          <strong class="window-val num">{{ formatEpochMs(window.earliestTimestampMillis) }}</strong>
         </div>
-        <div class="window-metric">
+        <div class="window-metric tone-emerald">
           <span class="window-label">最新已归档位点</span>
-          <strong class="window-val mono num">{{ formatEpochMs(window.latestTimestampMillis) }}</strong>
+          <strong class="window-val num">{{ formatEpochMs(window.latestTimestampMillis) }}</strong>
         </div>
-        <div class="window-metric">
+        <div class="window-metric tone-indigo">
           <span class="window-label">可用一致快照</span>
           <strong class="window-val num">{{ window.snapshots.length }} 份</strong>
         </div>
-        <div class="window-metric">
+        <div class="window-metric tone-amber">
           <span class="window-label">向量回放边界</span>
-          <strong class="window-val window-scope mono">{{ window.vectorScope }}</strong>
+          <strong class="window-val window-scope" :title="window.vectorScope">{{ window.vectorScope }}</strong>
         </div>
       </div>
 
@@ -141,7 +141,7 @@ function snapshotLocationLabel(localAvailable: boolean, archivedInStore: boolean
               <span class="mono num">{{ formatEpochMs(row.createdAtEpochMillis) }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="存储分布" width="120">
+          <el-table-column label="存储分布" width="136">
             <template #default="{ row }">
               <StatusBadge
                 :label="snapshotLocationLabel(row.localAvailable, row.archivedInStore)"
@@ -225,8 +225,8 @@ function snapshotLocationLabel(localAvailable: boolean, archivedInStore: boolean
 
 <style scoped>
 .pitr-panel {
-  padding: 16px;
-  margin-bottom: 14px;
+  padding: 20px 22px;
+  margin-bottom: 18px;
 }
 
 .panel-title {
@@ -257,27 +257,55 @@ function snapshotLocationLabel(localAvailable: boolean, archivedInStore: boolean
 .window-summary {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-  margin-top: 12px;
+  gap: 12px;
+  margin-top: 14px;
 }
 
 .window-metric {
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+  padding: 13px 16px;
+  border-radius: 12px;
   background: var(--surface-2);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+}
+
+.window-metric.tone-cobalt {
+  background: var(--accent-soft);
+}
+.window-metric.tone-cobalt .window-val {
+  color: var(--accent);
+}
+
+.window-metric.tone-emerald {
+  background: var(--success-soft);
+}
+.window-metric.tone-emerald .window-val {
+  color: var(--success);
+}
+
+.window-metric.tone-indigo {
+  background: var(--metric-indigo-soft);
+}
+.window-metric.tone-indigo .window-val {
+  color: var(--metric-indigo);
+}
+
+.window-metric.tone-amber {
+  background: var(--tier-hot-soft);
+}
+.window-metric.tone-amber .window-val {
+  color: var(--tier-hot-text);
 }
 
 .window-label {
   font-size: var(--text-xs);
-  color: var(--text-3);
+  font-weight: 500;
+  color: var(--text-2);
 }
 
 .window-val {
-  font-size: var(--text-sm);
+  font-size: var(--text-base);
   font-weight: 600;
   color: var(--text);
   overflow: hidden;
@@ -287,8 +315,7 @@ function snapshotLocationLabel(localAvailable: boolean, archivedInStore: boolean
 
 .window-scope {
   font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--text-2);
+  font-weight: 600;
 }
 
 .section-block {

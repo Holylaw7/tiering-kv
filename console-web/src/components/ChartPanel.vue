@@ -57,18 +57,18 @@ onBeforeUnmount(() => {
         <slot name="extra" />
       </div>
     </header>
-    <div ref="container" class="canvas" :style="{ height: height || '236px' }"></div>
+    <div ref="container" class="canvas" :style="{ height: height || '240px' }"></div>
   </section>
 </template>
 
 <style scoped>
 .chart {
-  padding: 15px 18px 12px;
-  transition: border-color var(--dur) var(--ease);
+  padding: 20px 22px 14px;
+  transition: box-shadow 0.2s var(--ease), transform 0.2s var(--ease);
 }
 
 .chart:hover {
-  border-color: var(--line-strong);
+  box-shadow: var(--shadow-raised);
 }
 
 .head {
@@ -76,7 +76,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .head-left {
@@ -93,7 +93,7 @@ onBeforeUnmount(() => {
 
 .title {
   margin: 0;
-  font-size: var(--text-base);
+  font-size: var(--text-md);
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);

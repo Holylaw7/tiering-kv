@@ -42,6 +42,7 @@ onMounted(async () => {
     // 后端未开启或网络异常时保持默认本地登录可见
   }
 })
+
 // 生产构建默认完全裁剪演示凭据与按钮文案，避免默认口令残留至 dist 产物
 const demoFillAction =
   import.meta.env.VITE_DEMO_MODE === 'true' ||
@@ -88,55 +89,17 @@ async function submit() {
 
 <template>
   <div class="login">
-    <header class="masthead">
-      <div class="brand">
-        <span class="mark-box" aria-hidden="true">
-          <svg class="mark" viewBox="0 0 24 24" fill="none">
-            <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.65" />
-            <path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.65" />
-          </svg>
-        </span>
-        <span class="brand-name">Tiering-KV</span>
-        <span class="brand-badge">管理系统</span>
-      </div>
-      <span class="tagline mono">Spring Boot 4 · Vue 3 · RESP Control Plane</span>
-    </header>
-
-    <main class="stage">
-      <section class="intro">
-        <div class="eyebrow">
-          <span class="eyebrow-dot" aria-hidden="true"></span>
-          <span>控制平面 · 统一纳管平台</span>
-        </div>
-        <h1>键值存储实例的<br />统一监控、运维与安全治理。</h1>
-        <p class="lede">
-          基于 RESP 协议无侵入纳管多节点冷热分层存储实例，集成实时指标观测、多模型检索、双端备份恢复与全链路独立审计。
-        </p>
-
-        <dl class="facts">
-          <div>
-            <dt>多实例观测</dt>
-            <dd>冷热分层水位 · 指标三态区分 · 慢查询诊断</dd>
-          </div>
-          <div>
-            <dt>安全访问</dt>
-            <dd>JWT 即时吊销 · 三级 RBAC · 凭据与 Webhook 脱敏</dd>
-          </div>
-          <div>
-            <dt>备份与快照</dt>
-            <dd>本地 / S3 对象存储 · Dry-Run 冲突预览 · BGSAVE Checkpoint</dd>
-          </div>
-          <div>
-            <dt>审计与告警</dt>
-            <dd>HA 原子告警静默 · Request-ID 追踪 · RFC 4180 导出</dd>
-          </div>
-        </dl>
-      </section>
-
+    <main class="login-stage">
       <section class="auth-card">
-        <div class="auth-head">
-          <h2>登录控制台</h2>
-          <p>{{ oidc.enabled ? '支持企业单点登录（OIDC/OAuth2 PKCE）或角色账号接入。' : '请使用管理员分配的角色账号认证接入。' }}</p>
+        <div class="brand-head">
+          <span class="mark-box" aria-hidden="true">
+            <svg class="mark" viewBox="0 0 24 24" fill="none">
+              <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z" stroke="currentColor" stroke-width="1.8" />
+              <path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.8" />
+            </svg>
+          </span>
+          <h1 class="brand-title">Tiering-KV</h1>
+          <p class="brand-sub">登录控制台 · 分布式冷热分层键值存储</p>
         </div>
 
         <el-alert
@@ -147,21 +110,6 @@ async function submit() {
           :closable="false"
           class="oidc-alert"
         />
-
-        <div v-if="oidc.enabled" class="sso-section">
-          <el-button
-            :type="showLocalForm ? 'default' : 'primary'"
-            size="large"
-            class="sso-btn"
-            data-testid="oidc-login-btn"
-            @click="loginWithSso"
-          >
-            使用 {{ oidc.providerName }} 单点登录
-          </el-button>
-          <div v-if="showLocalForm" class="sso-divider">
-            <span>或使用本地账号</span>
-          </div>
-        </div>
 
         <el-form
           v-if="showLocalForm"
@@ -203,245 +151,123 @@ async function submit() {
           </el-button>
         </el-form>
 
-        <div v-if="showLocalForm" class="demo-bar">
+        <div v-if="oidc.enabled" class="sso-section">
+          <div v-if="showLocalForm" class="sso-divider">
+            <span>或使用企业单点登录</span>
+          </div>
+          <el-button
+            :type="showLocalForm ? 'default' : 'primary'"
+            size="large"
+            class="sso-btn"
+            data-testid="oidc-login-btn"
+            @click="loginWithSso"
+          >
+            使用 {{ oidc.providerName }} 单点登录
+          </el-button>
+        </div>
+
+        <div v-if="showLocalForm" class="card-foot">
           <span class="hint">首次登录后请于右上角及时更新默认口令</span>
           <button v-if="demoFillAction" type="button" class="demo-fill" @click="demoFillAction">
             {{ demoFillLabel }}
           </button>
         </div>
       </section>
-    </main>
 
-    <footer class="foot">
-      <span>Tiering-KV Operations Console</span>
-      <span class="mono">Spring Boot 4 · Vue 3 · v7.0.1</span>
-    </footer>
+      <footer class="version-foot">Tiering-KV Console · v7.0.2</footer>
+    </main>
   </div>
 </template>
 
 <style scoped>
 .login {
-  display: flex;
-  flex-direction: column;
   min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 20px;
   background-color: var(--bg);
-  background-image: radial-gradient(var(--line) 1px, transparent 1px);
-  background-size: 24px 24px;
+  background-image: radial-gradient(circle at 50% 0%, rgba(37, 99, 235, 0.045), transparent 58%);
   color: var(--text-1);
 }
 
-/* ---------- 页眉 ---------- */
-
-.masthead {
+.login-stage {
+  width: 100%;
+  max-width: 424px;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
-  height: 56px;
-  padding: 0 40px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--line);
-  flex: none;
 }
 
-.brand {
+.auth-card {
+  width: 100%;
+  padding: 36px 34px 30px;
+  background: var(--surface);
+  border: 1px solid var(--line-card);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-raised);
+}
+
+.brand-head {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 10px;
+  text-align: center;
+  margin-bottom: 28px;
 }
 
 .mark-box {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  background: var(--ink);
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--accent);
   color: var(--text-inverse);
-  box-shadow: var(--shadow-card);
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.24);
+  margin-bottom: 14px;
 }
 
 .mark {
-  width: 16px;
-  height: 16px;
+  width: 24px;
+  height: 24px;
 }
 
-.brand-name {
-  font-size: var(--text-md);
-  font-weight: 600;
+.brand-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--text);
 }
 
-.brand-badge {
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: var(--text-xs);
-  font-weight: 500;
-}
-
-.tagline {
-  font-size: var(--text-xs);
-  color: var(--text-3);
-}
-
-/* ---------- 主体 ---------- */
-
-.stage {
-  flex: 1;
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(360px, 0.85fr);
-  align-items: center;
-  gap: 64px;
-  max-width: 1160px;
-  width: 100%;
-  margin: 0 auto;
-  padding: 44px 40px 60px;
-}
-
-.eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin-bottom: 14px;
-  padding: 3px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
-  box-shadow: var(--shadow-card);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--text-2);
-}
-
-.eyebrow-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-
-.intro h1 {
-  margin: 0;
-  font-size: 32px;
-  line-height: 1.28;
-  font-weight: 600;
-  letter-spacing: -0.032em;
-  color: var(--text);
-}
-
-.lede {
-  margin: 14px 0 0;
-  max-width: 46ch;
-  font-size: var(--text-md);
-  line-height: 1.72;
-  color: var(--text-2);
-}
-
-.facts {
-  margin: 30px 0 0;
-  display: grid;
-  gap: 0;
-  max-width: 520px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
-}
-
-.facts > div {
-  display: grid;
-  grid-template-columns: 104px minmax(0, 1fr);
-  gap: 14px;
-  align-items: baseline;
-  padding: 11px 16px;
-}
-
-.facts > div + div {
-  border-top: 1px solid var(--line-soft);
-}
-
-.facts dt {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text-3);
-}
-
-.facts dd {
-  margin: 0;
-  font-size: var(--text-sm);
-  color: var(--text-1);
-}
-
-/* ---------- 认证卡片 ---------- */
-
-.auth-card {
-  position: relative;
-  overflow: hidden;
-  width: 100%;
-  max-width: 396px;
-  justify-self: end;
-  padding: 28px 30px 24px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-raised);
-}
-
-.auth-card::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: var(--ink);
-}
-
-.auth-head h2 {
-  margin: 0;
-  font-size: var(--text-xl);
-  font-weight: 600;
-  letter-spacing: -0.022em;
-  color: var(--text);
-}
-
-.auth-head p {
-  margin: 6px 0 22px;
+.brand-sub {
+  margin: 6px 0 0;
   font-size: var(--text-sm);
   color: var(--text-2);
+}
+
+.oidc-alert {
+  margin-bottom: 18px;
 }
 
 .submit {
   width: 100%;
-  margin-top: 6px;
-  height: 38px;
-}
-
-.oidc-alert {
-  margin-bottom: 16px;
+  margin-top: 4px;
+  height: 42px;
+  font-weight: 600;
 }
 
 .sso-section {
-  margin-bottom: 16px;
-}
-
-.sso-btn {
-  width: 100%;
-  height: 40px;
-  font-weight: 500;
+  margin-top: 18px;
 }
 
 .sso-divider {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin: 18px 0 4px;
+  margin-bottom: 16px;
   font-size: var(--text-xs);
   color: var(--text-3);
 }
@@ -454,9 +280,15 @@ async function submit() {
   background: var(--line-soft);
 }
 
-.demo-bar {
-  margin-top: 18px;
-  padding-top: 14px;
+.sso-btn {
+  width: 100%;
+  height: 42px;
+  font-weight: 500;
+}
+
+.card-foot {
+  margin-top: 22px;
+  padding-top: 16px;
   border-top: 1px solid var(--line-soft);
   display: flex;
   align-items: center;
@@ -472,7 +304,7 @@ async function submit() {
 
 .demo-fill {
   flex: none;
-  padding: 3px 9px;
+  padding: 4px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-xs);
   background: var(--surface-2);
@@ -490,6 +322,12 @@ async function submit() {
   border-color: var(--accent-line);
 }
 
+.version-foot {
+  margin-top: 20px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
 :deep(.el-form-item) {
   margin-bottom: 18px;
 }
@@ -497,7 +335,8 @@ async function submit() {
 :deep(.el-form-item__label) {
   padding-bottom: 6px;
   font-size: var(--text-sm);
-  color: var(--text-2);
+  font-weight: 500;
+  color: var(--text-1);
 }
 
 :deep(.el-form-item.is-required:not(.is-no-asterisk) > .el-form-item__label::before) {
@@ -506,47 +345,7 @@ async function submit() {
 }
 
 :deep(.el-input__wrapper) {
-  height: 38px;
-}
-
-/* ---------- 页脚 ---------- */
-
-.foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 50px;
-  padding: 0 40px;
-  background: var(--surface);
-  border-top: 1px solid var(--line);
-  font-size: var(--text-xs);
-  color: var(--text-3);
-  flex: none;
-}
-
-@media (max-width: 960px) {
-  .stage {
-    grid-template-columns: 1fr;
-    gap: 36px;
-    padding: 36px 24px 48px;
-  }
-
-  .auth-card {
-    justify-self: start;
-    max-width: 420px;
-  }
-
-  .masthead,
-  .foot {
-    padding: 0 24px;
-  }
-
-  .tagline {
-    display: none;
-  }
-
-  .intro h1 {
-    font-size: 26px;
-  }
+  height: 42px;
+  border-radius: 10px;
 }
 </style>

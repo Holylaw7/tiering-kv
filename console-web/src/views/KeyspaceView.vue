@@ -292,22 +292,25 @@ onMounted(() => scan(true))
                 <StatCard
                   label="本次采样键数"
                   :value="analysis.scannedKeys"
+                  tone="accent"
                   :hint="`DBSIZE 总计 ${analysis.totalDbSize}${analysis.truncated ? '（已达采样上限）' : ''}`"
                 />
                 <StatCard
                   label="永久未设 TTL"
                   :value="analysis.ttlDistribution.noExpire"
-                  :tone="analysis.scannedKeys > 0 && analysis.ttlDistribution.noExpire / analysis.scannedKeys >= 0.7 ? 'warn' : 'default'"
+                  :tone="analysis.scannedKeys > 0 && analysis.ttlDistribution.noExpire / analysis.scannedKeys >= 0.7 ? 'warn' : 'terracotta'"
                   :hint="analysis.scannedKeys > 0 ? `占比 ${((analysis.ttlDistribution.noExpire * 100) / analysis.scannedKeys).toFixed(1)}%` : '—'"
                 />
                 <StatCard
                   label="命名空间前缀"
                   :value="analysis.topPrefixes.length"
+                  tone="indigo"
                   :hint="analysis.topPrefixes[0] ? `首位 ${analysis.topPrefixes[0].prefix} (${analysis.topPrefixes[0].sharePercent}%)` : '—'"
                 />
                 <StatCard
                   label="诊断耗时"
                   :value="`${analysis.durationMs} ms`"
+                  tone="success"
                   :hint="`分隔符 '${analysis.delimiter}'`"
                 />
               </div>
