@@ -239,6 +239,30 @@ consoleServer:
     heartbeatIntervalMs: 20000
     standbyPollIntervalMs: 2500
     emitterTimeoutMs: 1800000
+  # 企业级 OIDC/OAuth2 PKCE (S256) 单点登录（Wave 8C / ADR-0391）
+  # 开启时模板强制 Fail-Closed 校验 issuerUri / clientId / redirectUri / (existingSecret 或 clientSecret)
+  # 及 unmappedRolePolicy（仅允许 DENY 或 VIEWER）
+  oidc:
+    enabled: false
+    providerName: "SSO"
+    issuerUri: ""
+    authorizationEndpoint: ""
+    tokenEndpoint: ""
+    jwksUri: ""
+    clientId: ""
+    clientSecret: ""
+    existingSecret: ""
+    secretKey: "oidc-client-secret"
+    redirectUri: ""
+    scopes: "openid,profile,email,groups"
+    groupsClaim: "groups"
+    usernameClaim: "preferred_username"
+    adminGroups: ""
+    opsGroups: ""
+    viewerGroups: ""
+    unmappedRolePolicy: "DENY"
+    localLoginEnabled: true
+    allowInsecureHttp: false
   pdb:
     enabled: true
     minAvailable: 1
@@ -334,7 +358,7 @@ observability:
     interval: 15s
     scrapeTimeout: 10s
     labels: {}
-    # 若 Prometheus 抓取需要 JWT 认证的 /actuator/prometheus，可配置挂载 ADMIN Bearer Token 的 Secret
+    # 若 Prometheus 抓取 /actuator/prometheus，推荐挂载仅含 metrics:read Scope 的最小权限 API Key (tkv_...) Secret（亦兼容 ADMIN Bearer JWT）
     consoleBearerTokenSecret: {}
   prometheusRule:
     enabled: false
