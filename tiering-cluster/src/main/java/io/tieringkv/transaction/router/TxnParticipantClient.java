@@ -88,9 +88,14 @@ public final class TxnParticipantClient {
                 });
     }
 
-    /** TXN_CHECKPOINT：触发该 Region 原子落盘快照。 */
+    /** TXN_CHECKPOINT：触发该 Region 原子落盘快照（兼容旧无参调用）。 */
     public CompletableFuture<TxnMessages.Response> checkpoint() {
         return call(RpcMessageType.TXN_CHECKPOINT, new byte[0]);
+    }
+
+    /** TXN_CHECKPOINT（Wave 7A / ADR-0386）：带全局 safeTs 与可选 S3 归档的分布式一致快照。 */
+    public CompletableFuture<TxnMessages.Response> checkpoint(TxnMessages.CheckpointRequest request) {
+        return call(RpcMessageType.TXN_CHECKPOINT, TxnRpcCodec.encodeCheckpointRequest(request));
     }
 
     private CompletableFuture<TxnMessages.Response> call(

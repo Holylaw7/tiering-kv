@@ -30,12 +30,13 @@ import java.util.concurrent.TimeUnit;
 public final class CoordinatorStorageEngine implements StorageEngine {
 
     private static final long SCAN_TIMEOUT_SECONDS = 5;
-    private static final long CHECKPOINT_TIMEOUT_SECONDS = 10;
 
     private final RuntimeCoordinator coordinator;
+    private final ClusterSnapshotCoordinator snapshotCoordinator;
 
     public CoordinatorStorageEngine(RuntimeCoordinator coordinator) {
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
+        this.snapshotCoordinator = new ClusterSnapshotCoordinator(coordinator);
     }
 
     @Override
@@ -142,26 +143,12 @@ public final class CoordinatorStorageEngine implements StorageEngine {
         return total;
     }
 
-    /** 跨全部 Region 扇出执行物理快照落盘；任一 Region 失败均抛出 IOException。 */
+    /** 跨全部 Region 执行全局 Safe-TS 一致快照落盘与原子 S3 清单提交；任一 Region 失败均抛出 IOException。 */
     public void checkpointAll() throws IOException {
-        List<RegionTxnClient> regions = coordinator.regions();
-        List<CompletableFuture<TxnMessages.Response>> futures = new ArrayList<>(regions.size());
-        for (RegionTxnClient region : regions) {
-            futures.add(region.checkpoint().orTimeout(CHECKPOINT_TIMEOUT_SECONDS, TimeUnit.SECONDS));
-        }
-        for (int i = 0; i < regions.size(); i++) {
-            String regionId = regions.get(i).regionId();
-            try {
-                TxnMessages.Response response = futures.get(i).join();
-                if (response == null || !response.succeeded()) {
-                    String msg = response == null ? "null response" : response.message();
-                    throw new IOException("region " + regionId + " checkpoint failed: " + msg);
-                }
-            } catch (IOException ex) {
-                throw ex;
-            } catch (RuntimeException ex) {
-                throw new IOException("region " + regionId + " checkpoint error: " + ex.getMessage(), ex);
-            }
-        }
+        snapshotCoordinator.executeConsistentSnapshot();
+    }
+
+    public ClusterSnapshotCoordinator snapshotCoordinator() {
+        return snapshotCoordinator;
     }
 }

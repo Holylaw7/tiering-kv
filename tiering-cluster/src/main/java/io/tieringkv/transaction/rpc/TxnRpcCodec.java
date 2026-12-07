@@ -67,6 +67,11 @@ public final class TxnRpcCodec {
                 writeNullable(out, mutation.value());
                 out.writeBoolean(mutation.deleted());
             }
+            List<String> involved = request.involvedRegions();
+            out.writeShort(involved.size());
+            for (String region : involved) {
+                out.writeUTF(region);
+            }
             out.flush();
             return bytes.toByteArray();
         } catch (IOException e) {
@@ -89,8 +94,17 @@ public final class TxnRpcCodec {
                 boolean deleted = in.readBoolean();
                 mutations.add(new TxnMessages.Mutation(key, value, deleted));
             }
+            List<String> involved = List.of();
+            if (in.available() > 0) {
+                int regionCount = in.readUnsignedShort();
+                List<String> regions = new ArrayList<>(regionCount);
+                for (int i = 0; i < regionCount; i++) {
+                    regions.add(in.readUTF());
+                }
+                involved = regions;
+            }
             return new TxnMessages.Commit(txnId, startTS, commitTS,
-                    primary, mutations);
+                    primary, mutations, involved);
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
@@ -268,6 +282,119 @@ public final class TxnRpcCodec {
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /** 编码分布式 Safe-TS 快照请求（Wave 7A / ADR-0386）。 */
+    public static byte[] encodeCheckpointRequest(TxnMessages.CheckpointRequest request) {
+        if (request == null) {
+            return new byte[0];
+        }
+        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+             DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeUTF(request.snapshotId() == null ? "" : request.snapshotId());
+            out.writeLong(request.safeTs());
+            out.writeLong(request.lockWaitTimeoutMillis());
+            out.writeBoolean(request.archiveToS3());
+            out.flush();
+            return bytes.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** 解码分布式 Safe-TS 快照请求；空 payload 向后兼容无界扫描。 */
+    public static TxnMessages.CheckpointRequest decodeCheckpointRequest(byte[] payload) {
+        if (payload == null || payload.length == 0) {
+            return TxnMessages.CheckpointRequest.legacyUnbounded();
+        }
+        try (DataInputStream in = new DataInputStream(
+                new ByteArrayInputStream(payload))) {
+            String snapshotId = in.readUTF();
+            long safeTs = in.readLong();
+            long lockWaitTimeoutMillis = in.readLong();
+            boolean archiveToS3 = in.readBoolean();
+            return new TxnMessages.CheckpointRequest(
+                    snapshotId, safeTs, lockWaitTimeoutMillis, archiveToS3);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** 编码 8 字节大端 TSO 时间戳。 */
+    public static byte[] encodeTsoResponse(long timestamp) {
+        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream(8);
+             DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeLong(timestamp);
+            out.flush();
+            return bytes.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** 解码 8 字节大端 TSO 时间戳。 */
+    public static long decodeTsoResponse(byte[] payload) {
+        if (payload == null || payload.length < 8) {
+            throw new IllegalArgumentException("invalid TSO response payload length");
+        }
+        try (DataInputStream in = new DataInputStream(
+                new ByteArrayInputStream(payload))) {
+            return in.readLong();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** 将 CheckpointReceipt 编码为响应消息文本（key=value 换行格式）。 */
+    public static String encodeCheckpointReceiptMessage(TxnMessages.CheckpointReceipt receipt) {
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("regionId=").append(receipt.regionId() == null ? "" : receipt.regionId()).append('\n');
+        sb.append("snapshotId=").append(receipt.snapshotId() == null ? "" : receipt.snapshotId()).append('\n');
+        sb.append("safeTs=").append(receipt.safeTs()).append('\n');
+        sb.append("entries=").append(receipt.entryCount()).append('\n');
+        sb.append("sizeBytes=").append(receipt.sizeBytes()).append('\n');
+        sb.append("sha256=").append(receipt.sha256() == null ? "" : receipt.sha256()).append('\n');
+        sb.append("archiveKey=").append(receipt.archiveKey() == null ? "" : receipt.archiveKey()).append('\n');
+        sb.append("commitLogWatermarkSeq=").append(receipt.commitLogWatermarkSeq());
+        return sb.toString();
+    }
+
+    /** 解析 CheckpointReceipt 响应消息。 */
+    public static TxnMessages.CheckpointReceipt decodeCheckpointReceiptMessage(String message) {
+        if (message == null || message.isBlank()) {
+            throw new IllegalArgumentException("empty checkpoint receipt message");
+        }
+        String regionId = "";
+        String snapshotId = "";
+        long safeTs = Long.MAX_VALUE;
+        int entries = 0;
+        long sizeBytes = 0L;
+        String sha256 = "";
+        String archiveKey = "";
+        long watermark = 0L;
+        for (String line : message.split("\\R")) {
+            int eq = line.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String k = line.substring(0, eq).trim();
+            String v = line.substring(eq + 1).trim();
+            switch (k) {
+                case "regionId" -> regionId = v;
+                case "snapshotId" -> snapshotId = v;
+                case "safeTs" -> safeTs = Long.parseLong(v);
+                case "entries" -> entries = Integer.parseInt(v);
+                case "sizeBytes" -> sizeBytes = Long.parseLong(v);
+                case "sha256" -> sha256 = v;
+                case "archiveKey" -> archiveKey = v;
+                case "commitLogWatermarkSeq" -> watermark = Long.parseLong(v);
+                default -> {
+                    // 忽略未知扩展键
+                }
+            }
+        }
+        return new TxnMessages.CheckpointReceipt(
+                regionId, snapshotId, safeTs, entries, sizeBytes, sha256, archiveKey, watermark);
     }
 
     private static void writeBytes(DataOutputStream out, byte[] bytes)

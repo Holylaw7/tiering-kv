@@ -41,9 +41,16 @@ public final class RegionTxnClient {
     public CompletableFuture<TxnMessages.Response> commit(
             Transaction txn, long commitTS,
             List<TxnMessages.Mutation> mutations) {
+        return commit(txn, commitTS, mutations, List.of());
+    }
+
+    public CompletableFuture<TxnMessages.Response> commit(
+            Transaction txn, long commitTS,
+            List<TxnMessages.Mutation> mutations,
+            List<String> involvedRegions) {
         return client.commit(new TxnMessages.Commit(txn.txnId(),
                 txn.startTS(), commitTS, txn.primaryKeyOr(firstKey(mutations)),
-                mutations));
+                mutations, involvedRegions));
     }
 
     public CompletableFuture<TxnMessages.Response> rollback(Transaction txn) {
@@ -55,8 +62,14 @@ public final class RegionTxnClient {
     public CompletableFuture<TxnMessages.Response> commit(
             String txnId, long startTS, long commitTS, byte[] primary,
             List<TxnMessages.Mutation> mutations) {
+        return commit(txnId, startTS, commitTS, primary, mutations, List.of());
+    }
+
+    public CompletableFuture<TxnMessages.Response> commit(
+            String txnId, long startTS, long commitTS, byte[] primary,
+            List<TxnMessages.Mutation> mutations, List<String> involvedRegions) {
         return client.commit(new TxnMessages.Commit(txnId, startTS,
-                commitTS, primary, mutations));
+                commitTS, primary, mutations, involvedRegions));
     }
 
     /** 恢复路径回滚（ADR-0084）。 */
@@ -94,6 +107,11 @@ public final class RegionTxnClient {
     /** TXN_CHECKPOINT：触发该 Region 持久化快照落盘。 */
     public CompletableFuture<TxnMessages.Response> checkpoint() {
         return client.checkpoint();
+    }
+
+    /** TXN_CHECKPOINT（Wave 7A / ADR-0386）：带全局 safeTs 屏障与可选 S3 归档。 */
+    public CompletableFuture<TxnMessages.Response> checkpoint(TxnMessages.CheckpointRequest request) {
+        return client.checkpoint(request);
     }
 
     public CompletableFuture<TxnMessages.Response> heartbeat(

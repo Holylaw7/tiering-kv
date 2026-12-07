@@ -34,7 +34,37 @@ public final class TxnMessages {
     }
 
     public record Commit(String txnId, long startTS, long commitTS,
-                         byte[] primary, List<Mutation> mutations) {
+                         byte[] primary, List<Mutation> mutations,
+                         List<String> involvedRegions) {
+        public Commit {
+            involvedRegions = involvedRegions == null ? List.of() : List.copyOf(involvedRegions);
+        }
+
+        public Commit(String txnId, long startTS, long commitTS,
+                      byte[] primary, List<Mutation> mutations) {
+            this(txnId, startTS, commitTS, primary, mutations, List.of());
+        }
+    }
+
+    /** 分布式一致快照请求（Wave 7A / ADR-0386）：携带全局 safeTs 与锁排空超时。 */
+    public record CheckpointRequest(String snapshotId,
+                                    long safeTs,
+                                    long lockWaitTimeoutMillis,
+                                    boolean archiveToS3) {
+        public static CheckpointRequest legacyUnbounded() {
+            return new CheckpointRequest("", Long.MAX_VALUE, 0L, false);
+        }
+    }
+
+    /** 单 Region 快照落盘与归档回执（嵌入 TXN_CHECKPOINT_RESPONSE message 字段）。 */
+    public record CheckpointReceipt(String regionId,
+                                    String snapshotId,
+                                    long safeTs,
+                                    int entryCount,
+                                    long sizeBytes,
+                                    String sha256,
+                                    String archiveKey,
+                                    long commitLogWatermarkSeq) {
     }
 
     public record Rollback(String txnId, long startTS, byte[] primary) {

@@ -47,7 +47,8 @@ public final class TxnParticipantRpcHandler implements TxnRpcHandler {
                         resolve.rollback());
             }
             case TXN_GET -> response = participant.get(payload);
-            case TXN_CHECKPOINT -> response = participant.checkpoint();
+            case TXN_CHECKPOINT -> response = participant.checkpoint(
+                    TxnRpcCodec.decodeCheckpointRequest(payload));
             default -> throw new IllegalArgumentException(
                     "unexpected txn rpc type " + request.type());
         }

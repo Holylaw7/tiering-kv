@@ -4,63 +4,166 @@ import io.tieringkv.cluster.rpc.MultiRaftEndpoint;
 import io.tieringkv.cluster.rpc.RpcFrame;
 import io.tieringkv.cluster.rpc.RpcMessageType;
 import io.tieringkv.cluster.rpc.TxnRpcHandler;
+import io.tieringkv.mvcc.HybridLogicalClock;
 import io.tieringkv.transaction.metadata.TxnMetaCodec;
-import io.tieringkv.transaction.metadata.TxnMetaCommand;
 import io.tieringkv.transaction.metadata.TransactionMetadataService;
+import io.tieringkv.transaction.rpc.TxnMessages;
+import io.tieringkv.transaction.rpc.TxnRpcCodec;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Metadata 运行时（ADR-0093）：托管事务元数据（Raft 待网络化，TD-047）。 */
+/**
+ * Metadata 运行时（ADR-0093 + Wave 7A ADR-0386）：
+ * 托管事务元数据日志与全局单调持久化 TSO（严格 {@code batch=1} 按需授时，
+ * 通过 3s 持久化安全窗口保证跨重启严格单调不回退）。
+ */
 public final class MetadataRuntime {
 
     private static final Logger log = LoggerFactory.getLogger(MetadataRuntime.class);
+    /** 持久化安全窗口：3 秒 HLC 逻辑空间（3_000 * 1_000_000），重启时跃过已持久化上限绝不回退。 */
+    private static final long TSO_PERSIST_WINDOW_HLC = 3_000L * 1_000_000L;
 
     private MetadataRuntime() {
     }
 
     public static void start(Map<String, String> options) throws Exception {
         RunningMetadata running = startServer(options);
-        log.info("MetadataRuntime {} listening on {} data={}",
-                running.nodeId(), running.boundPort(), running.dataDir());
+        log.info("MetadataRuntime {} listening on {} data={} tsoCeiling={}",
+                running.nodeId(), running.boundPort(), running.dataDir(), running.persistedTsoCeiling());
         Runtime.getRuntime().addShutdownHook(new Thread(running::close));
         new CountDownLatch(1).await();
     }
 
-    /** 可测试启停句柄：启动 Metadata RPC 端点并持久化事务元数据日志。 */
+    /** 可测试启停句柄：启动 Metadata RPC 端点、持久化事务元数据日志与单调 TSO 服务。 */
     public static RunningMetadata startServer(Map<String, String> options) throws Exception {
         String nodeId = TxnRuntimeMain.require(options, "node-id");
         int rpcPort = TxnRuntimeMain.port(options, "rpc-port", 7300);
         String dataDir = options.getOrDefault("data-dir", "/data");
-        Path log = Path.of(dataDir).resolve("txn-meta.log");
-        TransactionMetadataService service = new TransactionMetadataService(
-                command -> CompletableFuture.completedFuture(1L), log);
+        Path dir = Path.of(dataDir);
+        Files.createDirectories(dir);
+        Path logPath = dir.resolve("txn-meta.log");
+        Path tsoPath = dir.resolve("tso.state");
+        TransactionMetadataService service = TransactionMetadataService.recover(
+                logPath, command -> CompletableFuture.completedFuture(1L));
+        PersistentTsoAllocator tso = new PersistentTsoAllocator(tsoPath);
+
         MultiRaftEndpoint endpoint = new MultiRaftEndpoint(nodeId, rpcPort,
                 Map.of(nodeId, new InetSocketAddress("0.0.0.0", rpcPort)));
         endpoint.registerTxnHandler("meta", new TxnRpcHandler() {
             @Override
             public RpcFrame handle(RpcFrame request, String groupId,
                                    byte[] payload) {
+                if (request.type() == RpcMessageType.TXN_TSO) {
+                    long ts = tso.allocateOne();
+                    return new RpcFrame(request.requestId(),
+                            RpcMessageType.TXN_TSO_RESPONSE,
+                            TxnRpcCodec.encodeTsoResponse(ts));
+                }
                 if (request.type() != RpcMessageType.TXN_METADATA) {
                     throw new IllegalArgumentException(
-                            "expected TXN_METADATA");
+                            "expected TXN_METADATA or TXN_TSO, got " + request.type());
                 }
                 service.applyLocal(TxnMetaCodec.decode(payload));
                 return new RpcFrame(request.requestId(),
                         RpcMessageType.TXN_METADATA_RESPONSE,
-                        io.tieringkv.transaction.rpc.TxnRpcCodec
-                                .encodeResponse(
-                                        io.tieringkv.transaction.rpc
-                                                .TxnMessages.Response.ok()));
+                        TxnRpcCodec.encodeResponse(TxnMessages.Response.ok()));
             }
         });
         endpoint.start();
-        return new RunningMetadata(nodeId, dataDir, endpoint, service);
+        return new RunningMetadata(nodeId, dataDir, endpoint, service, tso);
+    }
+
+    /**
+     * 持久化单调 TSO 分配器（ADR-0386）：
+     * 每次 RPC 严格分配 1 个 HLC 时间戳；通过持久化的 {@code persistedCeiling} 安全窗口
+     * 保证 Metadata 崩溃重启后单调递增、永不重发旧时间戳。
+     */
+    static final class PersistentTsoAllocator {
+        private final Path stateFile;
+        private final HybridLogicalClock clock = new HybridLogicalClock();
+        private long persistedCeiling;
+        private long lastAllocated;
+
+        PersistentTsoAllocator(Path stateFile) throws IOException {
+            this.stateFile = stateFile;
+            long previousCeiling = readCeilingIfPresent(stateFile);
+            if (previousCeiling > 0L) {
+                clock.update(previousCeiling + 1L);
+            }
+            long bootNow = clock.now();
+            this.lastAllocated = bootNow;
+            this.persistedCeiling = Math.max(previousCeiling, bootNow) + TSO_PERSIST_WINDOW_HLC;
+            persistCeiling(stateFile, this.persistedCeiling);
+        }
+
+        synchronized long allocateOne() {
+            long ts = clock.now();
+            if (ts <= lastAllocated) {
+                ts = lastAllocated + 1L;
+                clock.update(ts);
+            }
+            if (ts >= persistedCeiling) {
+                long nextCeiling = ts + TSO_PERSIST_WINDOW_HLC;
+                try {
+                    persistCeiling(stateFile, nextCeiling);
+                } catch (IOException ex) {
+                    throw new IllegalStateException("failed to advance persistent TSO ceiling", ex);
+                }
+                persistedCeiling = nextCeiling;
+            }
+            lastAllocated = ts;
+            return ts;
+        }
+
+        synchronized long lastAllocated() {
+            return lastAllocated;
+        }
+
+        synchronized long persistedCeiling() {
+            return persistedCeiling;
+        }
+
+        private static long readCeilingIfPresent(Path file) throws IOException {
+            if (!Files.isRegularFile(file)) {
+                return 0L;
+            }
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
+                return in.readLong();
+            }
+        }
+
+        private static void persistCeiling(Path target, long ceiling) throws IOException {
+            Path parent = target.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp.toFile());
+                 DataOutputStream out = new DataOutputStream(fos)) {
+                out.writeLong(ceiling);
+                out.flush();
+                fos.getFD().sync();
+            }
+            try {
+                Files.move(tmp, target,
+                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
     }
 
     public static final class RunningMetadata implements AutoCloseable {
@@ -68,13 +171,15 @@ public final class MetadataRuntime {
         private final String dataDir;
         private final MultiRaftEndpoint endpoint;
         private final TransactionMetadataService service;
+        private final PersistentTsoAllocator tso;
 
         RunningMetadata(String nodeId, String dataDir, MultiRaftEndpoint endpoint,
-                        TransactionMetadataService service) {
+                        TransactionMetadataService service, PersistentTsoAllocator tso) {
             this.nodeId = nodeId;
             this.dataDir = dataDir;
             this.endpoint = endpoint;
             this.service = service;
+            this.tso = tso;
         }
 
         public String nodeId() {
@@ -87,6 +192,18 @@ public final class MetadataRuntime {
 
         public int boundPort() {
             return endpoint.boundPort();
+        }
+
+        public long lastAllocatedTs() {
+            return tso.lastAllocated();
+        }
+
+        public long persistedTsoCeiling() {
+            return tso.persistedCeiling();
+        }
+
+        public TransactionMetadataService service() {
+            return service;
         }
 
         @Override
