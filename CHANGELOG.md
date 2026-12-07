@@ -5,6 +5,26 @@
 
 ## [Unreleased]
 
+## [6.8.0] - 2026-12-07
+
+### Added
+
+- **Wave 7A — 全局单调持久化 TSO、Safe-TS 分布式一致快照与 S3 清单原子提交（`ADR-0386`）**：
+  - `MetadataRuntime` 新增 `PersistentTsoAllocator`（PD 3s 安全窗口持久化 `tso.state` + `fsync`，严格 `batch=1` 按需授时，`TimestampOracle.remote` 严禁跨 Gateway 批量预取）；
+  - `TransactionParticipant.checkpoint(CheckpointRequest)` 新增有界 Safe-TS 锁排空（仅等 `startTS <= safeTs`，超时 Fail-Closed 返回 `LOCK_WAIT_TIMEOUT`，不阻塞新写）；`ParticipantRuntime` 升级为带尾部 32B SHA-256 的 `TKVS v2` 快照并流式上传至 `ArchiveStore`；
+  - 新增 `ClusterArchiveConfig`、`ClusterSnapshotManifest`（含规范化 `manifestSha256`）与两阶段 `ClusterSnapshotCoordinator`（全量 Region 上传且摘要核验通过后最后 Put-Once 写入 `cluster-manifest.json`，防脏读）。
+- **Wave 7B — Per-Region Commit Log 连续归档、Gateway PITR 控制面与两阶段离线恢复器（`ADR-0387`）**：
+  - 新增 `RegionCommitLog`（`TKCL v1` CRC32 帧校验 + `fsync` + `ParticipantRuntime` 启动本地快照后自动重放）、`RegionCommitLogArchiver`（先 `.clog` 后 `.meta.json` 不可变归档）与 `MetadataDecisionArchiver`（`TKMD v1` 归档 `PREPARED`/`COMMITTED` 全量决策）；
+  - 新增 `TXN_PITR_FLUSH(42)` 异步卸载 RPC、Gateway `@admin` 命令 `CLUSTER.TSO` / `CLUSTER.PITR.FLUSH` 与 `INFO pitr`；
+  - 新增 `ClusterPitrRestorer`（离线洁净门禁 + 跨 Region 2PC 边界裁决前滚补全或 Fail-Closed 整笔排除 + 比特级幂等 `TKVS v2` 落盘）、`ClusterPitrRestoreCli`（严禁 CLI 明文 S3 凭据）与 `scripts/cluster-pitr-restore.sh`。
+- **Wave 7C — Helm 集群 PITR 一等配置、单一权威 TSO 路由与真实 RustFS `kind` E2E（`ADR-0388`）**：
+  - Helm Chart 新增 `tieringKv.cluster.tsoNode`（默认锁定 `<fullname>-meta-0.<fullname>-meta` 注入 `--tso-node`）、`tieringKv.cluster.pitr.*`、`tiering-kv-cluster-pitr-secret.yaml`、`tiering-kv.validateClusterPitr` Fail-Closed 守卫及三工作负载统一环境变量注入；
+  - 新增 `scripts/helm-cluster-pitr-kind-e2e.sh` 与并行 CI Job `helm-cluster-pitr-kind-e2e`（真实 `rustfs/rustfs:latest` + 真实 PVC + TLS/AUTH + 灾难注入 + 非 root K8s 离线 Restore Job + 100% 灾前精确核验，总 CI 扩至 25/25）。
+
+### Fixed
+
+- **Netty `EventLoop` 阻塞型快照/刷新死锁**：`MultiRaftEndpoint.handleAsync` 将 `TXN_CHECKPOINT` 与 `TXN_PITR_FLUSH` 卸载至守护线程池 `blockingRpcExecutor`（30s 超时、0 重试），根治锁排空等待阻塞同连接后续 `PREWRITE`/`COMMIT` 帧的并发死锁。
+
 ## [6.7.0] - 2026-12-07
 
 ### Added
