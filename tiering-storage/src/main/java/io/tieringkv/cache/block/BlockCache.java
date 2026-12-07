@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * SSTable Block Cache（ADR-0028 / B3 升级为自适应 16 分片 S3-FIFO 抗扫描缓存）：
@@ -56,6 +57,15 @@ public final class BlockCache {
     /** 命中返回独立堆内缓冲副本（position 0，与池化堆外内存隔离，防并发淘汰 UAF）；未命中返回 null。 */
     public ByteBuffer get(CacheKey key) {
         return shardFor(key).get(key);
+    }
+
+    /**
+     * 分片锁内只读访问缓存块（v7.0.1）：直接对池化 DirectByteBuffer 只读视图执行 {@code reader}，
+     * 省去整块（4–16 KiB）堆数组拷贝，同时池化内存绝不逃逸分片锁边界（严守 v6.5.1 P0-10 零 UAF 约束）。
+     * 块未命中时返回 {@code missSentinel}（允许 {@code reader} 合法返回 {@code null} 表示块命中但键不在块内）。
+     */
+    public <T> T query(CacheKey key, Function<ByteBuffer, T> reader, T missSentinel) {
+        return shardFor(key).query(key, reader, missSentinel);
     }
 
     public void put(CacheKey key, ByteBuffer data) {
@@ -148,6 +158,20 @@ public final class BlockCache {
             byte[] copy = new byte[len];
             src.get(pos, copy, 0, len);
             return ByteBuffer.wrap(copy);
+        }
+
+        synchronized <T> T query(CacheKey key, Function<ByteBuffer, T> reader, T missSentinel) {
+            Node node = index.get(key);
+            if (node == null) {
+                statistics.miss();
+                return missSentinel;
+            }
+            if (node.freq < MAX_FREQ) {
+                node.freq++;
+            }
+            statistics.hit();
+            // v6.5.1 P0-10 + v7.0.1：回调完全在分片锁内执行，只读视图绝不逃逸锁外
+            return reader.apply(node.buffer.asReadOnlyBuffer());
         }
 
         synchronized void put(CacheKey key, ByteBuffer data) {

@@ -88,8 +88,7 @@ public final class Block {
                     buffer.get(value);
                 }
             }
-            entries.add(new KeyValueEntry(key, value, create, update, expire, version, deleted,
-                    KeyValueEntry.sizeOf(key, value)));
+            entries.add(KeyValueEntry.fromOwned(key, value, create, update, expire, version, deleted));
         }
         return entries;
     }
@@ -136,8 +135,7 @@ public final class Block {
                         buffer.get(value);
                     }
                 }
-                return new KeyValueEntry(key, value, create, update, expire, version, deleted,
-                        KeyValueEntry.sizeOf(key, value));
+                return KeyValueEntry.fromOwned(key, value, create, update, expire, version, deleted);
             }
             buffer.position(keyPos + keyLength + valueLength);
         }
