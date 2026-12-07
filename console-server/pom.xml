@@ -19,11 +19,11 @@
     <description>Tiering-KV Web 运维管理平台后端（控制面）</description>
 
     <properties>
-        <java.version>21</java.version>
+        <java.version>25</java.version>
         <jjwt.version>0.13.0</jjwt.version>
         <aws.sdk.version>2.59.7</aws.sdk.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <spotbugs.version>4.8.6.6</spotbugs.version>
+        <spotbugs.version>4.9.8.5</spotbugs.version>
         <spotbugs.effort>Default</spotbugs.effort>
         <spotbugs.threshold>High</spotbugs.threshold>
         <spotbugs.failOnError>true</spotbugs.failOnError>
@@ -154,15 +154,15 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
-                    <!-- 引用 @{argLine} 以接收 JaCoCo agent 参数（TD-104） -->
-                    <argLine>@{argLine} -Dfile.encoding=UTF-8</argLine>
+                    <!-- 引用 @{argLine} 以接收 JaCoCo agent 参数（TD-104）；JDK 25 显式许可 Mockito 动态 agent -->
+                    <argLine>@{argLine} -Dfile.encoding=UTF-8 -XX:+EnableDynamicAgentLoading</argLine>
                     <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
                 </configuration>
             </plugin>
             <plugin>
                 <groupId>org.jacoco</groupId>
                 <artifactId>jacoco-maven-plugin</artifactId>
-                <version>0.8.12</version>
+                <version>0.8.15</version>
                 <configuration>
                     <!-- 工作区路径含非 ASCII 字符，exec 落到系统临时目录 -->
                     <destFile>${java.io.tmpdir}/tiering-kv-console-jacoco.exec</destFile>
