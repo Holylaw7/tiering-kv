@@ -453,16 +453,16 @@ jobs:
           done
           echo "kind helm-cluster-pitr not ready after 150s" >&2
           exit 1
-      - name: Build and load Tiering-KV & RustFS images
+      - name: Build and load Tiering-KV image for distributed RustFS PITR E2E
         run: |
+          # rustfs/rustfs:latest is pulled directly by kind containerd to avoid Docker-to-kind
+          # multi-arch OCI index import errors (`ctr --all-platforms` missing non-host arch digests).
           for i in 1 2 3; do
-            if docker build -t ghcr.io/holylaw7/tiering-kv:helm-cluster-pitr-e2e -f deploy/Dockerfile . && \
-               docker pull rustfs/rustfs:latest; then
+            if docker build -t ghcr.io/holylaw7/tiering-kv:helm-cluster-pitr-e2e -f deploy/Dockerfile .; then
               kind load docker-image ghcr.io/holylaw7/tiering-kv:helm-cluster-pitr-e2e --name tiering-kv-cluster-pitr
-              kind load docker-image rustfs/rustfs:latest --name tiering-kv-cluster-pitr
               exit 0
             fi
-            echo "docker build/pull attempt ${i}/3 failed, retrying in 10s..." >&2
+            echo "docker build attempt ${i}/3 failed, retrying in 10s..." >&2
             sleep 10
           done
           exit 1
