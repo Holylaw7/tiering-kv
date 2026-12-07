@@ -1,5 +1,6 @@
 {{- if .Values.tieringKv.enabled }}
 {{- include "tiering-kv.validateDataPlaneSecurity" . -}}
+{{- include "tiering-kv.validateClusterPitr" . -}}
 {{- $full := include "tiering-kv.fullname" . }}
 {{- if eq .Values.tieringKv.mode "cluster" }}
 apiVersion: apps/v1
@@ -49,6 +50,9 @@ spec:
               value: {{ .Values.tieringKv.ports.raftMetadata | int64 | quote }}
             - name: DATA_DIR
               value: /data
+            {{- if .Values.tieringKv.cluster.pitr.enabled }}
+            {{- include "tiering-kv.clusterPitrEnv" . | nindent 12 }}
+            {{- end }}
           ports:
             - name: raft-rpc
               containerPort: {{ .Values.tieringKv.ports.raftMetadata }}
@@ -150,6 +154,9 @@ spec:
               value: {{ .Values.tieringKv.ports.raftStorage | int64 | quote }}
             - name: DATA_DIR
               value: /data
+            {{- if .Values.tieringKv.cluster.pitr.enabled }}
+            {{- include "tiering-kv.clusterPitrEnv" . | nindent 12 }}
+            {{- end }}
           ports:
             - name: raft-rpc
               containerPort: {{ .Values.tieringKv.ports.raftStorage }}
@@ -254,8 +261,15 @@ spec:
               value: {{ $full }}-meta
             - name: METADATA_PORT
               value: {{ .Values.tieringKv.ports.raftMetadata | int64 | quote }}
+            - name: TSO_NODE
+              value: {{ include "tiering-kv.clusterTsoNode" . | quote }}
+            - name: TSO_PORT
+              value: {{ .Values.tieringKv.ports.raftMetadata | int64 | quote }}
             - name: REGIONS
               value: "{{- range $i, $_ := until (int .Values.tieringKv.cluster.storageReplicas) }}{{- if gt $i 0 }},{{- end }}r{{ add $i 1 }}@{{ $full }}-storage-{{ $i }}.{{ $full }}-storage:{{ $.Values.tieringKv.ports.raftStorage }}{{- end }}"
+            {{- if .Values.tieringKv.cluster.pitr.enabled }}
+            {{- include "tiering-kv.clusterPitrEnv" . | nindent 12 }}
+            {{- end }}
             {{- if .Values.tieringKv.auth.enabled }}
             - name: TIERING_PASSWORD
               valueFrom:
