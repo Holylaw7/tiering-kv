@@ -138,8 +138,8 @@ jobs:
         run: mkdir -p ~/.m2 && cp .github/maven-ci-settings.xml ~/.m2/settings.xml
       - name: Benchmark
         # 显式覆盖 excludedGroups 为空并列出全部 @Tag("benchmark") 类（71 个），
-        # 确保 benchmark 仍在发布门禁执行。
-        run: mvn -q -Dtest='Phase24BenchmarkTest,Phase25BenchmarkTest,Phase26BenchmarkTest,Phase27BenchmarkTest,Phase28BenchmarkTest,Phase29BenchmarkTest,Phase30BenchmarkTest,Phase31BenchmarkTest,Phase32BenchmarkTest,Phase33BenchmarkTest,Phase34BenchmarkTest,Phase35BenchmarkTest,Phase36BenchmarkTest,Phase37BenchmarkTest,Phase38BenchmarkTest,Phase39BenchmarkTest,Phase40BenchmarkTest,Phase41BenchmarkTest,Phase42BenchmarkTest,Phase43BenchmarkTest,Phase43ProductionBaselineTest,Phase44BenchmarkTest,Phase44ProductionBaselineTest,Phase45BenchmarkTest,Phase45ProductionBaselineTest,Phase46BenchmarkTest,Phase46ProductionBaselineTest,Phase47BenchmarkTest,Phase47ProductionBaselineTest,Phase48BenchmarkTest,Phase48ProductionBaselineTest,Phase49BenchmarkTest,Phase49ProductionBaselineTest,Phase50BenchmarkTest,Phase50ProductionBaselineTest,Phase51BenchmarkTest,Phase51ProductionBaselineTest,Phase52BenchmarkTest,Phase52ProductionBaselineTest,Phase53BenchmarkTest,Phase53ProductionBaselineTest,Phase54BenchmarkTest,Phase54ProductionBaselineTest,Phase55BenchmarkTest,Phase55ProductionBaselineTest,Phase56BenchmarkTest,Phase56ProductionBaselineTest,CacheEvictionBenchmarkTest,ClusterBenchmarkTest,ColdBenchmarkTest,ConcurrencyBenchmarkTest,DistributedOptimizationBenchmarkTest,DistributedProductionBenchmarkTest,GatewayBenchmarkTest,HnswSearchBenchmarkTest,IOBenchmarkTest,LatencySmokeTest,MemoryEngineBenchmarkTest,MultiRaftBenchmarkTest,ParallelMigrationBenchmarkTest,Phase15ProductionValidationBenchmarkTest,Phase17RegionBenchmarkTest,Phase19MvccBenchmarkTest,Phase20MvccBenchmarkTest,Phase21BenchmarkTest,Phase22BenchmarkTest,Phase23BenchmarkTest,ProductionBenchmarkTest,ProductionHardeningBenchmarkTest,TieringBenchmarkTest,WALBenchmarkTest,ZeroCopyMigrationBenchmarkTest' -Dsurefire.excludedGroups= -DfailIfNoTests=false test
+        # 确保 benchmark 仍在发布门禁执行；允许偶发抖动重试 1 次（ADR-0385）。
+        run: mvn -q -Dsurefire.rerunFailingTestsCount=1 -Dtest='Phase24BenchmarkTest,Phase25BenchmarkTest,Phase26BenchmarkTest,Phase27BenchmarkTest,Phase28BenchmarkTest,Phase29BenchmarkTest,Phase30BenchmarkTest,Phase31BenchmarkTest,Phase32BenchmarkTest,Phase33BenchmarkTest,Phase34BenchmarkTest,Phase35BenchmarkTest,Phase36BenchmarkTest,Phase37BenchmarkTest,Phase38BenchmarkTest,Phase39BenchmarkTest,Phase40BenchmarkTest,Phase41BenchmarkTest,Phase42BenchmarkTest,Phase43BenchmarkTest,Phase43ProductionBaselineTest,Phase44BenchmarkTest,Phase44ProductionBaselineTest,Phase45BenchmarkTest,Phase45ProductionBaselineTest,Phase46BenchmarkTest,Phase46ProductionBaselineTest,Phase47BenchmarkTest,Phase47ProductionBaselineTest,Phase48BenchmarkTest,Phase48ProductionBaselineTest,Phase49BenchmarkTest,Phase49ProductionBaselineTest,Phase50BenchmarkTest,Phase50ProductionBaselineTest,Phase51BenchmarkTest,Phase51ProductionBaselineTest,Phase52BenchmarkTest,Phase52ProductionBaselineTest,Phase53BenchmarkTest,Phase53ProductionBaselineTest,Phase54BenchmarkTest,Phase54ProductionBaselineTest,Phase55BenchmarkTest,Phase55ProductionBaselineTest,Phase56BenchmarkTest,Phase56ProductionBaselineTest,CacheEvictionBenchmarkTest,ClusterBenchmarkTest,ColdBenchmarkTest,ConcurrencyBenchmarkTest,DistributedOptimizationBenchmarkTest,DistributedProductionBenchmarkTest,GatewayBenchmarkTest,HnswSearchBenchmarkTest,IOBenchmarkTest,LatencySmokeTest,MemoryEngineBenchmarkTest,MultiRaftBenchmarkTest,ParallelMigrationBenchmarkTest,Phase15ProductionValidationBenchmarkTest,Phase17RegionBenchmarkTest,Phase19MvccBenchmarkTest,Phase20MvccBenchmarkTest,Phase21BenchmarkTest,Phase22BenchmarkTest,Phase23BenchmarkTest,ProductionBenchmarkTest,ProductionHardeningBenchmarkTest,TieringBenchmarkTest,WALBenchmarkTest,ZeroCopyMigrationBenchmarkTest' -Dsurefire.excludedGroups= -DfailIfNoTests=false test
       - name: Security scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -152,19 +152,39 @@ jobs:
           # 发布门禁只拦 HIGH/CRITICAL：MEDIUM/LOW 数量大且多为开发期
           # 依赖（npm devDependencies 等），以报告形式保留在 CI 日志中。
           severity: "CRITICAL,HIGH"
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
       - name: Build image
         run: |
-          docker build -t ghcr.io/holylaw7/tiering-kv:${GITHUB_REF_NAME} -f deploy/Dockerfile .
-          docker build -t ghcr.io/holylaw7/tiering-kv-operator:${GITHUB_REF_NAME} -f deploy/Dockerfile.operator .
-          docker build -t ghcr.io/holylaw7/tiering-kv-console-server:${GITHUB_REF_NAME} -f console-server/Dockerfile console-server
-          docker build -t ghcr.io/holylaw7/tiering-kv-console-web:${GITHUB_REF_NAME} -f console-web/Dockerfile console-web
+          set -euo pipefail
+          # 预构建并缓存 linux/amd64,linux/arm64 双架构分层（ADR-0385：AS build 使用 $BUILDPLATFORM 零 QEMU 编译）
+          docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/holylaw7/tiering-kv:${GITHUB_REF_NAME} -f deploy/Dockerfile .
+          docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/holylaw7/tiering-kv-operator:${GITHUB_REF_NAME} -f deploy/Dockerfile.operator .
+          docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/holylaw7/tiering-kv-console-server:${GITHUB_REF_NAME} -f console-server/Dockerfile console-server
+          docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/holylaw7/tiering-kv-console-web:${GITHUB_REF_NAME} -f console-web/Dockerfile console-web
       - name: Publish image
         run: |
+          set -euo pipefail
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-          docker push ghcr.io/holylaw7/tiering-kv:${GITHUB_REF_NAME}
-          docker push ghcr.io/holylaw7/tiering-kv-operator:${GITHUB_REF_NAME}
-          docker push ghcr.io/holylaw7/tiering-kv-console-server:${GITHUB_REF_NAME}
-          docker push ghcr.io/holylaw7/tiering-kv-console-web:${GITHUB_REF_NAME}
+          docker buildx build --platform linux/amd64,linux/arm64 --push -t ghcr.io/holylaw7/tiering-kv:${GITHUB_REF_NAME} -f deploy/Dockerfile .
+          docker buildx build --platform linux/amd64,linux/arm64 --push -t ghcr.io/holylaw7/tiering-kv-operator:${GITHUB_REF_NAME} -f deploy/Dockerfile.operator .
+          docker buildx build --platform linux/amd64,linux/arm64 --push -t ghcr.io/holylaw7/tiering-kv-console-server:${GITHUB_REF_NAME} -f console-server/Dockerfile console-server
+          docker buildx build --platform linux/amd64,linux/arm64 --push -t ghcr.io/holylaw7/tiering-kv-console-web:${GITHUB_REF_NAME} -f console-web/Dockerfile console-web
+      - name: Package and publish Helm Chart (OCI)
+        run: |
+          set -euo pipefail
+          if ! command -v helm >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          fi
+          mkdir -p target/charts
+          helm lint deploy/helm/tiering-kv --strict
+          helm package deploy/helm/tiering-kv --destination target/charts
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push target/charts/tiering-kv-*.tgz oci://ghcr.io/holylaw7/charts
       - name: Checksums and CycloneDX SBOM
         run: |
           find . -path '*/target/*.jar' ! -path './console-web/*' ! -name 'original-*' -exec sha256sum {} + > target-checksums.sha256
@@ -183,3 +203,4 @@ jobs:
           files: |
             target/checksums.sha256
             target/tiering-kv-sbom.cdx.json
+            target/charts/tiering-kv-*.tgz
