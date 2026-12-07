@@ -290,3 +290,51 @@ Shared cluster PITR environment variables injected into meta, storage and gatewa
       key: secret-key
 {{- end }}
 {{- end }}
+
+{{/*
+Console OIDC client secret name (Wave 8C / ADR-0391).
+*/}}
+{{- define "tiering-kv.consoleOidcSecretName" -}}
+{{- if .Values.consoleServer.oidc.existingSecret -}}
+{{- .Values.consoleServer.oidc.existingSecret -}}
+{{- else -}}
+{{- printf "%s-console-oidc-secret" (include "tiering-kv.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Fail-closed guards for Console OIDC/OAuth2 PKCE SSO (Wave 8C / ADR-0391):
+1) Disabling both OIDC and local password login is forbidden (prevents total lockout);
+2) oidc.enabled=true requires non-empty issuerUri, clientId, redirectUri, and either existingSecret or clientSecret;
+3) unmappedRolePolicy must be DENY or VIEWER (never ADMIN/OPS);
+4) unmappedRolePolicy=DENY requires at least one of adminGroups/opsGroups/viewerGroups.
+*/}}
+{{- define "tiering-kv.validateConsoleOidc" -}}
+{{- if .Values.consoleServer.enabled -}}
+{{- $oidc := .Values.consoleServer.oidc -}}
+{{- if and (not $oidc.enabled) (not $oidc.localLoginEnabled) -}}
+{{- fail "consoleServer.oidc.localLoginEnabled=false is forbidden when consoleServer.oidc.enabled=false (would lock out all console users)" -}}
+{{- end -}}
+{{- if $oidc.enabled -}}
+{{- if empty $oidc.issuerUri -}}
+{{- fail "consoleServer.oidc.enabled=true requires non-empty consoleServer.oidc.issuerUri" -}}
+{{- end -}}
+{{- if empty $oidc.clientId -}}
+{{- fail "consoleServer.oidc.enabled=true requires non-empty consoleServer.oidc.clientId" -}}
+{{- end -}}
+{{- if empty $oidc.redirectUri -}}
+{{- fail "consoleServer.oidc.enabled=true requires non-empty consoleServer.oidc.redirectUri" -}}
+{{- end -}}
+{{- if and (empty $oidc.existingSecret) (empty $oidc.clientSecret) -}}
+{{- fail "consoleServer.oidc.enabled=true requires either consoleServer.oidc.existingSecret or a non-empty consoleServer.oidc.clientSecret" -}}
+{{- end -}}
+{{- $policy := upper (trim (default "DENY" $oidc.unmappedRolePolicy)) -}}
+{{- if and (ne $policy "DENY") (ne $policy "VIEWER") -}}
+{{- fail (printf "consoleServer.oidc.unmappedRolePolicy must be DENY or VIEWER (got %q; never auto-grant ADMIN/OPS)" $oidc.unmappedRolePolicy) -}}
+{{- end -}}
+{{- if and (eq $policy "DENY") (empty $oidc.adminGroups) (empty $oidc.opsGroups) (empty $oidc.viewerGroups) -}}
+{{- fail "consoleServer.oidc.unmappedRolePolicy=DENY requires at least one of adminGroups, opsGroups, or viewerGroups" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

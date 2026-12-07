@@ -1,6 +1,7 @@
 {{- if .Values.consoleServer.enabled }}
 {{- include "tiering-kv.validateHaBackup" . -}}
 {{- include "tiering-kv.validateDataPlaneSecurity" . -}}
+{{- include "tiering-kv.validateConsoleOidc" . -}}
 {{- $full := include "tiering-kv.fullname" . }}
 {{- $secretName := include "tiering-kv.consoleSecretName" . }}
 apiVersion: apps/v1
@@ -174,6 +175,53 @@ spec:
               value: {{ .Values.consoleServer.stream.standbyPollIntervalMs | int64 | quote }}
             - name: CONSOLE_STREAM_EMITTER_TIMEOUT_MS
               value: {{ .Values.consoleServer.stream.emitterTimeoutMs | int64 | quote }}
+            - name: CONSOLE_OIDC_ENABLED
+              value: {{ .Values.consoleServer.oidc.enabled | quote }}
+            - name: CONSOLE_OIDC_LOCAL_LOGIN_ENABLED
+              value: {{ .Values.consoleServer.oidc.localLoginEnabled | quote }}
+            {{- if .Values.consoleServer.oidc.enabled }}
+            - name: CONSOLE_OIDC_PROVIDER_NAME
+              value: {{ .Values.consoleServer.oidc.providerName | quote }}
+            - name: CONSOLE_OIDC_ISSUER_URI
+              value: {{ .Values.consoleServer.oidc.issuerUri | quote }}
+            {{- if .Values.consoleServer.oidc.authorizationEndpoint }}
+            - name: CONSOLE_OIDC_AUTHORIZATION_ENDPOINT
+              value: {{ .Values.consoleServer.oidc.authorizationEndpoint | quote }}
+            {{- end }}
+            {{- if .Values.consoleServer.oidc.tokenEndpoint }}
+            - name: CONSOLE_OIDC_TOKEN_ENDPOINT
+              value: {{ .Values.consoleServer.oidc.tokenEndpoint | quote }}
+            {{- end }}
+            {{- if .Values.consoleServer.oidc.jwksUri }}
+            - name: CONSOLE_OIDC_JWKS_URI
+              value: {{ .Values.consoleServer.oidc.jwksUri | quote }}
+            {{- end }}
+            - name: CONSOLE_OIDC_CLIENT_ID
+              value: {{ .Values.consoleServer.oidc.clientId | quote }}
+            - name: CONSOLE_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tiering-kv.consoleOidcSecretName" . }}
+                  key: {{ default "oidc-client-secret" .Values.consoleServer.oidc.secretKey }}
+            - name: CONSOLE_OIDC_REDIRECT_URI
+              value: {{ .Values.consoleServer.oidc.redirectUri | quote }}
+            - name: CONSOLE_OIDC_SCOPES
+              value: {{ .Values.consoleServer.oidc.scopes | quote }}
+            - name: CONSOLE_OIDC_GROUPS_CLAIM
+              value: {{ .Values.consoleServer.oidc.groupsClaim | quote }}
+            - name: CONSOLE_OIDC_USERNAME_CLAIM
+              value: {{ .Values.consoleServer.oidc.usernameClaim | quote }}
+            - name: CONSOLE_OIDC_ADMIN_GROUPS
+              value: {{ .Values.consoleServer.oidc.adminGroups | quote }}
+            - name: CONSOLE_OIDC_OPS_GROUPS
+              value: {{ .Values.consoleServer.oidc.opsGroups | quote }}
+            - name: CONSOLE_OIDC_VIEWER_GROUPS
+              value: {{ .Values.consoleServer.oidc.viewerGroups | quote }}
+            - name: CONSOLE_OIDC_UNMAPPED_ROLE_POLICY
+              value: {{ .Values.consoleServer.oidc.unmappedRolePolicy | quote }}
+            - name: CONSOLE_OIDC_ALLOW_INSECURE_HTTP
+              value: {{ .Values.consoleServer.oidc.allowInsecureHttp | quote }}
+            {{- end }}
           startupProbe:
             httpGet:
               path: /actuator/health/liveness
