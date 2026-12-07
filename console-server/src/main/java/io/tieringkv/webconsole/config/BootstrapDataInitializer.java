@@ -5,14 +5,22 @@ import io.tieringkv.webconsole.domain.Role;
 import io.tieringkv.webconsole.domain.User;
 import io.tieringkv.webconsole.repository.DbInstanceRepository;
 import io.tieringkv.webconsole.repository.UserRepository;
+import io.tieringkv.webconsole.resp.RespClient;
+import io.tieringkv.webconsole.security.InstanceCredentialCipher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -33,15 +41,27 @@ public class BootstrapDataInitializer implements ApplicationRunner {
     private final DbInstanceRepository instanceRepository;
     private final PasswordEncoder passwordEncoder;
     private final ConsoleProperties properties;
+    private final InstanceCredentialCipher cipher;
 
     public BootstrapDataInitializer(UserRepository userRepository,
                                     DbInstanceRepository instanceRepository,
                                     PasswordEncoder passwordEncoder,
                                     ConsoleProperties properties) {
+        this(userRepository, instanceRepository, passwordEncoder, properties,
+                new InstanceCredentialCipher((String) null));
+    }
+
+    @Autowired
+    public BootstrapDataInitializer(UserRepository userRepository,
+                                    DbInstanceRepository instanceRepository,
+                                    PasswordEncoder passwordEncoder,
+                                    ConsoleProperties properties,
+                                    InstanceCredentialCipher cipher) {
         this.userRepository = userRepository;
         this.instanceRepository = instanceRepository;
         this.passwordEncoder = passwordEncoder;
         this.properties = properties;
+        this.cipher = cipher == null ? new InstanceCredentialCipher((String) null) : cipher;
     }
 
     @Override
@@ -108,9 +128,6 @@ public class BootstrapDataInitializer implements ApplicationRunner {
         boolean changed = existing.isEmpty()
                 || !host.equals(instance.getHost())
                 || port != instance.getPort();
-        if (!changed) {
-            return false;
-        }
         instance.setName(name);
         instance.setHost(host);
         instance.setPort(port);
@@ -118,13 +135,85 @@ public class BootstrapDataInitializer implements ApplicationRunner {
             instance.setRemark("容器引导创建");
             instance.setEnabled(true);
         }
+
+        // ADR-0383 幂等边界：仅当对应引导环境变量显式提供时同步口令、TLS 开关与自定义 CA；
+        // 未提供时严禁清空或覆盖管理员在控制台手工维护的配置。
+        ConsoleProperties.Bootstrap bootstrap = properties.getBootstrap();
+        String rawPassword = bootstrap.getInstancePassword();
+        if (rawPassword != null && !rawPassword.isBlank()) {
+            String currentPlain = safeDecrypt(instance.getPassword());
+            boolean needsEncryptUpgrade = cipher.isEnabled()
+                    && (instance.getPassword() == null
+                        || !instance.getPassword().startsWith(InstanceCredentialCipher.PREFIX));
+            if (!Objects.equals(rawPassword, currentPlain) || needsEncryptUpgrade) {
+                instance.setPassword(cipher.encrypt(rawPassword));
+                changed = true;
+            }
+        }
+        Boolean tlsEnabled = bootstrap.getInstanceTlsEnabled();
+        if (tlsEnabled != null && instance.isTlsEnabled() != tlsEnabled) {
+            instance.setTlsEnabled(tlsEnabled);
+            changed = true;
+        }
+        Boolean verifyHostname = bootstrap.getInstanceTlsVerifyHostname();
+        if (verifyHostname != null && instance.isTlsVerifyHostname() != verifyHostname) {
+            instance.setTlsVerifyHostname(verifyHostname);
+            changed = true;
+        }
+        String caCertPath = bootstrap.getInstanceTlsCaCertPath();
+        if (caCertPath != null && !caCertPath.isBlank()) {
+            String caPem = loadAndValidateCaPem(caCertPath.trim());
+            if (!Objects.equals(caPem, instance.getTlsCaCert())) {
+                instance.setTlsCaCert(caPem);
+                changed = true;
+            }
+        }
+
+        if (!changed) {
+            return false;
+        }
         try {
             instanceRepository.save(instance);
         } catch (DataIntegrityViolationException ex) {
             log.info("默认实例 {} 已由其他副本并发引导，跳过重复写入", name);
             return false;
         }
-        log.info("默认实例已指向 {}:{}（name={}）", host, port, name);
+        log.info("默认实例已指向 {}:{}（name={}, tls={}, auth={}）",
+                host, port, name, instance.isTlsEnabled(),
+                instance.getPassword() != null && !instance.getPassword().isBlank());
         return true;
+    }
+
+    private String safeDecrypt(String stored) {
+        if (stored == null) {
+            return null;
+        }
+        try {
+            return cipher.decrypt(stored);
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    private static String loadAndValidateCaPem(String caCertPath) {
+        Path path = Path.of(caCertPath);
+        if (!Files.isRegularFile(path) || !Files.isReadable(path)) {
+            throw new IllegalStateException("引导实例 TLS CA 证书文件不存在或不可读：" + path);
+        }
+        String pem;
+        try {
+            pem = Files.readString(path, StandardCharsets.UTF_8).trim();
+        } catch (IOException ex) {
+            throw new IllegalStateException("读取引导实例 TLS CA 证书失败：" + path, ex);
+        }
+        if (pem.isBlank()) {
+            throw new IllegalStateException("引导实例 TLS CA 证书文件为空：" + path);
+        }
+        try {
+            RespClient.validateCaCertPem(pem);
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalStateException("引导实例 TLS CA 证书非法：" + ex.getMessage(), ex);
+        }
+        return pem;
     }
 }

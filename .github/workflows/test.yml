@@ -223,6 +223,45 @@ jobs:
             exit 1
           fi
           grep -Fq "existingClaim" /tmp/helm-ha-bad.err
+          # Wave 6A (ADR-0383): Data-plane TLS/mTLS + AUTH positive profiles & fail-closed negative guards
+          helm template tk-tls deploy/helm/tiering-kv \
+            --set tieringKv.tls.enabled=true \
+            --set tieringKv.tls.existingSecret=dp-tls-sec \
+            --set tieringKv.tls.requireClientAuth=true \
+            --set tieringKv.auth.enabled=true \
+            --set tieringKv.auth.password=DpAuthPass!2026 \
+            --set consoleServer.database.password=DbPass!2026 \
+            --set consoleServer.security.jwtSecret=JwtSecretAtLeast32CharactersLong!2026 >/tmp/helm-tls.yaml
+          helm template tk-cluster-tls deploy/helm/tiering-kv \
+            --set tieringKv.mode=cluster \
+            --set tieringKv.persistence.enabled=false \
+            --set tieringKv.tls.enabled=true \
+            --set tieringKv.tls.existingSecret=dp-tls-sec \
+            --set tieringKv.auth.enabled=true \
+            --set tieringKv.auth.existingSecret=dp-auth-sec \
+            --set consoleServer.enabled=false \
+            --set consoleWeb.enabled=false >/tmp/helm-cluster-tls.yaml
+          if helm template tk-tls-bad deploy/helm/tiering-kv \
+            --set tieringKv.tls.enabled=true >/tmp/helm-tls-bad.yaml 2>/tmp/helm-tls-bad.err; then
+            echo "ERROR: tieringKv.tls.enabled=true without existingSecret unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "existingSecret" /tmp/helm-tls-bad.err
+          if helm template tk-auth-bad deploy/helm/tiering-kv \
+            --set tieringKv.auth.enabled=true >/tmp/helm-auth-bad.yaml 2>/tmp/helm-auth-bad.err; then
+            echo "ERROR: tieringKv.auth.enabled=true without secret/password unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "tieringKv.auth.password" /tmp/helm-auth-bad.err
+          if helm template tk-mtls-bad deploy/helm/tiering-kv \
+            --set tieringKv.tls.enabled=true \
+            --set tieringKv.tls.existingSecret=dp-tls-sec \
+            --set tieringKv.tls.requireClientAuth=true \
+            --set tieringKv.tls.caKey="" >/tmp/helm-mtls-bad.yaml 2>/tmp/helm-mtls-bad.err; then
+            echo "ERROR: tieringKv.tls.requireClientAuth=true with empty caKey unexpectedly succeeded" >&2
+            exit 1
+          fi
+          grep -Fq "caKey" /tmp/helm-mtls-bad.err
 
           python3 - <<'PY'
           import yaml
@@ -253,6 +292,16 @@ jobs:
           ha_kinds = {d["kind"] for d in ha}
           for expected in ("PodDisruptionBudget", "Ingress", "ServiceMonitor", "PrometheusRule", "ClusterRole", "Role", "RoleBinding", "NetworkPolicy"):
               assert expected in ha_kinds, f"Missing {expected} in HA Helm output"
+
+          # Wave 6B (ADR-0384): Operator Service, ServiceMonitor & PrometheusRule alerts
+          ha_names = {(d["kind"], d["metadata"]["name"]) for d in ha}
+          assert ("Service", "tk-ha-tiering-kv-operator") in ha_names, "Missing Operator Service in HA profile"
+          assert ("ServiceMonitor", "tk-ha-tiering-kv-operator") in ha_names, "Missing Operator ServiceMonitor in HA profile"
+          op_sm = next(d for d in ha if d["kind"] == "ServiceMonitor" and d["metadata"]["name"] == "tk-ha-tiering-kv-operator")
+          assert op_sm["spec"]["endpoints"][0]["port"] == "health" and op_sm["spec"]["endpoints"][0]["path"] == "/metrics"
+          prom_rule = next(d for d in ha if d["kind"] == "PrometheusRule")
+          alert_names = {r["alert"] for r in prom_rule["spec"]["groups"][0]["rules"]}
+          assert "TieringKVOperatorReconcileErrors" in alert_names and "TieringKVOperatorNoLeader" in alert_names
 
           # Verify Wave 3A S2/S3 hardening across all workloads
           for doc in ha:
@@ -353,7 +402,38 @@ jobs:
           core_sts = next(d for d in standalone if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("-core"))
           core_mounts = {m["mountPath"] for m in core_sts["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]}
           assert "/app/logs" in core_mounts, f"Missing writable /app/logs mount for RO-FS: {core_mounts}"
-          print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)}, s3_pitr={len(s3_pitr)} manifests")
+
+          # Wave 6A (ADR-0383): Data-plane TLS/mTLS + AUTH & least-privilege console CA mount
+          tls_docs = load_docs("/tmp/helm-tls.yaml")
+          tls_cm = next(d for d in tls_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+          tls_app = tls_cm["data"]["application.yaml"]
+          assert "enabled: true" in tls_app and "cert-path: /etc/tiering-kv/tls/tls.crt" in tls_app
+          assert "key-path: /etc/tiering-kv/tls/tls.key" in tls_app and "ca-path: /etc/tiering-kv/tls/ca.crt" in tls_app
+          assert "require-client-auth: true" in tls_app
+          assert "DpAuthPass!2026" not in tls_app, "Data-plane password must never appear in ConfigMap"
+          assert any(d["kind"] == "Secret" and d["metadata"]["name"].endswith("-auth-secret") for d in tls_docs)
+          tls_core = next(d for d in tls_docs if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("-core"))
+          tls_core_envs = {e["name"]: e for e in tls_core["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert "TIERING_PASSWORD" in tls_core_envs and "secretKeyRef" in tls_core_envs["TIERING_PASSWORD"]["valueFrom"]
+          tls_core_vols = {v["name"]: v for v in tls_core["spec"]["template"]["spec"]["volumes"]}
+          assert tls_core_vols["tls"]["secret"]["secretName"] == "dp-tls-sec"
+          assert tls_core_vols["tls"]["secret"]["defaultMode"] == 288  # 0440 readable by fsGroup 10001
+          tls_cs = next(d for d in tls_docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-console-server"))
+          tls_cs_envs = {e["name"]: e for e in tls_cs["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert tls_cs_envs["CONSOLE_BOOTSTRAP_INSTANCE_TLS_ENABLED"]["value"] == "true"
+          assert tls_cs_envs["CONSOLE_BOOTSTRAP_INSTANCE_TLS_CA_CERT_PATH"]["value"] == "/etc/tiering-kv/tls/ca.crt"
+          assert "secretKeyRef" in tls_cs_envs["CONSOLE_BOOTSTRAP_INSTANCE_PASSWORD"]["valueFrom"]
+          tls_cs_vols = {v["name"]: v for v in tls_cs["spec"]["template"]["spec"]["volumes"]}
+          ca_items = tls_cs_vols["tiering-kv-ca"]["secret"]["items"]
+          assert ca_items == [{"key": "ca.crt", "path": "ca.crt"}], f"Console must mount ONLY public CA, got {ca_items}"
+
+          cluster_tls_docs = load_docs("/tmp/helm-cluster-tls.yaml")
+          gw_dep = next(d for d in cluster_tls_docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-gateway"))
+          gw_envs = {e["name"]: e for e in gw_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+          assert gw_envs["TIERING_TLS_ENABLED"]["value"] == "true"
+          assert gw_envs["TIERING_TLS_CERT_PATH"]["value"] == "/etc/tiering-kv/tls/tls.crt"
+          assert gw_envs["TIERING_PASSWORD"]["valueFrom"]["secretKeyRef"]["name"] == "dp-auth-sec"
+          print(f"Helm template validation OK: standalone={len(standalone)}, ha={len(ha)}, cluster={len(cluster)}, s3_pitr={len(s3_pitr)}, tls={len(tls_docs)}, cluster_tls={len(cluster_tls_docs)} manifests")
           PY
       - name: Validate Grafana dashboard, Prometheus alert rules and CycloneDX SBOM
         run: |
@@ -373,7 +453,9 @@ jobs:
           with open("deploy/observability/prometheus-alerts.yaml", encoding="utf-8") as f:
               alerts = yaml.safe_load(f)
           groups = alerts.get("groups", [])
-          assert groups and len(groups[0].get("rules", [])) >= 8
+          assert groups and len(groups[0].get("rules", [])) >= 12
+          rule_names = {r.get("alert") for r in groups[0]["rules"]}
+          assert "TieringKVOperatorReconcileErrors" in rule_names and "TieringKVOperatorNoLeader" in rule_names
           for rule in groups[0]["rules"]:
               assert rule.get("alert") and rule.get("expr")
               assert rule.get("labels", {}).get("severity") in ("warning", "critical")
@@ -505,6 +587,26 @@ jobs:
           ignore-unfixed: true
           trivyignores: .trivyignore
           severity: "CRITICAL,HIGH"
+
+  multiarch-build-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up QEMU (arm64 runtime stage only; zero QEMU mvn/npm compile)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Dry-run multi-arch (linux/amd64,linux/arm64) build across all 4 images
+        run: |
+          set -euo pipefail
+          # 不带 --load / --push：buildx --load 仅支持单平台，此处校验双架构全量分层组装不回归且不污染 GHCR（ADR-0385）
+          docker buildx build --platform linux/amd64,linux/arm64 -t tiering-kv:multiarch-check -f deploy/Dockerfile .
+          docker buildx build --platform linux/amd64,linux/arm64 -t tiering-kv-operator:multiarch-check -f deploy/Dockerfile.operator .
+          docker buildx build --platform linux/amd64,linux/arm64 -t tiering-kv-console-server:multiarch-check -f console-server/Dockerfile console-server
+          docker buildx build --platform linux/amd64,linux/arm64 -t tiering-kv-console-web:multiarch-check -f console-web/Dockerfile console-web
 
   docker-compose-e2e:
     runs-on: ubuntu-latest

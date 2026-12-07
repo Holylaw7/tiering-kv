@@ -133,4 +133,21 @@ spec:
           emptyDir: {}
         - name: logs
           emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-operator
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "tiering-kv.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: operator
+  ports:
+    - name: health
+      port: {{ .Values.operator.healthPort | int64 }}
+      targetPort: health
 {{- end }}

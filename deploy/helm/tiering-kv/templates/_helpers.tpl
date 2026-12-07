@@ -154,3 +154,34 @@ Fail-closed guard: HA multi-replica console-server cannot run local backup stora
 {{- fail "consoleServer.replicaCount >= 2 with backup.storageType=local is forbidden without a shared consoleServer.backup.persistence.existingClaim; configure consoleServer.backup.storageType=s3 (recommended) or provide a ReadWriteMany existingClaim" -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+Data-plane RESP AUTH Secret name.
+*/}}
+{{- define "tiering-kv.authSecretName" -}}
+{{- if .Values.tieringKv.auth.existingSecret -}}
+{{- .Values.tieringKv.auth.existingSecret -}}
+{{- else -}}
+{{- printf "%s-auth-secret" (include "tiering-kv.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Fail-closed guards for data-plane TLS and AUTH (ADR-0383):
+1) tieringKv.tls.enabled=true requires tieringKv.tls.existingSecret (never auto-generate self-signed certs in templates);
+2) tieringKv.tls.requireClientAuth=true requires non-empty tieringKv.tls.caKey;
+3) tieringKv.auth.enabled=true requires either existingSecret or non-empty password.
+*/}}
+{{- define "tiering-kv.validateDataPlaneSecurity" -}}
+{{- if .Values.tieringKv.enabled -}}
+{{- if and .Values.tieringKv.tls.enabled (empty .Values.tieringKv.tls.existingSecret) -}}
+{{- fail "tieringKv.tls.enabled=true requires tieringKv.tls.existingSecret (do not auto-generate self-signed certs in Helm templates)" -}}
+{{- end -}}
+{{- if and .Values.tieringKv.tls.enabled .Values.tieringKv.tls.requireClientAuth (empty .Values.tieringKv.tls.caKey) -}}
+{{- fail "tieringKv.tls.requireClientAuth=true requires non-empty tieringKv.tls.caKey" -}}
+{{- end -}}
+{{- if and .Values.tieringKv.auth.enabled (empty .Values.tieringKv.auth.existingSecret) (empty .Values.tieringKv.auth.password) -}}
+{{- fail "tieringKv.auth.enabled=true requires either tieringKv.auth.existingSecret or a non-empty tieringKv.auth.password" -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

@@ -2,14 +2,17 @@
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 
-# Wave 5A-2（ADR-0381）：真实 kind 集群 Helm Chart 全生命周期 E2E
+# Wave 5A-2 + Wave 6B（ADR-0381 / ADR-0383 / ADR-0384）：真实 kind 集群 Helm Chart 全生命周期 E2E
 # 验收闭环：
-#   1. 在隔离命名空间部署真实 MySQL 8；
-#   2. 执行真实 helm install（prod profile + readOnlyRootFilesystem + PVC 备份持久化 + NetworkPolicy）；
+#   1. 在隔离命名空间部署真实 MySQL 8，并用 OpenSSL 生成临时自签 CA + PKCS#8 服务端证书 Secret；
+#   2. 执行真实 helm install（prod profile + readOnlyRootFilesystem + PVC 备份持久化 + NetworkPolicy
+#      + 数据面 TLS & AUTH + 控制面最小权限 CA 挂载）；
 #      注：kind 默认 CNI（kindnet）仅校验并接纳 NetworkPolicy 资源，不执行 L3/L4 数据面阻断，
 #      防火墙隔离策略由 helm-and-observability-lint 静态断言与生产 CNI（Cilium/Calico）共同保障。
-#   3. 实测 RESP SET/GET/BGSAVE/INFO server + Console 登录/实例列表/SSE 实时流（含 X-Accel-Buffering: no）+ 匿名拦截；
-#   4. 执行真实 helm upgrade --wait 滚动更新 Wave 4 参数，确认零数据丢失且新参数生效；
+#   3. 实测明文 TCP 拒连、TLS 未认证返回 -NOAUTH、错密返回 -WRONGPASS、TLS+AUTH 读写/BGSAVE/INFO、
+#      console-server 最小权限挂载（有 ca.crt、无 tls.key）、POST /api/v1/instances/{id}/probe 返回 ONLINE、
+#      SSE 实时流（X-Accel-Buffering: no）与匿名访问拦截；
+#   4. 执行真实 helm upgrade --wait 滚动更新 Wave 4 参数，确认零数据丢失且 TLS/AUTH 与新参数生效；
 #   5. 执行 helm uninstall --wait 干净卸载。
 
 CLUSTER="${TIERINGKV_HELM_KIND_CLUSTER:-tiering-kv-helm}"
@@ -19,8 +22,11 @@ TAG="${TIERINGKV_HELM_E2E_TAG:-helm-e2e}"
 MYSQL_PWD="HelmE2eMysql!2026"
 JWT_SECRET="HelmE2eJwtSecretKeyAtLeast32CharactersLong!2026"
 ADMIN_PWD="HelmE2eAdmin!2026"
+DATA_PWD="HelmE2eDataPlane!2026"
+TLS_SECRET="tk-tls-secret"
 # 32 字节 AES-256-GCM 密钥（Base64）
 ENC_KEY="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+TLS_DIR=""
 
 PF_PIDS=()
 cleanup_pf() {
@@ -31,6 +37,13 @@ cleanup_pf() {
     fi
   done
   PF_PIDS=()
+}
+
+cleanup_all() {
+  cleanup_pf
+  if [[ -n "${TLS_DIR}" && -d "${TLS_DIR}" ]]; then
+    rm -rf "${TLS_DIR}"
+  fi
 }
 
 dump_diagnostics() {
@@ -45,7 +58,39 @@ dump_diagnostics() {
 }
 
 trap dump_diagnostics ERR
-trap cleanup_pf EXIT INT TERM
+trap cleanup_all EXIT INT TERM
+
+generate_tls_secret() {
+  TLS_DIR="$(mktemp -d)"
+  # 生成符合 RFC 5280 / Python 3.13 VERIFY_X509_STRICT 的自签 CA（RSA 2048 + basicConstraints + keyUsage）
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${TLS_DIR}/ca.key" 2>/dev/null
+  openssl req -x509 -new -nodes -key "${TLS_DIR}/ca.key" -sha256 -days 2 \
+    -subj "/CN=Tiering-KV-Helm-E2E-CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "subjectKeyIdentifier=hash" \
+    -out "${TLS_DIR}/ca.crt"
+
+  # 生成 PKCS#8 服务端私钥（Netty JDK SSL 必须 PKCS#8）与含完整集群 Service + localhost SAN 的证书
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${TLS_DIR}/tls.key" 2>/dev/null
+  openssl req -new -key "${TLS_DIR}/tls.key" \
+    -subj "/CN=${RELEASE}-tiering-kv-core" -out "${TLS_DIR}/server.csr"
+  cat > "${TLS_DIR}/server.ext" <<EOF
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:${RELEASE}-tiering-kv-core,DNS:${RELEASE}-tiering-kv-core.${NS}.svc,DNS:${RELEASE}-tiering-kv-core.${NS}.svc.cluster.local,DNS:localhost,IP:127.0.0.1
+EOF
+  openssl x509 -req -in "${TLS_DIR}/server.csr" -CA "${TLS_DIR}/ca.crt" -CAkey "${TLS_DIR}/ca.key" \
+    -CAcreateserial -out "${TLS_DIR}/tls.crt" -days 2 -sha256 -extfile "${TLS_DIR}/server.ext" 2>/dev/null
+
+  kubectl -n "${NS}" create secret generic "${TLS_SECRET}" \
+    --from-file=tls.crt="${TLS_DIR}/tls.crt" \
+    --from-file=tls.key="${TLS_DIR}/tls.key" \
+    --from-file=ca.crt="${TLS_DIR}/ca.crt" \
+    --dry-run=client -o yaml | kubectl apply -f -
+  echo "[helm-e2e] OK: Generated ephemeral CA + PKCS#8 TLS Secret (${TLS_SECRET})"
+}
 
 smoke_stack() {
   local expected_val="$1"
@@ -59,16 +104,19 @@ smoke_stack() {
   PF_PIDS+=("$!")
   sleep 3
 
-  python3 - "${ADMIN_PWD}" "${expected_val}" "${expected_hb}" <<'PY'
+  python3 - "${ADMIN_PWD}" "${DATA_PWD}" "${TLS_DIR}/ca.crt" "${expected_val}" "${expected_hb}" <<'PY'
 import json
 import socket
+import ssl
 import sys
 import urllib.error
 import urllib.request
 
 admin_pwd = sys.argv[1]
-expected_val = sys.argv[2]
-expected_hb = int(sys.argv[3])
+data_pwd = sys.argv[2]
+ca_file = sys.argv[3]
+expected_val = sys.argv[4]
+expected_hb = int(sys.argv[5])
 
 def resp_cmd(sock, *parts):
     buf = f"*{len(parts)}\r\n".encode()
@@ -80,18 +128,37 @@ def resp_cmd(sock, *parts):
     data = sock.recv(16384)
     return data.decode("utf-8", errors="replace")
 
-# 1. Data-plane RESP SET/GET/BGSAVE/INFO server
-with socket.create_connection(("127.0.0.1", 16379), timeout=5) as s:
-    if expected_val == "init":
-        assert "+OK" in resp_cmd(s, "SET", "helm:e2e:key", "ok-v1")
-        expected_val = "ok-v1"
-    get_reply = resp_cmd(s, "GET", "helm:e2e:key")
-    assert expected_val in get_reply, f"Unexpected GET reply: {get_reply!r}"
-    bgsave_reply = resp_cmd(s, "BGSAVE")
-    assert bgsave_reply.startswith("+"), f"Unexpected BGSAVE reply: {bgsave_reply!r}"
-    info_reply = resp_cmd(s, "INFO", "server")
-    assert "io_transport:" in info_reply, f"Missing io_transport in INFO server: {info_reply[:300]!r}"
-print("[helm-e2e] OK: RESP SET/GET/BGSAVE/INFO server")
+# 1a. Plaintext TCP against TLS-enabled data plane MUST fail (never return +PONG)
+plain_ok = False
+try:
+    with socket.create_connection(("127.0.0.1", 16379), timeout=3) as plain:
+        reply = resp_cmd(plain, "PING")
+        if "+PONG" in reply:
+            plain_ok = True
+except OSError:
+    plain_ok = False
+assert not plain_ok, "Plaintext TCP unexpectedly received +PONG from TLS-enabled Tiering-KV"
+
+# 1b. Real TLS handshake verifying custom CA + hostname (localhost SAN) & AUTH barrier
+ctx = ssl.create_default_context(cafile=ca_file)
+with socket.create_connection(("127.0.0.1", 16379), timeout=5) as raw:
+    with ctx.wrap_socket(raw, server_hostname="localhost") as s:
+        unauth = resp_cmd(s, "PING")
+        assert unauth.startswith("-NOAUTH"), f"Expected -NOAUTH before AUTH, got: {unauth!r}"
+        wrong = resp_cmd(s, "AUTH", "wrong-secret")
+        assert wrong.startswith("-WRONGPASS"), f"Expected -WRONGPASS on bad password, got: {wrong!r}"
+        auth_ok = resp_cmd(s, "AUTH", data_pwd)
+        assert auth_ok.startswith("+OK"), f"Expected +OK on valid AUTH, got: {auth_ok!r}"
+        if expected_val == "init":
+            assert "+OK" in resp_cmd(s, "SET", "helm:e2e:key", "ok-v1")
+            expected_val = "ok-v1"
+        get_reply = resp_cmd(s, "GET", "helm:e2e:key")
+        assert expected_val in get_reply, f"Unexpected GET reply: {get_reply!r}"
+        bgsave_reply = resp_cmd(s, "BGSAVE")
+        assert bgsave_reply.startswith("+"), f"Unexpected BGSAVE reply: {bgsave_reply!r}"
+        info_reply = resp_cmd(s, "INFO", "server")
+        assert "io_transport:" in info_reply, f"Missing io_transport in INFO server: {info_reply[:300]!r}"
+print("[helm-e2e] OK: Real TLS (CA + SAN) + AUTH (-NOAUTH/-WRONGPASS/+OK) + SET/GET/BGSAVE/INFO")
 
 # 2. Console Web Nginx security headers & Console Server Swagger/Actuator anonymous block
 with urllib.request.urlopen("http://127.0.0.1:18081/", timeout=10) as r:
@@ -106,7 +173,7 @@ for blocked in ("/v3/api-docs", "/actuator/prometheus"):
         assert e.code in (401, 403, 404), f"Unexpected status {e.code} for {blocked}"
 print("[helm-e2e] OK: CSP header present & /v3/api-docs, /actuator/prometheus blocked on console-server")
 
-# 3. Console API login + bootstrapped instance + SSE stream
+# 3. Console API login + bootstrapped TLS/AUTH instance verification + live probe + SSE stream
 login_req = urllib.request.Request(
     "http://127.0.0.1:18081/api/v1/auth/login",
     data=json.dumps({"username": "admin", "password": admin_pwd}).encode("utf-8"),
@@ -124,7 +191,25 @@ inst_req = urllib.request.Request(
 with urllib.request.urlopen(inst_req, timeout=10) as r:
     instances = json.loads(r.read().decode("utf-8"))["data"]
     assert len(instances) >= 1, f"Expected >= 1 bootstrapped instance, got {instances}"
-    inst_id = instances[0]["id"]
+    inst = instances[0]
+    inst_id = inst["id"]
+    assert inst.get("tlsEnabled") is True, f"Expected tlsEnabled=true, got {inst}"
+    assert inst.get("tlsVerifyHostname") is True, f"Expected tlsVerifyHostname=true, got {inst}"
+    assert inst.get("hasTlsCaCert") is True, f"Expected hasTlsCaCert=true, got {inst}"
+    assert inst.get("hasPassword") is True, f"Expected hasPassword=true, got {inst}"
+
+# 4. Trigger live Console -> Data-Plane TLS + CA + AUTH probe
+probe_req = urllib.request.Request(
+    f"http://127.0.0.1:18081/api/v1/instances/{inst_id}/probe",
+    data=b"",
+    headers={"Authorization": f"Bearer {token}"},
+    method="POST",
+)
+with urllib.request.urlopen(probe_req, timeout=15) as r:
+    probe_body = json.loads(r.read().decode("utf-8"))["data"]
+    assert probe_body.get("status") == "UP", f"Expected UP from TLS+AUTH probe, got {probe_body}"
+    assert probe_body.get("version"), f"Expected non-empty version from TLS+AUTH probe, got {probe_body}"
+print(f"[helm-e2e] OK: Console Server live TLS+CA+AUTH probe succeeded (instanceId={inst_id}, status=UP, version={probe_body.get('version')})")
 
 sse_req = urllib.request.Request(
     f"http://127.0.0.1:18081/api/v1/stream/dashboard?instanceId={inst_id}",
@@ -154,8 +239,9 @@ PY
 
 case "${1:-run}" in
   run)
-    echo "[helm-e2e] 1/5 Deploying MySQL 8 in namespace ${NS}"
+    echo "[helm-e2e] 1/5 Deploying MySQL 8 & generating ephemeral TLS Secret in namespace ${NS}"
     kubectl create namespace "${NS}" --dry-run=client -o yaml | kubectl apply -f -
+    generate_tls_secret
     kubectl -n "${NS}" apply -f - <<YAML
 apiVersion: apps/v1
 kind: Deployment
@@ -209,7 +295,7 @@ spec:
 YAML
     kubectl -n "${NS}" rollout status deployment/tiering-kv-mysql --timeout=180s
 
-    echo "[helm-e2e] 2/5 Installing Helm chart (${RELEASE}) with prod guard, backup PVC & NetworkPolicy"
+    echo "[helm-e2e] 2/5 Installing Helm chart (${RELEASE}) with prod guard, TLS/AUTH, backup PVC & NetworkPolicy"
     helm install "${RELEASE}" deploy/helm/tiering-kv \
       -n "${NS}" \
       --wait --timeout 5m \
@@ -219,6 +305,11 @@ YAML
       --set "tieringKv.resources.requests.memory=256Mi" \
       --set "tieringKv.resources.limits.memory=768Mi" \
       --set "tieringKv.javaOpts=-XX:+UseZGC -XX:+ZGenerational -Xmx512m" \
+      --set "tieringKv.tls.enabled=true" \
+      --set "tieringKv.tls.existingSecret=${TLS_SECRET}" \
+      --set "tieringKv.tls.verifyHostname=true" \
+      --set "tieringKv.auth.enabled=true" \
+      --set "tieringKv.auth.password=${DATA_PWD}" \
       --set "consoleServer.image.tag=${TAG}" \
       --set "consoleServer.springProfilesActive=prod" \
       --set "consoleServer.database.password=${MYSQL_PWD}" \
@@ -233,14 +324,19 @@ YAML
       --set "consoleWeb.image.tag=${TAG}" \
       --set "networkPolicy.enabled=true"
 
-    # Assert PVC Bound & all 3 NetworkPolicy manifests accepted by K8s API
+    # Assert PVC Bound, all 3 NetworkPolicy manifests accepted, and least-privilege CA mount on console-server
     pvc_phase="$(kubectl -n "${NS}" get pvc "${RELEASE}-tiering-kv-console-backups" -o jsonpath='{.status.phase}')"
     test "${pvc_phase}" = "Bound"
     np_count="$(kubectl -n "${NS}" get networkpolicy --no-headers | wc -l | tr -d ' ')"
     test "${np_count}" -ge 3
-    echo "[helm-e2e] OK: Backup PVC Bound & ${np_count} NetworkPolicy manifests accepted"
+    kubectl -n "${NS}" exec "deploy/${RELEASE}-tiering-kv-console-server" -- test -f /etc/tiering-kv/tls/ca.crt
+    if kubectl -n "${NS}" exec "deploy/${RELEASE}-tiering-kv-console-server" -- test -e /etc/tiering-kv/tls/tls.key; then
+      echo "ERROR: console-server must NOT have access to tls.key!" >&2
+      exit 1
+    fi
+    echo "[helm-e2e] OK: Backup PVC Bound, ${np_count} NetworkPolicies accepted & console-server mounts CA only (no tls.key)"
 
-    echo "[helm-e2e] 3/5 Running end-to-end RESP + Console + SSE smoke"
+    echo "[helm-e2e] 3/5 Running end-to-end TLS+AUTH RESP + Console CA Probe + SSE smoke"
     smoke_stack "init" "20000"
 
     echo "[helm-e2e] 4/5 Running helm upgrade --wait with updated Wave 4 stream & JWT cache parameters"
@@ -262,12 +358,13 @@ YAML
 
     echo "[helm-e2e] 5/5 Uninstalling Helm release cleanly"
     helm uninstall "${RELEASE}" -n "${NS}" --wait
+    kubectl -n "${NS}" wait --for=delete pod -l "app.kubernetes.io/instance=${RELEASE}" --timeout=60s || true
     remaining="$(kubectl -n "${NS}" get pods -l "app.kubernetes.io/instance=${RELEASE}" --no-headers | wc -l | tr -d ' ')"
     test "${remaining}" = "0"
     echo "[helm-e2e] ALL 5 STAGES PASSED!"
     ;;
   cleanup)
-    cleanup_pf
+    cleanup_all
     kind delete cluster --name "${CLUSTER}" || true
     ;;
   *)

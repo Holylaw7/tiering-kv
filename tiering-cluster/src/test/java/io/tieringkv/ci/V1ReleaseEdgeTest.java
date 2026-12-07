@@ -83,7 +83,10 @@ class V1ReleaseEdgeTest {
                 .findFirst().orElseThrow();
         String run = (String) publish.get("run");
         assertThat(run).contains("docker login ghcr.io");
-        assertThat(run).contains("docker push");
+        assertThat(run.contains("docker push")
+                || (run.contains("docker buildx build") && run.contains("--push")))
+                .as("Publish image step must push images via docker push or docker buildx build --push")
+                .isTrue();
     }
 
     @Test

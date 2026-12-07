@@ -31,3 +31,8 @@ Tiering-KV ({{ .Chart.AppVersion }}) has been deployed to namespace {{ .Release.
 5. Netty io_uring Transport Requested (-Dtieringkv.transport=io_uring):
    - Ensure node kernel >= 5.10 and custom seccompProfile allows io_uring_setup/enter/register; unsupported environments safely degrade to epoll -> nio.
 {{- end }}
+{{- if and .Values.tieringKv.enabled (or .Values.tieringKv.tls.enabled .Values.tieringKv.auth.enabled) }}
+6. Data-Plane Security Enabled (ADR-0383):
+   - TLS: {{ .Values.tieringKv.tls.enabled }}{{- if .Values.tieringKv.tls.enabled }} (secret={{ .Values.tieringKv.tls.existingSecret }}, mTLS={{ .Values.tieringKv.tls.requireClientAuth }}){{- end }}
+   - AUTH: {{ .Values.tieringKv.auth.enabled }}{{- if .Values.tieringKv.auth.enabled }} (secret={{ include "tiering-kv.authSecretName" . }}){{- end }}
+{{- end }}

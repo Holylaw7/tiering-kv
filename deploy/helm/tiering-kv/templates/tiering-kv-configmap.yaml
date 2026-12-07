@@ -1,4 +1,5 @@
 {{- if .Values.tieringKv.enabled }}
+{{- include "tiering-kv.validateDataPlaneSecurity" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,7 +15,15 @@ data:
       max-clients: 10000
       timeout-seconds: 0
       tls:
-        enabled: false
+        enabled: {{ .Values.tieringKv.tls.enabled }}
+        {{- if .Values.tieringKv.tls.enabled }}
+        cert-path: /etc/tiering-kv/tls/{{ .Values.tieringKv.tls.certKey }}
+        key-path: /etc/tiering-kv/tls/{{ .Values.tieringKv.tls.keyKey }}
+        {{- if .Values.tieringKv.tls.requireClientAuth }}
+        ca-path: /etc/tiering-kv/tls/{{ .Values.tieringKv.tls.caKey }}
+        {{- end }}
+        require-client-auth: {{ .Values.tieringKv.tls.requireClientAuth }}
+        {{- end }}
     worker:
       shard-count: {{ .Values.tieringKv.config.shardCount | int64 }}
       flush-workers: {{ .Values.tieringKv.config.flushWorkers | int64 }}

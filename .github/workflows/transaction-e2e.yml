@@ -166,8 +166,8 @@ jobs:
         run: |
           mvn -q -DskipTests package
           for i in 1 2 3; do
-            if docker build -t ghcr.io/holylaw7/tiering-kv:v6.6.0 -f deploy/Dockerfile .; then
-              kind load docker-image ghcr.io/holylaw7/tiering-kv:v6.6.0 --name tiering-kv
+            if docker build -t ghcr.io/holylaw7/tiering-kv:v6.7.0 -f deploy/Dockerfile .; then
+              kind load docker-image ghcr.io/holylaw7/tiering-kv:v6.7.0 --name tiering-kv
               exit 0
             fi
             echo "docker build attempt ${i}/3 failed, retrying in 10s..." >&2
@@ -383,3 +383,46 @@ jobs:
       - name: Cleanup
         if: always()
         run: bash scripts/helm-kind-e2e.sh cleanup
+
+  helm-cluster-kind-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Ensure Helm v3 is available
+        run: |
+          if ! command -v helm >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          fi
+          helm version
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: tiering-kv-helm-cluster
+          wait: 300s
+      - name: Verify kind cluster
+        run: |
+          for i in $(seq 1 30); do
+            if kubectl cluster-info --request-timeout=10s >/dev/null 2>&1; then
+              echo "kind helm-cluster ready"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "kind helm-cluster not ready after 150s" >&2
+          exit 1
+      - name: Build and load Tiering-KV image for distributed mode=cluster
+        run: |
+          for i in 1 2 3; do
+            if docker build -t ghcr.io/holylaw7/tiering-kv:helm-cluster-e2e -f deploy/Dockerfile .; then
+              kind load docker-image ghcr.io/holylaw7/tiering-kv:helm-cluster-e2e --name tiering-kv-helm-cluster
+              exit 0
+            fi
+            echo "docker build attempt ${i}/3 failed, retrying in 10s..." >&2
+            sleep 10
+          done
+          exit 1
+      - name: Run distributed Helm mode=cluster E2E (3 meta / 2 storage / 1->2 gateway + TLS/AUTH)
+        run: bash scripts/helm-cluster-kind-e2e.sh run
+      - name: Cleanup
+        if: always()
+        run: bash scripts/helm-cluster-kind-e2e.sh cleanup

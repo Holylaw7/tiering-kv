@@ -1,4 +1,5 @@
 {{- if .Values.tieringKv.enabled }}
+{{- include "tiering-kv.validateDataPlaneSecurity" . -}}
 {{- $full := include "tiering-kv.fullname" . }}
 {{- if eq .Values.tieringKv.mode "cluster" }}
 apiVersion: apps/v1
@@ -255,6 +256,27 @@ spec:
               value: {{ .Values.tieringKv.ports.raftMetadata | int64 | quote }}
             - name: REGIONS
               value: "{{- range $i, $_ := until (int .Values.tieringKv.cluster.storageReplicas) }}{{- if gt $i 0 }},{{- end }}r{{ add $i 1 }}@{{ $full }}-storage-{{ $i }}.{{ $full }}-storage:{{ $.Values.tieringKv.ports.raftStorage }}{{- end }}"
+            {{- if .Values.tieringKv.auth.enabled }}
+            - name: TIERING_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tiering-kv.authSecretName" . }}
+                  key: {{ .Values.tieringKv.auth.secretKey }}
+            {{- end }}
+            {{- if .Values.tieringKv.tls.enabled }}
+            - name: TIERING_TLS_ENABLED
+              value: "true"
+            - name: TIERING_TLS_CERT_PATH
+              value: "/etc/tiering-kv/tls/{{ .Values.tieringKv.tls.certKey }}"
+            - name: TIERING_TLS_KEY_PATH
+              value: "/etc/tiering-kv/tls/{{ .Values.tieringKv.tls.keyKey }}"
+            {{- if .Values.tieringKv.tls.requireClientAuth }}
+            - name: TIERING_TLS_CA_PATH
+              value: "/etc/tiering-kv/tls/{{ .Values.tieringKv.tls.caKey }}"
+            {{- end }}
+            - name: TIERING_TLS_REQUIRE_CLIENT_AUTH
+              value: {{ .Values.tieringKv.tls.requireClientAuth | quote }}
+            {{- end }}
           ports:
             - name: resp
               containerPort: {{ .Values.tieringKv.ports.resp }}
@@ -278,6 +300,11 @@ spec:
               mountPath: /tmp
             - name: logs
               mountPath: /app/logs
+            {{- if .Values.tieringKv.tls.enabled }}
+            - name: tls
+              mountPath: /etc/tiering-kv/tls
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.tieringKv.resources | nindent 12 }}
       volumes:
@@ -288,6 +315,12 @@ spec:
           emptyDir: {}
         - name: logs
           emptyDir: {}
+        {{- if .Values.tieringKv.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tieringKv.tls.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
 {{- else }}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -327,6 +360,13 @@ spec:
           env:
             - name: JAVA_OPTS
               value: {{ include "tiering-kv.tieringKvJavaOpts" . | quote }}
+            {{- if .Values.tieringKv.auth.enabled }}
+            - name: TIERING_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tiering-kv.authSecretName" . }}
+                  key: {{ .Values.tieringKv.auth.secretKey }}
+            {{- end }}
             {{- if and .Values.tieringKv.config.wal.archive.enabled (eq .Values.tieringKv.config.wal.archive.backend "s3") }}
             - name: TIERING_ARCHIVE_S3_ACCESS_KEY
               valueFrom:
@@ -368,6 +408,11 @@ spec:
               mountPath: /tmp
             - name: logs
               mountPath: /app/logs
+            {{- if .Values.tieringKv.tls.enabled }}
+            - name: tls
+              mountPath: /etc/tiering-kv/tls
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.tieringKv.resources | nindent 12 }}
       volumes:
@@ -378,6 +423,12 @@ spec:
           emptyDir: {}
         - name: logs
           emptyDir: {}
+        {{- if .Values.tieringKv.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tieringKv.tls.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
         {{- if not .Values.tieringKv.persistence.enabled }}
         - name: data
           emptyDir: {}

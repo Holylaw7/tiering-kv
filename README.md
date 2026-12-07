@@ -4,12 +4,12 @@
 > 内存/磁盘分层 + 分布式事务 + 多模型值 + 向量检索 + SQL + 云原生运行时，
 > 配套 **Vue 3 + Spring Boot 的 Web 运维管理平台**（前后端分离）。
 
-**版本：v6.6.0（2026-12-06）** · **约 6,860+ 个内核测试方法 + 87 项 Operator 测试 + 331 项控制面测试（JaCoCo 分支覆盖率 ≥ 72%）+ 91 项 Vitest + 9 组 Playwright E2E + RustFS 真实 S3 PITR 异地恢复冒烟 + 双副本 HA 混合压测与跨副本 SSE 吊销实测（0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双副本 HA 实时故障转移/探针/Prometheus 指标与跨副本 JWT 吊销门禁 + 真实 kind Helm 全生命周期 E2E（`install → smoke → upgrade → uninstall`）+ 真实 kind Operator 6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
+**版本：v6.7.0（2026-12-07）** · **约 6,870+ 个内核测试方法 + 95+ 项 Operator 测试 + 334 项控制面测试（JaCoCo 分支覆盖率 ≥ 72%）+ 91 项 Vitest + 9 组 Playwright E2E + RustFS 真实 S3 PITR 异地恢复冒烟 + 双副本 HA 混合压测与跨副本 SSE 吊销实测（0 错误 / 0 泄漏）+ Helm/观测包/CycloneDX SBOM 门禁 + 双架构 `amd64/arm64` Buildx 门禁 + 真实 kind Helm（TLS/AUTH/CA 探测）& 分布式 `mode=cluster` 全生命周期 E2E + 真实 kind Operator（含 `:8088/metrics`）6 阶段全生命周期 E2E / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
 docs/testing/measurement-conventions.md)） ·
 技术债 **全量清零**（含 `TD-085` 关闭、`TD-094 v2` Precision Light 重构、`.trivyignore` `0` 例外） ·
-JDK 21 · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 22/22 门禁全绿
-（build / test（三分片 + `helm-and-observability-lint` + `security-scan` 零例外 Trivy + `container-image-scan` 4 镜像 0 CVE）/ transaction-e2e（含 `helm-kind-e2e` 与 `operator-kind-e2e`）/
-release：Benchmark + Trivy 零例外 0 漏洞 + 4 镜像 GHCR + CycloneDX 1.5 SBOM 发布）
+JDK 21 · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 24/24 门禁全绿
+（build / test（三分片 + `helm-and-observability-lint` + `security-scan` 零例外 Trivy + `container-image-scan` 4 镜像 0 CVE + `multiarch-build-check` `amd64/arm64`）/ transaction-e2e（含 `helm-kind-e2e`、`helm-cluster-kind-e2e` 与 `operator-kind-e2e`）/
+release：Benchmark + Trivy 零例外 0 漏洞 + 4 套 `amd64/arm64` 双架构 GHCR 镜像 + `oci://ghcr.io/holylaw7/charts` Helm Chart + CycloneDX 1.5 SBOM 发布）
 
 ## 项目定位
 
