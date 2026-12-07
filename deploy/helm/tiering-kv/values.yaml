@@ -15,7 +15,7 @@ tieringKv:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv
-    tag: v6.7.0
+    tag: v6.8.0
   # 网络传输一等配置（ADR-0379）：auto（默认，epoll -> nio，永不隐式开启 io_uring）| io_uring | epoll | nio
   # 模板会自动拼接 -Dtieringkv.transport=<transport> 到 JAVA_OPTS；
   # 如显式设为 io_uring，需在 Linux 5.10+ 节点配置自定义 seccompProfile 放行 io_uring_setup/enter/register 并核验 RLIMIT_MEMLOCK，
@@ -99,6 +99,27 @@ tieringKv:
     metadataStorageSize: 10Gi
     storageSize: 100Gi
     pdbMinAvailable: 2
+    # 全局单调 TSO 权威节点（留空默认锁定为 <fullname>-meta-0.<fullname>-meta，避免多副本 meta 授时分叉）
+    tsoNode: ""
+    # 分布式集群一致快照与跨 Region S3 PITR（Wave 7C / ADR-0388）
+    pitr:
+      enabled: false
+      # 留空默认使用 Release Fullname 作为 clusterId 隔离对象存储路径
+      clusterId: ""
+      backend: "s3"
+      localDir: "/data/cluster-pitr"
+      timeoutSeconds: 15
+      s3:
+        endpoint: ""
+        region: "us-east-1"
+        bucket: ""
+        prefix: "cluster-pitr/"
+        pathStyle: true
+        autoCreateBucket: true
+        # 生产推荐预先创建含 access-key / secret-key 的外部 Secret 并填写名称
+        existingSecret: ""
+        accessKey: ""
+        secretKey: ""
   # 如显式开启 -Dtieringkv.transport=io_uring，请按节点策略追加自定义 seccompProfile（放行 io_uring_setup/enter/register）
   # 并核验容器 RLIMIT_MEMLOCK；默认保持 RuntimeDefault 兼容，未放行时自动降级为 epoll。
   podSecurityContext:
@@ -131,7 +152,7 @@ consoleServer:
   springdocEnabled: false
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-server
-    tag: v6.7.0
+    tag: v6.8.0
   javaOpts: "-XX:MaxRAMPercentage=75"
   service:
     type: ClusterIP
@@ -234,7 +255,7 @@ consoleWeb:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-web
-    tag: v6.7.0
+    tag: v6.8.0
   service:
     type: ClusterIP
     port: 80
@@ -280,7 +301,7 @@ operator:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-operator
-    tag: v6.7.0
+    tag: v6.8.0
   javaOpts: "-XX:MaxRAMPercentage=70.0"
   healthPort: 8088
   leaderElection: true

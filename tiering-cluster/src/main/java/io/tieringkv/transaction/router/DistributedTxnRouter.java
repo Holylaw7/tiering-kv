@@ -115,9 +115,10 @@ public final class DistributedTxnRouter {
                 metadata.prepare(txn.txnId(), commitTS).join();
                 decisionDurable = true;
             }
+            List<String> involvedRegions = List.copyOf(byRegion.keySet());
             for (RegionTxnClient region : prepared) {
                 TxnMessages.Response response = region.commit(txn, commitTS,
-                        byRegion.get(region.regionId())).join();
+                        byRegion.get(region.regionId()), involvedRegions).join();
                 if (!response.succeeded()) {
                     throw new TxnRpcException("commit failed on "
                             + region.regionId() + ": " + response.message());
@@ -208,6 +209,7 @@ public final class DistributedTxnRouter {
                 case PREPARED, COMMITTED -> {
                     boolean ok = true;
                     boolean actuallyCommitted = false;
+                    List<String> involvedRegions = List.copyOf(entry.regionMutations().keySet());
                     for (Map.Entry<String, List<TxnMessages.Mutation>> region
                             : entry.regionMutations().entrySet()) {
                         RegionTxnClient client = regionsById.get(
@@ -220,7 +222,7 @@ public final class DistributedTxnRouter {
                             TxnMessages.Response response = client.commit(
                                     entry.txnId(), entry.startTS(),
                                     entry.commitTS(), entry.primary(),
-                                    region.getValue()).join();
+                                    region.getValue(), involvedRegions).join();
                             if (response.status() == TxnMessages.Status.OK) {
                                 actuallyCommitted = true;
                             }

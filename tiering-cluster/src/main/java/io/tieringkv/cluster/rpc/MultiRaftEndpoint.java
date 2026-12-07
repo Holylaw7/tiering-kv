@@ -18,6 +18,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 多 Raft 共享 RPC 端点（ADR-0058）：单端口服务多个 Raft 组；
@@ -27,12 +29,14 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class MultiRaftEndpoint implements AutoCloseable {
 
     public static final long RPC_TIMEOUT_MILLIS = 3_000;
+    public static final long CHECKPOINT_RPC_TIMEOUT_MILLIS = 30_000;
     public static final int RPC_RETRIES = 2;
 
     private final String selfId;
     private final Map<String, InetSocketAddress> addresses;
     private final RpcServer server;
     private final RpcClient client;
+    private final ExecutorService blockingRpcExecutor;
     private final Map<String, RaftNode> localGroups = new ConcurrentHashMap<>();
     private final Map<String, TxnRpcHandler> txnHandlers = new ConcurrentHashMap<>();
     private final Map<String, ProposeHandler> proposeHandlers =
@@ -52,6 +56,11 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         this.addresses = Map.copyOf(addresses);
         this.server = new RpcServer(port, security);
         this.client = new RpcClient(security);
+        this.blockingRpcExecutor = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "raft-rpc-blocking-" + selfId);
+            t.setDaemon(true);
+            return t;
+        });
         this.server.handler(this::handle);
         this.server.asyncHandler(this::handleAsync);
     }
@@ -169,7 +178,12 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         }
         RpcFrame frame = new RpcFrame(RequestId.next().value(), type,
                 encodeEnvelope(groupId, payload));
-        return client.call(address, frame, RPC_TIMEOUT_MILLIS, RPC_RETRIES);
+        boolean blockingIoRpc = type == RpcMessageType.TXN_CHECKPOINT
+                || type == RpcMessageType.TXN_PITR_FLUSH;
+        long timeoutMillis = blockingIoRpc
+                ? CHECKPOINT_RPC_TIMEOUT_MILLIS : RPC_TIMEOUT_MILLIS;
+        int retries = blockingIoRpc ? 0 : RPC_RETRIES;
+        return client.call(address, frame, timeoutMillis, retries);
     }
 
     private RpcFrame handle(RpcFrame frame) {
@@ -229,8 +243,18 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         }
     }
 
-    /** 异步入口（ADR-0099）：META_PROPOSE 走异步，其余委托同步处理。 */
+    /** 异步入口（ADR-0099 + ADR-0386/0387）：META_PROPOSE 与阻塞型 TXN_CHECKPOINT/TXN_PITR_FLUSH 走异步，严禁阻塞 Netty EventLoop。 */
     private CompletableFuture<RpcFrame> handleAsync(RpcFrame frame) {
+        if (frame.type() == RpcMessageType.TXN_CHECKPOINT
+                || frame.type() == RpcMessageType.TXN_PITR_FLUSH) {
+            return CompletableFuture.supplyAsync(() -> {
+                try {
+                    return handle(frame);
+                } catch (RuntimeException e) {
+                    return errorFrame(frame, e);
+                }
+            }, blockingRpcExecutor);
+        }
         if (frame.type() != RpcMessageType.META_PROPOSE) {
             try {
                 return CompletableFuture.completedFuture(handle(frame));
@@ -337,6 +361,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
 
     @Override
     public void close() {
+        blockingRpcExecutor.shutdownNow();
         client.close();
         server.close();
     }

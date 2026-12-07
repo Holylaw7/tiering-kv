@@ -136,6 +136,23 @@ public final class CommandRegistry {
             SlowLog slowLog,
             io.tieringkv.lifecycle.PhysicalSnapshotCoordinator snapshotCoordinator,
             io.tieringkv.storage.archive.ArchiveStore archiveStore) {
+        return createDefaultWithRuntime(infoProvider, sections, registry, metrics, vectorMetrics,
+                aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, archiveStore, List.of());
+    }
+
+    /** Wave 7B 扩展运行时接线（ADR-0387）：允许网关等宿主注入额外命令（同步纳入 COMMAND/ACL/EXEC）。 */
+    public static CommandRegistry createDefaultWithRuntime(
+            Supplier<String> infoProvider,
+            Map<String, Supplier<String>> sections,
+            VectorCollectionRegistry registry,
+            MultiModelMetricsRegistry metrics,
+            VectorMetricsRegistry vectorMetrics,
+            AclPolicy aclPolicy,
+            RuntimeConfigBridge runtimeConfig,
+            SlowLog slowLog,
+            io.tieringkv.lifecycle.PhysicalSnapshotCoordinator snapshotCoordinator,
+            io.tieringkv.storage.archive.ArchiveStore archiveStore,
+            List<Command> additionalCommands) {
         List<Command> extra = new java.util.ArrayList<>();
         if (registry != null) {
             extra.addAll(List.of(
@@ -178,6 +195,9 @@ public final class CommandRegistry {
             extra.add(new SnapshotVerifyCommand(snapshotCoordinator, archiveStore));
             extra.add(new PitrCommand("pitr.window", snapshotCoordinator, archiveStore));
             extra.add(new PitrCommand("pitr.plan", snapshotCoordinator, archiveStore));
+        }
+        if (additionalCommands != null && !additionalCommands.isEmpty()) {
+            extra.addAll(additionalCommands);
         }
         return build(infoProvider, sections, extra, aclPolicy);
     }

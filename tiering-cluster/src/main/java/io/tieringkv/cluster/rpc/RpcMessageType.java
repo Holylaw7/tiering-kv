@@ -40,7 +40,11 @@ public enum RpcMessageType {
     TXN_SCAN(36),
     TXN_SCAN_RESPONSE(37),
     TXN_CHECKPOINT(38),
-    TXN_CHECKPOINT_RESPONSE(39);
+    TXN_CHECKPOINT_RESPONSE(39),
+    TXN_TSO(40),
+    TXN_TSO_RESPONSE(41),
+    TXN_PITR_FLUSH(42),
+    TXN_PITR_FLUSH_RESPONSE(43);
 
     private final int wireValue;
 
@@ -70,7 +74,7 @@ public enum RpcMessageType {
         return (wireValue >= TXN_PREWRITE.wireValue()
                 && wireValue <= TXN_GET_RESPONSE.wireValue())
                 || (wireValue >= TXN_SCAN.wireValue()
-                && wireValue <= TXN_CHECKPOINT_RESPONSE.wireValue());
+                && wireValue <= TXN_PITR_FLUSH_RESPONSE.wireValue());
     }
 
     public RpcMessageType responseType() {
@@ -85,6 +89,8 @@ public enum RpcMessageType {
             case TXN_GET -> TXN_GET_RESPONSE;
             case TXN_SCAN -> TXN_SCAN_RESPONSE;
             case TXN_CHECKPOINT -> TXN_CHECKPOINT_RESPONSE;
+            case TXN_TSO -> TXN_TSO_RESPONSE;
+            case TXN_PITR_FLUSH -> TXN_PITR_FLUSH_RESPONSE;
             case META_PROPOSE -> META_PROPOSE_RESPONSE;
             case META_STATUS -> META_STATUS_RESPONSE;
             case PUBSUB -> PUBSUB_RESPONSE;

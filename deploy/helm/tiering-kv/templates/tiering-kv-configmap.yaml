@@ -115,6 +115,8 @@ data:
           --rpc-port "$RPC_PORT" --gateway-port "${GATEWAY_PORT:-6379}" \
           --metadata-node "$METADATA_SERVICE" \
           --metadata-port "${METADATA_PORT:-7300}" \
+          --tso-node "${TSO_NODE:-$METADATA_SERVICE}" \
+          --tso-port "${TSO_PORT:-${METADATA_PORT:-7300}}" \
           --regions "$REGIONS"
         ;;
       *)

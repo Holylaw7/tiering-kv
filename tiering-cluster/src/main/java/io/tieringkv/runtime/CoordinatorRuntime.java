@@ -6,6 +6,7 @@ import io.tieringkv.cluster.rpc.RpcMessageType;
 import io.tieringkv.cluster.sharding.HashSlotRouter;
 import io.tieringkv.mvcc.TimestampOracle;
 import io.tieringkv.mvcc.TransactionMetricsRegistry;
+import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.transaction.lifecycle.TransactionLifecycleManager;
 import io.tieringkv.transaction.lifecycle.TxnTimeoutScheduler;
 import io.tieringkv.transaction.metadata.TransactionMetadataService;
@@ -13,6 +14,8 @@ import io.tieringkv.transaction.router.DistributedTxnRouter;
 import io.tieringkv.transaction.router.RegionTxnClient;
 import io.tieringkv.transaction.router.RpcTxnTransport;
 import io.tieringkv.transaction.router.TxnParticipantClient;
+import io.tieringkv.transaction.rpc.TxnMessages;
+import io.tieringkv.transaction.rpc.TxnRpcCodec;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -24,6 +27,8 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,26 +58,41 @@ public final class CoordinatorRuntime {
         private final MultiRaftEndpoint endpoint;
         private final List<RegionTxnClient> regions;
         private final List<RegionEndpoint> regionEndpoints;
+        private final TimestampOracle oracle;
         private final DistributedTxnRouter router;
         private final TransactionMetadataService metadata;
         private final TransactionMetricsRegistry metrics;
         private final TxnTimeoutScheduler scheduler;
+        private final ClusterArchiveConfig archiveConfig;
+        private final ArchiveStore archiveStore;
+        private final String metadataPeer;
+        private final AtomicLong lastTsoAllocated;
 
         private RuntimeCoordinator(String nodeId, MultiRaftEndpoint endpoint,
                                    List<RegionTxnClient> regions,
                                    List<RegionEndpoint> regionEndpoints,
+                                   TimestampOracle oracle,
                                    DistributedTxnRouter router,
                                    TransactionMetadataService metadata,
                                    TransactionMetricsRegistry metrics,
-                                   TxnTimeoutScheduler scheduler) {
+                                   TxnTimeoutScheduler scheduler,
+                                   ClusterArchiveConfig archiveConfig,
+                                   ArchiveStore archiveStore,
+                                   String metadataPeer,
+                                   AtomicLong lastTsoAllocated) {
             this.nodeId = nodeId;
             this.endpoint = endpoint;
             this.regions = regions;
             this.regionEndpoints = List.copyOf(regionEndpoints);
+            this.oracle = oracle;
             this.router = router;
             this.metadata = metadata;
             this.metrics = metrics;
             this.scheduler = scheduler;
+            this.archiveConfig = archiveConfig;
+            this.archiveStore = archiveStore;
+            this.metadataPeer = metadataPeer;
+            this.lastTsoAllocated = lastTsoAllocated;
         }
 
         public static RuntimeCoordinator start(Map<String, String> options)
@@ -83,58 +103,101 @@ public final class CoordinatorRuntime {
                     "metadata-node");
             int metadataPort = TxnRuntimeMain.port(options,
                     "metadata-port", 7300);
-            String regionsSpec = TxnRuntimeMain.require(options, "regions");
-            // ADR-0343 真实 Runner 修正：地址表必须包含 metadata 与
-            // 全部 region host，否则 callTxn 返回 unknown peer
-            // （gateway/coordinator 的元数据与参与者 RPC 全部失败）。
-            MultiRaftEndpoint endpoint = new MultiRaftEndpoint(nodeId, rpcPort,
-                    buildRpcAddresses(nodeId, rpcPort, metadataNode,
-                            metadataPort, regionsSpec));
-            endpoint.start();
-            RpcTxnTransport transport = new RpcTxnTransport(endpoint);
-            TimestampOracle oracle = new TimestampOracle();
-            TransactionMetricsRegistry metrics =
-                    new TransactionMetricsRegistry();
-            // 远程元数据：TXN_METADATA RPC → 远端 apply，本地缓存
-            String metadataPeer = metadataPeerKey(metadataNode, metadataPort);
-            TransactionMetadataService metadata =
-                    new TransactionMetadataService(
-                            payload -> endpoint.callTxn(metadataPeer,
-                                    "meta", RpcMessageType.TXN_METADATA,
-                                    payload)
-                                    .thenApply(
-                                            CoordinatorRuntime
-                                                    ::decodeMetadataDecision));
-            String[] specs = regionsSpec.split(",");
-            int regionCount = specs.length;
-            List<RegionTxnClient> regions = new ArrayList<>(regionCount);
-            List<RegionEndpoint> regionEndpoints = new ArrayList<>(regionCount);
-            for (int i = 0; i < regionCount; i++) {
-                String spec = specs[i];
-                String[] parts = spec.split("@");
-                String regionId = parts[0];
-                String[] hostPort = parts[1].split(":");
-                int regionIndex = i;
-                int regionPort = Integer.parseInt(hostPort[1]);
-                String peerKey = regionPeerKey(regionId, hostPort[0], regionPort);
-                RegionTxnClient region = new RegionTxnClient(regionId,
-                        new TxnParticipantClient(peerKey, regionId, transport),
-                        key -> HashSlotRouter.slot(key.key()) % regionCount == regionIndex);
-                regions.add(region);
-                regionEndpoints.add(new RegionEndpoint(regionId, hostPort[0], regionPort, regionIndex));
+            String tsoNode = options.getOrDefault("tso-node", metadataNode);
+            if (tsoNode == null || tsoNode.isBlank()) {
+                tsoNode = metadataNode;
             }
-            metrics.recordRegionCount(regions.size());
-            TransactionLifecycleManager lifecycle =
-                    new TransactionLifecycleManager(metadata);
-            DistributedTxnRouter router = new DistributedTxnRouter(oracle,
-                    key -> regions.get(HashSlotRouter.slot(key.key()) % regions.size()),
-                    regions, metadata, metrics,
-                    lifecycle, 60_000, 300_000);
-            TxnTimeoutScheduler scheduler = new TxnTimeoutScheduler(
-                    lifecycle, router, metrics);
-            scheduler.start(1_000);
-            return new RuntimeCoordinator(nodeId, endpoint, regions, regionEndpoints, router,
-                    metadata, metrics, scheduler);
+            int tsoPort = TxnRuntimeMain.port(options, "tso-port", metadataPort);
+            String regionsSpec = TxnRuntimeMain.require(options, "regions");
+            ClusterArchiveConfig archiveConfig = ClusterArchiveConfig.fromOptionsAndEnv(options);
+            ArchiveStore archiveStore = archiveConfig.openStore();
+            try {
+                // ADR-0343 + ADR-0386：地址表包含 metadata、tso 与全部 region host
+                Map<String, InetSocketAddress> addresses = buildRpcAddresses(
+                        nodeId, rpcPort, metadataNode, metadataPort, regionsSpec);
+                String tsoPeer = metadataPeerKey(tsoNode, tsoPort);
+                InetSocketAddress tsoAddr = InetSocketAddress.createUnresolved(tsoNode, tsoPort);
+                addresses.putIfAbsent(tsoNode, tsoAddr);
+                addresses.putIfAbsent(tsoPeer, tsoAddr);
+
+                MultiRaftEndpoint endpoint = new MultiRaftEndpoint(nodeId, rpcPort, addresses);
+                endpoint.start();
+                RpcTxnTransport transport = new RpcTxnTransport(endpoint);
+                // Wave 7A（ADR-0386）：全局单调远端 TSO（严格 batch=1 按需申请，严禁本地预取）
+                AtomicLong lastTso = new AtomicLong();
+                TimestampOracle oracle = TimestampOracle.remote(
+                        () -> {
+                            long ts = requestRemoteTimestamp(endpoint, tsoPeer);
+                            lastTso.accumulateAndGet(ts, Math::max);
+                            return ts;
+                        });
+                TransactionMetricsRegistry metrics =
+                        new TransactionMetricsRegistry();
+                // 远程元数据：TXN_METADATA RPC → 远端 apply，本地缓存
+                String metadataPeer = metadataPeerKey(metadataNode, metadataPort);
+                TransactionMetadataService metadata =
+                        new TransactionMetadataService(
+                                payload -> endpoint.callTxn(metadataPeer,
+                                        "meta", RpcMessageType.TXN_METADATA,
+                                        payload)
+                                        .thenApply(
+                                                CoordinatorRuntime
+                                                        ::decodeMetadataDecision));
+                String[] specs = regionsSpec.split(",");
+                int regionCount = specs.length;
+                List<RegionTxnClient> regions = new ArrayList<>(regionCount);
+                List<RegionEndpoint> regionEndpoints = new ArrayList<>(regionCount);
+                for (int i = 0; i < regionCount; i++) {
+                    String spec = specs[i];
+                    String[] parts = spec.split("@");
+                    String regionId = parts[0];
+                    String[] hostPort = parts[1].split(":");
+                    int regionIndex = i;
+                    int regionPort = Integer.parseInt(hostPort[1]);
+                    String peerKey = regionPeerKey(regionId, hostPort[0], regionPort);
+                    RegionTxnClient region = new RegionTxnClient(regionId,
+                            new TxnParticipantClient(peerKey, regionId, transport),
+                            key -> HashSlotRouter.slot(key.key()) % regionCount == regionIndex);
+                    regions.add(region);
+                    regionEndpoints.add(new RegionEndpoint(regionId, hostPort[0], regionPort, regionIndex));
+                }
+                metrics.recordRegionCount(regions.size());
+                TransactionLifecycleManager lifecycle =
+                        new TransactionLifecycleManager(metadata);
+                DistributedTxnRouter router = new DistributedTxnRouter(oracle,
+                        key -> regions.get(HashSlotRouter.slot(key.key()) % regions.size()),
+                        regions, metadata, metrics,
+                        lifecycle, 60_000, 300_000);
+                TxnTimeoutScheduler scheduler = new TxnTimeoutScheduler(
+                        lifecycle, router, metrics);
+                scheduler.start(1_000);
+                return new RuntimeCoordinator(nodeId, endpoint, regions, regionEndpoints,
+                        oracle, router, metadata, metrics, scheduler, archiveConfig, archiveStore,
+                        metadataPeer, lastTso);
+            } catch (Exception ex) {
+                if (archiveStore != null) {
+                    try {
+                        archiveStore.close();
+                    } catch (IOException ignored) {
+                        // 启动失败路径尽力关闭归档客户端
+                    }
+                }
+                throw ex;
+            }
+        }
+
+        private static long requestRemoteTimestamp(MultiRaftEndpoint endpoint, String tsoPeer) {
+            RpcFrame reply = endpoint.callTxn(tsoPeer, "meta", RpcMessageType.TXN_TSO, new byte[0])
+                    .orTimeout(5, TimeUnit.SECONDS)
+                    .join();
+            if (reply.type() == RpcMessageType.ERROR) {
+                throw new IllegalStateException("remote TSO error: "
+                        + new String(reply.payload(), StandardCharsets.UTF_8));
+            }
+            if (reply.type() != RpcMessageType.TXN_TSO_RESPONSE) {
+                throw new IllegalStateException("unexpected TSO response type: " + reply.type());
+            }
+            return TxnRpcCodec.decodeTsoResponse(reply.payload());
         }
 
         public String nodeId() {
@@ -158,6 +221,88 @@ public final class CoordinatorRuntime {
             return regions.get(HashSlotRouter.slot(key) % regions.size());
         }
 
+        public TimestampOracle oracle() {
+            return oracle;
+        }
+
+        public ClusterArchiveConfig archiveConfig() {
+            return archiveConfig;
+        }
+
+        public ArchiveStore archiveStore() {
+            return archiveStore;
+        }
+
+        public long lastTsoAllocated() {
+            return lastTsoAllocated.get();
+        }
+
+        /**
+         * 并行刷新 Metadata 决策归档与全部 Region 的增量 Commit Log 归档（Wave 7B / ADR-0387）。
+         * 任一节点返回错误均 Fail-Closed 抛出 {@link IOException}。
+         */
+        public String flushPitrArchives() throws IOException {
+            CompletableFuture<RpcFrame> metaFuture = endpoint.callTxn(
+                            metadataPeer, "meta", RpcMessageType.TXN_PITR_FLUSH, new byte[0])
+                    .orTimeout(30, TimeUnit.SECONDS);
+            List<CompletableFuture<TxnMessages.Response>> regionFutures = new ArrayList<>(regions.size());
+            for (RegionTxnClient region : regions) {
+                regionFutures.add(region.pitrFlush().orTimeout(30, TimeUnit.SECONDS));
+            }
+
+            int metaArchived = 0;
+            try {
+                RpcFrame metaFrame = metaFuture.join();
+                if (metaFrame.type() == RpcMessageType.ERROR) {
+                    throw new IOException("metadata pitr flush error: "
+                            + new String(metaFrame.payload(), StandardCharsets.UTF_8));
+                }
+                TxnMessages.Response metaResp = TxnRpcCodec.decodeResponse(metaFrame.payload());
+                if (!metaResp.succeeded()) {
+                    throw new IOException("metadata pitr flush failed: " + metaResp.message());
+                }
+                metaArchived = parseArchivedCount(metaResp.message());
+            } catch (RuntimeException ex) {
+                throw new IOException("metadata pitr flush RPC failed: " + ex.getMessage(), ex);
+            }
+
+            int regionsArchived = 0;
+            for (int i = 0; i < regions.size(); i++) {
+                String regionId = regions.get(i).regionId();
+                TxnMessages.Response resp;
+                try {
+                    resp = regionFutures.get(i).join();
+                } catch (RuntimeException ex) {
+                    throw new IOException("region " + regionId + " pitr flush RPC failed: "
+                            + ex.getMessage(), ex);
+                }
+                if (resp == null || !resp.succeeded()) {
+                    throw new IOException("region " + regionId + " pitr flush failed: "
+                            + (resp == null ? "null" : resp.message()));
+                }
+                regionsArchived += parseArchivedCount(resp.message());
+            }
+            return "OK metadata_archived=" + metaArchived
+                    + " regions=" + regions.size()
+                    + " regions_archived=" + regionsArchived;
+        }
+
+        private static int parseArchivedCount(String msg) {
+            if (msg == null || msg.isBlank()) {
+                return 0;
+            }
+            for (String line : msg.split("\\R")) {
+                if (line.startsWith("archived=")) {
+                    try {
+                        return Integer.parseInt(line.substring("archived=".length()).trim());
+                    } catch (NumberFormatException ignored) {
+                        return 0;
+                    }
+                }
+            }
+            return 0;
+        }
+
         public DistributedTxnRouter router() {
             return router;
         }
@@ -174,6 +319,9 @@ public final class CoordinatorRuntime {
             scheduler.close();
             metadata.close();
             endpoint.close();
+            if (archiveStore != null) {
+                archiveStore.close();
+            }
         }
     }
 
