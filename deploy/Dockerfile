@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-21 AS build
+FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-25 AS build
 WORKDIR /build
 # 构建期走阿里云镜像：本机网络直连 Maven Central 返回 403（CDN 限流）
 COPY deploy/maven-settings.xml /tmp/maven-settings.xml
@@ -22,7 +22,7 @@ RUN set -e; \
     test -n "$jar"; \
     cp "$jar" /tmp/tiering-kv.jar
 
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:25-jre
 WORKDIR /app
 # tc netem 混沌注入（ADR-0343）：真实网络故障演练需要 iproute2；默认以非 root（10001:10001）运行。
 RUN apt-get update \
@@ -35,7 +35,7 @@ RUN apt-get update \
     && chown -R 10001:10001 /app /data
 COPY --from=build --chown=10001:10001 /tmp/tiering-kv.jar /app/tiering-kv.jar
 USER 10001:10001
-ENV JAVA_OPTS="-XX:+UseZGC -XX:+ZGenerational -Dio.netty.allocator.type=pooled -Xmx1g"
+ENV JAVA_OPTS="-XX:+UseZGC -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow -Xmx1g"
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
   CMD /bin/bash -c 'if (exec 3<>/dev/tcp/127.0.0.1/9100) 2>/dev/null; then exec 3>&-; curl -fsS http://127.0.0.1:9100/healthz >/dev/null; exit $?; fi; for p in 6379 7000 7100 7200 7201 7300; do if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then exec 3>&-; exit 0; fi; done; exit 1'
 ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/tiering-kv.jar \"$@\"", "--"]

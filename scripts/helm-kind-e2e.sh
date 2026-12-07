@@ -304,7 +304,7 @@ YAML
       --set "tieringKv.persistence.size=1Gi" \
       --set "tieringKv.resources.requests.memory=256Mi" \
       --set "tieringKv.resources.limits.memory=768Mi" \
-      --set "tieringKv.javaOpts=-XX:+UseZGC -XX:+ZGenerational -Xmx512m" \
+      --set "tieringKv.javaOpts=-XX:+UseZGC --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow -Xmx512m" \
       --set "tieringKv.tls.enabled=true" \
       --set "tieringKv.tls.existingSecret=${TLS_SECRET}" \
       --set "tieringKv.tls.verifyHostname=true" \

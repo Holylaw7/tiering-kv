@@ -1,5 +1,5 @@
-# 控制面后端（Spring Boot 4.2 / JDK 21）
-FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-21 AS build
+# 控制面后端（Spring Boot 4.2 / JDK 25）
+FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-25 AS build
 WORKDIR /build
 # 构建期走阿里云镜像：本机网络直连 Maven Central 返回 403
 COPY maven-settings.xml /tmp/maven-settings.xml
@@ -9,7 +9,7 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.m2 \
     mvn -s /tmp/maven-settings.xml -B -q -DskipTests package
 
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:25-jre
 WORKDIR /app
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
