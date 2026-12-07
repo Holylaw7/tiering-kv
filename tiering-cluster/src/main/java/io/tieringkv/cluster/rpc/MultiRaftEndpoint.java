@@ -178,9 +178,11 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         }
         RpcFrame frame = new RpcFrame(RequestId.next().value(), type,
                 encodeEnvelope(groupId, payload));
-        long timeoutMillis = type == RpcMessageType.TXN_CHECKPOINT
+        boolean blockingIoRpc = type == RpcMessageType.TXN_CHECKPOINT
+                || type == RpcMessageType.TXN_PITR_FLUSH;
+        long timeoutMillis = blockingIoRpc
                 ? CHECKPOINT_RPC_TIMEOUT_MILLIS : RPC_TIMEOUT_MILLIS;
-        int retries = type == RpcMessageType.TXN_CHECKPOINT ? 0 : RPC_RETRIES;
+        int retries = blockingIoRpc ? 0 : RPC_RETRIES;
         return client.call(address, frame, timeoutMillis, retries);
     }
 
@@ -241,9 +243,10 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         }
     }
 
-    /** 异步入口（ADR-0099 + ADR-0386）：META_PROPOSE 与阻塞型 TXN_CHECKPOINT 走异步，严禁阻塞 Netty EventLoop。 */
+    /** 异步入口（ADR-0099 + ADR-0386/0387）：META_PROPOSE 与阻塞型 TXN_CHECKPOINT/TXN_PITR_FLUSH 走异步，严禁阻塞 Netty EventLoop。 */
     private CompletableFuture<RpcFrame> handleAsync(RpcFrame frame) {
-        if (frame.type() == RpcMessageType.TXN_CHECKPOINT) {
+        if (frame.type() == RpcMessageType.TXN_CHECKPOINT
+                || frame.type() == RpcMessageType.TXN_PITR_FLUSH) {
             return CompletableFuture.supplyAsync(() -> {
                 try {
                     return handle(frame);

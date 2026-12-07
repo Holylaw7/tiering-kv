@@ -14,6 +14,7 @@ import io.tieringkv.transaction.router.DistributedTxnRouter;
 import io.tieringkv.transaction.router.RegionTxnClient;
 import io.tieringkv.transaction.router.RpcTxnTransport;
 import io.tieringkv.transaction.router.TxnParticipantClient;
+import io.tieringkv.transaction.rpc.TxnMessages;
 import io.tieringkv.transaction.rpc.TxnRpcCodec;
 
 import java.io.IOException;
@@ -27,6 +28,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -63,6 +65,8 @@ public final class CoordinatorRuntime {
         private final TxnTimeoutScheduler scheduler;
         private final ClusterArchiveConfig archiveConfig;
         private final ArchiveStore archiveStore;
+        private final String metadataPeer;
+        private final AtomicLong lastTsoAllocated;
 
         private RuntimeCoordinator(String nodeId, MultiRaftEndpoint endpoint,
                                    List<RegionTxnClient> regions,
@@ -73,7 +77,9 @@ public final class CoordinatorRuntime {
                                    TransactionMetricsRegistry metrics,
                                    TxnTimeoutScheduler scheduler,
                                    ClusterArchiveConfig archiveConfig,
-                                   ArchiveStore archiveStore) {
+                                   ArchiveStore archiveStore,
+                                   String metadataPeer,
+                                   AtomicLong lastTsoAllocated) {
             this.nodeId = nodeId;
             this.endpoint = endpoint;
             this.regions = regions;
@@ -85,6 +91,8 @@ public final class CoordinatorRuntime {
             this.scheduler = scheduler;
             this.archiveConfig = archiveConfig;
             this.archiveStore = archiveStore;
+            this.metadataPeer = metadataPeer;
+            this.lastTsoAllocated = lastTsoAllocated;
         }
 
         public static RuntimeCoordinator start(Map<String, String> options)
@@ -116,8 +124,13 @@ public final class CoordinatorRuntime {
                 endpoint.start();
                 RpcTxnTransport transport = new RpcTxnTransport(endpoint);
                 // Wave 7A（ADR-0386）：全局单调远端 TSO（严格 batch=1 按需申请，严禁本地预取）
+                AtomicLong lastTso = new AtomicLong();
                 TimestampOracle oracle = TimestampOracle.remote(
-                        () -> requestRemoteTimestamp(endpoint, tsoPeer));
+                        () -> {
+                            long ts = requestRemoteTimestamp(endpoint, tsoPeer);
+                            lastTso.accumulateAndGet(ts, Math::max);
+                            return ts;
+                        });
                 TransactionMetricsRegistry metrics =
                         new TransactionMetricsRegistry();
                 // 远程元数据：TXN_METADATA RPC → 远端 apply，本地缓存
@@ -159,7 +172,8 @@ public final class CoordinatorRuntime {
                         lifecycle, router, metrics);
                 scheduler.start(1_000);
                 return new RuntimeCoordinator(nodeId, endpoint, regions, regionEndpoints,
-                        oracle, router, metadata, metrics, scheduler, archiveConfig, archiveStore);
+                        oracle, router, metadata, metrics, scheduler, archiveConfig, archiveStore,
+                        metadataPeer, lastTso);
             } catch (Exception ex) {
                 if (archiveStore != null) {
                     try {
@@ -217,6 +231,76 @@ public final class CoordinatorRuntime {
 
         public ArchiveStore archiveStore() {
             return archiveStore;
+        }
+
+        public long lastTsoAllocated() {
+            return lastTsoAllocated.get();
+        }
+
+        /**
+         * 并行刷新 Metadata 决策归档与全部 Region 的增量 Commit Log 归档（Wave 7B / ADR-0387）。
+         * 任一节点返回错误均 Fail-Closed 抛出 {@link IOException}。
+         */
+        public String flushPitrArchives() throws IOException {
+            CompletableFuture<RpcFrame> metaFuture = endpoint.callTxn(
+                            metadataPeer, "meta", RpcMessageType.TXN_PITR_FLUSH, new byte[0])
+                    .orTimeout(30, TimeUnit.SECONDS);
+            List<CompletableFuture<TxnMessages.Response>> regionFutures = new ArrayList<>(regions.size());
+            for (RegionTxnClient region : regions) {
+                regionFutures.add(region.pitrFlush().orTimeout(30, TimeUnit.SECONDS));
+            }
+
+            int metaArchived = 0;
+            try {
+                RpcFrame metaFrame = metaFuture.join();
+                if (metaFrame.type() == RpcMessageType.ERROR) {
+                    throw new IOException("metadata pitr flush error: "
+                            + new String(metaFrame.payload(), StandardCharsets.UTF_8));
+                }
+                TxnMessages.Response metaResp = TxnRpcCodec.decodeResponse(metaFrame.payload());
+                if (!metaResp.succeeded()) {
+                    throw new IOException("metadata pitr flush failed: " + metaResp.message());
+                }
+                metaArchived = parseArchivedCount(metaResp.message());
+            } catch (RuntimeException ex) {
+                throw new IOException("metadata pitr flush RPC failed: " + ex.getMessage(), ex);
+            }
+
+            int regionsArchived = 0;
+            for (int i = 0; i < regions.size(); i++) {
+                String regionId = regions.get(i).regionId();
+                TxnMessages.Response resp;
+                try {
+                    resp = regionFutures.get(i).join();
+                } catch (RuntimeException ex) {
+                    throw new IOException("region " + regionId + " pitr flush RPC failed: "
+                            + ex.getMessage(), ex);
+                }
+                if (resp == null || !resp.succeeded()) {
+                    throw new IOException("region " + regionId + " pitr flush failed: "
+                            + (resp == null ? "null" : resp.message()));
+                }
+                regionsArchived += parseArchivedCount(resp.message());
+            }
+            return "OK metadata_archived=" + metaArchived
+                    + " regions=" + regions.size()
+                    + " regions_archived=" + regionsArchived;
+        }
+
+        private static int parseArchivedCount(String msg) {
+            if (msg == null || msg.isBlank()) {
+                return 0;
+            }
+            for (String line : msg.split("\\R")) {
+                if (line.startsWith("archived=")) {
+                    try {
+                        return Integer.parseInt(line.substring("archived=".length()).trim());
+                    } catch (NumberFormatException ignored) {
+                        return 0;
+                    }
+                }
+            }
+            return 0;
         }
 
         public DistributedTxnRouter router() {

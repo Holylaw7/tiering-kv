@@ -98,6 +98,11 @@ public final class TxnParticipantClient {
         return call(RpcMessageType.TXN_CHECKPOINT, TxnRpcCodec.encodeCheckpointRequest(request));
     }
 
+    /** TXN_PITR_FLUSH（Wave 7B / ADR-0387）：强制封口并同步归档本 Region 增量 Commit Log。 */
+    public CompletableFuture<TxnMessages.Response> pitrFlush() {
+        return call(RpcMessageType.TXN_PITR_FLUSH, new byte[0]);
+    }
+
     private CompletableFuture<TxnMessages.Response> call(
             RpcMessageType type, byte[] payload) {
         return callWithRetry(type, payload, 0);

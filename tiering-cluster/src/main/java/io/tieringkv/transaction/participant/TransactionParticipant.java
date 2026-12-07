@@ -35,6 +35,22 @@ public final class TransactionParticipant {
                                               boolean archiveToS3) throws java.io.IOException;
     }
 
+    /** Per-Region 已提交事务日志持久化回调（Wave 7B / ADR-0387）：仅在首次真正提交时调用。 */
+    @FunctionalInterface
+    public interface CommitLogListener {
+        void onCommit(String txnId,
+                      long startTS,
+                      long commitTS,
+                      List<String> involvedRegions,
+                      List<TxnMessages.Mutation> mutations) throws java.io.IOException;
+    }
+
+    /** Per-Region PITR 提交日志封口与归档刷新回调（Wave 7B / ADR-0387）。 */
+    @FunctionalInterface
+    public interface PitrFlushAction {
+        String flush() throws java.io.IOException;
+    }
+
     private final String regionId;
     private final MvccStorageEngine engine;
     private final LockTable locks;
@@ -42,6 +58,8 @@ public final class TransactionParticipant {
     private final PersistentTxnJournal journal;
     private final CheckpointAction checkpointAction;
     private final SafeCheckpointAction safeCheckpointAction;
+    private final CommitLogListener commitLogListener;
+    private final PitrFlushAction pitrFlushAction;
     private final Map<String, TxnMessages.ParticipantState> states =
             new ConcurrentHashMap<>();
     private final Map<String, Object> txnLocks = new ConcurrentHashMap<>();
@@ -69,6 +87,17 @@ public final class TransactionParticipant {
                                   PersistentTxnJournal journal,
                                   CheckpointAction checkpointAction,
                                   SafeCheckpointAction safeCheckpointAction) {
+        this(regionId, engine, locks, lockTtlMillis, journal,
+                checkpointAction, safeCheckpointAction, null, null);
+    }
+
+    public TransactionParticipant(String regionId, MvccStorageEngine engine,
+                                  LockTable locks, long lockTtlMillis,
+                                  PersistentTxnJournal journal,
+                                  CheckpointAction checkpointAction,
+                                  SafeCheckpointAction safeCheckpointAction,
+                                  CommitLogListener commitLogListener,
+                                  PitrFlushAction pitrFlushAction) {
         this.regionId = regionId;
         this.engine = engine;
         this.locks = locks;
@@ -76,6 +105,8 @@ public final class TransactionParticipant {
         this.journal = journal;
         this.checkpointAction = checkpointAction;
         this.safeCheckpointAction = safeCheckpointAction;
+        this.commitLogListener = commitLogListener;
+        this.pitrFlushAction = pitrFlushAction;
     }
 
     public String regionId() {
@@ -160,13 +191,19 @@ public final class TransactionParticipant {
                         request.startTS(), request.commitTS());
                 any = true;
             }
+            if (any && commitLogListener != null) {
+                List<String> involved = request.involvedRegions().isEmpty()
+                        ? List.of(regionId) : request.involvedRegions();
+                commitLogListener.onCommit(request.txnId(), request.startTS(),
+                        request.commitTS(), involved, request.mutations());
+            }
             states.put(request.txnId(), TxnMessages.ParticipantState.COMMITTED);
             journal(TxnStateRecord.State.COMMIT, request.txnId(),
                     request.startTS(), request.commitTS(), request.primary(),
                     request.mutations());
             return any ? TxnMessages.Response.ok()
                     : TxnMessages.Response.already();
-        } catch (RuntimeException e) {
+        } catch (java.io.IOException | RuntimeException e) {
             return TxnMessages.Response.error(e.getMessage());
         }
     }
@@ -321,6 +358,23 @@ public final class TransactionParticipant {
             String msg = ex.getMessage() == null
                     ? ex.getClass().getSimpleName() : ex.getMessage();
             return TxnMessages.Response.error("checkpoint failed: " + msg);
+        }
+    }
+
+    /** TXN_PITR_FLUSH（Wave 7B / ADR-0387）：封口并同步归档增量提交日志。 */
+    public TxnMessages.Response pitrFlush() {
+        if (pitrFlushAction == null) {
+            return new TxnMessages.Response(TxnMessages.Status.OK,
+                    "regionId=" + regionId + "\narchived=0\nmaxCommitTs=0");
+        }
+        try {
+            String summary = pitrFlushAction.flush();
+            return new TxnMessages.Response(TxnMessages.Status.OK,
+                    summary == null ? "" : summary);
+        } catch (java.io.IOException | RuntimeException ex) {
+            String msg = ex.getMessage() == null
+                    ? ex.getClass().getSimpleName() : ex.getMessage();
+            return TxnMessages.Response.error("pitr flush failed: " + msg);
         }
     }
 

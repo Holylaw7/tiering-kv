@@ -35,9 +35,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Participant 运行时（ADR-0093 / v6.1.0 A1 + Wave 7A ADR-0386）：
- * 托管 Region 事务参与者、{@code TKVS v2}（含 Safe-TS 与尾部 SHA-256）原子快照落盘/校验恢复，
- * 以及可选 S3/本地不可变快照流式归档。
+ * Participant 运行时（ADR-0093 / v6.1.0 A1 + Wave 7A ADR-0386 + Wave 7B ADR-0387）：
+ * 托管 Region 事务参与者、{@code TKVS v2}（含 Safe-TS 与尾部 SHA-256）原子快照落盘/校验恢复、
+ * Per-Region CRC32 提交日志（{@link RegionCommitLog}）本地崩溃重放与可选 S3/本地不可变连续归档。
  */
 public final class ParticipantRuntime {
 
@@ -65,26 +65,67 @@ public final class ParticipantRuntime {
         String regionId = TxnRuntimeMain.require(options, "region-id");
         int rpcPort = TxnRuntimeMain.port(options, "rpc-port", 7100);
         String dataDir = options.getOrDefault("data-dir", "/data");
-        Path snapshotFile = snapshotPath(Path.of(dataDir), regionId);
+        Path dataPath = Path.of(dataDir);
+        Path snapshotFile = snapshotPath(dataPath, regionId);
+        Path commitLogDir = dataPath.resolve("commitlog");
         ClusterArchiveConfig archiveConfig = ClusterArchiveConfig.fromOptionsAndEnv(options);
         ArchiveStore archiveStore = archiveConfig.openStore();
+        RegionCommitLog commitLog = null;
+        RegionCommitLogArchiver commitLogArchiver = null;
         try {
             MvccStorageEngine engine = new MvccStorageEngine(MemTable.create());
-            int restored = loadSnapshotIfPresent(snapshotFile, engine);
+            long snapshotSafeTs = 0L;
+            int restored = 0;
+            if (Files.isRegularFile(snapshotFile)) {
+                LoadedSnapshot loaded = readSnapshot(snapshotFile);
+                long restoreTs = (loaded.safeTs() > 0L && loaded.safeTs() < Long.MAX_VALUE)
+                        ? loaded.safeTs() : 1L;
+                for (Map.Entry<byte[], byte[]> entry : loaded.entries().entrySet()) {
+                    engine.putVersion(entry.getKey(), entry.getValue(), restoreTs, restoreTs, WriteType.PUT);
+                }
+                restored = loaded.entries().size();
+                snapshotSafeTs = loaded.safeTs();
+            }
+            commitLog = RegionCommitLog.open(commitLogDir, regionId);
+            int replayedTxns = commitLog.replayAfter(snapshotSafeTs, engine);
+            if (replayedTxns > 0) {
+                log.info("ParticipantRuntime {} region={} replayed {} committed txns from commitlog after safeTs={}",
+                        nodeId, regionId, replayedTxns, snapshotSafeTs);
+            }
+            if (archiveStore != null) {
+                commitLogArchiver = new RegionCommitLogArchiver(commitLog, archiveConfig, archiveStore);
+                commitLogArchiver.start();
+            }
+            final RegionCommitLog activeCommitLog = commitLog;
+            final RegionCommitLogArchiver activeArchiver = commitLogArchiver;
             TransactionParticipant participant = new TransactionParticipant(
                     regionId, engine, new LockTable(), 60_000, null,
                     snapshot -> writeSnapshotV2Atomically(snapshotFile, regionId, Long.MAX_VALUE, snapshot).entryCount(),
                     (snapshotId, safeTs, snapshot, archiveToS3) ->
                             executeSafeCheckpoint(snapshotFile, regionId, snapshotId, safeTs, snapshot,
-                                    archiveToS3, archiveConfig, archiveStore));
+                                    archiveToS3, archiveConfig, archiveStore, activeCommitLog, activeArchiver),
+                    (txnId, startTS, commitTS, involvedRegions, mutations) ->
+                            activeCommitLog.appendCommitted(txnId, startTS, commitTS, involvedRegions, mutations),
+                    () -> executePitrFlush(regionId, activeCommitLog, activeArchiver));
             MultiRaftEndpoint endpoint = new MultiRaftEndpoint(nodeId, rpcPort,
                     Map.of(nodeId, new InetSocketAddress("0.0.0.0", rpcPort)));
             endpoint.registerTxnHandler(regionId,
                     new TxnParticipantRpcHandler(participant));
             endpoint.start();
             return new RunningParticipant(
-                    nodeId, regionId, endpoint, participant, snapshotFile, restored, archiveStore);
+                    nodeId, regionId, endpoint, participant, snapshotFile, restored,
+                    archiveStore, commitLog, commitLogArchiver);
         } catch (Exception ex) {
+            if (commitLogArchiver != null) {
+                commitLogArchiver.close();
+            }
+            if (commitLog != null) {
+                try {
+                    commitLog.close();
+                } catch (IOException ignored) {
+                    // 清理 commitLog 句柄
+                }
+            }
             if (archiveStore != null) {
                 try {
                     archiveStore.close();
@@ -109,7 +150,10 @@ public final class ParticipantRuntime {
             Map<byte[], byte[]> entries,
             boolean archiveToS3,
             ClusterArchiveConfig archiveConfig,
-            ArchiveStore archiveStore) throws IOException {
+            ArchiveStore archiveStore,
+            RegionCommitLog commitLog,
+            RegionCommitLogArchiver commitLogArchiver) throws IOException {
+        long watermarkSeq = commitLog == null ? 0L : commitLog.lastSeq();
         SnapshotWriteResult written = writeSnapshotV2Atomically(snapshotFile, regionId, safeTs, entries);
         String archiveKey = "";
         if (archiveToS3) {
@@ -125,13 +169,16 @@ public final class ParticipantRuntime {
             archiveStore.putFile(archiveKey, snapshotFile, written.sha256());
 
             ClusterSnapshotManifest.RegionEntry regionMeta = new ClusterSnapshotManifest.RegionEntry(
-                    regionId, archiveKey, written.sha256(), written.sizeBytes(), written.entryCount(), 0L);
+                    regionId, archiveKey, written.sha256(), written.sizeBytes(), written.entryCount(), watermarkSeq);
             byte[] metaBytes = ClusterSnapshotManifest.regionMetaToJson(regionMeta, snapshotId, safeTs)
                     .getBytes(StandardCharsets.UTF_8);
             String metaKey = ClusterArchiveConfig.snapshotRegionMetaKey(
                     archiveConfig.clusterId(), snapshotId, regionId);
             archiveStore.putObject(metaKey, new ByteArrayInputStream(metaBytes),
                     metaBytes.length, ClusterSnapshotManifest.sha256Hex(metaBytes));
+            if (commitLogArchiver != null) {
+                commitLogArchiver.flushAndArchiveNow();
+            }
         }
         return new TxnMessages.CheckpointReceipt(
                 regionId,
@@ -141,7 +188,26 @@ public final class ParticipantRuntime {
                 written.sizeBytes(),
                 written.sha256(),
                 archiveKey,
-                0L);
+                watermarkSeq);
+    }
+
+    private static String executePitrFlush(String regionId,
+                                           RegionCommitLog commitLog,
+                                           RegionCommitLogArchiver archiver) throws IOException {
+        if (archiver != null) {
+            RegionCommitLogArchiver.FlushResult res = archiver.flushAndArchiveNow();
+            return "regionId=" + regionId
+                    + "\narchived=" + res.archivedSegments()
+                    + "\nmaxCommitTs=" + res.maxArchivedCommitTs();
+        }
+        if (commitLog != null) {
+            RegionCommitLog.SealedSegment sealed = commitLog.rotateAndSeal();
+            return "regionId=" + regionId
+                    + "\narchived=0"
+                    + "\nsealed=" + (sealed == null ? 0 : 1)
+                    + "\nmaxCommitTs=" + (sealed == null ? 0L : sealed.maxCommitTs());
+        }
+        return "regionId=" + regionId + "\narchived=0\nmaxCommitTs=0";
     }
 
     /** 兼容旧单测调用入口（写 TKVS v2 并返回条目数）。 */
@@ -290,10 +356,13 @@ public final class ParticipantRuntime {
         private final Path snapshotFile;
         private final int restoredEntries;
         private final ArchiveStore archiveStore;
+        private final RegionCommitLog commitLog;
+        private final RegionCommitLogArchiver commitLogArchiver;
 
         RunningParticipant(String nodeId, String regionId, MultiRaftEndpoint endpoint,
                            TransactionParticipant participant, Path snapshotFile,
-                           int restoredEntries, ArchiveStore archiveStore) {
+                           int restoredEntries, ArchiveStore archiveStore,
+                           RegionCommitLog commitLog, RegionCommitLogArchiver commitLogArchiver) {
             this.nodeId = nodeId;
             this.regionId = regionId;
             this.endpoint = endpoint;
@@ -301,6 +370,8 @@ public final class ParticipantRuntime {
             this.snapshotFile = snapshotFile;
             this.restoredEntries = restoredEntries;
             this.archiveStore = archiveStore;
+            this.commitLog = commitLog;
+            this.commitLogArchiver = commitLogArchiver;
         }
 
         public String nodeId() {
@@ -331,12 +402,30 @@ public final class ParticipantRuntime {
             return archiveStore;
         }
 
+        public RegionCommitLog commitLog() {
+            return commitLog;
+        }
+
+        public RegionCommitLogArchiver commitLogArchiver() {
+            return commitLogArchiver;
+        }
+
         @Override
         public void close() {
+            if (commitLogArchiver != null) {
+                commitLogArchiver.close();
+            }
             try {
                 endpoint.close();
             } catch (Exception ignored) {
                 // 停机路径尽力释放端口
+            }
+            if (commitLog != null) {
+                try {
+                    commitLog.close();
+                } catch (Exception ignored) {
+                    // 停机路径尽力关闭 commitLog
+                }
             }
             if (archiveStore != null) {
                 try {
