@@ -453,6 +453,8 @@ spec:
               mountPath: /restore/r2
             - name: restore-out
               mountPath: /restore-out
+            - name: logs
+              mountPath: /app/logs
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -463,6 +465,8 @@ spec:
           persistentVolumeClaim:
             claimName: "data-${RELEASE}-tiering-kv-storage-1"
         - name: restore-out
+          emptyDir: {}
+        - name: logs
           emptyDir: {}
         - name: tmp
           emptyDir: {}
@@ -478,7 +482,9 @@ import sys
 
 raw = sys.argv[1]
 t_good = int(sys.argv[2])
-start = raw.find("{")
+start = raw.find('{\n  "clusterId"')
+if start < 0:
+    start = raw.rfind("\n{")
 assert start >= 0, f"Restore report JSON not found in job output: {raw!r}"
 report = json.loads(raw[start:])
 assert report["targetTs"] == t_good, report
