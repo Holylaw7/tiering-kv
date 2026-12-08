@@ -341,6 +341,55 @@ class Wave10AClusterHardeningTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void fileChannelForceFalsePreservesTkclV1AndMetadataRecovery(@TempDir Path dir) throws Exception {
+        Path clogDir = dir.resolve("clog");
+        Path metaLog = dir.resolve("txn-meta.log");
+        RegionCommitLog.SealedSegment sealed;
+        try (RegionCommitLog clog = RegionCommitLog.open(clogDir, "r1")) {
+            for (int i = 1; i <= 50; i++) {
+                clog.appendCommitted("fc-tx-" + i, i * 10L, i * 10L + 1L,
+                        List.of("r1"),
+                        List.of(new TxnMessages.Mutation(bytes("k-" + i), bytes("v-" + i), false)));
+            }
+            sealed = clog.rotateAndSeal();
+            assertThat(sealed).isNotNull();
+            assertThat(sealed.recordCount()).isEqualTo(50);
+            assertThat(sealed.sha256()).hasSize(64);
+        }
+        // TKCL v1 校验与重放 100% 兼容
+        RegionCommitLog.SealedSegment inspected = RegionCommitLog.inspectSegment(sealed.path());
+        assertThat(inspected).isNotNull();
+        assertThat(inspected.sha256()).isEqualTo(sealed.sha256());
+        assertThat(inspected.sizeBytes()).isEqualTo(sealed.sizeBytes());
+        MemTable mem = MemTable.create();
+        try (RegionCommitLog reopened = RegionCommitLog.open(clogDir, "r1")) {
+            MvccStorageEngine engine = new MvccStorageEngine(mem);
+            assertThat(reopened.replayAfter(0L, engine)).isEqualTo(50);
+            assertThat(engine.latestValue(bytes("k-50"))).isEqualTo(bytes("v-50"));
+        } finally {
+            mem.close();
+        }
+
+        // MetadataService FileChannel force(false) 写盘与恢复 + 关闭后 Fail-Closed
+        TransactionMetadataService meta = new TransactionMetadataService(
+                cmd -> CompletableFuture.completedFuture(1L), metaLog);
+        for (int i = 1; i <= 25; i++) {
+            meta.applyLocal(TxnMetaCommand.register("mfc-" + i, bytes("pk-" + i), i * 10L, Map.of()));
+            meta.applyLocal(TxnMetaCommand.prepare("mfc-" + i, i * 10L + 1L));
+            meta.applyLocal(TxnMetaCommand.commit("mfc-" + i, i * 10L + 1L));
+        }
+        meta.close();
+        assertThatThrownBy(() -> meta.applyLocal(
+                TxnMetaCommand.register("after-close", bytes("pk"), 999L, Map.of())))
+                .isInstanceOf(IllegalStateException.class);
+        try (TransactionMetadataService recovered = TransactionMetadataService.recover(
+                metaLog, cmd -> CompletableFuture.completedFuture(1L))) {
+            assertThat(recovered.state().size()).isEqualTo(25);
+            assertThat(recovered.state().get("mfc-25").state()).isEqualTo(TxnMetaEntry.State.COMMITTED);
+        }
+    }
+
     private static byte[] bytes(String value) {
         return value.getBytes(StandardCharsets.UTF_8);
     }

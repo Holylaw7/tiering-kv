@@ -5,18 +5,19 @@ import io.tieringkv.mvcc.WriteType;
 import io.tieringkv.transaction.rpc.TxnMessages;
 
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -42,6 +43,8 @@ public final class RegionCommitLog implements AutoCloseable {
     static final int VERSION = 1;
     private static final int MAX_FRAME_BYTES = 32 * 1024 * 1024;
     private static final long HLC_LOGICAL_MODULO = 1_000_000L;
+    private static final int INITIAL_BATCH_BUFFER_BYTES = 32 * 1024;
+    private static final int MAX_RETAINED_BATCH_BUFFER_BYTES = 256 * 1024;
 
     public record CommitRecord(
             long seq,
@@ -78,8 +81,8 @@ public final class RegionCommitLog implements AutoCloseable {
     private long nextSegmentSeq;
     private long activeSegmentSeq;
     private Path activePath;
-    private FileOutputStream activeFos;
-    private DataOutputStream activeOut;
+    private FileChannel activeChannel;
+    private ByteBuffer batchBuffer = ByteBuffer.allocate(INITIAL_BATCH_BUFFER_BYTES);
     private int activeRecordCount;
     private long activeMinCommitTs;
     private long activeMaxCommitTs;
@@ -158,7 +161,7 @@ public final class RegionCommitLog implements AutoCloseable {
 
     /** 当前正在写入的活跃段号（无活跃段时返回 -1）。 */
     public synchronized long activeSegmentSeq() {
-        return activeOut == null ? -1L : activeSegmentSeq;
+        return activeChannel == null ? -1L : activeSegmentSeq;
     }
 
     /** 追加一条已提交事务记录并经 Leader-Follower Group Commit 批量 {@code fsync} 落盘（v7.0.1）。 */
@@ -222,28 +225,60 @@ public final class RegionCommitLog implements AutoCloseable {
         if (closed) {
             throw new IOException("commit log is closed for region=" + regionId);
         }
-        if (activeOut == null) {
+        if (activeChannel == null) {
             openNewActiveSegment();
         }
-        for (int i = 0; i < batch.size(); i++) {
+        int n = batch.size();
+        byte[][] payloads = new byte[n][];
+        int[] crcs = new int[n];
+        long prevLastSeq = lastSeq;
+        int totalBytes = 0;
+        for (int i = 0; i < n; i++) {
             CommitTicket t = batch.get(i);
-            long seq = ++lastSeq;
+            long seq = prevLastSeq + i + 1L;
             long wallMs = t.commitTS >= HLC_LOGICAL_MODULO
                     ? t.commitTS / HLC_LOGICAL_MODULO : System.currentTimeMillis();
             CommitRecord record = new CommitRecord(
                     seq, regionId, t.txnId, t.startTS, t.commitTS, wallMs,
                     t.involvedRegions, t.mutations);
             byte[] payload = encodeRecordPayload(record);
-            int crc = crc32(payload);
-            activeOut.writeInt(payload.length);
-            activeOut.writeInt(crc);
-            activeOut.write(payload);
+            payloads[i] = payload;
+            crcs[i] = crc32(payload);
+            totalBytes += 8 + payload.length;
             t.result = record;
         }
-        activeOut.flush();
-        activeFos.getFD().sync();
+        ByteBuffer buf = ensureBatchBuffer(totalBytes);
+        buf.clear();
+        for (int i = 0; i < n; i++) {
+            byte[] payload = payloads[i];
+            buf.putInt(payload.length);
+            buf.putInt(crcs[i]);
+            buf.put(payload);
+        }
+        buf.flip();
+        long prevPos = activeChannel.position();
+        try {
+            while (buf.hasRemaining()) {
+                activeChannel.write(buf);
+            }
+            // ADR-0394：单次批量 write + fdatasync，严格保 TKCL v1 格式与 ENOSPC Fail-Closed
+            activeChannel.force(false);
+        } catch (IOException io) {
+            try {
+                activeChannel.truncate(prevPos);
+                activeChannel.position(prevPos);
+            } catch (IOException ignored) {
+                // 磁盘故障路径尽力截断，不掩盖原始 I/O 异常
+            }
+            throw io;
+        } finally {
+            if (batchBuffer.capacity() > MAX_RETAINED_BATCH_BUFFER_BYTES) {
+                batchBuffer = ByteBuffer.allocate(INITIAL_BATCH_BUFFER_BYTES);
+            }
+        }
+        lastSeq = prevLastSeq + n;
 
-        for (int i = 0; i < batch.size(); i++) {
+        for (int i = 0; i < n; i++) {
             CommitRecord record = batch.get(i).result;
             long commitTS = record.commitTS();
             long wallMs = record.wallMillis();
@@ -271,6 +306,14 @@ public final class RegionCommitLog implements AutoCloseable {
         }
     }
 
+    private ByteBuffer ensureBatchBuffer(int requiredBytes) {
+        if (batchBuffer.capacity() < requiredBytes) {
+            int nextCap = Math.max(requiredBytes, batchBuffer.capacity() * 2);
+            batchBuffer = ByteBuffer.allocate(nextCap);
+        }
+        return batchBuffer;
+    }
+
     private static CommitRecord unwrapTicket(CommitTicket ticket) throws IOException {
         if (ticket.error != null) {
             if (ticket.error instanceof IOException io) {
@@ -289,12 +332,11 @@ public final class RegionCommitLog implements AutoCloseable {
 
     /** 封口当前活跃段并返回不可变元数据（若无未封口记录返回 {@code null}）。 */
     public synchronized SealedSegment rotateAndSeal() throws IOException {
-        if (activeOut == null || activeRecordCount == 0) {
+        if (activeChannel == null || activeRecordCount == 0) {
             return null;
         }
-        activeOut.flush();
-        activeFos.getFD().sync();
-        activeOut.close();
+        activeChannel.force(true);
+        activeChannel.close();
         Path sealedPath = activePath;
         long segSeq = activeSegmentSeq;
         int count = activeRecordCount;
@@ -304,8 +346,7 @@ public final class RegionCommitLog implements AutoCloseable {
         long maxWall = activeMaxWallMs;
         long segLastSeq = activeLastSeq;
 
-        activeOut = null;
-        activeFos = null;
+        activeChannel = null;
         activePath = null;
         activeSegmentSeq = -1L;
         activeRecordCount = 0;
@@ -472,18 +513,27 @@ public final class RegionCommitLog implements AutoCloseable {
     private void openNewActiveSegment() throws IOException {
         long segSeq = nextSegmentSeq++;
         Path path = dir.resolve(segmentFileName(segSeq));
-        FileOutputStream fos = new FileOutputStream(path.toFile(), false);
-        DataOutputStream out = new DataOutputStream(new BufferedOutputStream(fos));
-        try {
+        ByteArrayOutputStream headerBytes = new ByteArrayOutputStream(64);
+        try (DataOutputStream out = new DataOutputStream(headerBytes)) {
             out.writeInt(MAGIC);
             out.writeInt(VERSION);
             out.writeLong(segSeq);
             out.writeUTF(regionId);
             out.flush();
-            fos.getFD().sync();
+        }
+        FileChannel ch = FileChannel.open(path,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING);
+        try {
+            ByteBuffer buf = ByteBuffer.wrap(headerBytes.toByteArray());
+            while (buf.hasRemaining()) {
+                ch.write(buf);
+            }
+            ch.force(true);
         } catch (IOException ex) {
             try {
-                out.close();
+                ch.close();
             } catch (IOException ignored) {
                 // 清理失败句柄
             }
@@ -491,8 +541,7 @@ public final class RegionCommitLog implements AutoCloseable {
         }
         this.activeSegmentSeq = segSeq;
         this.activePath = path;
-        this.activeFos = fos;
-        this.activeOut = out;
+        this.activeChannel = ch;
         this.activeRecordCount = 0;
     }
 
@@ -607,14 +656,14 @@ public final class RegionCommitLog implements AutoCloseable {
         }
         synchronized (this) {
             closed = true;
-            if (activeOut != null) {
+            if (activeChannel != null) {
                 try {
-                    activeOut.flush();
-                    activeFos.getFD().sync();
+                    if (activeChannel.isOpen()) {
+                        activeChannel.force(true);
+                    }
                 } finally {
-                    activeOut.close();
-                    activeOut = null;
-                    activeFos = null;
+                    activeChannel.close();
+                    activeChannel = null;
                     activePath = null;
                 }
             }

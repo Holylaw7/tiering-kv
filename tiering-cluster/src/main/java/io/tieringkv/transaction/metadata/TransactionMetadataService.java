@@ -3,16 +3,15 @@ package io.tieringkv.transaction.metadata;
 import io.tieringkv.transaction.rpc.TxnMessages;
 
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.FileOutputStream;
-import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,12 +24,16 @@ import java.util.concurrent.CompletableFuture;
  */
 public final class TransactionMetadataService implements AutoCloseable {
 
+    private static final int INITIAL_WRITE_BUFFER_BYTES = 16 * 1024;
+    private static final int MAX_RETAINED_WRITE_BUFFER_BYTES = 256 * 1024;
+
     private final java.util.function.Function<byte[], CompletableFuture<Long>>
             proposer;
     private final TransactionMetadataState state = new TransactionMetadataState();
     private final Path logPath;
-    private final DataOutputStream log;
-    private final FileOutputStream fileOut;
+    private final FileChannel channel;
+    private final Object ioLock = new Object();
+    private ByteBuffer writeBuffer = ByteBuffer.allocate(INITIAL_WRITE_BUFFER_BYTES);
     private final Object commitQueueLock = new Object();
     private final ArrayDeque<LogAppendTicket> pendingAppends = new ArrayDeque<>();
     private boolean flushing;
@@ -58,10 +61,14 @@ public final class TransactionMetadataService implements AutoCloseable {
             Path logPath) throws IOException {
         this.proposer = proposer;
         this.logPath = logPath;
-        this.fileOut = logPath == null ? null : new FileOutputStream(
-                logPath.toFile(), true);
-        this.log = fileOut == null ? null : new DataOutputStream(
-                new BufferedOutputStream(fileOut));
+        if (logPath == null) {
+            this.channel = null;
+        } else {
+            FileChannel opened = FileChannel.open(logPath,
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            opened.position(opened.size());
+            this.channel = opened;
+        }
     }
 
     /** 崩溃恢复：从本地日志重建状态（不重新提案）。 */
@@ -169,11 +176,12 @@ public final class TransactionMetadataService implements AutoCloseable {
     }
 
     /**
-     * Leader-Follower Group Commit（ADR-0350 + v7.0.1）：
-     * 并发写入合并为单次 {@code flush + fsync}，严格保持“返回即落盘、ENOSPC 真实失败不静默”语义。
+     * Leader-Follower Group Commit（ADR-0350 + v7.0.1 + ADR-0394）：
+     * 并发写入合并为单次 {@code FileChannel.write + force(false)}（{@code fdatasync}），
+     * 写盘失败时截断回滚半帧并严格向整批调用方传播异常，严守“返回即落盘、ENOSPC 真实失败不静默”语义。
      */
     private void appendLog(byte[] payload) {
-        if (log == null) {
+        if (channel == null) {
             return;
         }
         LogAppendTicket ticket = new LogAppendTicket(payload);
@@ -206,18 +214,35 @@ public final class TransactionMetadataService implements AutoCloseable {
         }
         Throwable failure = null;
         try {
-            synchronized (log) {
+            synchronized (ioLock) {
+                int totalBytes = 0;
+                for (int i = 0; i < batch.size(); i++) {
+                    totalBytes += 4 + batch.get(i).payload.length;
+                }
+                ByteBuffer buf = ensureWriteBuffer(totalBytes);
+                buf.clear();
                 for (int i = 0; i < batch.size(); i++) {
                     byte[] p = batch.get(i).payload;
-                    log.writeInt(p.length);
-                    log.write(p);
+                    buf.putInt(p.length);
+                    buf.put(p);
                 }
-                log.flush();
-                // ADR-0350 容器级演练发现：ext4 delayed allocation 下
-                // write() 可能只进 page cache，ENOSPC 延迟到落盘；
-                // 强制 fsync 使磁盘满时 append 真实失败（不静默成功），
-                // 同时保证全批元数据日志持久化语义。
-                fileOut.getFD().sync();
+                buf.flip();
+                long prevPos = channel.position();
+                try {
+                    while (buf.hasRemaining()) {
+                        channel.write(buf);
+                    }
+                    // ADR-0350 + ADR-0394：fdatasync 强制落盘，避免 ext4 delayed allocation 静默吞 ENOSPC，
+                    // 同时跳过无关元数据（如 mtime）刷盘。
+                    channel.force(false);
+                } catch (IOException io) {
+                    rollbackPartialWrite(prevPos);
+                    throw io;
+                } finally {
+                    if (writeBuffer.capacity() > MAX_RETAINED_WRITE_BUFFER_BYTES) {
+                        writeBuffer = ByteBuffer.allocate(INITIAL_WRITE_BUFFER_BYTES);
+                    }
+                }
             }
         } catch (Throwable t) {
             failure = t;
@@ -233,6 +258,23 @@ public final class TransactionMetadataService implements AutoCloseable {
             }
         }
         rethrowIfFailed(failure);
+    }
+
+    private ByteBuffer ensureWriteBuffer(int requiredBytes) {
+        if (writeBuffer.capacity() < requiredBytes) {
+            int nextCap = Math.max(requiredBytes, writeBuffer.capacity() * 2);
+            writeBuffer = ByteBuffer.allocate(nextCap);
+        }
+        return writeBuffer;
+    }
+
+    private void rollbackPartialWrite(long prevPos) {
+        try {
+            channel.truncate(prevPos);
+            channel.position(prevPos);
+        } catch (IOException ignored) {
+            // 磁盘已满/只读时截断尽力而为，不掩盖原始 I/O 异常
+        }
     }
 
     private static void rethrowIfFailed(Throwable error) {
@@ -292,9 +334,15 @@ public final class TransactionMetadataService implements AutoCloseable {
             }
             commitQueueLock.notifyAll();
         }
-        if (log != null) {
-            synchronized (log) {
-                log.close();
+        if (channel != null) {
+            synchronized (ioLock) {
+                try {
+                    if (channel.isOpen()) {
+                        channel.force(true);
+                    }
+                } finally {
+                    channel.close();
+                }
             }
         }
     }
