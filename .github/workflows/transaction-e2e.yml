@@ -248,23 +248,47 @@ jobs:
             mvn -q -Dtest=RealContainerDiskChaosTest#setGetSucceedsAfterRecovery \
             -DfailIfNoTests=false test
           timeout 45 scripts/container-smoke.sh
-      - name: Container readonly injection
+      - name: Container readonly injection (txn-meta 2PC + TSO)
         run: |
           # 容器占用挂载点时 remount 报 busy；先 stop 再 remount ro，
-          # 再 start（只读挂载上 txn-meta 不可用，SET 必须失败）。
+          # 再 start（只读挂载上 txn-meta 不可用，单键 SET 与跨 Region 2PC MSET 均必须失败）。
           docker compose -f deploy/docker-compose.transaction.yml stop metadata
           sudo scripts/block-device-chaos.sh readonly
           docker compose -f deploy/docker-compose.transaction.yml start metadata \
             || true
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=failure \
-            mvn -q -Dtest=RealContainerDiskChaosTest#setMustFailUnderDiskFault \
+            mvn -q -Dtest='RealContainerDiskChaosTest#setMustFailUnderDiskFault+crossRegionMsetMustFailUnderDiskFault' \
             -DfailIfNoTests=false test
-      - name: Container recovery after readonly
+      - name: Container recovery after readonly (txn-meta)
         run: |
           docker compose -f deploy/docker-compose.transaction.yml stop metadata \
             || true
           sudo mount -o remount,rw /mnt/tiering-kv-block
           docker compose -f deploy/docker-compose.transaction.yml start metadata
+          TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=recovered \
+            mvn -q -Dtest=RealContainerDiskChaosTest#setGetSucceedsAfterRecovery \
+            -DfailIfNoTests=false test
+          timeout 45 scripts/container-smoke.sh
+      - name: Participant 1PC readonly injection and recovery (ADR-0395)
+        run: |
+          # 切换块设备挂载至 participant-a:/data（txn-meta 保持健康 rw），验证单 Region 1PC 落盘 EROFS 严格 Fail-Closed
+          docker compose -f deploy/docker-compose.transaction.yml down -v
+          sudo find /mnt/tiering-kv-block -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec rm -rf {} +
+          sudo chmod 0777 /mnt/tiering-kv-block
+          TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT=/mnt/tiering-kv-block \
+            docker compose -f deploy/docker-compose.transaction.yml up -d --wait
+          timeout 45 scripts/container-smoke.sh
+          docker compose -f deploy/docker-compose.transaction.yml stop participant-a
+          sudo scripts/block-device-chaos.sh readonly
+          docker compose -f deploy/docker-compose.transaction.yml start participant-a \
+            || true
+          TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=failure \
+            mvn -q -Dtest=RealContainerDiskChaosTest#singleRegion1pcSetMustFailUnderParticipantDiskFault \
+            -DfailIfNoTests=false test
+          docker compose -f deploy/docker-compose.transaction.yml stop participant-a \
+            || true
+          sudo mount -o remount,rw /mnt/tiering-kv-block
+          docker compose -f deploy/docker-compose.transaction.yml start participant-a
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=recovered \
             mvn -q -Dtest=RealContainerDiskChaosTest#setGetSucceedsAfterRecovery \
             -DfailIfNoTests=false test

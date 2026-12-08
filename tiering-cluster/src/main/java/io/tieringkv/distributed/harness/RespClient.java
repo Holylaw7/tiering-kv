@@ -35,6 +35,15 @@ public final class RespClient implements AutoCloseable {
         }
     }
 
+    /** MSET：跨多键原子写入（供 2PC 跨 Region 故障校验）。 */
+    public void mset(String... keyValues) throws IOException {
+        send("MSET", keyValues);
+        String response = readResponse();
+        if (!"OK".equals(response)) {
+            throw new IOException("MSET failed: " + response);
+        }
+    }
+
     /** GET：命中返回值，未命中返回 null。 */
     public String get(String key) throws IOException {
         send("GET", key);
