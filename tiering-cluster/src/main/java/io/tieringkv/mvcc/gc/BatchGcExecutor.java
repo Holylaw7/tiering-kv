@@ -74,8 +74,15 @@ public final class BatchGcExecutor implements AutoCloseable {
         for (Map.Entry<ByteKey, List<MvccEntry>> entry : snapshot.entrySet()) {
             List<MvccEntry> versions = entry.getValue();
             List<MvccEntry> doomed = null;
-            // 版本链按 commitTS 升序维护；保留最新版本，LOCK 由回滚/恢复负责
-            for (int i = 0; i < versions.size() - 1; i++) {
+            // 版本链按 commitTS 升序维护；保留最新可见已提交版本，LOCK 由回滚/恢复负责
+            int lastVisibleIdx = -1;
+            for (int i = versions.size() - 1; i >= 0; i--) {
+                if (versions.get(i).writeType() != WriteType.LOCK) {
+                    lastVisibleIdx = i;
+                    break;
+                }
+            }
+            for (int i = 0; i < lastVisibleIdx; i++) {
                 MvccEntry version = versions.get(i);
                 if (version.writeType() != WriteType.LOCK
                         && safePoint.canCollect(version.commitTS())) {
