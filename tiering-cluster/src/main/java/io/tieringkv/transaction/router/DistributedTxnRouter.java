@@ -25,6 +25,9 @@ import java.util.function.Function;
  */
 public final class DistributedTxnRouter {
 
+    /** Gateway 收到 Dekker Safe-TS 栅栏 STALE_TS_RETRY 时的最大重试次数（ADR-0395 红线 ①）。 */
+    public static final int MAX_STALE_TS_RETRIES = 3;
+
     private final TimestampOracle oracle;
     private final Function<ByteKey, RegionTxnClient> regionOf;
     private final Map<String, RegionTxnClient> regionsById;
@@ -33,6 +36,7 @@ public final class DistributedTxnRouter {
     private final TransactionLifecycleManager lifecycle;
     private final long ttlMillis;
     private final long maxDurationMillis;
+    private final boolean onePhaseCommitEnabled;
     // 全局唯一：重启后的 Router 不得复用旧 txnId（否则与已提交事务冲突）
     private static final AtomicLong TXN_IDS = new AtomicLong();
 
@@ -43,7 +47,7 @@ public final class DistributedTxnRouter {
             TransactionMetadataService metadata,
             TransactionMetricsRegistry metrics) {
         this(oracle, regionOf, regions, metadata, metrics, null, 60_000,
-                300_000);
+                300_000, true);
     }
 
     public DistributedTxnRouter(
@@ -55,6 +59,20 @@ public final class DistributedTxnRouter {
             TransactionLifecycleManager lifecycle,
             long ttlMillis,
             long maxDurationMillis) {
+        this(oracle, regionOf, regions, metadata, metrics, lifecycle,
+                ttlMillis, maxDurationMillis, true);
+    }
+
+    public DistributedTxnRouter(
+            TimestampOracle oracle,
+            Function<ByteKey, RegionTxnClient> regionOf,
+            List<RegionTxnClient> regions,
+            TransactionMetadataService metadata,
+            TransactionMetricsRegistry metrics,
+            TransactionLifecycleManager lifecycle,
+            long ttlMillis,
+            long maxDurationMillis,
+            boolean onePhaseCommitEnabled) {
         this.oracle = oracle;
         this.regionOf = regionOf;
         this.metadata = metadata;
@@ -62,11 +80,64 @@ public final class DistributedTxnRouter {
         this.lifecycle = lifecycle;
         this.ttlMillis = ttlMillis;
         this.maxDurationMillis = maxDurationMillis;
+        this.onePhaseCommitEnabled = onePhaseCommitEnabled;
         Map<String, RegionTxnClient> byId = new LinkedHashMap<>();
         for (RegionTxnClient region : regions) {
             byId.put(region.regionId(), region);
         }
         this.regionsById = Map.copyOf(byId);
+    }
+
+    public boolean onePhaseCommitEnabled() {
+        return onePhaseCommitEnabled;
+    }
+
+    /**
+     * 单 Region 1PC 快路径提交（Wave 10B / ADR-0395）：
+     * 绕过 {@link TransactionMetadataService} 与 {@code TXN_PREWRITE}，仅 1 次 TSO + 1 次原子 1PC RPC；
+     * 遇 Dekker 栅栏返回 {@link TxnMessages.Status#STALE_TS_RETRY} 时重取新 {@code ts} 最多重试
+     * {@value #MAX_STALE_TS_RETRIES} 次。
+     */
+    public void commitSingleRegion1pc(RegionTxnClient region,
+                                      List<TxnMessages.Mutation> mutations) {
+        if (mutations == null || mutations.isEmpty()) {
+            return;
+        }
+        long t0 = System.nanoTime();
+        if (metrics != null) {
+            metrics.recordBegin();
+            metrics.recordRegionCount(1);
+        }
+        String lastStaleMsg = "";
+        for (int attempt = 0; attempt <= MAX_STALE_TS_RETRIES; attempt++) {
+            long ts = oracle.nextTimestamp();
+            String txnId = "dtx-1pc-" + TXN_IDS.incrementAndGet();
+            TxnMessages.Response response = region.commit1pc(txnId, ts, 0L, mutations).join();
+            if (response.succeeded()) {
+                if (metrics != null) {
+                    metrics.recordCommit(System.nanoTime() - t0);
+                }
+                return;
+            }
+            if (response.status() == TxnMessages.Status.STALE_TS_RETRY) {
+                lastStaleMsg = response.message();
+                continue;
+            }
+            if (metrics != null) {
+                metrics.recordRollback();
+                if (response.status() == TxnMessages.Status.CONFLICT) {
+                    metrics.recordConflict();
+                }
+            }
+            throw new TxnRpcException("1PC commit failed on " + region.regionId()
+                    + " (" + response.status() + "): " + response.message());
+        }
+        if (metrics != null) {
+            metrics.recordRollback();
+            metrics.recordConflict();
+        }
+        throw new TxnRpcException("1PC commit exhausted " + MAX_STALE_TS_RETRIES
+                + " STALE_TS_RETRY retries on " + region.regionId() + ": " + lastStaleMsg);
     }
 
     public Transaction begin() {
