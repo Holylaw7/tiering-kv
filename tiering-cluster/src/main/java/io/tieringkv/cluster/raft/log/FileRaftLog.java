@@ -13,6 +13,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.CRC32C;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * 文件型 RaftLog（ADR-0039）：分段追加 + CRC 校验 + 尾部截断恢复；
@@ -20,6 +22,7 @@ import java.util.zip.CRC32C;
  */
 public final class FileRaftLog implements RaftLog {
 
+    private static final Logger log = LoggerFactory.getLogger(FileRaftLog.class);
     public static final String SEGMENT_PREFIX = "segment-";
     public static final String SEGMENT_SUFFIX = ".log";
     public static final String BASE_FILE = "base.idx";
@@ -56,7 +59,7 @@ public final class FileRaftLog implements RaftLog {
                 thread.setDaemon(true);
                 return thread;
             });
-            flusher.scheduleWithFixedDelay(this::forceAll, ASYNC_FLUSH_INTERVAL_MILLIS,
+            flusher.scheduleWithFixedDelay(this::forceAllAsync, ASYNC_FLUSH_INTERVAL_MILLIS,
                     ASYNC_FLUSH_INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
         } else {
             flusher = null;
@@ -89,7 +92,7 @@ public final class FileRaftLog implements RaftLog {
             }
             segments.get(segments.size() - 1).append(entry);
             if (durability == Durability.SYNC) {
-                forceAll();
+                forceTailOrThrow();
             }
         } catch (IOException e) {
             throw new IllegalStateException("raft log append failed", e);
@@ -273,7 +276,14 @@ public final class FileRaftLog implements RaftLog {
 
     @Override
     public synchronized void sync() {
-        forceAll();
+        if (closed) {
+            return;
+        }
+        try {
+            forceAllOrThrow();
+        } catch (IOException e) {
+            throw new IllegalStateException("raft log sync failed", e);
+        }
     }
 
     @Override
@@ -322,15 +332,31 @@ public final class FileRaftLog implements RaftLog {
         return null;
     }
 
-    private synchronized void forceAll() {
+    private void forceTailOrThrow() throws IOException {
+        if (closed || segments.isEmpty()) {
+            return;
+        }
+        segments.get(segments.size() - 1).force();
+    }
+
+    private void forceAllOrThrow() throws IOException {
+        if (closed) {
+            return;
+        }
+        for (LogSegment segment : segments) {
+            segment.force();
+        }
+    }
+
+    private synchronized void forceAllAsync() {
         if (closed) {
             return;
         }
         for (LogSegment segment : segments) {
             try {
                 segment.force();
-            } catch (IOException ignored) {
-                // force best-effort
+            } catch (IOException ex) {
+                log.warn("async raft log force failed on {}", segment.file(), ex);
             }
         }
     }

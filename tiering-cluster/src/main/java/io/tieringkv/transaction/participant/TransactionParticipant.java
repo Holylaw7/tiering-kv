@@ -14,6 +14,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Region 事务参与者（ADR-0083）：状态机 LOCKED → PREPARED → COMMITTED /
@@ -51,6 +54,10 @@ public final class TransactionParticipant {
         String flush() throws java.io.IOException;
     }
 
+    /** 默认保留最近终态事务数（防止长期运行 OOM，同时保留足够幂等重试窗口）。 */
+    public static final int DEFAULT_MAX_TERMINAL_STATES = 65_536;
+    private static final int TXN_LOCK_STRIPES = 1024;
+
     private final String regionId;
     private final MvccStorageEngine engine;
     private final LockTable locks;
@@ -60,9 +67,15 @@ public final class TransactionParticipant {
     private final SafeCheckpointAction safeCheckpointAction;
     private final CommitLogListener commitLogListener;
     private final PitrFlushAction pitrFlushAction;
+    private final int maxTerminalStates;
     private final Map<String, TxnMessages.ParticipantState> states =
             new ConcurrentHashMap<>();
-    private final Map<String, Object> txnLocks = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<String> terminalOrder =
+            new ConcurrentLinkedQueue<>();
+    private final AtomicInteger terminalStateCount = new AtomicInteger();
+    private final Object[] txnLockStripes = createLockStripes();
+    private final AtomicInteger activeCheckpointCount = new AtomicInteger();
+    private final AtomicLong maxCommittedTs = new AtomicLong();
 
     public TransactionParticipant(String regionId, MvccStorageEngine engine,
                                   LockTable locks, long lockTtlMillis) {
@@ -98,6 +111,19 @@ public final class TransactionParticipant {
                                   SafeCheckpointAction safeCheckpointAction,
                                   CommitLogListener commitLogListener,
                                   PitrFlushAction pitrFlushAction) {
+        this(regionId, engine, locks, lockTtlMillis, journal,
+                checkpointAction, safeCheckpointAction, commitLogListener,
+                pitrFlushAction, DEFAULT_MAX_TERMINAL_STATES);
+    }
+
+    public TransactionParticipant(String regionId, MvccStorageEngine engine,
+                                  LockTable locks, long lockTtlMillis,
+                                  PersistentTxnJournal journal,
+                                  CheckpointAction checkpointAction,
+                                  SafeCheckpointAction safeCheckpointAction,
+                                  CommitLogListener commitLogListener,
+                                  PitrFlushAction pitrFlushAction,
+                                  int maxTerminalStates) {
         this.regionId = regionId;
         this.engine = engine;
         this.locks = locks;
@@ -107,6 +133,15 @@ public final class TransactionParticipant {
         this.safeCheckpointAction = safeCheckpointAction;
         this.commitLogListener = commitLogListener;
         this.pitrFlushAction = pitrFlushAction;
+        this.maxTerminalStates = Math.max(1, maxTerminalStates);
+    }
+
+    private static Object[] createLockStripes() {
+        Object[] stripes = new Object[TXN_LOCK_STRIPES];
+        for (int i = 0; i < stripes.length; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
     }
 
     public String regionId() {
@@ -123,6 +158,21 @@ public final class TransactionParticipant {
 
     public TxnMessages.ParticipantState state(String txnId) {
         return states.getOrDefault(txnId, null);
+    }
+
+    /** 当前内存跟踪的事务状态总数（用于观测与有界内存验证）。 */
+    public int trackedStateCount() {
+        return states.size();
+    }
+
+    /** 当前是否存在活跃 Safe-TS 快照（供 MVCC GC 安全避让）。 */
+    public boolean hasActiveCheckpoint() {
+        return activeCheckpointCount.get() > 0;
+    }
+
+    /** 已观测到的最大提交时间戳（供 MVCC GC 计算安全点）。 */
+    public long maxCommittedTs() {
+        return maxCommittedTs.get();
     }
 
     /** PREWRITE：写锁 + provisional；重复/已完成幂等。 */
@@ -197,7 +247,9 @@ public final class TransactionParticipant {
                 commitLogListener.onCommit(request.txnId(), request.startTS(),
                         request.commitTS(), involved, request.mutations());
             }
-            states.put(request.txnId(), TxnMessages.ParticipantState.COMMITTED);
+            maxCommittedTs.accumulateAndGet(request.commitTS(), Math::max);
+            recordTerminalState(request.txnId(),
+                    TxnMessages.ParticipantState.COMMITTED);
             journal(TxnStateRecord.State.COMMIT, request.txnId(),
                     request.startTS(), request.commitTS(), request.primary(),
                     request.mutations());
@@ -232,7 +284,7 @@ public final class TransactionParticipant {
                             request.txnId(), lock.startTS());
                 }
             }
-            states.put(request.txnId(),
+            recordTerminalState(request.txnId(),
                     TxnMessages.ParticipantState.ROLLED_BACK);
             journal(TxnStateRecord.State.ROLLBACK, request.txnId(),
                     request.startTS(), 0, request.primary(), List.of());
@@ -313,6 +365,15 @@ public final class TransactionParticipant {
      * </ol>
      */
     public TxnMessages.Response checkpoint(TxnMessages.CheckpointRequest request) {
+        activeCheckpointCount.incrementAndGet();
+        try {
+            return executeCheckpoint(request);
+        } finally {
+            activeCheckpointCount.decrementAndGet();
+        }
+    }
+
+    private TxnMessages.Response executeCheckpoint(TxnMessages.CheckpointRequest request) {
         TxnMessages.CheckpointRequest req = request == null
                 ? TxnMessages.CheckpointRequest.legacyUnbounded() : request;
         long safeTs = req.safeTs();
@@ -404,7 +465,35 @@ public final class TransactionParticipant {
                 .exceptionally(error -> null).join();
     }
 
+    private void recordTerminalState(String txnId,
+                                     TxnMessages.ParticipantState state) {
+        TxnMessages.ParticipantState prev = states.put(txnId, state);
+        boolean wasTerminal = prev == TxnMessages.ParticipantState.COMMITTED
+                || prev == TxnMessages.ParticipantState.ROLLED_BACK;
+        if (!wasTerminal) {
+            terminalOrder.add(txnId);
+            if (terminalStateCount.incrementAndGet() > maxTerminalStates) {
+                evictExcessTerminalStates();
+            }
+        }
+    }
+
+    private void evictExcessTerminalStates() {
+        while (terminalStateCount.get() > maxTerminalStates) {
+            String evicted = terminalOrder.poll();
+            if (evicted == null) {
+                break;
+            }
+            terminalStateCount.decrementAndGet();
+            states.computeIfPresent(evicted, (id, st) ->
+                    (st == TxnMessages.ParticipantState.COMMITTED
+                            || st == TxnMessages.ParticipantState.ROLLED_BACK)
+                            ? null : st);
+        }
+    }
+
     private Object txnLock(String txnId) {
-        return txnLocks.computeIfAbsent(txnId, ignored -> new Object());
+        int hash = txnId == null ? 0 : txnId.hashCode();
+        return txnLockStripes[(hash & 0x7fffffff) & (TXN_LOCK_STRIPES - 1)];
     }
 }

@@ -40,23 +40,16 @@ public final class MvccStorageEngine {
 
     /** 启动/快照恢复：从底层存储重建版本索引（O(N) 一次）。 */
     private void rebuildIndex() {
-        synchronized (index) {
-            index.clear();
-            try (StorageIterator iterator = storage.iterator()) {
-                while (iterator.hasNext()) {
-                    KeyValueEntry entry = iterator.next();
-                    byte[] userKey = MvccKey.userKey(entry.key());
-                    index.compute(new ByteKey(userKey), (key, list) -> {
-                        List<MvccEntry> updated = list == null
-                                ? new ArrayList<>() : new ArrayList<>(list);
-                        updated.add(new MvccEntry(userKey, entry.value(),
+        index.clear();
+        try (StorageIterator iterator = storage.iterator()) {
+            while (iterator.hasNext()) {
+                KeyValueEntry entry = iterator.next();
+                byte[] userKey = MvccKey.userKey(entry.key());
+                index.compute(new ByteKey(userKey), (key, list) ->
+                        appendSorted(list, new MvccEntry(userKey, entry.value(),
                                 MvccKey.startTS(entry.key()),
                                 MvccKey.commitTS(entry.key()),
-                                MvccKey.writeType(entry.key())));
-                        updated.sort(Comparator.comparingLong(MvccEntry::commitTS));
-                        return updated;
-                    });
-                }
+                                MvccKey.writeType(entry.key()))));
             }
         }
     }
@@ -65,44 +58,42 @@ public final class MvccStorageEngine {
         return storage;
     }
 
-    /** 写一个可见版本（PUT/DELETE）。 */
+    /** 写一个可见版本（PUT/DELETE）；按键桶锁并发维护不可变版本快照列表（ADR-0394）。 */
     public void putVersion(byte[] userKey, byte[] value, long startTS,
                            long commitTS, WriteType writeType) {
         storage.put(MvccKey.encode(userKey, startTS, commitTS, writeType),
                 value == null ? new byte[0] : value);
-        synchronized (index) {
-            index.compute(new ByteKey(userKey), (key, list) -> {
-                List<MvccEntry> updated = list == null
-                        ? new ArrayList<>() : new ArrayList<>(list);
-                updated.add(new MvccEntry(userKey, value, startTS,
-                        commitTS, writeType));
-                updated.sort(Comparator.comparingLong(MvccEntry::commitTS));
-                return updated;
-            });
-        }
+        MvccEntry added = new MvccEntry(userKey, value, startTS, commitTS, writeType);
+        index.compute(new ByteKey(userKey), (key, list) -> appendSorted(list, added));
     }
 
     /** 删除指定版本（rollback/GC）：物理移除，不产生 tombstone。 */
     public void deleteVersion(byte[] userKey, long commitTS) {
-        synchronized (index) {
-            List<MvccEntry> list = index.get(new ByteKey(userKey));
-            if (list == null) {
-                return;
-            }
-            List<MvccEntry> updated = new ArrayList<>();
-            for (MvccEntry entry : list) {
+        List<byte[]> removedPhysical = new ArrayList<>(2);
+        index.computeIfPresent(new ByteKey(userKey), (key, list) -> {
+            List<MvccEntry> updated = null;
+            for (int i = 0; i < list.size(); i++) {
+                MvccEntry entry = list.get(i);
                 if (entry.commitTS() == commitTS) {
-                    storage.removePhysical(MvccKey.encode(userKey, entry.startTS(),
+                    removedPhysical.add(MvccKey.encode(userKey, entry.startTS(),
                             commitTS, entry.writeType()));
-                } else {
+                    if (updated == null) {
+                        updated = new ArrayList<>(list.size() - 1);
+                        for (int j = 0; j < i; j++) {
+                            updated.add(list.get(j));
+                        }
+                    }
+                } else if (updated != null) {
                     updated.add(entry);
                 }
             }
-            if (updated.isEmpty()) {
-                index.remove(new ByteKey(userKey));
-            } else {
-                index.put(new ByteKey(userKey), updated);
+            if (updated == null) {
+                return list;
             }
+            return updated.isEmpty() ? null : updated;
+        });
+        for (int i = 0; i < removedPhysical.size(); i++) {
+            storage.removePhysical(removedPhysical.get(i));
         }
     }
 
@@ -123,69 +114,62 @@ public final class MvccStorageEngine {
     }
 
     /**
-     * 按 userKey 预分组的批量删除（ADR-0078）：索引锁内一次重建幸存列表，
-     * 物理键在索引锁外批量移除（分段锁并行友好）。
+     * 按 userKey 预分组的批量删除（ADR-0078 + ADR-0394）：按键桶锁重建幸存快照列表，
+     * 物理键在锁外批量移除。
      */
     public long deleteVersionGroups(Map<ByteKey, List<MvccEntry>> planned) {
         if (planned.isEmpty()) {
             return 0;
         }
         List<byte[]> physicalKeys = new ArrayList<>();
-        synchronized (index) {
-            for (Map.Entry<ByteKey, List<MvccEntry>> entry : planned.entrySet()) {
-                ByteKey userKey = entry.getKey();
-                List<MvccEntry> current = index.get(userKey);
-                if (current == null) {
-                    continue;
-                }
-                java.util.Set<Long> doomed = new java.util.HashSet<>();
-                for (MvccEntry version : entry.getValue()) {
-                    doomed.add(version.commitTS());
-                }
-                List<MvccEntry> updated = new ArrayList<>();
-                for (MvccEntry existing : current) {
+        for (Map.Entry<ByteKey, List<MvccEntry>> entry : planned.entrySet()) {
+            ByteKey userKey = entry.getKey();
+            List<MvccEntry> targets = entry.getValue();
+            if (targets == null || targets.isEmpty()) {
+                continue;
+            }
+            java.util.Set<Long> doomed = new java.util.HashSet<>(targets.size() * 2);
+            for (int i = 0; i < targets.size(); i++) {
+                doomed.add(targets.get(i).commitTS());
+            }
+            index.computeIfPresent(userKey, (k, current) -> {
+                List<MvccEntry> updated = null;
+                for (int i = 0; i < current.size(); i++) {
+                    MvccEntry existing = current.get(i);
                     if (doomed.contains(existing.commitTS())) {
                         physicalKeys.add(MvccKey.encode(existing.keyBytes(),
                                 existing.startTS(), existing.commitTS(),
                                 existing.writeType()));
-                    } else {
+                        if (updated == null) {
+                            updated = new ArrayList<>(current.size() - 1);
+                            for (int j = 0; j < i; j++) {
+                                updated.add(current.get(j));
+                            }
+                        }
+                    } else if (updated != null) {
                         updated.add(existing);
                     }
                 }
-                if (updated.isEmpty()) {
-                    index.remove(userKey);
-                } else {
-                    index.put(userKey, updated);
+                if (updated == null) {
+                    return current;
                 }
-            }
+                return updated.isEmpty() ? null : updated;
+            });
         }
         return storage.removeAll(physicalKeys);
     }
 
-    /** 版本组快照（ADR-0078）：GC 直接基于内存索引规划，避免底层全表扫描。 */
+    /** 版本组快照（ADR-0078 + ADR-0394）：索引内列表发布后不可变，零每键拷贝直接快照。 */
     public Map<ByteKey, List<MvccEntry>> versionGroups() {
-        synchronized (index) {
-            Map<ByteKey, List<MvccEntry>> copy = new java.util.HashMap<>(index.size());
-            for (Map.Entry<ByteKey, List<MvccEntry>> entry : index.entrySet()) {
-                copy.put(entry.getKey(), new ArrayList<>(entry.getValue()));
-            }
-            return copy;
-        }
+        return new java.util.HashMap<>(index);
     }
 
     /** 从持久化索引导入版本链（ADR-0080）：启动/快照恢复加速。 */
     public void importIndex(List<MvccEntry> versions) {
-        synchronized (index) {
-            index.clear();
-            for (MvccEntry version : versions) {
-                index.compute(new ByteKey(version.key()), (key, list) -> {
-                    List<MvccEntry> updated = list == null
-                            ? new ArrayList<>() : new ArrayList<>(list);
-                    updated.add(version);
-                    updated.sort(Comparator.comparingLong(MvccEntry::commitTS));
-                    return updated;
-                });
-            }
+        index.clear();
+        for (MvccEntry version : versions) {
+            index.compute(new ByteKey(version.key()), (key, list) ->
+                    appendSorted(list, version));
         }
     }
 
@@ -195,10 +179,15 @@ public final class MvccStorageEngine {
         return list == null ? List.of() : List.copyOf(list);
     }
 
-    /** Snapshot 读：最大 commitTS <= readTS 的可见版本（DELETE 隐藏旧值）。 */
+    /** Snapshot 读：最大 commitTS <= readTS 的可见版本（零拷贝直读不可变版本链）。 */
     public MvccEntry read(byte[] userKey, long readTS) {
+        List<MvccEntry> list = index.get(new ByteKey(userKey));
+        if (list == null || list.isEmpty()) {
+            return null;
+        }
         MvccEntry latest = null;
-        for (MvccEntry entry : versions(userKey)) {
+        for (int i = 0; i < list.size(); i++) {
+            MvccEntry entry = list.get(i);
             if (entry.commitTS() <= readTS) {
                 if (entry.isVisible()) {
                     latest = entry;
@@ -210,11 +199,14 @@ public final class MvccStorageEngine {
         return latest;
     }
 
-    /** 最近已提交版本（Redis 默认读）。 */
+    /** 最近已提交版本（Redis 默认读：零拷贝直读不可变版本链，彻底消除 List.copyOf）。 */
     public byte[] latestValue(byte[] userKey) {
-        List<MvccEntry> versions = versions(userKey);
-        for (int i = versions.size() - 1; i >= 0; i--) {
-            MvccEntry version = versions.get(i);
+        List<MvccEntry> list = index.get(new ByteKey(userKey));
+        if (list == null || list.isEmpty()) {
+            return null;
+        }
+        for (int i = list.size() - 1; i >= 0; i--) {
+            MvccEntry version = list.get(i);
             if (version.writeType() == WriteType.LOCK) {
                 continue; // provisional 不可见
             }
@@ -227,41 +219,54 @@ public final class MvccStorageEngine {
     public Map<byte[], byte[]> scan(byte[] startKey, byte[] endKey, long readTS) {
         Map<byte[], byte[]> result = new TreeMap<>(
                 (a, b) -> java.util.Arrays.compareUnsigned(a, b));
-        synchronized (index) {
-            List<ByteKey> keys = new ArrayList<>(index.keySet());
-            keys.sort((a, b) -> java.util.Arrays.compareUnsigned(a.key(), b.key()));
-            for (ByteKey key : keys) {
-                byte[] userKey = key.key();
-                if (endKey != null
-                        && java.util.Arrays.compareUnsigned(userKey, endKey) >= 0) {
-                    break;
+        for (Map.Entry<ByteKey, List<MvccEntry>> entry : index.entrySet()) {
+            byte[] userKey = entry.getKey().key();
+            if (endKey != null
+                    && java.util.Arrays.compareUnsigned(userKey, endKey) >= 0) {
+                continue;
+            }
+            if (startKey != null
+                    && java.util.Arrays.compareUnsigned(userKey, startKey) < 0) {
+                continue;
+            }
+            List<MvccEntry> chain = entry.getValue();
+            if (chain == null || chain.isEmpty()) {
+                continue;
+            }
+            MvccEntry visible = null;
+            for (int i = 0; i < chain.size(); i++) {
+                MvccEntry version = chain.get(i);
+                if (version.commitTS() <= readTS && version.isVisible()) {
+                    visible = version;
                 }
-                if (startKey != null
-                        && java.util.Arrays.compareUnsigned(userKey, startKey) < 0) {
-                    continue;
-                }
-                List<MvccEntry> chain = index.get(key);
-                if (chain == null) {
-                    continue;
-                }
-                MvccEntry visible = null;
-                for (MvccEntry version : chain) {
-                    if (version.commitTS() <= readTS && version.isVisible()) {
-                        visible = version;
-                    }
-                }
-                if (visible != null && !visible.isDelete()) {
-                    result.put(userKey, visible.value());
-                }
+            }
+            if (visible != null && !visible.isDelete()) {
+                result.put(userKey, visible.value());
             }
         }
         return result;
     }
 
     public long versionCount() {
-        synchronized (index) {
-            return index.values().stream().mapToLong(List::size).sum();
+        long count = 0L;
+        for (List<MvccEntry> list : index.values()) {
+            count += list.size();
         }
+        return count;
+    }
+
+    private static List<MvccEntry> appendSorted(List<MvccEntry> list, MvccEntry added) {
+        if (list == null || list.isEmpty()) {
+            return List.of(added);
+        }
+        int size = list.size();
+        List<MvccEntry> updated = new ArrayList<>(size + 1);
+        updated.addAll(list);
+        updated.add(added);
+        if (added.commitTS() < list.get(size - 1).commitTS()) {
+            updated.sort(Comparator.comparingLong(MvccEntry::commitTS));
+        }
+        return updated;
     }
 
     private static void flush(byte[] userKey, MvccEntry visible,

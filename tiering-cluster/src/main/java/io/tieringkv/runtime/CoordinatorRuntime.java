@@ -162,8 +162,10 @@ public final class CoordinatorRuntime {
                     regionEndpoints.add(new RegionEndpoint(regionId, hostPort[0], regionPort, regionIndex));
                 }
                 metrics.recordRegionCount(regions.size());
+                // ADR-0394：CoordinatorRuntime 生命周期采用纯内存管理，避免每笔事务在 REGISTER/PREPARE/COMMIT
+                // 之外额外触发 2 次同步 TXN_METADATA fsync（事务决策已完整持久化于 TransactionMetadataService）。
                 TransactionLifecycleManager lifecycle =
-                        new TransactionLifecycleManager(metadata);
+                        new TransactionLifecycleManager();
                 DistributedTxnRouter router = new DistributedTxnRouter(oracle,
                         key -> regions.get(HashSlotRouter.slot(key.key()) % regions.size()),
                         regions, metadata, metrics,
