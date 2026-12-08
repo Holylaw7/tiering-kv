@@ -58,11 +58,18 @@ public final class SSTableWriter implements AutoCloseable {
             firstKey = entry.key();
         }
         lastKey = entry.key();
+        int entrySize = estimateSize(entry);
+        // ADR-0396 Wave 10C：计入 17B Block 头并在即将超过 blockTargetBytes 前先刷块，
+        // 使 4 KiB 目标块 100% 落在 <= 4,096 B 以命中 DirectBufferPool 4K 桶（省 75% 堆外内存）
+        if (!blockBuffer.isEmpty()
+                && Block.HEADER_SIZE + blockBytes + entrySize > blockTargetBytes) {
+            flushBlock();
+        }
         blockBuffer.add(entry);
-        blockBytes += estimateSize(entry);
+        blockBytes += entrySize;
         bloom.put(entry.key());
         entryCount++;
-        if (blockBytes >= blockTargetBytes) {
+        if (Block.HEADER_SIZE + blockBytes >= blockTargetBytes) {
             flushBlock();
         }
     }

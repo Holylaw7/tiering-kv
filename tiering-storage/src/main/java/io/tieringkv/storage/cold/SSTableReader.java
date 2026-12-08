@@ -54,6 +54,9 @@ public class SSTableReader implements AutoCloseable {
     }
 
     public KeyValueEntry get(byte[] key) throws IOException {
+        if (!ColdStorageEngine.inKeyRange(meta, key)) {
+            return null;
+        }
         if (!bloom.mightContain(key)) {
             return null;
         }

@@ -20,6 +20,14 @@ public interface StorageEngine {
 
     void put(byte[] key, byte[] value, long ttlMillis);
 
+    /**
+     * 所有权转移写入（ADR-0396 Wave 10C）：调用方保证不再修改 {@code key}/{@code value} 数组时，
+     * 允许底层 {@code MemTable} 跳过二次防御拷贝；默认回退到 {@link #put(byte[], byte[], long)}。
+     */
+    default void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        put(key, value, ttlMillis);
+    }
+
     byte[] get(byte[] key);
 
     boolean delete(byte[] key);
@@ -72,6 +80,14 @@ public interface StorageEngine {
         return 0;
     }
 
+    /**
+     * 无锁分段写 Epoch（ADR-0396 Wave 10C）：供 {@code HotKeyReadCache} 无锁校验新鲜度；
+     * 返回非 0 表示底层保证该键所在分段任意写/删/过期/清空均严格递增此值；返回 0 表示不支持并回落 {@link #versionOf}。
+     */
+    default long writeEpochOf(byte[] key) {
+        return 0L;
+    }
+
     /** 批量应用（ADR-0048）：默认逐条实现，MemTable 覆盖为分段单锁优化。 */
     default int applyBatch(BatchWriteRequest request) {
         for (Mutation mutation : request.mutations()) {
@@ -110,6 +126,8 @@ public interface StorageEngine {
                 if (delete(op.key()) && i < 64) {
                     deletedMask |= (1L << i);
                 }
+            } else if (op.owned()) {
+                putOwned(op.key(), op.value(), op.ttlMillis());
             } else {
                 put(op.key(), op.value(), op.ttlMillis());
             }
