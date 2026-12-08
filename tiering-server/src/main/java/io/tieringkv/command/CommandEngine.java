@@ -1,6 +1,7 @@
 package io.tieringkv.command;
 
 import io.tieringkv.execution.BatchableShardTask;
+import io.tieringkv.execution.CommandExecutor;
 import io.tieringkv.execution.KeyShardExecutor;
 import io.tieringkv.observability.SlowLog;
 import io.tieringkv.protocol.RespError;
@@ -42,7 +43,7 @@ public final class CommandEngine {
 
     private final CommandRegistry registry;
     private final StorageEngine storage;
-    private final KeyShardExecutor executor;
+    private final CommandExecutor executor;
     private final java.util.function.BooleanSupplier memoryPressure;
     private final AclPolicy aclPolicy;
     private final SlowLog slowLog;
@@ -79,6 +80,14 @@ public final class CommandEngine {
 
     public CommandEngine(CommandRegistry registry, StorageEngine storage,
                          KeyShardExecutor executor,
+                         java.util.function.BooleanSupplier memoryPressure,
+                         AclPolicy aclPolicy,
+                         SlowLog slowLog) {
+        this(registry, storage, (CommandExecutor) executor, memoryPressure, aclPolicy, slowLog);
+    }
+
+    public CommandEngine(CommandRegistry registry, StorageEngine storage,
+                         CommandExecutor executor,
                          java.util.function.BooleanSupplier memoryPressure,
                          AclPolicy aclPolicy,
                          SlowLog slowLog) {
@@ -212,7 +221,8 @@ public final class CommandEngine {
                         command.name(),
                         name -> name.getBytes(StandardCharsets.UTF_8))
                 : command.args().get(0);
-        WriteOp batchOp = (captured == null || !captured.inMulti())
+        WriteOp batchOp = (executor.supportsWriteBatching()
+                && (captured == null || !captured.inMulti()))
                 ? tryParseBatchableWrite(command)
                 : null;
         boolean submitted;

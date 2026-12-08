@@ -6,7 +6,8 @@ import io.tieringkv.command.CommandEngine;
 import io.tieringkv.command.CommandRegistry;
 import io.tieringkv.command.RuntimeConfigBridge;
 import io.tieringkv.config.ServerConfig;
-import io.tieringkv.execution.KeyShardExecutor;
+import io.tieringkv.execution.BoundedVirtualKeyExecutor;
+import io.tieringkv.execution.CommandExecutor;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.network.tcp.TieringKvServer;
@@ -58,12 +59,13 @@ public final class GatewayRuntime {
                              Tracer tracer) throws Exception {
         String password = resolvePassword(options, System::getenv);
         ServerConfig.TlsConfig tlsConfig = resolveTlsConfig(options, System::getenv);
+        int maxInFlight = resolveMaxInFlight(options, System::getenv);
         RuntimeCoordinator coordinator = RuntimeCoordinator.start(options);
         int port = TxnRuntimeMain.port(options, "gateway-port", 6379);
-        RunningGateway gateway = startServer(coordinator, port, password, tlsConfig);
-        log.info("GatewayRuntime {} ready on {} (tls={}, auth={})",
+        RunningGateway gateway = startServer(coordinator, port, password, tlsConfig, maxInFlight);
+        log.info("GatewayRuntime {} ready on {} (tls={}, auth={}, maxInFlight={})",
                 coordinator.nodeId(), gateway.port(),
-                tlsConfig.enabled(), password != null && !password.isBlank());
+                tlsConfig.enabled(), password != null && !password.isBlank(), maxInFlight);
         Runtime.getRuntime().addShutdownHook(new Thread(gateway::close));
         gateway.awaitTermination();
     }
@@ -123,11 +125,26 @@ public final class GatewayRuntime {
         return p;
     }
 
+    /** 解析网关最大在途并发许可（ADR-0394）：优先 --gateway-max-inflight，缺省回退 TIERING_GATEWAY_MAX_INFLIGHT。 */
+    static int resolveMaxInFlight(Map<String, String> options, Function<String, String> envLookup) {
+        String raw = firstNonBlank(options, "gateway-max-inflight", envLookup, "TIERING_GATEWAY_MAX_INFLIGHT");
+        if (raw == null) {
+            return BoundedVirtualKeyExecutor.DEFAULT_MAX_INFLIGHT;
+        }
+        try {
+            int parsed = Integer.parseInt(raw);
+            return Math.max(16, Math.min(BoundedVirtualKeyExecutor.MAX_INFLIGHT_LIMIT, parsed));
+        } catch (NumberFormatException ignored) {
+            return BoundedVirtualKeyExecutor.DEFAULT_MAX_INFLIGHT;
+        }
+    }
+
     /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator（默认关闭 TLS）。 */
     public static RunningGateway startServer(RuntimeCoordinator coordinator,
                                              int port,
                                              String password) throws InterruptedException {
-        return startServer(coordinator, port, password, ServerConfig.TlsConfig.disabled());
+        return startServer(coordinator, port, password, ServerConfig.TlsConfig.disabled(),
+                BoundedVirtualKeyExecutor.DEFAULT_MAX_INFLIGHT);
     }
 
     /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator 并支持 TLS/mTLS（ADR-0383）。 */
@@ -135,6 +152,16 @@ public final class GatewayRuntime {
                                              int port,
                                              String password,
                                              ServerConfig.TlsConfig tlsConfig) throws InterruptedException {
+        return startServer(coordinator, port, password, tlsConfig,
+                BoundedVirtualKeyExecutor.DEFAULT_MAX_INFLIGHT);
+    }
+
+    /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator，支持 TLS/mTLS 与有界并发上限（ADR-0394）。 */
+    public static RunningGateway startServer(RuntimeCoordinator coordinator,
+                                             int port,
+                                             String password,
+                                             ServerConfig.TlsConfig tlsConfig,
+                                             int maxInFlight) throws InterruptedException {
         CoordinatorStorageEngine storage = new CoordinatorStorageEngine(coordinator);
         AclPolicy aclPolicy = new AclPolicy();
         if (password != null && !password.isBlank()) {
@@ -171,8 +198,12 @@ public final class GatewayRuntime {
         List<Command> gatewayCommands = List.of(
                 createClusterTsoCommand(coordinator),
                 createClusterPitrFlushCommand(coordinator));
-        KeyShardExecutor executor = new KeyShardExecutor(
-                Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors())),
+        int effectiveMaxInFlight = Math.max(16,
+                Math.min(BoundedVirtualKeyExecutor.MAX_INFLIGHT_LIMIT, maxInFlight));
+        CommandExecutor executor = new BoundedVirtualKeyExecutor(
+                BoundedVirtualKeyExecutor.DEFAULT_STRIPES,
+                effectiveMaxInFlight,
+                effectiveMaxInFlight * 16,
                 "gateway-resp-" + coordinator.nodeId());
         CommandEngine engine = new CommandEngine(
                 CommandRegistry.createDefaultWithRuntime(
@@ -257,11 +288,11 @@ public final class GatewayRuntime {
 
     public static final class RunningGateway implements AutoCloseable {
         private final RuntimeCoordinator coordinator;
-        private final KeyShardExecutor executor;
+        private final CommandExecutor executor;
         private final TieringKvServer server;
         private final PhysicalSnapshotCoordinator snapshotCoordinator;
 
-        RunningGateway(RuntimeCoordinator coordinator, KeyShardExecutor executor,
+        RunningGateway(RuntimeCoordinator coordinator, CommandExecutor executor,
                        TieringKvServer server, PhysicalSnapshotCoordinator snapshotCoordinator) {
             this.coordinator = coordinator;
             this.executor = executor;
