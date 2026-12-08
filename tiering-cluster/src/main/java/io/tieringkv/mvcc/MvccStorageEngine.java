@@ -215,6 +215,21 @@ public final class MvccStorageEngine {
         return null;
     }
 
+    /** 最近可见已提交版本的 commitTS（无可见版本返回 -1；零拷贝 O(1)，供 1PC 写写冲突校验）。 */
+    public long latestVisibleCommitTs(byte[] userKey) {
+        List<MvccEntry> list = index.get(new ByteKey(userKey));
+        if (list == null || list.isEmpty()) {
+            return -1L;
+        }
+        for (int i = list.size() - 1; i >= 0; i--) {
+            MvccEntry version = list.get(i);
+            if (version.isVisible()) {
+                return version.commitTS();
+            }
+        }
+        return -1L;
+    }
+
     /** 范围扫描（Snapshot）：按 userKey 分组，readTS 可见值。 */
     public Map<byte[], byte[]> scan(byte[] startKey, byte[] endKey, long readTS) {
         Map<byte[], byte[]> result = new TreeMap<>(

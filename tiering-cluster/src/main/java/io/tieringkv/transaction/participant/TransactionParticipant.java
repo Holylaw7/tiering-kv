@@ -3,16 +3,20 @@ package io.tieringkv.transaction.participant;
 import io.tieringkv.mvcc.CommitExecutor;
 import io.tieringkv.mvcc.LockRecord;
 import io.tieringkv.mvcc.LockTable;
+import io.tieringkv.mvcc.LockType;
 import io.tieringkv.mvcc.MvccStorageEngine;
 import io.tieringkv.mvcc.PersistentTxnJournal;
 import io.tieringkv.mvcc.PrewriteExecutor;
 import io.tieringkv.mvcc.RollbackExecutor;
 import io.tieringkv.mvcc.TxnStateRecord;
+import io.tieringkv.mvcc.WriteType;
 import io.tieringkv.transaction.rpc.TxnMessages;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -76,6 +80,13 @@ public final class TransactionParticipant {
     private final Object[] txnLockStripes = createLockStripes();
     private final AtomicInteger activeCheckpointCount = new AtomicInteger();
     private final AtomicLong maxCommittedTs = new AtomicLong();
+    /**
+     * Dekker Safe-TS 内存栅栏（Wave 10B / ADR-0395 红线 ①）：
+     * {@code checkpoint(safeTs)} 先推进本字段再等 {@link LockTable} 排空；
+     * {@code commit1pc(ts)} 先插入 {@link LockTable} 再校验 {@code ts > maxCheckpointSafeTs}，
+     * 彻底杜绝 1PC 与 Safe-TS 快照/PITR 的静默丢数竞态。
+     */
+    private final AtomicLong maxCheckpointSafeTs = new AtomicLong();
 
     public TransactionParticipant(String regionId, MvccStorageEngine engine,
                                   LockTable locks, long lockTtlMillis) {
@@ -175,6 +186,11 @@ public final class TransactionParticipant {
         return maxCommittedTs.get();
     }
 
+    /** 当前已推进的 Safe-TS 快照栅栏上限（Wave 10B / ADR-0395）。 */
+    public long maxCheckpointSafeTs() {
+        return maxCheckpointSafeTs.get();
+    }
+
     /** PREWRITE：写锁 + provisional；重复/已完成幂等。 */
     public TxnMessages.Response prewrite(TxnMessages.Prewrite request) {
         synchronized (txnLock(request.txnId())) {
@@ -229,34 +245,139 @@ public final class TransactionParticipant {
             return TxnMessages.Response.conflict("rolled back");
         }
         try {
-            boolean any = false;
-            CommitExecutor commit = new CommitExecutor();
-            for (TxnMessages.Mutation mutation : request.mutations()) {
+            List<TxnMessages.Mutation> mutations = request.mutations();
+            List<TxnMessages.Mutation> lockedMutations = new ArrayList<>(mutations.size());
+            for (int i = 0; i < mutations.size(); i++) {
+                TxnMessages.Mutation mutation = mutations.get(i);
                 LockRecord lock = locks.check(mutation.key());
-                if (lock == null || !lock.txnId().equals(request.txnId())) {
-                    continue; // 已提交/未 prewrite：幂等跳过
+                if (lock != null && lock.txnId().equals(request.txnId())) {
+                    lockedMutations.add(mutation);
                 }
-                commit.commit(engine, locks, mutation.key(),
-                        mutation.value(), mutation.deleted(), request.txnId(),
-                        request.startTS(), request.commitTS());
-                any = true;
             }
+            boolean any = !lockedMutations.isEmpty();
+            // ADR-0395 红线 ②：严格 WAL-before-Apply —— 持锁期间先完成 RegionCommitLog 落盘，
+            // 若 ENOSPC/EROFS 失败则绝不污染内存 MvccStorageEngine 且保留锁供恢复。
             if (any && commitLogListener != null) {
                 List<String> involved = request.involvedRegions().isEmpty()
                         ? List.of(regionId) : request.involvedRegions();
                 commitLogListener.onCommit(request.txnId(), request.startTS(),
-                        request.commitTS(), involved, request.mutations());
+                        request.commitTS(), involved, mutations);
+            }
+            if (any) {
+                CommitExecutor commit = new CommitExecutor();
+                for (int i = 0; i < lockedMutations.size(); i++) {
+                    TxnMessages.Mutation mutation = lockedMutations.get(i);
+                    commit.commit(engine, locks, mutation.key(),
+                            mutation.value(), mutation.deleted(), request.txnId(),
+                            request.startTS(), request.commitTS());
+                }
             }
             maxCommittedTs.accumulateAndGet(request.commitTS(), Math::max);
             recordTerminalState(request.txnId(),
                     TxnMessages.ParticipantState.COMMITTED);
             journal(TxnStateRecord.State.COMMIT, request.txnId(),
                     request.startTS(), request.commitTS(), request.primary(),
-                    request.mutations());
+                    mutations);
             return any ? TxnMessages.Response.ok()
                     : TxnMessages.Response.already();
         } catch (java.io.IOException | RuntimeException e) {
             return TxnMessages.Response.error(e.getMessage());
+        }
+    }
+
+    /**
+     * 单 Region 1PC 原子提交（Wave 10B / ADR-0395）：
+     * <ol>
+     *   <li>按键无符号字典序排重加锁，与并发跨 Region 2PC 严格互斥；</li>
+     *   <li>Dekker 栅栏校验 {@code ts > maxCheckpointSafeTs}，不满足返回 {@code STALE_TS_RETRY}；</li>
+     *   <li>零拷贝写写冲突校验；</li>
+     *   <li>持锁期间先落盘 {@link CommitLogListener}（WAL-before-Apply），成功后再发布 MVCC 可见版本并释放锁。</li>
+     * </ol>
+     */
+    public TxnMessages.Response commit1pc(TxnMessages.Commit1Pc request) {
+        synchronized (txnLock(request.txnId())) {
+            return commit1pcLocked(request);
+        }
+    }
+
+    private TxnMessages.Response commit1pcLocked(TxnMessages.Commit1Pc request) {
+        TxnMessages.ParticipantState current = states.get(request.txnId());
+        if (current == TxnMessages.ParticipantState.COMMITTED) {
+            return TxnMessages.Response.already();
+        }
+        if (current == TxnMessages.ParticipantState.ROLLED_BACK) {
+            return TxnMessages.Response.conflict("rolled back");
+        }
+        List<TxnMessages.Mutation> raw = request.mutations();
+        if (raw.isEmpty()) {
+            return TxnMessages.Response.ok();
+        }
+        List<TxnMessages.Mutation> ordered;
+        if (raw.size() == 1) {
+            ordered = raw;
+        } else {
+            TreeMap<byte[], TxnMessages.Mutation> sorted =
+                    new TreeMap<>(Arrays::compareUnsigned);
+            for (int i = 0; i < raw.size(); i++) {
+                TxnMessages.Mutation m = raw.get(i);
+                sorted.put(m.key(), m);
+            }
+            ordered = new ArrayList<>(sorted.values());
+        }
+        byte[] primary = ordered.get(0).key();
+        long ts = request.ts();
+        long now = System.currentTimeMillis();
+        List<byte[]> acquiredKeys = new ArrayList<>(ordered.size());
+        try {
+            // 1. 按字典序加锁（与并发 2PC PREWRITE 严格互斥，防死锁）
+            for (int i = 0; i < ordered.size(); i++) {
+                byte[] key = ordered.get(i).key();
+                LockRecord lock = new LockRecord(key, request.txnId(), primary,
+                        ts, lockTtlMillis, LockType.WRITE, now);
+                if (!locks.acquire(key, lock)) {
+                    LockRecord holder = locks.check(key);
+                    return TxnMessages.Response.conflict("lock held by "
+                            + (holder == null ? "concurrent txn" : holder.txnId()));
+                }
+                acquiredKeys.add(key);
+            }
+            // 2. Dekker Safe-TS 栅栏（红线 ①）：先写 LockTable，再读 maxCheckpointSafeTs
+            long fence = maxCheckpointSafeTs.get();
+            if (ts <= fence) {
+                return TxnMessages.Response.staleTsRetry(
+                        "ts=" + ts + " <= maxCheckpointSafeTs=" + fence);
+            }
+            // 3. 写写冲突校验（防覆盖更大 commitTS 的并发已提交事务）
+            for (int i = 0; i < ordered.size(); i++) {
+                long latestCommit = engine.latestVisibleCommitTs(ordered.get(i).key());
+                if (latestCommit >= ts) {
+                    return TxnMessages.Response.conflict(
+                            "write conflict on key at " + latestCommit);
+                }
+            }
+            // 4. 红线 ②：严格 WAL-before-Apply（持锁期间先落盘 RegionCommitLog，失败绝不改 MVCC）
+            if (commitLogListener != null) {
+                commitLogListener.onCommit(request.txnId(), ts, ts,
+                        List.of(regionId), ordered);
+            }
+            // 5. 落盘成功后再发布内存可见版本
+            for (int i = 0; i < ordered.size(); i++) {
+                TxnMessages.Mutation m = ordered.get(i);
+                engine.putVersion(m.key(), m.value(), ts, ts,
+                        m.deleted() ? WriteType.DELETE : WriteType.PUT);
+            }
+            maxCommittedTs.accumulateAndGet(ts, Math::max);
+            recordTerminalState(request.txnId(),
+                    TxnMessages.ParticipantState.COMMITTED);
+            journal(TxnStateRecord.State.COMMIT, request.txnId(),
+                    ts, ts, primary, ordered);
+            return TxnMessages.Response.ok();
+        } catch (java.io.IOException | RuntimeException e) {
+            return TxnMessages.Response.error(e.getMessage());
+        } finally {
+            for (int i = 0; i < acquiredKeys.size(); i++) {
+                locks.release(acquiredKeys.get(i), request.txnId());
+            }
         }
     }
 
@@ -378,6 +499,8 @@ public final class TransactionParticipant {
                 ? TxnMessages.CheckpointRequest.legacyUnbounded() : request;
         long safeTs = req.safeTs();
         if (safeTs < Long.MAX_VALUE) {
+            // Dekker 栅栏（ADR-0395 红线 ①）：先原子推进 maxCheckpointSafeTs，再等待全部在途锁排空
+            maxCheckpointSafeTs.accumulateAndGet(safeTs, Math::max);
             long waitMillis = req.lockWaitTimeoutMillis() > 0L ? req.lockWaitTimeoutMillis() : 5_000L;
             long deadline = System.nanoTime() + waitMillis * 1_000_000L;
             while (hasBlockingLockAtOrBefore(safeTs)) {

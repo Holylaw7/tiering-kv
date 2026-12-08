@@ -19,7 +19,8 @@ public final class TxnMessages {
         OK,
         ALREADY,
         CONFLICT,
-        ERROR
+        ERROR,
+        STALE_TS_RETRY
     }
 
     public record Mutation(byte[] key, byte[] value, boolean deleted) {
@@ -44,6 +45,18 @@ public final class TxnMessages {
                       byte[] primary, List<Mutation> mutations) {
             this(txnId, startTS, commitTS, primary, mutations, List.of());
         }
+    }
+
+    /** 单 Region 1PC 原子提交请求（Wave 10B / ADR-0395）：预留 regionEpoch 供后续 Multi-Raft 校验。 */
+    public record Commit1Pc(String txnId, long ts, long regionEpoch,
+                            List<Mutation> mutations) {
+        public Commit1Pc {
+            mutations = mutations == null ? List.of() : List.copyOf(mutations);
+        }
+    }
+
+    /** TSO 在途批合响应（Wave 10B / ADR-0395）：严格连续区间 [baseTs, baseTs + count - 1]。 */
+    public record TsoBatch(long baseTs, int count) {
     }
 
     /** 分布式一致快照请求（Wave 7A / ADR-0386）：携带全局 safeTs 与锁排空超时。 */
@@ -101,6 +114,10 @@ public final class TxnMessages {
 
         public static Response error(String message) {
             return new Response(Status.ERROR, message);
+        }
+
+        public static Response staleTsRetry(String message) {
+            return new Response(Status.STALE_TS_RETRY, message);
         }
     }
 }

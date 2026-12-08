@@ -27,6 +27,8 @@ public final class TxnParticipantRpcHandler implements TxnRpcHandler {
                     TxnRpcCodec.decodePrewrite(payload));
             case TXN_COMMIT -> response = participant.commit(
                     TxnRpcCodec.decodeCommit(payload));
+            case TXN_COMMIT_1PC -> response = participant.commit1pc(
+                    TxnRpcCodec.decodeCommit1Pc(payload));
             case TXN_ROLLBACK -> response = participant.rollback(
                     TxnRpcCodec.decodeRollback(payload));
             case TXN_HEARTBEAT -> response = participant.heartbeat(
