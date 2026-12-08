@@ -25,6 +25,13 @@ public final class HotKeyStorageEngine extends AbstractStorageDecorator {
     }
 
     @Override
+    public void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        cache.invalidate(key);
+        delegate.putOwned(key, value, ttlMillis);
+        cache.invalidate(key);
+    }
+
+    @Override
     public long applyWriteBatch(int shardHint, java.util.List<io.tieringkv.storage.WriteOp> ops) {
         boolean hadCached = !cache.isEmpty();
         if (hadCached) {

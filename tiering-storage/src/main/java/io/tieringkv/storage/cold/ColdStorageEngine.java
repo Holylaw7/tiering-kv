@@ -77,6 +77,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     /** Compaction 是否正在执行（INFO 用，TD-097）。 */
     private final java.util.concurrent.atomic.AtomicBoolean compacting =
             new java.util.concurrent.atomic.AtomicBoolean();
+    /** 范围围栏剪枝跳过表计数（ADR-0396 Wave 10C 诊断计数）。 */
+    private final java.util.concurrent.atomic.AtomicLong rangePrunedTables =
+            new java.util.concurrent.atomic.AtomicLong();
     /** 合并回调（TD-096）：由上层接线到 StorageMetrics，避免冷层反向依赖 tiering。 */
     private volatile CompactionListener compactionListener;
 
@@ -225,14 +228,40 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             return entry;
         }
         for (int i = tables.size() - 1; i >= 0; i--) {
+            SSTableMeta meta = tables.get(i);
+            if (!inKeyRange(meta, key)) {
+                rangePrunedTables.incrementAndGet();
+                continue;
+            }
             entry = blockCache == null
-                    ? readEntry(tables.get(i), key)
-                    : readEntryWithCache(tables.get(i), key);
+                    ? readEntry(meta, key)
+                    : readEntryWithCache(meta, key);
             if (entry != null) {
                 return entry;
             }
         }
         return null;
+    }
+
+    /** 范围围栏剪枝（ADR-0396 Wave 10C）：无符号字典序校验 [firstKey, lastKey]，越界表零 I/O 零 Bloom 跳过。 */
+    static boolean inKeyRange(SSTableMeta meta, byte[] key) {
+        if (meta.entryCount() <= 0) {
+            return false;
+        }
+        byte[] first = meta.firstKey();
+        if (first != null && first.length > 0 && Keys.compare(key, first) < 0) {
+            return false;
+        }
+        byte[] last = meta.lastKey();
+        if (last != null && last.length > 0 && Keys.compare(key, last) > 0) {
+            return false;
+        }
+        return true;
+    }
+
+    /** 诊断用：范围围栏剪枝累计跳过的 SSTable 表数。 */
+    long rangePrunedTableCount() {
+        return rangePrunedTables.get();
     }
 
     @Override

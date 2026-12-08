@@ -260,7 +260,7 @@ public final class CommandEngine {
         List<byte[]> args = command.args();
         if (standardSet && "set".equals(name)) {
             if (args.size() == 2) {
-                return WriteOp.put(args.get(0), args.get(1));
+                return WriteOp.putOwned(args.get(0), args.get(1));
             }
             if (args.size() == 4) {
                 String option = new String(args.get(2), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
@@ -271,10 +271,10 @@ public final class CommandEngine {
                         return null;
                     }
                     if ("ex".equals(option)) {
-                        return WriteOp.put(args.get(0), args.get(1), Math.multiplyExact(parsed, 1000L));
+                        return WriteOp.putOwned(args.get(0), args.get(1), Math.multiplyExact(parsed, 1000L));
                     }
                     if ("px".equals(option)) {
-                        return WriteOp.put(args.get(0), args.get(1), parsed);
+                        return WriteOp.putOwned(args.get(0), args.get(1), parsed);
                     }
                 } catch (NumberFormatException | ArithmeticException ignored) {
                     return null;
