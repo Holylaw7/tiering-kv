@@ -39,6 +39,15 @@ public final class WALStorageEngine
 
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
+        putInternal(key, value, ttlMillis, false);
+    }
+
+    @Override
+    public void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        putInternal(key, value, ttlMillis, true);
+    }
+
+    private void putInternal(byte[] key, byte[] value, long ttlMillis, boolean owned) {
         if (ttlMillis != NO_TTL && ttlMillis <= 0L) {
             // v6.5.1 P0-08：ttl <= 0 立即过期语义必须记为 WAL DELETE，严禁写 PUT(ttl<=0) 致恢复后永久复活
             delete(key);
@@ -49,7 +58,11 @@ public final class WALStorageEngine
             long token = wal.appendSingleAndTrack(
                     shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, value, ttlMillis);
             try {
-                delegate.put(key, value, ttlMillis);
+                if (owned) {
+                    delegate.putOwned(key, value, ttlMillis);
+                } else {
+                    delegate.put(key, value, ttlMillis);
+                }
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -92,7 +105,11 @@ public final class WALStorageEngine
             if (op.delete()) {
                 return delete(op.key()) ? 1L : 0L;
             }
-            put(op.key(), op.value(), op.ttlMillis());
+            if (op.owned()) {
+                putOwned(op.key(), op.value(), op.ttlMillis());
+            } else {
+                put(op.key(), op.value(), op.ttlMillis());
+            }
             return 0L;
         }
         int targetShard = wal.routeShard(ops.get(0).key());
@@ -113,6 +130,8 @@ public final class WALStorageEngine
                     if (delete(op.key()) && i < 64) {
                         mask |= (1L << i);
                     }
+                } else if (op.owned()) {
+                    putOwned(op.key(), op.value(), op.ttlMillis());
                 } else {
                     put(op.key(), op.value(), op.ttlMillis());
                 }
@@ -144,6 +163,8 @@ public final class WALStorageEngine
                         if (delegate.delete(op.key()) && i < 64) {
                             deletedMask |= (1L << i);
                         }
+                    } else if (op.owned()) {
+                        delegate.putOwned(op.key(), op.value(), op.ttlMillis());
                     } else {
                         delegate.put(op.key(), op.value(), op.ttlMillis());
                     }
@@ -439,6 +460,11 @@ public final class WALStorageEngine
     public long versionOf(byte[] key) {
         return delegate instanceof AtomicStringOps atomic
                 ? atomic.versionOf(key) : 0;
+    }
+
+    @Override
+    public long writeEpochOf(byte[] key) {
+        return delegate.writeEpochOf(key);
     }
 
     private void applyPreservingTtl(byte[] key, byte[] value) {

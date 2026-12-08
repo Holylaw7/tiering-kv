@@ -95,8 +95,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     }
 
     /**
-     * 所有权转移写入（B2 优化）：调用方保证不再修改 key/value 数组时跳过二次 clone。
+     * 所有权转移写入（B2 + ADR-0396 Wave 10C）：调用方保证不再修改 key/value 数组时跳过二次 clone。
      */
+    @Override
     public void putOwned(byte[] key, byte[] value, long ttlMillis) {
         putInternal(key, value, ttlMillis, true);
     }
@@ -134,6 +135,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             if (entry.expireTimestamp() >= 0) {
                 ttlManager.schedule(entry.expireTimestamp(), versionId, segmentIndex, key);
             }
+            segment.bumpWriteEpoch();
         } finally {
             segment.lock.writeLock().unlock();
         }
@@ -199,6 +201,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                     }
                     applied++;
                 }
+                segment.bumpWriteEpoch();
             } finally {
                 segment.lock.writeLock().unlock();
             }
@@ -280,6 +283,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                     }
                     applied++;
                 }
+                segment.bumpWriteEpoch();
             } finally {
                 segment.lock.writeLock().unlock();
             }
@@ -297,6 +301,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             removeMemory(segment, current.size());
             addMemory(segment, tombstone.size());
             liveSize.decrementAndGet();
+            segment.bumpWriteEpoch();
         }
     }
 
@@ -352,6 +357,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             if (wasLive) {
                 liveSize.decrementAndGet();
             }
+            segment.bumpWriteEpoch();
         } finally {
             segment.lock.writeLock().unlock();
         }
@@ -383,6 +389,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             removeMemory(segment, current.size());
             addMemory(segment, tombstone.size());
             liveSize.decrementAndGet();
+            segment.bumpWriteEpoch();
             return true;
         } finally {
             segment.lock.writeLock().unlock();
@@ -407,6 +414,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             segment.list.remove(key);
             removeMemory(segment, current.size());
             liveSize.decrementAndGet();
+            segment.bumpWriteEpoch();
             return true;
         } finally {
             segment.lock.writeLock().unlock();
@@ -427,6 +435,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             Segment segment = segments[group.getKey()];
             segment.lock.writeLock().lock();
             try {
+                boolean segChanged = false;
                 for (byte[] key : group.getValue()) {
                     KeyValueEntry current = segment.list.get(key);
                     if (current == null || !current.isLive(now)) {
@@ -437,6 +446,10 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                     removeMemory(segment, current.size());
                     liveSize.decrementAndGet();
                     removed++;
+                    segChanged = true;
+                }
+                if (segChanged) {
+                    segment.bumpWriteEpoch();
                 }
             } finally {
                 segment.lock.writeLock().unlock();
@@ -470,6 +483,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                 segment.list.clear();
                 reclaimedBytes += segment.bytes;
                 segment.bytes = 0L;
+                segment.bumpWriteEpoch();
             }
             if (reclaimedBytes > 0L) {
                 memoryManager.remove(reclaimedBytes);
@@ -507,6 +521,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             segment.list.remove(key);
             removeMemory(segment, current.size());
             liveSize.decrementAndGet();
+            segment.bumpWriteEpoch();
             return true;
         } finally {
             segment.lock.writeLock().unlock();
@@ -629,6 +644,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             removeMemory(segment, current.size());
             addMemory(segment, tombstone.size());
             liveSize.decrementAndGet();
+            segment.bumpWriteEpoch();
             return old;
         } finally {
             segment.lock.writeLock().unlock();
@@ -755,6 +771,12 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         }
     }
 
+    /** 无锁分段写 Epoch（ADR-0396 Wave 10C）：单次纯 volatile 读，零锁零跳表查找。 */
+    @Override
+    public long writeEpochOf(byte[] key) {
+        return segments[segmentIndex(key)].writeEpoch;
+    }
+
     /** 段内单条应用（写锁内调用）：替换旧条目并维护内存/TTL 调度。 */
     private void applyLiveLocked(Segment segment,
                                  KeyValueEntry entry, long now) {
@@ -773,6 +795,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                     entry.version(), segmentIndex(entry.key()),
                     entry.key());
         }
+        segment.bumpWriteEpoch();
     }
 
     private static KeyValueEntry liveOrNull(Segment segment,
@@ -859,6 +882,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             segment.list.remove(key);
             removeMemory(segment, current.size());
             liveSize.decrementAndGet();
+            segment.bumpWriteEpoch();
             expiryHook.publishExpired(key);
             return true;
         } finally {
@@ -972,6 +996,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                 segment.list.remove(key);
                 removeMemory(segment, old.size());
                 liveSize.decrementAndGet();
+                segment.bumpWriteEpoch();
                 expiryHook.publishExpired(key);
             }
         } finally {
@@ -1112,6 +1137,13 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         private final SkipList list = new SkipList();
         private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
         private long bytes;
+        private long nextEpoch = 1L;
+        private volatile long writeEpoch = 1L;
+
+        void bumpWriteEpoch() {
+            // 仅在 segment.lock.writeLock() 内单写者调用：非 volatile 递增 + 单次 volatile 发布（SpotBugs 零告警）
+            writeEpoch = ++nextEpoch;
+        }
     }
 
     /** 64 段有序列表的多路归并迭代器（弱一致快照，ADR-0008）。 */
