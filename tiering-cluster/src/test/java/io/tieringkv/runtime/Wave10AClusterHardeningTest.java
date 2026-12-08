@@ -4,22 +4,37 @@ import io.tieringkv.cluster.raft.LogEntry;
 import io.tieringkv.cluster.raft.log.Durability;
 import io.tieringkv.cluster.raft.log.FileRaftLog;
 import io.tieringkv.cluster.raft.log.LogSegment;
+import io.tieringkv.cluster.rpc.RpcFrame;
+import io.tieringkv.cluster.rpc.RpcMessageType;
+import io.tieringkv.mvcc.LockRecord;
 import io.tieringkv.mvcc.LockTable;
+import io.tieringkv.mvcc.LockType;
 import io.tieringkv.mvcc.MvccStorageEngine;
 import io.tieringkv.mvcc.PrewriteExecutor;
 import io.tieringkv.mvcc.SafePoint;
+import io.tieringkv.mvcc.TimestampOracle;
 import io.tieringkv.mvcc.Transaction;
+import io.tieringkv.mvcc.TransactionMetricsRegistry;
 import io.tieringkv.mvcc.WriteType;
 import io.tieringkv.mvcc.gc.BatchGcExecutor;
 import io.tieringkv.mvcc.gc.GcConfig;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.transaction.lifecycle.TransactionLifecycleManager;
 import io.tieringkv.transaction.lifecycle.TxnLifecycleState;
+import io.tieringkv.transaction.metadata.TransactionMetadataService;
 import io.tieringkv.transaction.metadata.TransactionMetadataState;
+import io.tieringkv.transaction.metadata.TxnMetaCodec;
 import io.tieringkv.transaction.metadata.TxnMetaCommand;
 import io.tieringkv.transaction.metadata.TxnMetaEntry;
 import io.tieringkv.transaction.participant.TransactionParticipant;
+import io.tieringkv.transaction.router.DistributedTxnRouter;
+import io.tieringkv.transaction.router.LocalTxnTransport;
+import io.tieringkv.transaction.router.RegionTxnClient;
+import io.tieringkv.transaction.router.TxnParticipantClient;
+import io.tieringkv.transaction.router.TxnTransport;
 import io.tieringkv.transaction.rpc.TxnMessages;
+import io.tieringkv.transaction.rpc.TxnRpcCodec;
+import io.tieringkv.transaction.rpc.TxnRpcException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -28,6 +43,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -185,6 +205,140 @@ class Wave10AClusterHardeningTest {
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("raft log append failed");
         }
+    }
+
+    @Test
+    void parallelMultiRegion2pcPrewriteCommitAndPartialRollback(@TempDir Path dir) throws Exception {
+        MemTable mem1 = MemTable.create();
+        MemTable mem2 = MemTable.create();
+        MvccStorageEngine e1 = new MvccStorageEngine(mem1);
+        MvccStorageEngine e2 = new MvccStorageEngine(mem2);
+        LockTable l1 = new LockTable();
+        LockTable l2 = new LockTable();
+        TransactionParticipant p1 = new TransactionParticipant("r1", e1, l1, 60_000);
+        TransactionParticipant p2 = new TransactionParticipant("r2", e2, l2, 60_000);
+        LocalTxnTransport local1 = new LocalTxnTransport(p1);
+        LocalTxnTransport local2 = new LocalTxnTransport(p2);
+
+        CountDownLatch prewriteBarrier = new CountDownLatch(2);
+        CountDownLatch commitBarrier = new CountDownLatch(2);
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try (TransactionMetadataService meta = new TransactionMetadataService(
+                cmd -> CompletableFuture.completedFuture(1L), dir.resolve("meta.log"))) {
+            TxnTransport asyncBarrierTransport = (target, regionId, type, payload) ->
+                    CompletableFuture.supplyAsync(() -> {
+                        if (type == RpcMessageType.TXN_PREWRITE && prewriteBarrier.getCount() > 0) {
+                            prewriteBarrier.countDown();
+                            try {
+                                if (!prewriteBarrier.await(3, TimeUnit.SECONDS)) {
+                                    throw new IllegalStateException("prewrite was NOT parallel across regions");
+                                }
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(ie);
+                            }
+                        } else if (type == RpcMessageType.TXN_COMMIT && commitBarrier.getCount() > 0) {
+                            commitBarrier.countDown();
+                            try {
+                                if (!commitBarrier.await(3, TimeUnit.SECONDS)) {
+                                    throw new IllegalStateException("commit was NOT parallel across regions");
+                                }
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(ie);
+                            }
+                        }
+                        LocalTxnTransport delegate = "r1".equals(regionId) ? local1 : local2;
+                        return delegate.call(target, regionId, type, payload).join();
+                    }, pool);
+
+            RegionTxnClient c1 = new RegionTxnClient("r1",
+                    new TxnParticipantClient("n1", "r1", asyncBarrierTransport),
+                    k -> k.key()[0] == 'a');
+            RegionTxnClient c2 = new RegionTxnClient("r2",
+                    new TxnParticipantClient("n2", "r2", asyncBarrierTransport),
+                    k -> k.key()[0] != 'a');
+            DistributedTxnRouter router = new DistributedTxnRouter(
+                    new TimestampOracle(),
+                    k -> k.key()[0] == 'a' ? c1 : c2,
+                    List.of(c1, c2), meta, new TransactionMetricsRegistry());
+
+            // 1. 双向栅栏证明 prewrite 与 commit 均跨 Region 真正并行扇出
+            Transaction txn = router.begin();
+            txn.put(bytes("a1"), bytes("va"));
+            txn.put(bytes("b1"), bytes("vb"));
+            router.commit(txn);
+            assertThat(prewriteBarrier.getCount()).isZero();
+            assertThat(commitBarrier.getCount()).isZero();
+            assertThat(e1.latestValue(bytes("a1"))).isEqualTo(bytes("va"));
+            assertThat(e2.latestValue(bytes("b1"))).isEqualTo(bytes("vb"));
+
+            // 2. 部分 prewrite 冲突（r2 已有锁）→ r1 锁必须被确定性回滚
+            assertThat(l2.acquire(bytes("b2"), new LockRecord(
+                    bytes("b2"), "holder-txn", bytes("b2"), 1L, 60_000,
+                    LockType.WRITE, System.currentTimeMillis()))).isTrue();
+            Transaction conflicted = router.begin();
+            conflicted.put(bytes("a2"), bytes("va2"));
+            conflicted.put(bytes("b2"), bytes("vb2"));
+            assertThatThrownBy(() -> router.commit(conflicted))
+                    .isInstanceOf(TxnRpcException.class);
+            assertThat(l1.size()).isZero();
+            assertThat(e1.latestValue(bytes("a2"))).isNull();
+        } finally {
+            pool.shutdownNow();
+            mem1.close();
+            mem2.close();
+        }
+    }
+
+    @Test
+    void coordinatorRuntimeSkipsRedundantLifecycleMetadataRpcs(@TempDir Path dir) throws Exception {
+        try (MetadataRuntime.RunningMetadata meta = MetadataRuntime.startServer(Map.of(
+                "node-id", "meta-1",
+                "rpc-port", "0",
+                "data-dir", dir.resolve("meta").toString()));
+             ParticipantRuntime.RunningParticipant p1 = ParticipantRuntime.startServer(Map.of(
+                     "node-id", "p1",
+                     "region-id", "r1",
+                     "rpc-port", "0",
+                     "data-dir", dir.resolve("p1").toString()))) {
+            CoordinatorRuntime.RuntimeCoordinator coordinator =
+                    CoordinatorRuntime.RuntimeCoordinator.start(Map.of(
+                            "node-id", "gw-1",
+                            "rpc-port", "0",
+                            "metadata-node", "127.0.0.1",
+                            "metadata-port", Integer.toString(meta.boundPort()),
+                            "regions", "r1@127.0.0.1:" + p1.boundPort()));
+            try {
+                CoordinatorStorageEngine storage = new CoordinatorStorageEngine(coordinator);
+                storage.put(bytes("k-no-lc"), bytes("v-ok"));
+                assertThat(storage.get(bytes("k-no-lc"))).isEqualTo(bytes("v-ok"));
+                // 仅写入 REGISTER/PREPARE/COMMIT，不发送任何冗余 LIFECYCLE RPC
+                assertThat(meta.service().state().lifecycleSnapshot()).isEmpty();
+                assertThat(meta.service().state().size()).isEqualTo(1);
+            } finally {
+                coordinator.close();
+            }
+        }
+    }
+
+    @Test
+    void codecCachedEnumArraysRoundTripAndRejectInvalid() {
+        for (TxnMessages.Status status : TxnMessages.Status.values()) {
+            byte[] encoded = TxnRpcCodec.encodeResponse(new TxnMessages.Response(status, "msg-" + status.name()));
+            TxnMessages.Response decoded = TxnRpcCodec.decodeResponse(encoded);
+            assertThat(decoded.status()).isEqualTo(status);
+            assertThat(decoded.message()).isEqualTo("msg-" + status.name());
+        }
+        TxnMessages.Response invalidResp = TxnRpcCodec.decodeResponse(new byte[]{(byte) 200});
+        assertThat(invalidResp.status()).isEqualTo(TxnMessages.Status.ERROR);
+
+        TxnMetaCommand cmd = TxnMetaCommand.register("tx-c", bytes("pk"), 10L, Map.of());
+        byte[] encodedCmd = TxnMetaCodec.encode(cmd);
+        assertThat(TxnMetaCodec.decode(encodedCmd).type()).isEqualTo(TxnMetaCommand.Type.REGISTER);
+        encodedCmd[0] = (byte) 250;
+        assertThatThrownBy(() -> TxnMetaCodec.decode(encodedCmd))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static byte[] bytes(String value) {

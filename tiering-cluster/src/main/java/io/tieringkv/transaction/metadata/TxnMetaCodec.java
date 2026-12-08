@@ -15,6 +15,9 @@ import java.util.Map;
 /** 元数据命令编解码（ADR-0084）。 */
 public final class TxnMetaCodec {
 
+    private static final TxnMetaCommand.Type[] TYPE_VALUES =
+            TxnMetaCommand.Type.values();
+
     private TxnMetaCodec() {
     }
 
@@ -85,8 +88,12 @@ public final class TxnMetaCodec {
                 }
                 regions.put(region, mutations);
             }
+            if (type >= TYPE_VALUES.length) {
+                throw new IllegalArgumentException(
+                        "invalid metadata command type ordinal: " + type);
+            }
             return new TxnMetaCommand(
-                    TxnMetaCommand.Type.values()[type], txnId, primary,
+                    TYPE_VALUES[type], txnId, primary,
                     startTS, commitTS, decisionIndex, lifecycleState,
                     expireAtMillis, regions);
         } catch (IOException e) {

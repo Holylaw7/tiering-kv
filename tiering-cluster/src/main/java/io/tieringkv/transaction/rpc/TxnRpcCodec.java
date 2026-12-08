@@ -11,6 +11,9 @@ import java.util.List;
 /** 事务 RPC 编解码（ADR-0083）：紧凑二进制 + 长度前缀。 */
 public final class TxnRpcCodec {
 
+    private static final TxnMessages.Status[] STATUS_VALUES =
+            TxnMessages.Status.values();
+
     private TxnRpcCodec() {
     }
 
@@ -236,13 +239,12 @@ public final class TxnRpcCodec {
             return TxnMessages.Response.error("empty response");
         }
         int ordinal = payload[0] & 0xFF;
-        if (ordinal >= TxnMessages.Status.values().length) {
+        if (ordinal >= STATUS_VALUES.length) {
             return TxnMessages.Response.error("invalid status");
         }
         String message = new String(payload, 1, payload.length - 1,
                 java.nio.charset.StandardCharsets.UTF_8);
-        return new TxnMessages.Response(
-                TxnMessages.Status.values()[ordinal], message);
+        return new TxnMessages.Response(STATUS_VALUES[ordinal], message);
     }
 
     public static byte[] encodeScanResponse(List<TxnMessages.ScanEntry> entries) {

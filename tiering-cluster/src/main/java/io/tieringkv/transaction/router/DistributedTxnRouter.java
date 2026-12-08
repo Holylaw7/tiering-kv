@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -93,10 +94,11 @@ public final class DistributedTxnRouter {
             metadata.register(txn.txnId(), primaryOf(txn, byRegion),
                     txn.startTS(), byRegion).join();
         }
-        List<RegionTxnClient> prepared = new ArrayList<>();
+        List<RegionTxnClient> prepared = new ArrayList<>(regions.size());
         boolean decisionDurable = false;
         try {
-            for (RegionTxnClient region : regions) {
+            if (regions.size() == 1) {
+                RegionTxnClient region = regions.get(0);
                 long p0 = System.nanoTime();
                 TxnMessages.Response response = region.prewrite(txn,
                         byRegion.get(region.regionId())).join();
@@ -108,6 +110,37 @@ public final class DistributedTxnRouter {
                             + region.regionId() + ": " + response.message());
                 }
                 prepared.add(region);
+            } else {
+                long p0 = System.nanoTime();
+                List<CompletableFuture<TxnMessages.Response>> prewriteFutures =
+                        new ArrayList<>(regions.size());
+                for (RegionTxnClient region : regions) {
+                    prewriteFutures.add(region.prewrite(txn,
+                            byRegion.get(region.regionId())));
+                }
+                RuntimeException firstFailure = null;
+                for (int i = 0; i < regions.size(); i++) {
+                    RegionTxnClient region = regions.get(i);
+                    try {
+                        TxnMessages.Response response = prewriteFutures.get(i).join();
+                        if (response.succeeded()) {
+                            prepared.add(region);
+                        } else if (firstFailure == null) {
+                            firstFailure = new TxnRpcException("prewrite failed on "
+                                    + region.regionId() + ": " + response.message());
+                        }
+                    } catch (RuntimeException ex) {
+                        if (firstFailure == null) {
+                            firstFailure = ex;
+                        }
+                    }
+                }
+                if (metrics != null) {
+                    metrics.recordPrepare(System.nanoTime() - p0);
+                }
+                if (firstFailure != null) {
+                    throw firstFailure;
+                }
             }
             long commitTS = oracle.nextTimestamp();
             txn.markPrepared(commitTS);
@@ -116,12 +149,38 @@ public final class DistributedTxnRouter {
                 decisionDurable = true;
             }
             List<String> involvedRegions = List.copyOf(byRegion.keySet());
-            for (RegionTxnClient region : prepared) {
+            if (prepared.size() == 1) {
+                RegionTxnClient region = prepared.get(0);
                 TxnMessages.Response response = region.commit(txn, commitTS,
                         byRegion.get(region.regionId()), involvedRegions).join();
                 if (!response.succeeded()) {
                     throw new TxnRpcException("commit failed on "
                             + region.regionId() + ": " + response.message());
+                }
+            } else {
+                List<CompletableFuture<TxnMessages.Response>> commitFutures =
+                        new ArrayList<>(prepared.size());
+                for (RegionTxnClient region : prepared) {
+                    commitFutures.add(region.commit(txn, commitTS,
+                            byRegion.get(region.regionId()), involvedRegions));
+                }
+                RuntimeException firstFailure = null;
+                for (int i = 0; i < prepared.size(); i++) {
+                    RegionTxnClient region = prepared.get(i);
+                    try {
+                        TxnMessages.Response response = commitFutures.get(i).join();
+                        if (!response.succeeded() && firstFailure == null) {
+                            firstFailure = new TxnRpcException("commit failed on "
+                                    + region.regionId() + ": " + response.message());
+                        }
+                    } catch (RuntimeException ex) {
+                        if (firstFailure == null) {
+                            firstFailure = ex;
+                        }
+                    }
+                }
+                if (firstFailure != null) {
+                    throw firstFailure;
                 }
             }
             if (metadata != null) {
@@ -136,13 +195,7 @@ public final class DistributedTxnRouter {
             }
         } catch (RuntimeException e) {
             if (metadata == null || !decisionDurable) {
-                for (RegionTxnClient region : prepared) {
-                    try {
-                        region.rollback(txn).join();
-                    } catch (RuntimeException ignored) {
-                        // 回滚尽力而为；恢复阶段兜底
-                    }
-                }
+                rollbackRegionsParallel(txn, prepared);
                 if (metadata != null) {
                     try {
                         metadata.rollback(txn.txnId()).join();
@@ -166,13 +219,7 @@ public final class DistributedTxnRouter {
     public void rollback(Transaction txn) {
         Map<String, List<TxnMessages.Mutation>> byRegion =
                 regionMutations(txn);
-        for (RegionTxnClient region : regionsFor(byRegion)) {
-            try {
-                region.rollback(txn).join();
-            } catch (RuntimeException ignored) {
-                // 恢复兜底
-            }
-        }
+        rollbackRegionsParallel(txn, regionsFor(byRegion));
         if (metadata != null) {
             try {
                 metadata.rollback(txn.txnId()).join();
@@ -186,6 +233,37 @@ public final class DistributedTxnRouter {
         }
         if (metrics != null) {
             metrics.recordRollback();
+        }
+    }
+
+    private static void rollbackRegionsParallel(Transaction txn,
+                                                List<RegionTxnClient> targets) {
+        if (targets.isEmpty()) {
+            return;
+        }
+        if (targets.size() == 1) {
+            try {
+                targets.get(0).rollback(txn).join();
+            } catch (RuntimeException ignored) {
+                // 回滚尽力而为；恢复阶段兜底
+            }
+            return;
+        }
+        List<CompletableFuture<TxnMessages.Response>> futures =
+                new ArrayList<>(targets.size());
+        for (RegionTxnClient region : targets) {
+            try {
+                futures.add(region.rollback(txn));
+            } catch (RuntimeException ignored) {
+                // 同步提交阶段异常不阻断其他 Region 回滚
+            }
+        }
+        for (CompletableFuture<TxnMessages.Response> future : futures) {
+            try {
+                future.join();
+            } catch (RuntimeException ignored) {
+                // 回滚尽力而为；恢复阶段兜底
+            }
         }
     }
 
