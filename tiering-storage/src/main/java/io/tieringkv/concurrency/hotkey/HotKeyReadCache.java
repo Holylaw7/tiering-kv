@@ -188,8 +188,17 @@ public final class HotKeyReadCache {
     }
 
     public void invalidate(byte[] key) {
-        localInvalidationEpochs.incrementAndGet(stripeOf(key));
-        if (!cache.isEmpty()) {
+        invalidateCacheOnly(key);
+        detector.invalidate(key);
+    }
+
+    /** 仅失效本地缓存与在途合并（写前调用，避免写前/写后双次重置 HeavyKeeper）。 */
+    void invalidateCacheOnly(byte[] key) {
+        boolean hasCache = !cache.isEmpty();
+        if (hasCache || !epochInFlight.isEmpty()) {
+            localInvalidationEpochs.incrementAndGet(stripeOf(key));
+        }
+        if (hasCache) {
             HotKeyBytes lookup = HotKeyBytes.borrowLookup(key);
             try {
                 cache.remove(lookup);
@@ -197,7 +206,6 @@ public final class HotKeyReadCache {
                 lookup.release();
             }
         }
-        detector.invalidate(key);
     }
 
     private CachedValue getCached(byte[] key) {
