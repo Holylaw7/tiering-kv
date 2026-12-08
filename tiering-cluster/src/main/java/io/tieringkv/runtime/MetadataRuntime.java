@@ -86,6 +86,13 @@ public final class MetadataRuntime {
                                 RpcMessageType.TXN_TSO_RESPONSE,
                                 TxnRpcCodec.encodeTsoResponse(ts));
                     }
+                    if (request.type() == RpcMessageType.TXN_TSO_BATCH) {
+                        int count = TxnRpcCodec.decodeTsoBatchRequest(payload);
+                        long baseTs = tso.allocateBatch(count);
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_TSO_BATCH_RESPONSE,
+                                TxnRpcCodec.encodeTsoBatchResponse(baseTs, count));
+                    }
                     if (request.type() == RpcMessageType.TXN_PITR_FLUSH) {
                         if (activeArchiver == null) {
                             return new RpcFrame(request.requestId(),
@@ -110,7 +117,8 @@ public final class MetadataRuntime {
                     }
                     if (request.type() != RpcMessageType.TXN_METADATA) {
                         throw new IllegalArgumentException(
-                                "expected TXN_METADATA, TXN_TSO or TXN_PITR_FLUSH, got " + request.type());
+                                "expected TXN_METADATA, TXN_TSO, TXN_TSO_BATCH or TXN_PITR_FLUSH, got "
+                                        + request.type());
                     }
                     TxnMetaCommand cmd = TxnMetaCodec.decode(payload);
                     activeService.applyLocal(cmd);
@@ -173,13 +181,22 @@ public final class MetadataRuntime {
         }
 
         synchronized long allocateOne() {
-            long ts = clock.now();
-            if (ts <= lastAllocated) {
-                ts = lastAllocated + 1L;
-                clock.update(ts);
+            return allocateBatch(1);
+        }
+
+        /**
+         * 批量分配连续单调时间戳区间 {@code [base, base + count - 1]}（Wave 10B / ADR-0395）：
+         * 仅服务于服务端/网关同时在途等待者，区间上界触及安全窗前同步持久化 {@code persistedCeiling}。
+         */
+        synchronized long allocateBatch(int count) {
+            int n = Math.max(1, Math.min(4096, count));
+            long base = clock.now();
+            if (base <= lastAllocated) {
+                base = lastAllocated + 1L;
             }
-            if (ts >= persistedCeiling) {
-                long nextCeiling = ts + TSO_PERSIST_WINDOW_HLC;
+            long last = base + n - 1L;
+            if (last >= persistedCeiling) {
+                long nextCeiling = last + TSO_PERSIST_WINDOW_HLC;
                 try {
                     persistCeiling(stateFile, nextCeiling);
                 } catch (IOException ex) {
@@ -187,8 +204,9 @@ public final class MetadataRuntime {
                 }
                 persistedCeiling = nextCeiling;
             }
-            lastAllocated = ts;
-            return ts;
+            clock.update(last);
+            lastAllocated = last;
+            return base;
         }
 
         synchronized long lastAllocated() {

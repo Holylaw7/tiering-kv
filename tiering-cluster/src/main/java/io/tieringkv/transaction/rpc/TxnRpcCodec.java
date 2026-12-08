@@ -347,6 +347,101 @@ public final class TxnRpcCodec {
         }
     }
 
+    /** 编码单 Region 1PC 原子提交请求（Wave 10B / ADR-0395）。 */
+    public static byte[] encodeCommit1Pc(TxnMessages.Commit1Pc request) {
+        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream(128);
+             DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeUTF(request.txnId());
+            out.writeLong(request.ts());
+            out.writeLong(request.regionEpoch());
+            out.writeShort(request.mutations().size());
+            for (TxnMessages.Mutation mutation : request.mutations()) {
+                writeBytes(out, mutation.key());
+                writeNullable(out, mutation.value());
+                out.writeBoolean(mutation.deleted());
+            }
+            out.flush();
+            return bytes.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** 解码单 Region 1PC 原子提交请求（Wave 10B / ADR-0395）。 */
+    public static TxnMessages.Commit1Pc decodeCommit1Pc(byte[] payload) {
+        try (DataInputStream in = new DataInputStream(
+                new ByteArrayInputStream(payload))) {
+            String txnId = in.readUTF();
+            long ts = in.readLong();
+            long regionEpoch = in.readLong();
+            int count = in.readUnsignedShort();
+            List<TxnMessages.Mutation> mutations = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                byte[] key = readBytes(in);
+                byte[] value = readNullable(in);
+                boolean deleted = in.readBoolean();
+                mutations.add(new TxnMessages.Mutation(key, value, deleted));
+            }
+            return new TxnMessages.Commit1Pc(txnId, ts, regionEpoch, mutations);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** 编码在途 TSO 批合请求（4 字节大端计数）。 */
+    public static byte[] encodeTsoBatchRequest(int count) {
+        byte[] bytes = new byte[4];
+        bytes[0] = (byte) (count >>> 24);
+        bytes[1] = (byte) (count >>> 16);
+        bytes[2] = (byte) (count >>> 8);
+        bytes[3] = (byte) count;
+        return bytes;
+    }
+
+    /** 解码在途 TSO 批合请求。 */
+    public static int decodeTsoBatchRequest(byte[] payload) {
+        if (payload == null || payload.length < 4) {
+            return 1;
+        }
+        int count = ((payload[0] & 0xFF) << 24)
+                | ((payload[1] & 0xFF) << 16)
+                | ((payload[2] & 0xFF) << 8)
+                | (payload[3] & 0xFF);
+        return Math.max(1, Math.min(4096, count));
+    }
+
+    /** 编码在途 TSO 批合响应（12 字节大端 baseTs + count）。 */
+    public static byte[] encodeTsoBatchResponse(long baseTs, int count) {
+        byte[] bytes = new byte[12];
+        for (int i = 0; i < 8; i++) {
+            bytes[i] = (byte) (baseTs >>> (56 - i * 8));
+        }
+        bytes[8] = (byte) (count >>> 24);
+        bytes[9] = (byte) (count >>> 16);
+        bytes[10] = (byte) (count >>> 8);
+        bytes[11] = (byte) count;
+        return bytes;
+    }
+
+    /** 解码在途 TSO 批合响应。 */
+    public static TxnMessages.TsoBatch decodeTsoBatchResponse(byte[] payload) {
+        if (payload == null || payload.length < 12) {
+            throw new IllegalArgumentException("invalid TSO batch response payload length");
+        }
+        long baseTs = 0L;
+        for (int i = 0; i < 8; i++) {
+            baseTs = (baseTs << 8) | (payload[i] & 0xFFL);
+        }
+        int count = ((payload[8] & 0xFF) << 24)
+                | ((payload[9] & 0xFF) << 16)
+                | ((payload[10] & 0xFF) << 8)
+                | (payload[11] & 0xFF);
+        if (count <= 0) {
+            throw new IllegalArgumentException("invalid TSO batch count: " + count);
+        }
+        return new TxnMessages.TsoBatch(baseTs, count);
+    }
+
     /** 将 CheckpointReceipt 编码为响应消息文本（key=value 换行格式）。 */
     public static String encodeCheckpointReceiptMessage(TxnMessages.CheckpointReceipt receipt) {
         StringBuilder sb = new StringBuilder(256);

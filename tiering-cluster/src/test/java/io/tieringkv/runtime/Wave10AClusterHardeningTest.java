@@ -308,7 +308,8 @@ class Wave10AClusterHardeningTest {
                             "rpc-port", "0",
                             "metadata-node", "127.0.0.1",
                             "metadata-port", Integer.toString(meta.boundPort()),
-                            "regions", "r1@127.0.0.1:" + p1.boundPort()));
+                            "regions", "r1@127.0.0.1:" + p1.boundPort(),
+                            "one-phase-commit", "false"));
             try {
                 CoordinatorStorageEngine storage = new CoordinatorStorageEngine(coordinator);
                 storage.put(bytes("k-no-lc"), bytes("v-ok"));

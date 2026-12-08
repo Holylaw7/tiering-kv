@@ -47,7 +47,8 @@ services:
       - --data-dir
       - /data
     volumes:
-      - txn-participant-a:/data
+      # ADR-0350 + ADR-0395：设置 TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT 时 bind 真实块设备验 1PC 落盘故障
+      - ${TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT:-txn-participant-a}:/data
     networks:
       - txn-cluster
 
@@ -71,7 +72,7 @@ services:
       - --data-dir
       - /data
     volumes:
-      - txn-participant-b:/data
+      - ${TIERINGKV_PARTICIPANT_B_BLOCK_MOUNT:-txn-participant-b}:/data
     networks:
       - txn-cluster
 

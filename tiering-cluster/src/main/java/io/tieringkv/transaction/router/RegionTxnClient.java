@@ -53,6 +53,14 @@ public final class RegionTxnClient {
                 mutations, involvedRegions));
     }
 
+    /** 单 Region 1PC 原子提交（Wave 10B / ADR-0395）。 */
+    public CompletableFuture<TxnMessages.Response> commit1pc(
+            String txnId, long ts, long regionEpoch,
+            List<TxnMessages.Mutation> mutations) {
+        return client.commit1pc(new TxnMessages.Commit1Pc(
+                txnId, ts, regionEpoch, mutations));
+    }
+
     public CompletableFuture<TxnMessages.Response> rollback(Transaction txn) {
         return client.rollback(new TxnMessages.Rollback(txn.txnId(),
                 txn.startTS(), txn.primaryKeyOr(new byte[]{0})));

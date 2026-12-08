@@ -1,5 +1,6 @@
 package io.tieringkv.runtime;
 
+import io.tieringkv.cluster.sharding.HashSlotRouter;
 import io.tieringkv.distributed.harness.RespClient;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -8,20 +9,22 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * 容器级磁盘故障闭环（ADR-0350 / TD-046/049）：仅 Linux +
- * TIERINGKV_CONTAINER_CHAOS=true 时运行（CI Runner），本地跳过。
+ * 容器级磁盘故障闭环（ADR-0350 + ADR-0395 Wave 10B 双磁盘故障覆盖）：
+ * 仅 Linux + TIERINGKV_CONTAINER_CHAOS=true 时运行（CI Runner），本地跳过。
  *
- * <p>前置：block-device-chaos.sh 已把 loop 设备 bind 为 txn-meta
- * 容器 /data，事务栈已启动（gateway 127.0.0.1:6379）。
- * TIERINGKV_BLOCK_EXPECT=failure：只读故障期 SET 必须失败
- * （EROFS 任何写失败，不静默成功；disk-full 对已有块内小追加
- * 合法成功，由 CI probe 断言新分配失败）；
- * =recovered：恢复期 SET/GET 必须成功（有界重试吸收 Raft 恢复）。
+ * <p>覆盖双阶段真实块设备故障：
+ * <ul>
+ *   <li>Phase A（{@code txn-meta:/data} 挂载只读块设备）：校验 TSO/单键 SET 与跨 Region 2PC MSET 必须失败；</li>
+ *   <li>Phase B（{@code txn-participant-a:/data} 挂载只读块设备、{@code txn-meta} 保持健康）：
+ *       校验归属 r1（{@code slot % 2 == 0}）的单 Region 1PC SET 必须因 RegionCommitLog EROFS 失败，
+ *       恢复 rw 后 SET/GET 正常。</li>
+ * </ul>
  */
 @Tag("container")
 @EnabledOnOs(OS.LINUX)
@@ -46,6 +49,17 @@ class RealContainerDiskChaosTest {
                 "TIERINGKV_BLOCK_EXPECT", "recovered");
     }
 
+    /** 查找哈希槽位满足 {@code slot % 2 == targetMod} 的确定性测试键。 */
+    static String keyForRegionParity(String prefix, int targetMod) {
+        for (int i = 0; i < 10_000; i++) {
+            String candidate = prefix + "-" + i;
+            if ((HashSlotRouter.slot(candidate.getBytes(StandardCharsets.UTF_8)) & 1) == targetMod) {
+                return candidate;
+            }
+        }
+        throw new IllegalStateException("unable to find key for parity " + targetMod);
+    }
+
     @Test
     void setMustFailUnderDiskFault() {
         assertThat(expectedMode()).isEqualTo("failure");
@@ -54,6 +68,33 @@ class RealContainerDiskChaosTest {
                     gatewayHost(), gatewayPort())) {
                 client.setTimeout(IO_TIMEOUT_MILLIS);
                 client.put("disk-fault-key", "v");
+            }
+        }).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    void crossRegionMsetMustFailUnderDiskFault() {
+        assertThat(expectedMode()).isEqualTo("failure");
+        String keyR1 = keyForRegionParity("disk-fault-2pc-r1", 0);
+        String keyR2 = keyForRegionParity("disk-fault-2pc-r2", 1);
+        assertThatThrownBy(() -> {
+            try (RespClient client = new RespClient(
+                    gatewayHost(), gatewayPort())) {
+                client.setTimeout(IO_TIMEOUT_MILLIS);
+                client.mset(keyR1, "v1", keyR2, "v2");
+            }
+        }).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    void singleRegion1pcSetMustFailUnderParticipantDiskFault() {
+        assertThat(expectedMode()).isEqualTo("failure");
+        String keyR1 = keyForRegionParity("disk-fault-1pc-r1", 0);
+        assertThatThrownBy(() -> {
+            try (RespClient client = new RespClient(
+                    gatewayHost(), gatewayPort())) {
+                client.setTimeout(IO_TIMEOUT_MILLIS);
+                client.put(keyR1, "v-1pc-ro");
             }
         }).isInstanceOf(IOException.class);
     }
@@ -72,7 +113,8 @@ class RealContainerDiskChaosTest {
                 assertThat(client.get(key)).isEqualTo("v" + attempt);
                 succeeded++;
             } catch (IOException e) {
-                last = e; // 恢复期 Raft/元数据就绪可能仍需短暂重试
+                last = e; // 恢复期 Raft/元数据/Participant 重启就绪可能仍需短暂重试
+                Thread.sleep(300L);
             }
         }
         if (succeeded < 3 && last != null) {

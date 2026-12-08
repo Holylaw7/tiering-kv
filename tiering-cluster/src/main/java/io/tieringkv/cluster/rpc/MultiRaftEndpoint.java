@@ -254,7 +254,8 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         if (type == RpcMessageType.TXN_CHECKPOINT
                 || type == RpcMessageType.TXN_PITR_FLUSH
                 || type == RpcMessageType.TXN_METADATA
-                || type == RpcMessageType.TXN_COMMIT) {
+                || type == RpcMessageType.TXN_COMMIT
+                || type == RpcMessageType.TXN_COMMIT_1PC) {
             return CompletableFuture.supplyAsync(() -> {
                 try {
                     return handle(frame);
