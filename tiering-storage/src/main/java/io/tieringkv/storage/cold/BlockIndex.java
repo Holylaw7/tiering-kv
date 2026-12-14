@@ -73,6 +73,11 @@ public final class BlockIndex {
 
     /** 定位最接近且 firstKey <= key 的块；key 小于首块时返回首块。 */
     public IndexEntry findBlock(byte[] key) {
+        return entries.get(findBlockIndex(key));
+    }
+
+    /** 定位最接近且 firstKey <= key 的块下标（供 {@link SSTableReader} 零分配索引预建 {@code CacheKey}）。 */
+    int findBlockIndex(byte[] key) {
         int low = 0;
         int high = entries.size() - 1;
         int answer = 0;
@@ -85,7 +90,7 @@ public final class BlockIndex {
                 high = mid - 1;
             }
         }
-        return entries.get(answer);
+        return answer;
     }
 
     public List<IndexEntry> entries() {

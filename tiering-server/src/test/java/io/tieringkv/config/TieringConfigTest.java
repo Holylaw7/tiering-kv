@@ -1,6 +1,7 @@
 package io.tieringkv.config;
 
 import io.tieringkv.storage.VectorIndexSyncStorageEngine;
+import io.tieringkv.storage.cold.SstableFormatOptions;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.types.MultiModelCodec;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
@@ -172,5 +173,45 @@ class TieringConfigTest {
         int rehydrated = restoredSync.rehydrateFromStorage();
         assertThat(rehydrated).isEqualTo(2);
         assertThat(restored.size()).isEqualTo(2);
+    }
+
+    @Test
+    void loadsSstableFormatConfigAndHonorsSyspropKillSwitchOverYaml() throws Exception {
+        Path v2Yaml = dir.resolve("sstable-v2.yaml");
+        Files.writeString(v2Yaml, """
+                storage:
+                  data-dir: ./data
+                  sstable-format-version: 2
+                  sstable-compression: lz4
+                  sstable-restart-interval: 8
+                """);
+        TieringConfig cfg = TieringConfig.load(v2Yaml);
+        cfg.validate();
+        assertThat(cfg.storage().sstableFormatOptions()).isEqualTo(SstableFormatOptions.v2());
+        assertThat(cfg.describe()).contains("storage.sstable-format=v2", "storage.sstable-compression=lz4");
+
+        // ADR-0397 红线 1：JVM -D 紧急开关必须压过 YAML 中的 sstable-format-version: 2
+        String prev = System.getProperty(SstableFormatOptions.SYSPROP_FORMAT);
+        System.setProperty(SstableFormatOptions.SYSPROP_FORMAT, "v1");
+        try {
+            TieringConfig overridden = TieringConfig.load(v2Yaml);
+            overridden.validate();
+            assertThat(overridden.storage().sstableFormatOptions()).isEqualTo(SstableFormatOptions.v1());
+            assertThat(overridden.describe()).contains("storage.sstable-format=v1");
+        } finally {
+            if (prev == null) {
+                System.clearProperty(SstableFormatOptions.SYSPROP_FORMAT);
+            } else {
+                System.setProperty(SstableFormatOptions.SYSPROP_FORMAT, prev);
+            }
+        }
+
+        Path invalidYaml = dir.resolve("sstable-bad.yaml");
+        Files.writeString(invalidYaml, """
+                storage:
+                  sstable-compression: zstd
+                """);
+        TieringConfig bad = TieringConfig.load(invalidYaml);
+        assertThatThrownBy(bad::validate).isInstanceOf(IllegalArgumentException.class);
     }
 }
