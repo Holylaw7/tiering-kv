@@ -4,14 +4,18 @@ import io.tieringkv.execution.BatchableShardTask;
 import io.tieringkv.execution.CommandExecutor;
 import io.tieringkv.execution.KeyShardExecutor;
 import io.tieringkv.observability.SlowLog;
+import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespInteger;
+import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.security.AclPolicy;
 import io.tieringkv.session.ConnectionContext;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.WriteOp;
+import io.tieringkv.storage.types.TypedValueCodec;
+import io.tieringkv.storage.types.ValueType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -19,6 +23,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.Locale;
 import java.util.function.BiConsumer;
 
@@ -47,6 +52,7 @@ public final class CommandEngine {
     private final java.util.function.BooleanSupplier memoryPressure;
     private final AclPolicy aclPolicy;
     private final SlowLog slowLog;
+    private final boolean standardGet;
     private final boolean standardSet;
     private final boolean standardDel;
 
@@ -97,6 +103,7 @@ public final class CommandEngine {
         this.memoryPressure = memoryPressure;
         this.aclPolicy = aclPolicy;
         this.slowLog = slowLog;
+        this.standardGet = registry.find("get") instanceof GetCommand;
         this.standardSet = registry.find("set") instanceof SetCommand;
         this.standardDel = registry.find("del") instanceof DelCommand;
     }
@@ -216,6 +223,13 @@ public final class CommandEngine {
             executeBlockingPopAsync(command, captured, callback);
             return;
         }
+        if (standardGet
+                && storage.supportsAsyncGet()
+                && (captured == null || !captured.inMulti())
+                && isAsyncGetCandidate(command)
+                && tryExecuteAsyncGet(command, captured, callback)) {
+            return;
+        }
         byte[] key = command.args().isEmpty()
                 ? COMMAND_KEYS.computeIfAbsent(
                         command.name(),
@@ -247,6 +261,108 @@ public final class CommandEngine {
         }
         if (!submitted) {
             callback.accept(new RespError("ERR server busy or shutting down"), null);
+        }
+    }
+
+    private static boolean isAsyncGetCandidate(RespCommand command) {
+        if (command.args().size() != 1) {
+            return false;
+        }
+        String raw = command.name();
+        return "get".equals(raw) || "GET".equals(raw) || "get".equalsIgnoreCase(raw);
+    }
+
+    /**
+     * Gateway 无冲突异步读直通路径（Wave 11A / ADR-0399 + Round 2 零 Future 回调调优）：
+     * <ul>
+     *   <li>同步完成 ACL 校验；</li>
+     *   <li>经 {@link CommandExecutor#tryAcquireAsyncRead(byte[])} 占领空闲条带与全局许可；</li>
+     *   <li>单回调对象内置 {@link AtomicIntegerFieldUpdater}，保证无论同步抛异常、返回 null、
+     *       异常完成还是正常完成，{@link CommandExecutor#releaseAsyncRead(int)} 严格恰好执行一次，
+     *       同时免除每请求 {@code CompletableFuture}/{@code AtomicBoolean}/Lambda 分配。</li>
+     * </ul>
+     */
+    private boolean tryExecuteAsyncGet(RespCommand command,
+                                       ConnectionContext captured,
+                                       BiConsumer<RespValue, Throwable> callback) {
+        if (aclPolicy != null) {
+            String user = captured == null ? null : captured.authenticatedUser();
+            String denied = aclPolicy.authorize(user, command.name(), command.args());
+            if (denied != null) {
+                callback.accept(new RespError(denied), null);
+                return true;
+            }
+        }
+        byte[] key = command.args().get(0);
+        int stripe = executor.tryAcquireAsyncRead(key);
+        if (stripe < 0) {
+            return false;
+        }
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        AsyncGetCallback completion = new AsyncGetCallback(stripe, startNanos, command, callback);
+        try {
+            storage.getAsync(key, completion);
+        } catch (Throwable syncError) {
+            completion.onFailureOnce(syncError);
+        }
+        return true;
+    }
+
+    private static final AtomicIntegerFieldUpdater<AsyncGetCallback> ASYNC_GET_RELEASED =
+            AtomicIntegerFieldUpdater.newUpdater(AsyncGetCallback.class, "released");
+
+    private final class AsyncGetCallback implements BiConsumer<byte[], Throwable> {
+        private final int stripe;
+        private final long startNanos;
+        private final RespCommand command;
+        private final BiConsumer<RespValue, Throwable> downstream;
+        volatile int released;
+
+        AsyncGetCallback(int stripe,
+                         long startNanos,
+                         RespCommand command,
+                         BiConsumer<RespValue, Throwable> downstream) {
+            this.stripe = stripe;
+            this.startNanos = startNanos;
+            this.command = command;
+            this.downstream = downstream;
+        }
+
+        private boolean claimRelease() {
+            if (ASYNC_GET_RELEASED.compareAndSet(this, 0, 1)) {
+                executor.releaseAsyncRead(stripe);
+                return true;
+            }
+            return false;
+        }
+
+        void onFailureOnce(Throwable error) {
+            if (claimRelease()) {
+                downstream.accept(null, error);
+            }
+        }
+
+        @Override
+        public void accept(byte[] value, Throwable error) {
+            if (!claimRelease()) {
+                return;
+            }
+            if (slowLog != null) {
+                slowLog.record("get", command.args(), System.nanoTime() - startNanos);
+            }
+            if (error != null) {
+                downstream.accept(null, error);
+                return;
+            }
+            if (value == null) {
+                downstream.accept(RespNull.BULK_STRING, null);
+                return;
+            }
+            if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
+                downstream.accept(TypeSupport.wrongType(), null);
+                return;
+            }
+            downstream.accept(new RespBulkString(value), null);
         }
     }
 

@@ -134,7 +134,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         context = new ConnectionContext();
         batcher = new ResponseBatcher(
                 new ResponseBuffer(ctx.alloc()), 64,
-                ctx::writeAndFlush);
+                buf -> ctx.writeAndFlush(buf, ctx.voidPromise()));
     }
 
     @Override

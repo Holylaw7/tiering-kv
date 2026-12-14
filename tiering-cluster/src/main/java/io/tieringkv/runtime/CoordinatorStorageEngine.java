@@ -11,7 +11,6 @@ import io.tieringkv.transaction.router.RegionTxnClient;
 import io.tieringkv.transaction.rpc.TxnMessages;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -22,6 +21,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 /**
  * 分布式事务网关存储适配器（v6.1.0 A1）：将标准 {@link StorageEngine} 操作桥接到
@@ -33,10 +33,16 @@ public final class CoordinatorStorageEngine implements StorageEngine {
 
     private final RuntimeCoordinator coordinator;
     private final ClusterSnapshotCoordinator snapshotCoordinator;
+    private final boolean asyncGetEnabled;
 
     public CoordinatorStorageEngine(RuntimeCoordinator coordinator) {
+        this(coordinator, true);
+    }
+
+    public CoordinatorStorageEngine(RuntimeCoordinator coordinator, boolean asyncGetEnabled) {
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
         this.snapshotCoordinator = new ClusterSnapshotCoordinator(coordinator);
+        this.asyncGetEnabled = asyncGetEnabled;
     }
 
     @Override
@@ -59,11 +65,22 @@ public final class CoordinatorStorageEngine implements StorageEngine {
 
     @Override
     public byte[] get(byte[] key) {
-        TxnMessages.Response response = coordinator.regionFor(key).get(key).join();
-        if (response.succeeded() && response.message() != null && !response.message().isEmpty()) {
-            return response.message().getBytes(StandardCharsets.UTF_8);
-        }
-        return null;
+        return coordinator.regionFor(key).getRaw(key).join();
+    }
+
+    @Override
+    public boolean supportsAsyncGet() {
+        return asyncGetEnabled;
+    }
+
+    @Override
+    public CompletableFuture<byte[]> getAsync(byte[] key) {
+        return coordinator.regionFor(key).getRaw(key);
+    }
+
+    @Override
+    public void getAsync(byte[] key, BiConsumer<byte[], Throwable> callback) {
+        coordinator.regionFor(key).getRawAsync(key, callback);
     }
 
     @Override

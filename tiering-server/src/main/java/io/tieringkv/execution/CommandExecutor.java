@@ -17,6 +17,19 @@ public interface CommandExecutor extends AutoCloseable {
         return false;
     }
 
+    /**
+     * 尝试以无冲突异步读方式占领 {@code key} 对应条带（Wave 11A / ADR-0399）：
+     * 仅当目标条带无在途或排队任务且未触及全局并发/队列背压上限时返回非负条带令牌；
+     * 否则返回 {@code -1}，调用方无缝回落 {@link #submit(byte[], Runnable)} 保持严格同键 FIFO。
+     */
+    default int tryAcquireAsyncRead(byte[] key) {
+        return -1;
+    }
+
+    /** 释放 {@link #tryAcquireAsyncRead(byte[])} 返回的条带读令牌，并在归零时唤醒等待中的条带写任务。 */
+    default void releaseAsyncRead(int stripe) {
+    }
+
     @Override
     void close();
 }

@@ -4,10 +4,13 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.ServerChannel;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollServerSocketChannel;
+import io.netty.channel.epoll.EpollSocketChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.incubator.channel.uring.IOUring;
 import io.netty.incubator.channel.uring.IOUringServerSocketChannel;
+import io.netty.incubator.channel.uring.IOUringSocketChannel;
 import io.tieringkv.command.CommandEngine;
 import io.tieringkv.command.CommandRegistry;
 import io.tieringkv.config.ServerConfig;
@@ -319,6 +322,56 @@ class NettyTransportFactoryTest {
         assertThat(NettyTransportFactory.sanitizeSingleLine(longMsg))
                 .hasSize(180)
                 .endsWith("...");
+    }
+
+    @Test
+    void opensClientTransportWithModeOverrideAndTwoStageFallback() {
+        StubTransportSupport stub = new StubTransportSupport();
+        stub.epollAvailable = true;
+        stub.ioUringAvailable = true;
+        NettyTransportFactory.setSupportForTest(stub);
+
+        // auto 默认走 epoll 客户端通道
+        NettyTransportFactory.ClientTransport autoClient = NettyTransportFactory.openClientTransport(1);
+        try {
+            assertThat(autoClient.resolution().active()).isEqualTo(NettyTransportFactory.TransportKind.EPOLL);
+            assertThat(autoClient.channelClass()).isEqualTo(EpollSocketChannel.class);
+            assertThat(NettyTransportFactory.clientChannelClass()).isEqualTo(EpollSocketChannel.class);
+        } finally {
+            autoClient.workerGroup().shutdownGracefully().syncUninterruptibly();
+        }
+
+        // 显式模式覆盖 nio 压过全局 auto/epoll
+        NettyTransportFactory.ClientTransport nioOverride = NettyTransportFactory.openClientTransport(1, "nio");
+        try {
+            assertThat(nioOverride.resolution().active()).isEqualTo(NettyTransportFactory.TransportKind.NIO);
+            assertThat(nioOverride.resolution().degraded()).isFalse();
+            assertThat(nioOverride.channelClass()).isEqualTo(NioSocketChannel.class);
+        } finally {
+            nioOverride.workerGroup().shutdownGracefully().syncUninterruptibly();
+        }
+
+        // 显式 io_uring 在运行期双失败后逐级安全回退至 NIO
+        NettyTransportFactory.resetForTest();
+        StubTransportSupport failing = new StubTransportSupport();
+        failing.ioUringAvailable = true;
+        failing.epollAvailable = true;
+        failing.ioUringFactory = threads -> {
+            throw new IllegalStateException("io_uring blocked");
+        };
+        failing.epollFactory = threads -> {
+            throw new IllegalStateException("epoll blocked");
+        };
+        NettyTransportFactory.setSupportForTest(failing);
+        NettyTransportFactory.ClientTransport fallback = NettyTransportFactory.openClientTransport(1, "io_uring");
+        try {
+            assertThat(fallback.resolution().active()).isEqualTo(NettyTransportFactory.TransportKind.NIO);
+            assertThat(fallback.resolution().degraded()).isTrue();
+            assertThat(fallback.channelClass()).isEqualTo(NioSocketChannel.class);
+            assertThat(fallback.resolution().fallbackReason()).contains("io_uring and epoll initialization failed");
+        } finally {
+            fallback.workerGroup().shutdownGracefully().syncUninterruptibly();
+        }
     }
 
     private static final class StubTransportSupport implements NettyTransportFactory.TransportSupport {
