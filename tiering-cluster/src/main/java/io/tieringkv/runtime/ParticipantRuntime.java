@@ -1,6 +1,7 @@
 package io.tieringkv.runtime;
 
 import io.tieringkv.cluster.rpc.MultiRaftEndpoint;
+import io.tieringkv.cluster.wal.ClusterWalPreallocator;
 import io.tieringkv.mvcc.LockRecord;
 import io.tieringkv.mvcc.LockTable;
 import io.tieringkv.mvcc.MvccGcManager;
@@ -101,7 +102,9 @@ public final class ParticipantRuntime {
                 restored = loaded.entries().size();
                 snapshotSafeTs = loaded.safeTs();
             }
-            commitLog = RegionCommitLog.open(commitLogDir, regionId);
+            ClusterWalPreallocator.PreallocConfig walPreallocConfig =
+                    ClusterWalPreallocator.PreallocConfig.resolve(options, System::getProperty, System::getenv);
+            commitLog = RegionCommitLog.open(commitLogDir, regionId, walPreallocConfig);
             int replayedTxns = commitLog.replayAfter(snapshotSafeTs, engine);
             if (replayedTxns > 0) {
                 log.info("ParticipantRuntime {} region={} replayed {} committed txns from commitlog after safeTs={}",
