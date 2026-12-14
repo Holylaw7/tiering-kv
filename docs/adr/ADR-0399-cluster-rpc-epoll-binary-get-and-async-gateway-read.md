@@ -1,6 +1,6 @@
 # ADR-0399: 集群内部 RPC 栈现代化（Epoll + 单 Future + 零克隆帧）、`TXN_GET` 二进制安全修复与 Gateway 无冲突异步读直通（`v7.2.0` Wave 11A）
 
-- **状态**：Accepted（Tech Lead 评审 GO，三项权衡拍板 **`1 / 1 / 1`**，按 5 个原子提交在 `feat/v7.2-wave11a-rpc-epoll-binary-get-async-read` 实施）
+- **状态**：Implemented & Verified（Tech Lead 评审 GO `1 / 1 / 1`，3 轮交替 A/B + 4-JVM JFR 实测 `CL_GET c=64 P=8 = 344.7K ops/s (3.98×)`、单操作 Gateway 分配 `-73.6%`，待批准 `--no-ff` 合入 `develop`）
 - **日期**：2026-12-14
 - **版本目标**：`v7.2.0` — Wave 11A（三波规划第一顺位：集群 RPC 与读路径现代化 + 数据正确性 Bug 修复）
 - **关联决策**：[ADR-0041](ADR-0041-netty-rpc-transport.md)（Netty RPC）、[ADR-0083](ADR-0083-distributed-txn-rpc.md)（事务 RPC）、[ADR-0110](ADR-0110-rbac-gateway-rpc.md)（RBAC 守卫）、[ADR-0276](ADR-0276-typed-value-codec.md)（`TypedValueCodec`）、[ADR-0379](ADR-0379-netty-io-uring-transport.md)（`NettyTransportFactory`）、[ADR-0394](ADR-0394-cluster-hardening-2pc-parallel-and-fdatasync.md)（`BoundedVirtualKeyExecutor`）、[ADR-0398](ADR-0398-cross-region-2pc-presumed-abort-and-async-finalize.md)（Wave 10E 2PC 收官）
@@ -218,6 +218,14 @@
   - **并发顺序与响应保序**：`CommandHandler` 的 `ResponseSequencer` 仍在客户端 EventLoop 按 `sequence` 严格保序回写，`CommandHandler` 零需修改！
 - **`GatewayRuntime` 默认 `maxInFlight` 提升**：
   - 将 `GatewayRuntime` 默认并发许可由 `256` 提升至 `1024`（仍支持 `--gateway-max-inflight` / `TIERING_GATEWAY_MAX_INFLIGHT` 覆盖，上界 `MAX_INFLIGHT_LIMIT = 4096`），让 `c=64, P=8`（512 在途）全程停留在无阻塞异步直通路径。
+
+### 3.5 Round 2 JFR 闭环调优定稿补充（`a7144871`）
+
+经 Round 1 JFR 归因与并发证伪验证，最终落地代码同步包含以下 4 项定稿增强：
+1. **`BoundedVirtualKeyExecutor.drainStripe` ABA 竞态修复（`b8654011`）**：引入栈局部 `handedOff` 权柄标记，禁止正常退出解锁后在 `finally` 中二次覆盖 `lane.scheduled = false`，消除极窄窗口下新进写任务被异步读越过的风险。
+2. **全链路零 `CompletableFuture` 回调热路径**：`StorageEngine.getAsync(key, cb)` → `CoordinatorStorageEngine` → `RegionTxnClient.getRawAsync` → `TxnParticipantClient.getRawAsync` → `RpcTxnTransport.callAsync` → `MultiRaftEndpoint.callTxnAsync` → `RpcClient.callAsync`；`CommandEngine` 以单个内置 `AtomicIntegerFieldUpdater` 的 `AsyncGetCallback` 替代 `CompletableFuture` + `AtomicBoolean` + Lambda，守住红线 ① 严格恰好释放一次。
+3. **零拷贝信封前缀与免 `String` 路由**：`RpcFrame.wrapOwnedWithPrefix` 由 `RpcCodec.Encoder` 直接顺序写出缓存的 `[4B idLen][groupId UTF-8]` 前缀与原始 `key` 载荷；接收端 `MultiRaftEndpoint.resolveGroupId` 优先匹配已注册组 UTF-8 字节表免除每请求 `new String`。
+4. **零分配出站合并刷写器与有界 RPC 线程**：`RpcClient` 以单 EventLoop 零分配 `CoalescingFlushHandler`（缓存单 `Runnable` + `ctx.executor().execute`，免除 `FlushConsolidationHandler.submit()` 的每批 `PromiseTask` 分配）兼顾 `c=64 P=8` `writev` 聚合与 `c=16 P=1` 低延迟；`CommandHandler` `ResponseBatcher` 改用 `ctx.voidPromise()`；`RpcClient`/`RpcServer` 工作线程收口至 `clamp(cores, 2, 8)`。
 
 ---
 
