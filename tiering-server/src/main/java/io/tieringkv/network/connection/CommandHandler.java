@@ -47,11 +47,16 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             org.slf4j.LoggerFactory.getLogger(CommandHandler.class);
     private static final int START_RING_CAPACITY = 256;
     private static final int START_RING_MASK = START_RING_CAPACITY - 1;
+    /** 单连接最大在途流水线命令数（v7.1.0 P0 加固：超限暂停 autoRead 实施背压，回落至一半恢复）。 */
+    public static final int DEFAULT_MAX_INFLIGHT_PER_CONNECTION = 4096;
+    private static final String SYSPROP_MAX_INFLIGHT = "tieringkv.server.max-inflight-per-connection";
 
     private final CommandEngine engine;
     private final MetricsRegistry metrics;
     private final AtomicInteger activeConnections;
     private final IntSupplier maxClients;
+    private final int maxInflightPerConnection;
+    private final int resumeInflightWatermark;
     private final ResponseSequencer sequencer = new ResponseSequencer();
     private long nextSequence = 1;
     // 原始类型环形时间戳槽位，避免热路径每请求两次 Long 装箱
@@ -61,6 +66,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     private final Deque<PendingCommand> deferred = new ArrayDeque<>();
     private boolean barrierRunning;
     private boolean reading;
+    private boolean readPaused;
     private int inflight;
     private boolean accepted;
 
@@ -70,15 +76,44 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     private ConnectionContext context;
 
     public CommandHandler(CommandEngine engine, MetricsRegistry metrics) {
-        this(engine, metrics, null, null);
+        this(engine, metrics, null, null, resolveDefaultMaxInflight());
     }
 
     public CommandHandler(CommandEngine engine, MetricsRegistry metrics,
                           AtomicInteger activeConnections, IntSupplier maxClients) {
+        this(engine, metrics, activeConnections, maxClients, resolveDefaultMaxInflight());
+    }
+
+    public CommandHandler(CommandEngine engine, MetricsRegistry metrics,
+                          AtomicInteger activeConnections, IntSupplier maxClients,
+                          int maxInflightPerConnection) {
         this.engine = engine;
         this.metrics = metrics;
         this.activeConnections = activeConnections;
         this.maxClients = maxClients;
+        this.maxInflightPerConnection = Math.max(1, maxInflightPerConnection);
+        this.resumeInflightWatermark = Math.max(1, this.maxInflightPerConnection / 2);
+    }
+
+    static int resolveDefaultMaxInflight() {
+        String raw = System.getProperty(SYSPROP_MAX_INFLIGHT);
+        if (raw != null && !raw.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(raw.trim());
+                return Math.max(16, Math.min(65_536, parsed));
+            } catch (NumberFormatException ignored) {
+                // 非法值安全回退默认值
+            }
+        }
+        return DEFAULT_MAX_INFLIGHT_PER_CONNECTION;
+    }
+
+    int maxInflightPerConnection() {
+        return maxInflightPerConnection;
+    }
+
+    boolean isReadPaused() {
+        return readPaused;
     }
 
     @Override
@@ -108,6 +143,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             return;
         }
         reading = false;
+        readPaused = false;
         if (activeConnections != null) {
             activeConnections.decrementAndGet();
         }
@@ -163,9 +199,11 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 }
                 if (!deferred.isEmpty() || barrierRunning || (needsSerialBarrier(command) && inflight > 0)) {
                     deferred.addLast(new PendingCommand(sequence, command));
+                    maybePauseAutoRead(ctx);
                     return;
                 }
                 dispatchCommand(ctx, sequence, command);
+                maybePauseAutoRead(ctx);
             } catch (RespProtocolException e) {
                 reading = false;
                 writeProtocolErrorAndClose(ctx, e.getMessage());
@@ -274,6 +312,22 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             batcher.flush();
         }
         drainDeferred(ctx);
+        maybeResumeAutoRead(ctx);
+    }
+
+    private void maybePauseAutoRead(ChannelHandlerContext ctx) {
+        if (!readPaused && (inflight + deferred.size()) >= maxInflightPerConnection) {
+            readPaused = true;
+            ctx.channel().config().setAutoRead(false);
+        }
+    }
+
+    private void maybeResumeAutoRead(ChannelHandlerContext ctx) {
+        if (readPaused && (inflight + deferred.size()) <= resumeInflightWatermark
+                && ctx.channel().isActive()) {
+            readPaused = false;
+            ctx.channel().config().setAutoRead(true);
+        }
     }
 
     private void recordStartTime(long sequence, long nanoTime) {
