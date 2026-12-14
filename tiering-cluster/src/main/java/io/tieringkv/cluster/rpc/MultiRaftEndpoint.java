@@ -13,8 +13,8 @@ import io.tieringkv.cluster.rpc.security.RpcSecurityConfig;
 import io.tieringkv.security.rpc.RpcPermissionGuard;
 
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,9 +22,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 多 Raft 共享 RPC 端点（ADR-0058）：单端口服务多个 Raft 组；
- * 请求 payload 前缀 [groupId]，服务端按组分发，组间日志/状态完全隔离。
- * 响应保持原格式（requestId 关联），兼容既有 RPC 帧语义。
+ * 多 Raft 共享 RPC 端点（ADR-0058 + Wave 11A / ADR-0399 零克隆信封与混合同步快路径）：
+ * 单端口服务多个 Raft 组与事务参与者；请求 payload 前缀 {@code [groupId]}，组间状态隔离。
  */
 public final class MultiRaftEndpoint implements AutoCloseable {
 
@@ -41,6 +40,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
     private final Map<String, TxnRpcHandler> txnHandlers = new ConcurrentHashMap<>();
     private final Map<String, ProposeHandler> proposeHandlers =
             new ConcurrentHashMap<>();
+    private final Map<String, byte[]> groupIdBytesCache = new ConcurrentHashMap<>();
     private volatile RpcPermissionGuard rpcGuard;
     private volatile boolean strictUnauthenticated;
 
@@ -63,6 +63,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         });
         this.server.handler(this::handle);
         this.server.asyncHandler(this::handleAsync);
+        this.server.fastDispatch(this::dispatchFast);
     }
 
     public void start() throws InterruptedException {
@@ -71,6 +72,14 @@ public final class MultiRaftEndpoint implements AutoCloseable {
 
     public int boundPort() {
         return server.boundPort();
+    }
+
+    public String clientTransportName() {
+        return client.transportName();
+    }
+
+    public String serverTransportName() {
+        return server.transportName();
     }
 
     public Map<String, InetSocketAddress> addresses() {
@@ -141,7 +150,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
             return CompletableFuture.failedFuture(
                     new IllegalArgumentException("unknown peer " + target));
         }
-        RpcFrame frame = new RpcFrame(RequestId.next().value(), type,
+        RpcFrame frame = RpcFrame.wrapOwned(RequestId.next().value(), type,
                 encodeEnvelopeV1(groupId, payload, token));
         return client.call(address, frame, RPC_TIMEOUT_MILLIS,
                 RPC_RETRIES);
@@ -153,11 +162,10 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         return callFrame(target, groupId, RpcMessageType.META_PROPOSE,
                 command).thenApply(frame -> {
             if (frame.type() == RpcMessageType.META_PROPOSE_RESPONSE) {
-                return MetaRaftRpc.decodeProposeResponse(frame.payload());
+                return MetaRaftRpc.decodeProposeResponse(frame.rawPayload());
             }
             throw new MetaRaftRpc.NotLeaderException(
-                    new String(frame.payload(),
-                            StandardCharsets.UTF_8));
+                    frame.payloadUtf8(0, frame.payloadLength()));
         });
     }
 
@@ -165,8 +173,8 @@ public final class MultiRaftEndpoint implements AutoCloseable {
     public CompletableFuture<MetaRaftRpc.MetaRaftStatus> callMetaStatus(
             String target, String groupId) {
         return callFrame(target, groupId, RpcMessageType.META_STATUS,
-                new byte[0]).thenApply(frame ->
-                MetaRaftRpc.decodeStatus(frame.payload()));
+                RpcFrame.EMPTY_BYTES).thenApply(frame ->
+                MetaRaftRpc.decodeStatus(frame.rawPayload()));
     }
 
     private CompletableFuture<RpcFrame> callFrame(
@@ -176,18 +184,18 @@ public final class MultiRaftEndpoint implements AutoCloseable {
             return CompletableFuture.failedFuture(
                     new IllegalArgumentException("unknown peer " + target));
         }
-        RpcFrame frame = new RpcFrame(RequestId.next().value(), type,
+        RpcFrame frame = RpcFrame.wrapOwned(RequestId.next().value(), type,
                 encodeEnvelope(groupId, payload));
         boolean blockingIoRpc = type == RpcMessageType.TXN_CHECKPOINT
                 || type == RpcMessageType.TXN_PITR_FLUSH;
         long timeoutMillis = blockingIoRpc
                 ? CHECKPOINT_RPC_TIMEOUT_MILLIS : RPC_TIMEOUT_MILLIS;
-        int retries = blockingIoRpc ? 0 : RPC_RETRIES;
+        int retries = (blockingIoRpc || !type.idempotent()) ? 0 : RPC_RETRIES;
         return client.call(address, frame, timeoutMillis, retries);
     }
 
     private RpcFrame handle(RpcFrame frame) {
-        Envelope envelope = decodeEnvelope(frame.payload());
+        Envelope envelope = decodeEnvelope(frame.rawPayload());
         authorize(frame.type(), envelope);
         TxnRpcHandler txnHandler = txnHandlers.get(envelope.groupId());
         // REPLICATION 复用业务 handler 信封路由（ADR-0321）
@@ -207,34 +215,34 @@ public final class MultiRaftEndpoint implements AutoCloseable {
                 AppendEntriesRequest request =
                         RaftMessageCodec.decodeAppendEntriesRequest(plain);
                 AppendEntriesResponse response = node.receive(request);
-                return new RpcFrame(frame.requestId(), RpcMessageType.APPEND_ENTRIES_RESPONSE,
+                return RpcFrame.wrapOwned(frame.requestId(), RpcMessageType.APPEND_ENTRIES_RESPONSE,
                         RaftMessageCodec.encode(response));
             }
             case REQUEST_VOTE -> {
                 VoteRequest request = RaftMessageCodec.decodeVoteRequest(plain);
                 VoteResponse response = node.receive(request);
-                return new RpcFrame(frame.requestId(), RpcMessageType.REQUEST_VOTE_RESPONSE,
+                return RpcFrame.wrapOwned(frame.requestId(), RpcMessageType.REQUEST_VOTE_RESPONSE,
                         RaftMessageCodec.encode(response));
             }
             case INSTALL_SNAPSHOT -> {
                 InstallSnapshotRequest request =
                         RaftMessageCodec.decodeInstallSnapshotRequest(plain);
                 InstallSnapshotResponse response = node.receive(request);
-                return new RpcFrame(frame.requestId(), RpcMessageType.INSTALL_SNAPSHOT_RESPONSE,
+                return RpcFrame.wrapOwned(frame.requestId(), RpcMessageType.INSTALL_SNAPSHOT_RESPONSE,
                         RaftMessageCodec.encode(response));
             }
             case TIMEOUT_NOW -> {
                 TimeoutNowRequest request =
                         RaftMessageCodec.decodeTimeoutNowRequest(plain);
                 TimeoutNowResponse response = node.receiveTimeoutNow(request);
-                return new RpcFrame(frame.requestId(), RpcMessageType.TIMEOUT_NOW_RESPONSE,
+                return RpcFrame.wrapOwned(frame.requestId(), RpcMessageType.TIMEOUT_NOW_RESPONSE,
                         RaftMessageCodec.encode(response));
             }
             case META_STATUS -> {
                 MetaRaftRpc.MetaRaftStatus status =
                         new MetaRaftRpc.MetaRaftStatus(node.leaderId(),
                                 node.state().name(), node.currentTerm());
-                return new RpcFrame(frame.requestId(),
+                return RpcFrame.wrapOwned(frame.requestId(),
                         RpcMessageType.META_STATUS_RESPONSE,
                         MetaRaftRpc.encodeStatus(status));
             }
@@ -243,22 +251,29 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         }
     }
 
-    /**
-     * 异步入口（ADR-0099 + ADR-0386/0387 + v7.0.1）：
-     * META_PROPOSE 与所有含磁盘 fsync / 阻塞 I/O 的事务 RPC（TXN_CHECKPOINT / TXN_PITR_FLUSH /
-     * TXN_METADATA / TXN_COMMIT）均派发至 {@code blockingRpcExecutor}，严禁阻塞 Netty EventLoop，
-     * 并使并发写入能够进入底层 Leader-Follower Group Commit 合并单次 fsync。
-     */
-    private CompletableFuture<RpcFrame> handleAsync(RpcFrame frame) {
-        RpcMessageType type = frame.type();
-        if (type == RpcMessageType.TXN_CHECKPOINT
+    private static boolean isBlockingIoRpc(RpcMessageType type) {
+        return type == RpcMessageType.TXN_CHECKPOINT
                 || type == RpcMessageType.TXN_PITR_FLUSH
                 || type == RpcMessageType.TXN_METADATA
                 || type == RpcMessageType.TXN_METADATA_COMMIT_BATCH
                 || type == RpcMessageType.TXN_METADATA_QUERY
                 || type == RpcMessageType.TXN_METADATA_DECIDE_COMMIT
                 || type == RpcMessageType.TXN_COMMIT
-                || type == RpcMessageType.TXN_COMMIT_1PC) {
+                || type == RpcMessageType.TXN_COMMIT_1PC;
+    }
+
+    /**
+     * 混合同步/异步分发入口（Wave 11A / ADR-0399）：
+     * <ul>
+     *   <li>非阻塞 RPC（如 {@code TXN_GET} / {@code TXN_PREWRITE} / {@code TXN_TSO*} / Raft RPC）直接在 EventLoop
+     *       同步返回 {@link RpcFrame}，彻底消除每请求 {@link CompletableFuture} 包装分配；</li>
+     *   <li>含磁盘 {@code fdatasync} 的写 RPC 仍派发至 {@code blockingRpcExecutor} 喂饱 Group Commit；</li>
+     *   <li>{@code META_PROPOSE} 保持异步提案返回 {@link CompletableFuture}。</li>
+     * </ul>
+     */
+    private Object dispatchFast(RpcFrame frame) {
+        RpcMessageType type = frame.type();
+        if (isBlockingIoRpc(type)) {
             return CompletableFuture.supplyAsync(() -> {
                 try {
                     return handle(frame);
@@ -267,15 +282,29 @@ public final class MultiRaftEndpoint implements AutoCloseable {
                 }
             }, blockingRpcExecutor);
         }
-        if (frame.type() != RpcMessageType.META_PROPOSE) {
+        if (type != RpcMessageType.META_PROPOSE) {
             try {
-                return CompletableFuture.completedFuture(handle(frame));
+                return handle(frame);
             } catch (SecurityException e) {
-                return CompletableFuture.completedFuture(
-                        errorFrame(frame, e));
+                return errorFrame(frame, e);
             }
         }
-        Envelope envelope = decodeEnvelope(frame.payload());
+        return handleMetaPropose(frame);
+    }
+
+    /** 兼容异步入口（ADR-0099 + ADR-0386/0387 + v7.0.1）。 */
+    private CompletableFuture<RpcFrame> handleAsync(RpcFrame frame) {
+        Object result = dispatchFast(frame);
+        if (result instanceof RpcFrame syncFrame) {
+            return CompletableFuture.completedFuture(syncFrame);
+        }
+        @SuppressWarnings("unchecked")
+        CompletableFuture<RpcFrame> future = (CompletableFuture<RpcFrame>) result;
+        return future;
+    }
+
+    private CompletableFuture<RpcFrame> handleMetaPropose(RpcFrame frame) {
+        Envelope envelope = decodeEnvelope(frame.rawPayload());
         authorize(frame.type(), envelope);
         ProposeHandler proposeHandler = proposeHandlers.get(
                 envelope.groupId());
@@ -289,7 +318,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
                     if (error != null) {
                         return errorFrame(frame, error);
                     }
-                    return new RpcFrame(frame.requestId(),
+                    return RpcFrame.wrapOwned(frame.requestId(),
                             RpcMessageType.META_PROPOSE_RESPONSE,
                             MetaRaftRpc.encodeProposeResponse(index));
                 });
@@ -299,62 +328,113 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         String message = error == null ? "meta rpc failure"
                 : error.getMessage() == null
                 ? error.getClass().getSimpleName() : error.getMessage();
-        return new RpcFrame(request.requestId(), RpcMessageType.ERROR,
+        return RpcFrame.wrapOwned(request.requestId(), RpcMessageType.ERROR,
                 message.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static byte[] encodeEnvelope(String groupId, byte[] payload) {
-        byte[] id = groupId.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer buffer = ByteBuffer.allocate(4 + id.length + payload.length);
-        buffer.putInt(id.length);
-        buffer.put(id);
-        buffer.put(payload);
-        return buffer.array();
+    private byte[] cachedGroupIdBytes(String groupId) {
+        byte[] cached = groupIdBytesCache.get(groupId);
+        if (cached != null) {
+            return cached;
+        }
+        byte[] encoded = groupId.getBytes(StandardCharsets.UTF_8);
+        if (groupIdBytesCache.size() < 4096) {
+            groupIdBytesCache.putIfAbsent(groupId, encoded);
+        }
+        return encoded;
+    }
+
+    private byte[] encodeEnvelope(String groupId, byte[] payload) {
+        byte[] id = cachedGroupIdBytes(groupId);
+        int idLen = id.length;
+        int payloadLen = payload.length;
+        byte[] out = new byte[4 + idLen + payloadLen];
+        out[0] = (byte) (idLen >>> 24);
+        out[1] = (byte) (idLen >>> 16);
+        out[2] = (byte) (idLen >>> 8);
+        out[3] = (byte) idLen;
+        System.arraycopy(id, 0, out, 4, idLen);
+        if (payloadLen > 0) {
+            System.arraycopy(payload, 0, out, 4 + idLen, payloadLen);
+        }
+        return out;
     }
 
     /** 信封 v1（ADR-0119）：0x54 标记 + 可选令牌 + 载荷。 */
-    private static byte[] encodeEnvelopeV1(String groupId, byte[] payload,
-                                           String token) {
-        byte[] id = groupId.getBytes(StandardCharsets.UTF_8);
-        byte[] tokenBytes = token == null ? new byte[0]
+    private byte[] encodeEnvelopeV1(String groupId, byte[] payload,
+                                    String token) {
+        byte[] id = cachedGroupIdBytes(groupId);
+        byte[] tokenBytes = token == null ? RpcFrame.EMPTY_BYTES
                 : token.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer buffer = ByteBuffer.allocate(1 + 4 + id.length
-                + 2 + tokenBytes.length + payload.length);
-        buffer.put((byte) 0x54);
-        buffer.putInt(id.length);
-        buffer.put(id);
-        buffer.putShort((short) tokenBytes.length);
-        buffer.put(tokenBytes);
-        buffer.put(payload);
-        return buffer.array();
+        int idLen = id.length;
+        int tokenLen = tokenBytes.length;
+        int payloadLen = payload.length;
+        byte[] out = new byte[1 + 4 + idLen + 2 + tokenLen + payloadLen];
+        int pos = 0;
+        out[pos++] = (byte) 0x54;
+        out[pos++] = (byte) (idLen >>> 24);
+        out[pos++] = (byte) (idLen >>> 16);
+        out[pos++] = (byte) (idLen >>> 8);
+        out[pos++] = (byte) idLen;
+        System.arraycopy(id, 0, out, pos, idLen);
+        pos += idLen;
+        out[pos++] = (byte) (tokenLen >>> 8);
+        out[pos++] = (byte) tokenLen;
+        if (tokenLen > 0) {
+            System.arraycopy(tokenBytes, 0, out, pos, tokenLen);
+            pos += tokenLen;
+        }
+        if (payloadLen > 0) {
+            System.arraycopy(payload, 0, out, pos, payloadLen);
+        }
+        return out;
     }
 
     private static Envelope decodeEnvelope(byte[] bytes) {
-        ByteBuffer buffer = ByteBuffer.wrap(bytes);
-        String token = null;
-        if (buffer.get(buffer.position()) == (byte) 0x54) {
-            buffer.get(); // v1 标记
-            int length = buffer.getInt();
-            byte[] id = new byte[length];
-            buffer.get(id);
-            int tokenLength = buffer.getShort() & 0xFFFF;
-            if (tokenLength > 0) {
-                byte[] tokenBytes = new byte[tokenLength];
-                buffer.get(tokenBytes);
-                token = new String(tokenBytes, StandardCharsets.UTF_8);
-            }
-            byte[] payload = new byte[buffer.remaining()];
-            buffer.get(payload);
-            return new Envelope(new String(id, StandardCharsets.UTF_8),
-                    payload, token);
+        if (bytes.length < 4) {
+            throw new IllegalArgumentException("truncated rpc envelope: " + bytes.length);
         }
-        int length = buffer.getInt();
-        byte[] id = new byte[length];
-        buffer.get(id);
-        byte[] payload = new byte[buffer.remaining()];
-        buffer.get(payload);
-        return new Envelope(new String(id, StandardCharsets.UTF_8),
-                payload, null);
+        if (bytes[0] == (byte) 0x54) {
+            if (bytes.length < 7) {
+                throw new IllegalArgumentException("truncated v1 rpc envelope: " + bytes.length);
+            }
+            int idLen = readInt(bytes, 1);
+            int idEnd = 5 + idLen;
+            if (idLen < 0 || idEnd + 2 > bytes.length) {
+                throw new IllegalArgumentException("invalid v1 envelope groupId length: " + idLen);
+            }
+            String groupId = new String(bytes, 5, idLen, StandardCharsets.UTF_8);
+            int tokenLen = ((bytes[idEnd] & 0xFF) << 8) | (bytes[idEnd + 1] & 0xFF);
+            int tokenStart = idEnd + 2;
+            int payloadStart = tokenStart + tokenLen;
+            if (payloadStart > bytes.length) {
+                throw new IllegalArgumentException("invalid v1 envelope token length: " + tokenLen);
+            }
+            String token = tokenLen > 0
+                    ? new String(bytes, tokenStart, tokenLen, StandardCharsets.UTF_8)
+                    : null;
+            byte[] payload = payloadStart == bytes.length
+                    ? RpcFrame.EMPTY_BYTES
+                    : Arrays.copyOfRange(bytes, payloadStart, bytes.length);
+            return new Envelope(groupId, payload, token);
+        }
+        int idLen = readInt(bytes, 0);
+        int payloadStart = 4 + idLen;
+        if (idLen < 0 || payloadStart > bytes.length) {
+            throw new IllegalArgumentException("invalid envelope groupId length: " + idLen);
+        }
+        String groupId = new String(bytes, 4, idLen, StandardCharsets.UTF_8);
+        byte[] payload = payloadStart == bytes.length
+                ? RpcFrame.EMPTY_BYTES
+                : Arrays.copyOfRange(bytes, payloadStart, bytes.length);
+        return new Envelope(groupId, payload, null);
+    }
+
+    private static int readInt(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 24)
+                | ((b[off + 1] & 0xFF) << 16)
+                | ((b[off + 2] & 0xFF) << 8)
+                | (b[off + 3] & 0xFF);
     }
 
     private void authorize(RpcMessageType type, Envelope envelope) {

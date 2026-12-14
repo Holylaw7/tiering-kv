@@ -1,46 +1,60 @@
 package io.tieringkv.cluster.rpc;
 
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.SocketChannel;
-import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.flush.FlushConsolidationHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
-import io.tieringkv.cluster.rpc.security.RpcAuthInterceptor;
 import io.tieringkv.cluster.rpc.security.HmacAuthInterceptor;
 import io.tieringkv.cluster.rpc.security.HmacConfig;
 import io.tieringkv.cluster.rpc.security.NonceCache;
+import io.tieringkv.cluster.rpc.security.RpcAuthInterceptor;
+import io.tieringkv.cluster.rpc.security.RpcSecurityConfig;
 import io.tieringkv.cluster.rpc.security.RpcTlsConfig;
 import io.tieringkv.cluster.rpc.security.TlsMode;
-import io.tieringkv.cluster.rpc.security.RpcSecurityConfig;
 import io.tieringkv.cluster.rpc.security.TokenBucket;
+import io.tieringkv.network.tcp.NettyTransportFactory;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
-/** Netty RPC 服务端（ADR-0041）：解码帧 → 处理器 → 响应。 */
+/**
+ * Netty RPC 服务端（ADR-0041 + Wave 11A / ADR-0399）：
+ * Linux 自动启用原生 Epoll + {@link FlushConsolidationHandler} 合并写回 + 同步快路径免除冗余 Future。
+ */
 public final class RpcServer implements AutoCloseable {
+
+    private static final int DEFAULT_BACKLOG = 4096;
+    private static final int EXPLICIT_FLUSH_AFTER_FLUSHES = 256;
+    private static final long CLOSE_TIMEOUT_MILLIS = 5_000L;
+    private static final WriteBufferWaterMark DEFAULT_WATER_MARK =
+            new WriteBufferWaterMark(64 * 1024, 512 * 1024);
 
     private final int port;
     private final RpcSecurityConfig security;
     private final RpcTlsConfig tlsConfig;
     private final HmacConfig hmacConfig;
-    private final EventLoopGroup boss = new NioEventLoopGroup(1);
-    private final EventLoopGroup worker = new NioEventLoopGroup();
+    private volatile EventLoopGroup boss;
+    private volatile EventLoopGroup worker;
+    private volatile String transportName;
     private volatile Function<RpcFrame, RpcFrame> handler;
-    private volatile Function<RpcFrame, CompletableFuture<RpcFrame>>
-            asyncHandler;
+    private volatile Function<RpcFrame, CompletableFuture<RpcFrame>> asyncHandler;
+    private volatile Function<RpcFrame, Object> fastDispatcher;
     private volatile TokenBucket rateLimiter;
     private SslContext sslContext;
-    private Channel channel;
+    private volatile Channel channel;
 
     public RpcServer(int port) {
         this(port, RpcSecurityConfig.disabled());
@@ -60,6 +74,11 @@ public final class RpcServer implements AutoCloseable {
 
     public void start() throws InterruptedException {
         try {
+            NettyTransportFactory.ServerTransport transport =
+                    NettyTransportFactory.openServerTransport(1, 0, RpcClient.resolveTransportOverride());
+            this.transportName = transport.resolution().activeName();
+            this.boss = transport.bossGroup();
+            this.worker = transport.workerGroup();
             if (security.sslEnabled() || tlsConfig != null) {
                 try {
                     Path cert = tlsConfig != null ? tlsConfig.serverCertFile()
@@ -82,12 +101,19 @@ public final class RpcServer implements AutoCloseable {
             }
             ServerBootstrap bootstrap = new ServerBootstrap()
                     .group(boss, worker)
-                    .channel(NioServerSocketChannel.class)
+                    .channel(transport.serverChannelClass())
                     .option(ChannelOption.SO_REUSEADDR, true)
+                    .option(ChannelOption.SO_BACKLOG, DEFAULT_BACKLOG)
+                    .option(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
                     .childOption(ChannelOption.TCP_NODELAY, true)
+                    .childOption(ChannelOption.SO_KEEPALIVE, true)
+                    .childOption(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
+                    .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, DEFAULT_WATER_MARK)
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
+                            ch.pipeline().addLast("flush-consolidation",
+                                    new FlushConsolidationHandler(EXPLICIT_FLUSH_AFTER_FLUSHES, true));
                             if (sslContext != null) {
                                 ch.pipeline().addLast("ssl", sslContext.newHandler(ch.alloc()));
                             }
@@ -121,17 +147,50 @@ public final class RpcServer implements AutoCloseable {
         this.asyncHandler = handler;
     }
 
+    /**
+     * 包内混合快慢分发器（Wave 11A / ADR-0399）：
+     * 同步非阻塞 RPC 直接返回 {@link RpcFrame}（零 {@link CompletableFuture} 分配），
+     * 阻塞型 I/O RPC 返回 {@link CompletableFuture} 异步写回。
+     */
+    void fastDispatch(Function<RpcFrame, Object> dispatcher) {
+        this.fastDispatcher = dispatcher;
+    }
+
+    public String transportName() {
+        String current = transportName;
+        return current != null
+                ? current
+                : NettyTransportFactory.resolve(RpcClient.resolveTransportOverride()).activeName();
+    }
+
     public int boundPort() {
         return ((InetSocketAddress) channel.localAddress()).getPort();
     }
 
     @Override
     public void close() {
-        if (channel != null) {
-            channel.close().syncUninterruptibly();
+        Channel activeChannel = channel;
+        channel = null;
+        EventLoopGroup activeBoss = boss;
+        boss = null;
+        EventLoopGroup activeWorker = worker;
+        worker = null;
+        try {
+            if (activeChannel != null) {
+                try {
+                    activeChannel.close().await(CLOSE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        } finally {
+            if (activeBoss != null) {
+                activeBoss.shutdownGracefully();
+            }
+            if (activeWorker != null) {
+                activeWorker.shutdownGracefully();
+            }
         }
-        boss.shutdownGracefully();
-        worker.shutdownGracefully();
     }
 
     private final class Handler extends SimpleChannelInboundHandler<RpcFrame> {
@@ -139,13 +198,34 @@ public final class RpcServer implements AutoCloseable {
         protected void channelRead0(ChannelHandlerContext ctx, RpcFrame request) {
             TokenBucket bucket = rateLimiter;
             if (bucket != null && !bucket.tryAcquire()) {
-                ctx.writeAndFlush(new RpcFrame(request.requestId(),
-                        RpcMessageType.ERROR, RpcAuthInterceptor.RATE_LIMIT));
+                ctx.writeAndFlush(RpcFrame.wrapOwned(request.requestId(),
+                        RpcMessageType.ERROR, RpcAuthInterceptor.RATE_LIMIT), ctx.voidPromise());
+                return;
+            }
+            Function<RpcFrame, Object> fast = fastDispatcher;
+            if (fast != null) {
+                Object outcome;
+                try {
+                    outcome = fast.apply(request);
+                } catch (Throwable error) {
+                    ctx.writeAndFlush(errorFrame(request, error), ctx.voidPromise());
+                    return;
+                }
+                if (outcome instanceof RpcFrame syncFrame) {
+                    ctx.writeAndFlush(syncFrame, ctx.voidPromise());
+                    return;
+                }
+                if (outcome instanceof CompletableFuture<?> rawFuture) {
+                    @SuppressWarnings("unchecked")
+                    CompletableFuture<RpcFrame> response = (CompletableFuture<RpcFrame>) rawFuture;
+                    writeFutureResponse(ctx, request, response);
+                    return;
+                }
+                ctx.writeAndFlush(errorFrame(request, null), ctx.voidPromise());
                 return;
             }
             Function<RpcFrame, RpcFrame> current = handler;
-            Function<RpcFrame, CompletableFuture<RpcFrame>> async =
-                    asyncHandler;
+            Function<RpcFrame, CompletableFuture<RpcFrame>> async = asyncHandler;
             if (current == null && async == null) {
                 ctx.close();
                 return;
@@ -155,27 +235,42 @@ public final class RpcServer implements AutoCloseable {
                 try {
                     response = async.apply(request);
                 } catch (Throwable error) {
-                    ctx.writeAndFlush(errorFrame(request, error));
+                    ctx.writeAndFlush(errorFrame(request, error), ctx.voidPromise());
                     return;
                 }
-                response.whenComplete((frame, error) -> {
-                    if (error != null || frame == null) {
-                        ctx.writeAndFlush(errorFrame(request, error));
-                    } else {
-                        ctx.writeAndFlush(frame);
-                    }
-                });
+                writeFutureResponse(ctx, request, response);
                 return;
             }
-            ctx.writeAndFlush(current.apply(request));
+            ctx.writeAndFlush(current.apply(request), ctx.voidPromise());
+        }
+
+        private void writeFutureResponse(ChannelHandlerContext ctx,
+                                         RpcFrame request,
+                                         CompletableFuture<RpcFrame> response) {
+            if (response == null) {
+                ctx.writeAndFlush(errorFrame(request, null), ctx.voidPromise());
+                return;
+            }
+            if (response.isDone() && !response.isCompletedExceptionally()) {
+                RpcFrame frame = response.getNow(null);
+                ctx.writeAndFlush(frame != null ? frame : errorFrame(request, null), ctx.voidPromise());
+                return;
+            }
+            response.whenComplete((frame, error) -> {
+                if (error != null || frame == null) {
+                    ctx.writeAndFlush(errorFrame(request, error), ctx.voidPromise());
+                } else {
+                    ctx.writeAndFlush(frame, ctx.voidPromise());
+                }
+            });
         }
 
         private static RpcFrame errorFrame(RpcFrame request, Throwable error) {
             String message = error == null ? "async handler failure"
                     : error.getMessage() == null
                     ? error.getClass().getSimpleName() : error.getMessage();
-            return new RpcFrame(request.requestId(), RpcMessageType.ERROR,
-                    message.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return RpcFrame.wrapOwned(request.requestId(), RpcMessageType.ERROR,
+                    message.getBytes(StandardCharsets.UTF_8));
         }
 
         @Override
