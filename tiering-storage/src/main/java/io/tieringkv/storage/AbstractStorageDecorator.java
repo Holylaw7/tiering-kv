@@ -67,6 +67,14 @@ public abstract class AbstractStorageDecorator
     }
 
     @Override
+    public Object tryReadCachedDirectOrHot(byte[] key,
+                                           java.util.function.Function<byte[], ?> hotMapper,
+                                           ColdValueCopier<?> coldCopier,
+                                           Object notFound) {
+        return delegate.tryReadCachedDirectOrHot(key, hotMapper, coldCopier, notFound);
+    }
+
+    @Override
     public boolean delete(byte[] key) {
         return delegate.delete(key);
     }

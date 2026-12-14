@@ -101,7 +101,18 @@ public final class BlockCache {
             long timestamp,
             BlockReadQuery<P1, P2, R> reader,
             R missSentinel) {
-        return shardFor(key).queryReadOnly(key, param1, param2, timestamp, reader, missSentinel);
+        return shardFor(key).queryReadOnly(key, param1, param2, timestamp, reader, missSentinel, true);
+    }
+
+    /** 探测式多参只读访问（未命中不递增 miss 统计，供事件循环无磁盘 I/O 命中直出、未命中转异步线程补读）。 */
+    public <P1, P2, R> R tryQueryReadOnly(
+            CacheKey key,
+            P1 param1,
+            P2 param2,
+            long timestamp,
+            BlockReadQuery<P1, P2, R> reader,
+            R missSentinel) {
+        return shardFor(key).queryReadOnly(key, param1, param2, timestamp, reader, missSentinel, false);
     }
 
     public void put(CacheKey key, ByteBuffer data) {
@@ -282,13 +293,16 @@ public final class BlockCache {
                 P2 param2,
                 long timestamp,
                 BlockReadQuery<P1, P2, R> reader,
-                R missSentinel) {
+                R missSentinel,
+                boolean countMiss) {
             int stripe = readStripeIndex();
             long stamp = readStripes[stripe].lock.readLock();
             try {
                 Node node = index.get(key);
                 if (node == null) {
-                    statistics.miss();
+                    if (countMiss) {
+                        statistics.miss();
+                    }
                     return missSentinel;
                 }
                 bumpFreqIfBelowMax(node);

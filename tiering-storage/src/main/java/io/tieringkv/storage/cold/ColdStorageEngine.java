@@ -71,6 +71,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     /** BlockCache 块未命中哨兵（区分“块未命中需读盘”与“块命中但目标键不在块内返回 null”）。 */
     private static final KeyValueEntry CACHE_MISS =
             KeyValueEntry.fromOwned(new byte[0], null, 0L, 0L, -1L, 0L, true);
+    /** 哨兵值：标识冷层需要执行磁盘 I/O（BlockCache 未命中或 Reader 尚未打开），事件循环绝不阻塞，须转交工作线程。 */
+    public static final Object NEEDS_ASYNC_IO = new Object();
+
     private static final Object VALUE_CACHE_MISS = new Object();
     private static final byte[] EMPTY_BYTES = new byte[0];
     private static final ColdValueCopier<byte[]> COPY_HEAP_BYTES = (src, offset, length) -> {
@@ -272,6 +275,78 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 }
                 if (found != null) {
                     return (R) found;
+                }
+            }
+            return notFound;
+        } finally {
+            unlockReadStripe(stripe, stamp);
+        }
+    }
+
+    /**
+     * 无磁盘 I/O 探测式冷层直读（Wave 11C Round 2 JFR 调优）：
+     * <ul>
+     *   <li>仅访问内存 {@code pending}、范围围栏、Blocked Bloom 与已驻留 {@code BlockCache}（严格在悲观读锁内拷出）；</li>
+     *   <li>一旦遇到任意表需打开文件或 {@code BlockCache} 未命中，立刻返回 {@link #NEEDS_ASYNC_IO}（绝不在网络事件循环执行磁盘 I/O），
+     *       交由分片工作线程走完整 {@link #readLiveValue} 路径加载并回填缓存。</li>
+     * </ul>
+     */
+    public Object tryReadCachedLiveValue(byte[] key,
+                                         Function<byte[], ?> pendingMapper,
+                                         ColdValueCopier<?> copier,
+                                         Object notFound) {
+        long now = System.currentTimeMillis();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
+        try {
+            if (!pending.isEmpty()) {
+                KeyValueEntry pendingEntry = pending.get(Keys.wrap(key));
+                if (pendingEntry != null) {
+                    return pendingEntry.isLive(now)
+                            ? pendingMapper.apply(pendingEntry.value())
+                            : notFound;
+                }
+            }
+            TableSlot[] slots = this.tableSlots;
+            if (slots.length == 0) {
+                return notFound;
+            }
+            if (blockCache == null) {
+                return NEEDS_ASYNC_IO;
+            }
+            for (int i = slots.length - 1; i >= 0; i--) {
+                TableSlot slot = slots[i];
+                if (!inKeyRange(slot.meta, key)) {
+                    rangePrunedTables.increment();
+                    continue;
+                }
+                SSTableReader reader = slot.reader;
+                if (reader == null) {
+                    return NEEDS_ASYNC_IO;
+                }
+                if (!reader.mightContain(key)) {
+                    continue;
+                }
+                int blockIdx = reader.locateBlockIndex(key);
+                CacheKey cacheKey = reader.cacheKeyAt(blockIdx);
+                Object cached = blockCache.tryQueryReadOnly(
+                        cacheKey,
+                        key,
+                        copier,
+                        now,
+                        Block::findLiveValueCached,
+                        VALUE_CACHE_MISS);
+                if (cached == VALUE_CACHE_MISS) {
+                    return NEEDS_ASYNC_IO;
+                }
+                if (ioStats != null) {
+                    ioStats.recordCacheHit();
+                }
+                if (cached == Block.ENTRY_NOT_LIVE) {
+                    return notFound;
+                }
+                if (cached != null) {
+                    return cached;
                 }
             }
             return notFound;

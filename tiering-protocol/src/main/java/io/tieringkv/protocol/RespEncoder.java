@@ -189,14 +189,14 @@ public final class RespEncoder extends MessageToByteEncoder<RespValue> {
         return false;
     }
 
-    static int bulkHeaderLength(int len) {
+    public static int bulkHeaderLength(int len) {
         if (len <= SMALL_INT_CACHE_MAX) {
             return SMALL_BULK_HEADERS[len].length;
         }
         return 1 + decimalLength(len) + 2;
     }
 
-    static void writeBulkHeader(ByteBuf out, int len) {
+    public static void writeBulkHeader(ByteBuf out, int len) {
         if (len <= SMALL_INT_CACHE_MAX) {
             out.writeBytes(SMALL_BULK_HEADERS[len]);
         } else {
@@ -206,7 +206,7 @@ public final class RespEncoder extends MessageToByteEncoder<RespValue> {
         }
     }
 
-    private static void writeBulkString(ByteBuf out, byte[] bytes) {
+    public static void writeBulkString(ByteBuf out, byte[] bytes) {
         writeBulkHeader(out, bytes.length);
         out.writeBytes(bytes);
         out.writeBytes(CRLF);

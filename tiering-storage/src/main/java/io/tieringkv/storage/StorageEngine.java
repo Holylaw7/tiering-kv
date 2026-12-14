@@ -48,6 +48,19 @@ public interface StorageEngine {
     }
 
     /**
+     * 非阻塞纯内存 / {@code BlockCache} 命中直读探测（Wave 11C Round 2 JFR 调优）：
+     * 命中热层、冷层 {@code pending} 或冷层 {@code BlockCache} 时直接返回映射结果；未命中任何键返回 {@code notFound}；
+     * 若冷层需触发磁盘 I/O，立即返回 {@code io.tieringkv.storage.cold.ColdStorageEngine#NEEDS_ASYNC_IO}，绝不阻塞网络事件循环。
+     */
+    default Object tryReadCachedDirectOrHot(byte[] key,
+                                            java.util.function.Function<byte[], ?> hotMapper,
+                                            ColdValueCopier<?> coldCopier,
+                                            Object notFound) {
+        byte[] value = get(key);
+        return value == null ? notFound : hotMapper.apply(value);
+    }
+
+    /**
      * 是否支持真正非阻塞异步点查（Wave 11A / ADR-0399）：
      * 仅分布式网关 {@code CoordinatorStorageEngine} 按需开启，单机存储引擎保持 {@code false}。
      */

@@ -210,6 +210,24 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
     }
 
     @Override
+    public Object tryReadCachedDirectOrHot(byte[] key,
+                                           java.util.function.Function<byte[], ?> hotMapper,
+                                           ColdValueCopier<?> coldCopier,
+                                           Object notFound) {
+        byte[] value = delegate.get(key);
+        if (value != null) {
+            return hotMapper.apply(value);
+        }
+        if (delegate.hasTombstone(key)) {
+            return notFound;
+        }
+        if (!coldZeroCopyEnabled) {
+            return ColdStorageEngine.NEEDS_ASYNC_IO;
+        }
+        return cold.tryReadCachedLiveValue(key, hotMapper, coldCopier, notFound);
+    }
+
+    @Override
     public boolean exists(byte[] key) {
         if (delegate.exists(key)) {
             return true;

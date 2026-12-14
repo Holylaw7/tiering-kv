@@ -29,6 +29,18 @@ public final class ResponseBatcher {
         return buffer.isEmpty();
     }
 
+    public ResponseBuffer buffer() {
+        return buffer;
+    }
+
+    /** 供内联直写 {@link ResponseBuffer} 路径推进批计数并在满阈时刷出。 */
+    public void onAppended() {
+        pending++;
+        if (pending >= batchThreshold) {
+            flush();
+        }
+    }
+
     /** 当响应缓冲为空且为单跳直出时，直接将预编码池化 {@link ByteBuf} 移交写出（零二次拷贝）。 */
     public void directFlushEncoded(RespEncodedBuf encoded) {
         ByteBuf direct = encoded.detach();

@@ -18,6 +18,7 @@ import io.tieringkv.storage.ColdReadOptions;
 import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.WriteOp;
+import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.memory.BatchWriteRequest;
 import io.tieringkv.storage.memory.Mutation;
 import io.tieringkv.storage.types.TypedValueCodec;
@@ -53,6 +54,8 @@ public final class CommandEngine {
     private static final RespInteger INT_ZERO = new RespInteger(0);
     private static final RespError OOM_RESP = new RespError(OOM_ERROR);
     private static final RespError SERVER_BUSY = new RespError("ERR server busy or shutting down");
+    /** 预建 WRONGTYPE 响应单例，免除复合类型误读时重复分配。 */
+    public static final RespError WRONGTYPE_RESP = TypeSupport.wrongType();
     /**
      * 冷读零拷贝直写响应缓冲单例回调（Wave 11C / ADR-0401）：
      * 严格在 {@code BlockCache} 分片悲观 {@code StampedLock.readLock()} 内完成原地 3 字节
@@ -67,6 +70,65 @@ public final class CommandEngine {
         }
         return RespEncodedBuf.encodeBulkStringFromNio(src, offset, length);
     };
+    private static final ColdValueCopier<RespValue> COLD_HEAP_RESP_COPIER = (src, offset, length) -> {
+        if (length == 0) {
+            return RespBulkString.EMPTY;
+        }
+        if (TypedValueCodec.isTyped(src, offset, length)) {
+            return TypeSupport.wrongType();
+        }
+        byte[] copy = new byte[length];
+        src.get(offset, copy, 0, length);
+        return new RespBulkString(copy);
+    };
+
+    /**
+     * 事件循环内联直写响应缓冲回调抽象（严守 {@code PackageBoundaryTest}：{@code command} 层不依赖 {@code network}）。
+     */
+    public interface InlineGetSink {
+        void writeStringBytes(byte[] value);
+        void writeStringFromNio(java.nio.ByteBuffer src, int offset, int length);
+        void writeEmptyString();
+        void writeNullBulk();
+        void writeWrongType();
+        void writeError(String message);
+    }
+
+    /** 每连接复用 1 个的内联直写桥接器：零 Lambda / 零 {@code RespBulkString} / 零 {@code RespEncodedBuf} 分配。 */
+    public static final class InlineGetBridge
+            implements java.util.function.Function<byte[], Object>, ColdValueCopier<Object> {
+        private static final Object WRITTEN = new Object();
+        private static final Object NOT_FOUND = new Object();
+        private final InlineGetSink sink;
+
+        public InlineGetBridge(InlineGetSink sink) {
+            this.sink = sink;
+        }
+
+        @Override
+        public Object apply(byte[] hotValue) {
+            if (hotValue.length == 0) {
+                sink.writeEmptyString();
+            } else if (TypedValueCodec.typeOf(hotValue) != ValueType.STRING) {
+                sink.writeWrongType();
+            } else {
+                sink.writeStringBytes(hotValue);
+            }
+            return WRITTEN;
+        }
+
+        @Override
+        public Object copyLiveValue(java.nio.ByteBuffer src, int offset, int length) {
+            if (length == 0) {
+                sink.writeEmptyString();
+            } else if (TypedValueCodec.isTyped(src, offset, length)) {
+                sink.writeWrongType();
+            } else {
+                sink.writeStringFromNio(src, offset, length);
+            }
+            return WRITTEN;
+        }
+    }
 
     private final CommandRegistry registry;
     private final StorageEngine storage;
@@ -302,6 +364,84 @@ public final class CommandEngine {
         if (!submitted) {
             callback.accept(SERVER_BUSY, null);
         }
+    }
+
+    /**
+     * 事件循环零跳无阻塞内联 GET 直写响应缓冲（Wave 11C Round 2 JFR 调优）：
+     * <ul>
+     *   <li>仅在目标分片无任何排队/在途任务（{@link CommandExecutor#supportsInlineRead(byte[])} == true）时触发，
+     *       100% 保证同键读己之所写线性一致性；</li>
+     *   <li>命中热层、冷层 {@code pending} 或已驻留 {@code BlockCache} 时在悲观读锁保护期内直写目标响应缓冲，
+     *       零任务/零队列/零跨线程唤醒/零 {@code RespBulkString}/零 {@code RespEncodedBuf} 分配；</li>
+     *   <li>一旦冷层需执行磁盘 I/O（{@link ColdStorageEngine#NEEDS_ASYNC_IO}）立即返回 {@code false}，
+     *       绝不阻塞事件循环，由调用方无缝转交分片工作线程异步加载。</li>
+     * </ul>
+     */
+    public boolean tryExecuteFastGetInline(byte[] key,
+                                           ConnectionContext context,
+                                           InlineGetBridge bridge) {
+        if (!standardGet || storage.supportsAsyncGet()) {
+            return false;
+        }
+        if (executor != null && !executor.supportsInlineRead(key)) {
+            return false;
+        }
+        if (aclPolicy != null) {
+            String user = context == null ? null : context.authenticatedUser();
+            String denied = aclPolicy.authorizeSingleKey(user, "get", key);
+            if (denied != null) {
+                bridge.sink.writeError(denied);
+                return true;
+            }
+        }
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        Object result = storage.tryReadCachedDirectOrHot(key, bridge, bridge, InlineGetBridge.NOT_FOUND);
+        if (result == ColdStorageEngine.NEEDS_ASYNC_IO) {
+            return false;
+        }
+        if (result == InlineGetBridge.NOT_FOUND) {
+            bridge.sink.writeNullBulk();
+        }
+        if (slowLog != null) {
+            slowLog.recordSingleKey("get", key, System.nanoTime() - startNanos);
+        }
+        return true;
+    }
+
+    /**
+     * 流水线存在前序在途命令时的事件循环无阻塞内联 GET（Wave 11C Round 2）：
+     * 产出 {@link RespValue} 交由 {@code ResponseSequencer} 保序，避免跨线程跳转与队列分配；
+     * 若目标分片忙碌或冷层需磁盘 I/O 返回 {@code null}，由调用方回落异步分片执行。
+     */
+    public RespValue tryExecuteFastGetInlineValue(byte[] key,
+                                                  ConnectionContext context,
+                                                  boolean allowDirectResponseBuf) {
+        if (!standardGet || storage.supportsAsyncGet()) {
+            return null;
+        }
+        if (executor != null && !executor.supportsInlineRead(key)) {
+            return null;
+        }
+        if (aclPolicy != null) {
+            String user = context == null ? null : context.authenticatedUser();
+            String denied = aclPolicy.authorizeSingleKey(user, "get", key);
+            if (denied != null) {
+                return new RespError(denied);
+            }
+        }
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        ColdValueCopier<RespValue> copier = (allowDirectResponseBuf && coldZeroCopyEnabled)
+                ? COLD_RESP_COPIER
+                : COLD_HEAP_RESP_COPIER;
+        Object result = storage.tryReadCachedDirectOrHot(
+                key, CommandEngine::toGetRespValue, copier, RespNull.BULK_STRING);
+        if (result == ColdStorageEngine.NEEDS_ASYNC_IO) {
+            return null;
+        }
+        if (slowLog != null) {
+            slowLog.recordSingleKey("get", key, System.nanoTime() - startNanos);
+        }
+        return (RespValue) result;
     }
 
     /**
@@ -881,6 +1021,7 @@ public final class CommandEngine {
         final FastRespCommand fast;
         final ConnectionContext captured;
         final BiConsumer<RespValue, Throwable> callback;
+        private long submittedNanos;
 
         BatchWriteCommandTask(WriteOp op,
                               RespCommand command,
@@ -897,6 +1038,16 @@ public final class CommandEngine {
         @Override
         public Object batchKey() {
             return CommandEngine.this;
+        }
+
+        @Override
+        public void setSubmittedNanos(long submittedNanos) {
+            this.submittedNanos = submittedNanos;
+        }
+
+        @Override
+        public long submittedNanos() {
+            return submittedNanos;
         }
 
         @Override

@@ -18,6 +18,7 @@ import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespEncodedBuf;
 import io.tieringkv.protocol.RespEncoder;
 import io.tieringkv.protocol.RespError;
+import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespProtocolException;
 import io.tieringkv.protocol.RespPush;
 import io.tieringkv.protocol.RespSimpleString;
@@ -79,6 +80,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
 
     private ResponseBatcher batcher;
     private ConnectionContext context;
+    private CommandEngine.InlineGetBridge inlineGetBridge;
 
     private void offerToBatcher(RespValue ready) {
         batcher.offer(ready, false);
@@ -141,9 +143,41 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         accepted = true;
         metrics.connectionOpened();
         context = new ConnectionContext();
+        ResponseBuffer responseBuffer = new ResponseBuffer(ctx.alloc());
         batcher = new ResponseBatcher(
-                new ResponseBuffer(ctx.alloc()), 64,
+                responseBuffer, 64,
                 buf -> ctx.writeAndFlush(buf, ctx.voidPromise()));
+        inlineGetBridge = new CommandEngine.InlineGetBridge(new CommandEngine.InlineGetSink() {
+            @Override
+            public void writeStringBytes(byte[] value) {
+                responseBuffer.appendBulkStringBytes(value);
+            }
+
+            @Override
+            public void writeStringFromNio(java.nio.ByteBuffer src, int offset, int length) {
+                responseBuffer.appendBulkFromNio(src, offset, length);
+            }
+
+            @Override
+            public void writeEmptyString() {
+                responseBuffer.append(RespBulkString.EMPTY, RespVersion.RESP2);
+            }
+
+            @Override
+            public void writeNullBulk() {
+                responseBuffer.append(RespNull.BULK_STRING, context.version());
+            }
+
+            @Override
+            public void writeWrongType() {
+                responseBuffer.append(CommandEngine.WRONGTYPE_RESP, RespVersion.RESP2);
+            }
+
+            @Override
+            public void writeError(String message) {
+                responseBuffer.append(new RespError(message), RespVersion.RESP2);
+            }
+        });
     }
 
     @Override
@@ -196,6 +230,10 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 if (!deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
                     deferred.addLast(new PendingCommand(sequence, fast));
                     maybePauseAutoRead(ctx);
+                    return;
+                }
+                if (!barrier && fast.opcode() == FastRespCommand.Opcode.GET
+                        && tryHandleInlineGet(ctx, sequence, fast.key())) {
                     return;
                 }
                 dispatchFastCommand(ctx, sequence, fast, barrier);
@@ -276,6 +314,72 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             batcher.flush();
         }
         ctx.fireChannelReadComplete();
+    }
+
+    /**
+     * 事件循环内联执行无冲突热/冷缓存 GET（Wave 11C Round 2 JFR 调优）：
+     * <ul>
+     *   <li>当 {@code inflight == 0} 时直写连接 {@link ResponseBuffer}，零任务/零队列/零跨线程唤醒/零响应包装；</li>
+     *   <li>当 {@code inflight > 0} 时产出响应交由 {@link ResponseSequencer} 严格保序，仍免除跨线程跳转；</li>
+     *   <li>目标分片忙碌或冷层需磁盘 I/O 时返回 {@code false}，无缝回落异步分片执行。</li>
+     * </ul>
+     */
+    private boolean tryHandleInlineGet(ChannelHandlerContext ctx, long sequence, byte[] key) {
+        long t0 = System.nanoTime();
+        if (inflight == 0 && sequencer.canDirectFlush(sequence)) {
+            batcher.setVersion(context.version());
+            drainPubSub(batcher);
+            boolean handled;
+            try {
+                handled = engine.tryExecuteFastGetInline(key, context, inlineGetBridge);
+            } catch (Throwable error) {
+                metrics.requestStarted();
+                metrics.requestCompleted(System.nanoTime() - t0);
+                handleInlineFailure(ctx, sequence, error);
+                return true;
+            }
+            if (!handled) {
+                return false;
+            }
+            sequencer.advanceSingle(sequence);
+            batcher.onAppended();
+            metrics.requestStarted();
+            metrics.requestCompleted(System.nanoTime() - t0);
+            return true;
+        }
+        RespValue value;
+        try {
+            value = engine.tryExecuteFastGetInlineValue(key, context, true);
+        } catch (Throwable error) {
+            metrics.requestStarted();
+            metrics.requestCompleted(System.nanoTime() - t0);
+            handleInlineFailure(ctx, sequence, error);
+            return true;
+        }
+        if (value == null) {
+            return false;
+        }
+        metrics.requestStarted();
+        metrics.requestCompleted(System.nanoTime() - t0);
+        batcher.setVersion(context.version());
+        drainPubSub(batcher);
+        sequencer.complete(sequence, value, batchOffer);
+        return true;
+    }
+
+    private void handleInlineFailure(ChannelHandlerContext ctx, long sequence, Throwable error) {
+        Outcome outcome = mapFailure(error);
+        if (outcome.close()) {
+            metrics.error();
+        }
+        batcher.setVersion(context.version());
+        drainPubSub(batcher);
+        sequencer.complete(sequence, outcome.value(), batchOffer);
+        if (outcome.close()) {
+            batcher.flush();
+            sequencer.releaseAll();
+            ctx.close();
+        }
     }
 
     private boolean needsSerialBarrier(FastRespCommand fast) {

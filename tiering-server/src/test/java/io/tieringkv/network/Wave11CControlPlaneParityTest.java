@@ -288,6 +288,61 @@ class Wave11CControlPlaneParityTest {
         }
     }
 
+    @Test
+    void pipelinedSetFollowedImmediatelyByGetOnKeyShardExecutorPreservesReadYourOwnWrites() throws Exception {
+        MemTable mem = MemTable.create(new MemoryManager(16L << 20));
+        KeyShardExecutor executor = new KeyShardExecutor(4, "wave11c-ryow");
+        CommandEngine engine = new CommandEngine(
+                CommandRegistry.createDefault(), mem, executor, null, null, null, true);
+        TieringKvServer server = new TieringKvServer(
+                new ServerConfig("127.0.0.1", 0, 1000, 0, null, ServerConfig.TlsConfig.disabled(), true),
+                engine, new MetricsRegistry());
+        server.start();
+        try (Socket client = new Socket("127.0.0.1", server.boundPort())) {
+            client.setTcpNoDelay(true);
+            client.setSoTimeout(5_000);
+            OutputStream out = client.getOutputStream();
+            InputStream in = client.getInputStream();
+            EmbeddedChannel decoder = new EmbeddedChannel(new RespDecoder(false));
+            byte[] buf = new byte[8192];
+            try {
+                // 单次 TCP 粘包连发 100 轮 SET k v_i + GET k，严检内联读绝不越过在途写读到旧值
+                StringBuilder pipe = new StringBuilder();
+                for (int i = 0; i < 100; i++) {
+                    String v = "ver-" + i;
+                    pipe.append("*3\r\n$3\r\nSET\r\n$4\r\nryow\r\n$")
+                            .append(v.length()).append("\r\n").append(v).append("\r\n");
+                    pipe.append("*2\r\n$3\r\nGET\r\n$4\r\nryow\r\n");
+                }
+                out.write(pipe.toString().getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+
+                List<RespValue> replies = new ArrayList<>(200);
+                while (replies.size() < 200) {
+                    int n = in.read(buf);
+                    if (n < 0) {
+                        throw new IllegalStateException("unexpected EOF");
+                    }
+                    decoder.writeInbound(Unpooled.copiedBuffer(buf, 0, n));
+                    RespValue v;
+                    while ((v = decoder.readInbound()) != null) {
+                        replies.add(v);
+                    }
+                }
+                for (int i = 0; i < 100; i++) {
+                    assertThat(replies.get(i * 2)).isEqualTo(new RespSimpleString("OK"));
+                    assertThat(replies.get(i * 2 + 1))
+                            .isEqualTo(new RespBulkString(("ver-" + i).getBytes(StandardCharsets.US_ASCII)));
+                }
+            } finally {
+                decoder.finishAndReleaseAll();
+            }
+        } finally {
+            server.shutdown();
+            executor.close();
+        }
+    }
+
     private static RespValue sendAndRead(Socket socket, String... tokens) throws Exception {
         OutputStream out = socket.getOutputStream();
         StringBuilder sb = new StringBuilder();

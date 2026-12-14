@@ -63,6 +63,15 @@ public final class HotKeyStorageEngine extends AbstractStorageDecorator {
     }
 
     @Override
+    public Object tryReadCachedDirectOrHot(byte[] key,
+                                           java.util.function.Function<byte[], ?> hotMapper,
+                                           io.tieringkv.storage.ColdValueCopier<?> coldCopier,
+                                           Object notFound) {
+        byte[] value = get(key);
+        return value == null ? notFound : hotMapper.apply(value);
+    }
+
+    @Override
     public boolean delete(byte[] key) {
         cache.invalidate(key);
         boolean removed = delegate.delete(key);

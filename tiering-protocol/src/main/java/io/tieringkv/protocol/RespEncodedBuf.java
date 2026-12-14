@@ -46,19 +46,7 @@ public final class RespEncodedBuf implements RespValue {
         ByteBuf out = PooledByteBufAllocator.DEFAULT.ioBuffer(total, total);
         boolean success = false;
         try {
-            RespEncoder.writeBulkHeader(out, length);
-            if (length > 0) {
-                int dstIdx = out.writerIndex();
-                if (out.nioBufferCount() == 1) {
-                    ByteBuffer dst = out.internalNioBuffer(dstIdx, length);
-                    // 注意：PooledDirectByteBuf.internalNioBuffer 的 position() 指向 PoolChunk 内真实起始偏移，绝不可写 0
-                    dst.put(dst.position(), src, offset, length);
-                    out.writerIndex(dstIdx + length);
-                } else {
-                    copyNioFallback(src, offset, length, out);
-                }
-            }
-            out.writeByte('\r').writeByte('\n');
+            writeBulkStringFromNio(out, src, offset, length);
             RespEncodedBuf wrapped = new RespEncodedBuf(out);
             success = true;
             return wrapped;
@@ -67,6 +55,31 @@ public final class RespEncodedBuf implements RespValue {
                 out.release();
             }
         }
+    }
+
+    /**
+     * 将只读 {@link ByteBuffer} 的 {@code [offset, offset + length)} 绝对区间直接编码为完整 RESP Bulk String 帧
+     * 写入目标 {@link ByteBuf}（如连接所属 {@code ResponseBuffer}），绝不修改 {@code src} 的 {@code position}/{@code limit}。
+     */
+    public static void writeBulkStringFromNio(ByteBuf out, ByteBuffer src, int offset, int length) {
+        if (length < 0) {
+            throw new IllegalArgumentException("negative bulk length: " + length);
+        }
+        int total = RespEncoder.bulkHeaderLength(length) + length + 2;
+        out.ensureWritable(total);
+        RespEncoder.writeBulkHeader(out, length);
+        if (length > 0) {
+            int dstIdx = out.writerIndex();
+            if (out.nioBufferCount() == 1) {
+                ByteBuffer dst = out.internalNioBuffer(dstIdx, length);
+                // 注意：PooledDirectByteBuf.internalNioBuffer 的 position() 指向 PoolChunk 内真实起始偏移，绝不可写 0
+                dst.put(dst.position(), src, offset, length);
+                out.writerIndex(dstIdx + length);
+            } else {
+                copyNioFallback(src, offset, length, out);
+            }
+        }
+        out.writeByte('\r').writeByte('\n');
     }
 
     private static void copyNioFallback(ByteBuffer src, int offset, int length, ByteBuf out) {
