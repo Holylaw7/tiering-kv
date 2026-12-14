@@ -339,7 +339,10 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         }
         byte[] encoded = groupId.getBytes(StandardCharsets.UTF_8);
         if (groupIdBytesCache.size() < 4096) {
-            groupIdBytesCache.putIfAbsent(groupId, encoded);
+            byte[] prev = groupIdBytesCache.putIfAbsent(groupId, encoded);
+            if (prev != null) {
+                return prev;
+            }
         }
         return encoded;
     }
