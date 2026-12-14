@@ -37,7 +37,9 @@ public final class SSTableWriter implements AutoCloseable {
     private final List<BlockIndex.IndexEntry> index = new ArrayList<>();
     private final List<KeyValueEntry> blockBuffer = new ArrayList<>();
     private final KeyFilter bloom;
+    private final int[] lz4HashTable;
     private int blockBytes;
+    private byte[] lastBlockKey;
     private long offset;
     private long entryCount;
     private byte[] firstKey;
@@ -69,6 +71,10 @@ public final class SSTableWriter implements AutoCloseable {
         this.bloom = this.formatOptions.bloomFormat() == KeyFilter.FORMAT_BLOCKED_BLOOM_V2
                 ? new BlockedBloomFilter(expectedInsertions, bitsPerKey)
                 : new BloomFilter(expectedInsertions, bitsPerKey);
+        this.lz4HashTable = this.formatOptions.blockFormat() == SstableFormatOptions.BLOCK_FORMAT_V2
+                && this.formatOptions.compression() == SstableFormatOptions.COMPRESSION_LZ4
+                ? Lz4BlockCodec.newHashTable()
+                : null;
     }
 
     public void writeEntry(KeyValueEntry entry) throws IOException {
@@ -76,6 +82,16 @@ public final class SSTableWriter implements AutoCloseable {
             firstKey = entry.key();
         }
         lastKey = entry.key();
+        if (formatOptions.blockFormat() == SstableFormatOptions.BLOCK_FORMAT_V2) {
+            writeEntryV2(entry);
+        } else {
+            writeEntryV1(entry);
+        }
+        bloom.put(entry.key());
+        entryCount++;
+    }
+
+    private void writeEntryV1(KeyValueEntry entry) throws IOException {
         int entrySize = estimateSize(entry);
         // ADR-0396 Wave 10C：计入 17B Block 头并在即将超过 blockTargetBytes 前先刷块，
         // 使 4 KiB 目标块 100% 落在 <= 4,096 B 以命中 DirectBufferPool 4K 桶（省 75% 堆外内存）
@@ -85,9 +101,32 @@ public final class SSTableWriter implements AutoCloseable {
         }
         blockBuffer.add(entry);
         blockBytes += entrySize;
-        bloom.put(entry.key());
-        entryCount++;
         if (Block.HEADER_SIZE + blockBytes >= blockTargetBytes) {
+            flushBlock();
+        }
+    }
+
+    private void writeEntryV2(KeyValueEntry entry) throws IOException {
+        int restartInterval = formatOptions.restartInterval();
+        int curCount = blockBuffer.size();
+        int sharedLen = (curCount % restartInterval == 0)
+                ? 0 : Block.commonPrefixLength(lastBlockKey, entry.key());
+        int entrySize = Block.exactV2EntryBytes(entry, sharedLen);
+        int nextRestarts = (curCount + 1 + restartInterval - 1) / restartInterval;
+        int nextTotal = Block.HEADER_SIZE_V2 + blockBytes + entrySize
+                + nextRestarts * Integer.BYTES + Integer.BYTES;
+        if (!blockBuffer.isEmpty() && nextTotal > blockTargetBytes) {
+            flushBlock();
+            // 刷块后新块从重启点 0 开始，sharedLen=0
+            entrySize = Block.exactV2EntryBytes(entry, 0);
+        }
+        blockBuffer.add(entry);
+        blockBytes += entrySize;
+        lastBlockKey = entry.key();
+        int totalRestarts = (blockBuffer.size() + restartInterval - 1) / restartInterval;
+        int curTotal = Block.HEADER_SIZE_V2 + blockBytes
+                + totalRestarts * Integer.BYTES + Integer.BYTES;
+        if (curTotal >= blockTargetBytes) {
             flushBlock();
         }
     }
@@ -144,12 +183,16 @@ public final class SSTableWriter implements AutoCloseable {
         if (blockBuffer.isEmpty()) {
             return;
         }
-        byte[] data = Block.encode(blockBuffer);
+        byte[] data = formatOptions.blockFormat() == SstableFormatOptions.BLOCK_FORMAT_V2
+                ? Block.encodeV2(blockBuffer, formatOptions.compression(),
+                        formatOptions.restartInterval(), lz4HashTable)
+                : Block.encode(blockBuffer);
         out.write(data);
         index.add(new BlockIndex.IndexEntry(blockBuffer.get(0).key(), offset, data.length));
         offset += data.length;
         blockBuffer.clear();
         blockBytes = 0;
+        lastBlockKey = null;
     }
 
     private static int estimateSize(KeyValueEntry entry) {
