@@ -68,7 +68,7 @@ Wave 10A（`ADR-0394`）与 Wave 10B（`ADR-0395`）落地后，单 Region 写�
 
 | 维度 | Option A（推荐）：**有界合批 RPC `TXN_METADATA_COMMIT_BATCH` + 单次 GroupCommit `fdatasync`** | Option B：逐笔异步 `TXN_METADATA(COMMIT)` | Option C：Async Finalize 仅改内存不写 `txn-meta.log` |
 | :--- | :--- | :--- | :--- |
-| **前台 `MSET_2PC` 延迟 / 吞吐** | 前台仅 `2×` 串行 `fdatasync`；后台每 `10 ms` 或 `128` 笔合并为 **1 次 RPC**（~20–30 次/s），与前台 `DECIDE_COMMIT` 同批 GroupCommit，竞争开销 `< 1%` | 后台每秒 2,500+ 独立 RPC 与前台抢占线程与 `ioLock` | 前台最快，但重启恢复时间无界恶化 |
+| **前台 `MSET_2PC` 延迟 / 吞吐** | 前台仅 `2×` 串行 `fdatasync`；后台每 `50 ms` 或 `512` 笔（首轮 `10 ms / 128` 经 JFR 调优收敛）合并为 **1 次 RPC**（~4 次/s），与前台 `DECIDE_COMMIT` 同批 GroupCommit，竞争开销 `< 1%` | 后台每秒 2,500+ 独立 RPC 与前台抢占线程与 `ioLock` | 前台最快，但重启恢复时间无界恶化 |
 | **崩溃恢复与内存有界性** | 重启后 `txn-meta.log` 已收敛为 `COMMITTED`，`pending()` 近似为 `0`，**O(1) 快速恢复** | 重启恢复快，但网络/CPU 开销高 | ❌ `MetadataRuntime` 重启后所有历史 `PREPARED` 全量重放 |
 | **背压与停机安全** | 有界队列（默认 `16,384`）满载退化同步 + 停机排空（`<= 2 s`）+ 指数退避重试 | 难以统一限流 | 不适用 |
 
@@ -97,6 +97,8 @@ Wave 10A（`ADR-0394`）与 Wave 10B（`ADR-0395`）落地后，单 Region 写�
 | `TXN_METADATA_COMMIT_BATCH_RESPONSE` | `49` | Metadata → Gateway/Coordinator | 否 | 标准 `TxnRpcCodec.encodeResponse(TxnMessages.Response)`（`OK` / `ERROR`） |
 | `TXN_METADATA_QUERY` | `50` | Gateway/Coordinator → Metadata | **是**（`abortIfUnknown=true` 时需落盘 `ROLLED_BACK` 墓碑 `fdatasync`） | `[txnIdLen: uint16][txnId UTF-8][abortIfUnknown: byte (0\|1)]` |
 | `TXN_METADATA_QUERY_RESPONSE` | `51` | Metadata → Gateway/Coordinator | 否 | `[found: byte (0\|1)]`；`found==1` 时附带标准 `TxnMetaCodec.encode(TxnMetaCommand)`（`REGISTER` 携带当前 `state`：`REGISTERED`/`PREPARED`/`COMMITTED`/`ROLLED_BACK`、`commitTS`、`primary`、`startTS`、`regionMutations`） |
+| `TXN_METADATA_DECIDE_COMMIT` | `52` | Gateway/Coordinator → Metadata（同址 TSO 融合，第 2 轮 JFR 调优） | **是**（含 `tso.allocateOne()` + `txn-meta.log` `fdatasync`） | 标准 `TxnMetaCodec.encode(TxnMetaCommand.decideCommit(..., commitTS=0, regionMutations))`；严格要求 `type == PREPARE`，于 `MetadataRuntime` 侧分配单调 `commitTS` 后执行 WAL-before-Apply |
+| `TXN_METADATA_DECIDE_COMMIT_RESPONSE` | `53` | Metadata → Gateway/Coordinator | 否 | `[commitTS: int64]`（8 字节大端序权威单调提交时间戳；失败返回 `ERROR`） |
 
 ### 3.2 跨 Region 2PC 新执行流（`4×` → `2×` 串行 `fdatasync`）
 
@@ -111,23 +113,22 @@ Client MSET(k_r1, v1, k_r2, v2)
   │     │    经 TXN_METADATA_QUERY 查询权威状态 → 裁决前滚或回滚并有界重试（<= 1 次）
   │     └─ 若失败：并行 rollback(prepared)（Presumed Abort: 无需写 metadata.rollback!）→ 抛异常
   │
-  ├─ 3. commitTS = InFlightTsoBatcher.nextTimestamp()           [0 fsync]
-  │
-  ├─ 4. ★ metadata.decideCommit(txnId, primary, startTS, commitTS, byRegion).join()
-  │     └─ MetadataRuntime: 严格 WAL-before-Apply!
+  ├─ 3. ★ metadata.decideCommitWithTso(txnId, primary, startTS, byRegion).join()
+  │     └─ 同址 TSO 走融合 RPC TXN_METADATA_DECIDE_COMMIT（独立 TSO 时自动退化为先取 commitTS 再 TXN_METADATA）
+  │        MetadataRuntime: 严格于 prewrite 后分配单调 commitTS + 严格 WAL-before-Apply!
   │        [fdatasync #1: txn-meta.log GroupCommit] → state.apply(PREPARED) → MetadataDecisionArchiver.recordDecision()
-  │        (失败则由 catch 分支并行 rollback(prepared)，绝不残留幽灵元数据!)
+  │        (若遇已落盘 ROLLED_BACK 墓碑或磁盘故障直接 Fail-Closed 报错，由 catch 分支并行 rollback(prepared)!)
   │
-  ├─ 5. ★ Parallel region.commit(r1, r2, commitTS, mutations, involvedRegions).join()
+  ├─ 4. ★ Parallel region.commit(r1, r2, commitTS, mutations, involvedRegions).join()
   │     └─ 各 Participant 严格 WAL-before-Apply (ADR-0395)!
   │        [fdatasync #2: RegionCommitLog TKCL v1 GroupCommit 并行落盘] → MvccStorageEngine 发布 + 释放锁
   │        (任一 Region 失败 → 不入队 AsyncFinalizer，抛异常；txn-meta 保留 PREPARED 供恢复补完!)
   │
-  ├─ 6. AsyncTxnFinalizer.enqueue(txnId, commitTS)              [非阻塞 O(1) 入队，0 阻塞 RTT / 0 阻塞 fsync]
-  │     └─ 后台单线程按 [10 ms 定时 | 满 128 笔] 聚合成 1 次 TXN_METADATA_COMMIT_BATCH RPC
+  ├─ 5. AsyncTxnFinalizer.enqueue(txnId, commitTS)              [非阻塞 O(1) 入队，0 阻塞 RTT / 0 阻塞 fsync]
+  │     └─ 后台单线程按 [50 ms 定时 | 满 512 笔] 聚合成 1 次 TXN_METADATA_COMMIT_BATCH RPC
   │        └─ MetadataRuntime: 单次 appendLogBatch GroupCommit fdatasync → 批量 state.apply(COMMITTED) 触发有界淘汰
   │
-  └─ 7. ACK Client OK!  （总关键路径：仅 2× 串行 fdatasync）
+  └─ 6. ACK Client OK!  （总关键路径：仅 4 次串行 RTT + 2× 串行 fdatasync）
 ```
 
 ### 3.3 核心模块变更清单
@@ -139,7 +140,7 @@ Client MSET(k_r1, v1, k_r2, v2)
      - 修正 `applyLocal(TxnMetaCommand)` 为严格 **WAL-before-Apply**（先 `appendLog` 落盘，再 `state.apply`）；
      - 新增 `applyLocalCommitBatch(List<CommitEntry>)`：在一次 `appendLogBatch` + 单次 GroupCommit `fdatasync` 中写入全部标准 `TxnMetaCommand.commit(txnId, commitTS)` 帧（100% 兼容 `readLog` 与既有日志格式！），落盘成功后批量更新 `state.apply` 进入终态并触发 `evictExcessTerminalEntries()`。
 2. **`AsyncTxnFinalizer`（新建，`io.tieringkv.transaction.router`）**：
-   - 有界队列 `maxPending = 16_384`、合批阈值 `maxBatchSize = 128`、刷批周期 `flushIntervalMs = 10`；
+   - 有界队列 `maxPending = 16_384`、合批阈值 `maxBatchSize = 512`、刷批周期 `flushIntervalMs = 50`（首轮 `128 / 10 ms` 经 JFR 调优后将后台 `FileForce` 频次压降 `-82.7%`）；
    - 锁模型：仅使用 `ReentrantLock` + `Condition`（绝不使用 `synchronized` 包裹阻塞等待，保障 `jdk.VirtualThreadPinned = 0`）；
    - 失败重试：遇网络抖动 / `MetadataRuntime` 瞬时只读故障时将本批条目按序放回重试队列并执行有界退避（`50 ms → 2,000 ms`），记录可观测指标（`enqueued` / `flushedBatches` / `flushedEntries` / `retryCount` / `syncFallbackCount`）；
    - 满队背压：当 `pending >= maxPending` 时立即退化为**调用线程同步 finalize**，保证内存严格有界；
