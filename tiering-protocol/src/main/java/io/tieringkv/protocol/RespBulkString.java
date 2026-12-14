@@ -11,6 +11,9 @@ import java.util.Objects;
  */
 public final class RespBulkString implements RespValue {
 
+    /** 空 Bulk String 单例（避免空串响应反复分配包装与空数组）。 */
+    public static final RespBulkString EMPTY = new RespBulkString(new byte[0]);
+
     private final byte[] bytes;
 
     public RespBulkString(byte[] bytes) {

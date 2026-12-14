@@ -67,6 +67,8 @@ public final class RespEncoder extends MessageToByteEncoder<RespValue> {
             }
         } else if (value instanceof RespBulkString bulk) {
             writeBulkString(out, bulk.bytes());
+        } else if (value instanceof RespEncodedBuf encoded) {
+            encoded.writeToAndRelease(out);
         } else if (value instanceof RespNull nul) {
             out.writeBytes(nul == RespNull.BULK_STRING ? NULL_BULK_BYTES : NULL_ARRAY_BYTES);
         } else if (value instanceof RespArray array) {
@@ -187,8 +189,14 @@ public final class RespEncoder extends MessageToByteEncoder<RespValue> {
         return false;
     }
 
-    private static void writeBulkString(ByteBuf out, byte[] bytes) {
-        int len = bytes.length;
+    static int bulkHeaderLength(int len) {
+        if (len <= SMALL_INT_CACHE_MAX) {
+            return SMALL_BULK_HEADERS[len].length;
+        }
+        return 1 + decimalLength(len) + 2;
+    }
+
+    static void writeBulkHeader(ByteBuf out, int len) {
         if (len <= SMALL_INT_CACHE_MAX) {
             out.writeBytes(SMALL_BULK_HEADERS[len]);
         } else {
@@ -196,6 +204,10 @@ public final class RespEncoder extends MessageToByteEncoder<RespValue> {
             writeAsciiLong(out, len);
             out.writeBytes(CRLF);
         }
+    }
+
+    private static void writeBulkString(ByteBuf out, byte[] bytes) {
+        writeBulkHeader(out, bytes.length);
         out.writeBytes(bytes);
         out.writeBytes(CRLF);
     }
