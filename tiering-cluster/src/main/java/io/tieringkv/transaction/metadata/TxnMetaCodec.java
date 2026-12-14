@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -141,8 +142,24 @@ public final class TxnMetaCodec {
         }
     }
 
+    public static byte[] encodeDecideCommitResponse(long commitTS) {
+        return ByteBuffer.allocate(Long.BYTES).putLong(commitTS).array();
+    }
+
+    public static long decodeDecideCommitResponse(byte[] payload) {
+        if (payload == null || payload.length != Long.BYTES) {
+            throw new IllegalArgumentException("invalid decideCommit response length: "
+                    + (payload == null ? -1 : payload.length));
+        }
+        return ByteBuffer.wrap(payload).getLong();
+    }
+
     public static byte[] encode(TxnMetaCommand command) {
-        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        Map<String, List<TxnMessages.Mutation>> regions =
+                command.regionMutations() == null
+                        ? Map.of() : command.regionMutations();
+        int initialCapacity = regions.isEmpty() ? 96 : 256;
+        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream(initialCapacity);
              DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeByte(command.type().ordinal());
             out.writeUTF(command.txnId());
@@ -160,9 +177,6 @@ public final class TxnMetaCodec {
                 out.writeUTF(command.lifecycleState());
             }
             out.writeLong(command.expireAtMillis());
-            Map<String, List<TxnMessages.Mutation>> regions =
-                    command.regionMutations() == null
-                            ? Map.of() : command.regionMutations();
             out.writeShort(regions.size());
             for (Map.Entry<String, List<TxnMessages.Mutation>> entry
                     : regions.entrySet()) {

@@ -153,8 +153,14 @@ public final class CoordinatorRuntime {
                                 presumedAbortEnabled, asyncFinalizeEnabled);
                 TransactionMetricsRegistry metrics =
                         new TransactionMetricsRegistry();
-                // 远程元数据：TXN_METADATA / TXN_METADATA_COMMIT_BATCH / TXN_METADATA_QUERY
+                // 远程元数据：TXN_METADATA / TXN_METADATA_COMMIT_BATCH / TXN_METADATA_QUERY / 融合 DECIDE_COMMIT
                 String metadataPeer = metadataPeerKey(metadataNode, metadataPort);
+                Function<byte[], CompletableFuture<Long>> fusedDecideCommitSender =
+                        tsoPeer.equals(metadataPeer)
+                                ? payload -> endpoint.callTxn(metadataPeer,
+                                        "meta", RpcMessageType.TXN_METADATA_DECIDE_COMMIT, payload)
+                                        .thenApply(frame -> decodeFusedDecideCommit(frame, lastTso))
+                                : null;
                 TransactionMetadataService metadata =
                         new TransactionMetadataService(
                                 payload -> endpoint.callTxn(metadataPeer,
@@ -169,7 +175,8 @@ public final class CoordinatorRuntime {
                                 (txnId, abortIfUnknown) -> endpoint.callTxn(metadataPeer,
                                         "meta", RpcMessageType.TXN_METADATA_QUERY,
                                         TxnMetaCodec.encodeQueryRequest(txnId, abortIfUnknown))
-                                        .thenApply(CoordinatorRuntime::decodeMetadataQuery));
+                                        .thenApply(CoordinatorRuntime::decodeMetadataQuery),
+                                fusedDecideCommitSender);
                 String[] specs = regionsSpec.split(",");
                 int regionCount = specs.length;
                 List<RegionTxnClient> regions = new ArrayList<>(regionCount);
@@ -424,6 +431,23 @@ public final class CoordinatorRuntime {
                     "metadata query failed: " + message));
         }
         return TxnMetaCodec.decodeQueryResponse(frame.payload());
+    }
+
+    static long decodeFusedDecideCommit(RpcFrame frame, AtomicLong lastTso) {
+        if (frame.type() == RpcMessageType.ERROR) {
+            String message = new String(frame.payload(), StandardCharsets.UTF_8);
+            throw new CompletionException(new IOException(
+                    "metadata decideCommit failed: " + message));
+        }
+        if (frame.type() != RpcMessageType.TXN_METADATA_DECIDE_COMMIT_RESPONSE) {
+            throw new CompletionException(new IOException(
+                    "unexpected decideCommit response type: " + frame.type()));
+        }
+        long commitTS = TxnMetaCodec.decodeDecideCommitResponse(frame.payload());
+        if (lastTso != null) {
+            lastTso.accumulateAndGet(commitTS, Math::max);
+        }
+        return commitTS;
     }
 
     /**

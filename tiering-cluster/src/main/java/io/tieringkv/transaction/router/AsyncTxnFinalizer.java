@@ -30,8 +30,8 @@ public final class AsyncTxnFinalizer implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(AsyncTxnFinalizer.class);
 
     public static final int DEFAULT_MAX_PENDING = 16_384;
-    public static final int DEFAULT_MAX_BATCH_SIZE = 128;
-    public static final long DEFAULT_FLUSH_INTERVAL_MILLIS = 10L;
+    public static final int DEFAULT_MAX_BATCH_SIZE = 512;
+    public static final long DEFAULT_FLUSH_INTERVAL_MILLIS = 50L;
     public static final long DEFAULT_INITIAL_RETRY_BACKOFF_MILLIS = 50L;
     public static final long DEFAULT_MAX_RETRY_BACKOFF_MILLIS = 2_000L;
     private static final long BATCH_RPC_TIMEOUT_MILLIS = 5_000L;

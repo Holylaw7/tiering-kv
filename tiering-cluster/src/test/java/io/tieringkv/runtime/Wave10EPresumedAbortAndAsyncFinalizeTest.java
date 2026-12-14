@@ -526,6 +526,17 @@ class Wave10EPresumedAbortAndAsyncFinalizeTest {
                 assertThat(coordinator.twoPcOptions().presumedAbort()).isTrue();
                 assertThat(coordinator.twoPcOptions().asyncFinalize()).isTrue();
                 assertThat(coordinator.asyncFinalizer()).isNotNull();
+                assertThat(coordinator.metadata().supportsFusedDecideCommit()).isTrue();
+
+                // 验证融合 TXN_METADATA_DECIDE_COMMIT 同样严格拦截已落盘的过期孤儿锁中止墓碑（防脑裂）
+                TxnMetaEntry aborted = coordinator.metadata().queryStatus("fused-aborted-txn", true).join();
+                assertThat(aborted.state()).isEqualTo(TxnMetaEntry.State.ROLLED_BACK);
+                assertThatThrownBy(() -> coordinator.metadata().decideCommitWithTso(
+                        "fused-aborted-txn", bytes("k1"), 10L,
+                        Map.of("r1", List.of(new TxnMessages.Mutation(bytes("k1"), bytes("v"), false)))).join())
+                        .hasMessageContaining("already aborted");
+
+                long beforeTso = coordinator.lastTsoAllocated();
 
                 CoordinatorStorageEngine storage = new CoordinatorStorageEngine(coordinator);
                 String[] r1Keys = keysForParity("w10e-r1", 0, 200);
@@ -559,6 +570,7 @@ class Wave10EPresumedAbortAndAsyncFinalizeTest {
                 AsyncTxnFinalizer.Stats stats = coordinator.asyncFinalizer().stats();
                 assertThat(stats.flushedEntries()).isEqualTo(200L);
                 assertThat(stats.flushedBatches()).isLessThan(200L); // 真实合批
+                assertThat(coordinator.lastTsoAllocated()).isGreaterThan(beforeTso);
                 assertThat(meta.service().state().pending()).isEmpty();
             } finally {
                 coordinator.close();

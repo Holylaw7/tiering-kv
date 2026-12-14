@@ -133,10 +133,27 @@ public final class MetadataRuntime {
                                 RpcMessageType.TXN_METADATA_QUERY_RESPONSE,
                                 TxnMetaCodec.encodeQueryResponse(entry));
                     }
+                    if (request.type() == RpcMessageType.TXN_METADATA_DECIDE_COMMIT) {
+                        TxnMetaCommand cmd = TxnMetaCodec.decode(payload);
+                        if (cmd.type() != TxnMetaCommand.Type.PREPARE) {
+                            throw new IllegalArgumentException(
+                                    "TXN_METADATA_DECIDE_COMMIT requires PREPARE command, got " + cmd.type());
+                        }
+                        long commitTS = tso.allocateOne();
+                        TxnMetaCommand withTs = TxnMetaCommand.decideCommit(
+                                cmd.txnId(), cmd.primary(), cmd.startTS(), commitTS, cmd.regionMutations());
+                        activeService.applyLocal(withTs);
+                        if (activeArchiver != null) {
+                            activeArchiver.recordDecision(activeService.state().get(withTs.txnId()));
+                        }
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_METADATA_DECIDE_COMMIT_RESPONSE,
+                                TxnMetaCodec.encodeDecideCommitResponse(commitTS));
+                    }
                     if (request.type() != RpcMessageType.TXN_METADATA) {
                         throw new IllegalArgumentException(
                                 "expected TXN_METADATA, TXN_METADATA_COMMIT_BATCH, TXN_METADATA_QUERY, "
-                                        + "TXN_TSO, TXN_TSO_BATCH or TXN_PITR_FLUSH, got "
+                                        + "TXN_METADATA_DECIDE_COMMIT, TXN_TSO, TXN_TSO_BATCH or TXN_PITR_FLUSH, got "
                                         + request.type());
                     }
                     TxnMetaCommand cmd = TxnMetaCodec.decode(payload);

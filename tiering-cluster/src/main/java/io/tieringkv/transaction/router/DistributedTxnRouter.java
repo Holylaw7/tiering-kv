@@ -239,16 +239,24 @@ public final class DistributedTxnRouter {
         boolean decisionDurable = false;
         try {
             prewriteAllRegions(txn, byRegion, regions, prepared);
-            long commitTS = oracle.nextTimestamp();
-            txn.markPrepared(commitTS);
-            if (metadata != null) {
-                if (presumedAbort) {
-                    metadata.decideCommit(txn.txnId(), primaryOf(txn, byRegion),
-                            txn.startTS(), commitTS, byRegion).join();
-                } else {
-                    metadata.prepare(txn.txnId(), commitTS).join();
-                }
+            long commitTS;
+            if (metadata != null && presumedAbort && metadata.supportsFusedDecideCommit()) {
+                commitTS = metadata.decideCommitWithTso(txn.txnId(), primaryOf(txn, byRegion),
+                        txn.startTS(), byRegion).join();
+                txn.markPrepared(commitTS);
                 decisionDurable = true;
+            } else {
+                commitTS = oracle.nextTimestamp();
+                txn.markPrepared(commitTS);
+                if (metadata != null) {
+                    if (presumedAbort) {
+                        metadata.decideCommit(txn.txnId(), primaryOf(txn, byRegion),
+                                txn.startTS(), commitTS, byRegion).join();
+                    } else {
+                        metadata.prepare(txn.txnId(), commitTS).join();
+                    }
+                    decisionDurable = true;
+                }
             }
             List<String> involvedRegions = List.copyOf(byRegion.keySet());
             if (prepared.size() == 1) {

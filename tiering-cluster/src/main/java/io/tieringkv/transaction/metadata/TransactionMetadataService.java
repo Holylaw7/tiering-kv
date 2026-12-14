@@ -38,11 +38,12 @@ public final class TransactionMetadataService implements AutoCloseable {
     private final Function<byte[], CompletableFuture<Long>> proposer;
     private final Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender;
     private final BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender;
+    private final Function<byte[], CompletableFuture<Long>> fusedDecideCommitSender;
     private final TransactionMetadataState state = new TransactionMetadataState();
     private final Path logPath;
     private final FileChannel channel;
     private final ReentrantLock ioLock = new ReentrantLock();
-    private ByteBuffer writeBuffer = ByteBuffer.allocate(INITIAL_WRITE_BUFFER_BYTES);
+    private ByteBuffer writeBuffer = ByteBuffer.allocateDirect(INITIAL_WRITE_BUFFER_BYTES);
     private final ReentrantLock commitQueueLock = new ReentrantLock();
     private final Condition commitDoneCondition = commitQueueLock.newCondition();
     private final ArrayDeque<LogAppendTicket> pendingAppends = new ArrayDeque<>();
@@ -90,10 +91,21 @@ public final class TransactionMetadataService implements AutoCloseable {
             Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender,
             BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender)
             throws IOException {
+        this(proposer, logPath, commitBatchSender, remoteQuerySender, null);
+    }
+
+    public TransactionMetadataService(
+            Function<byte[], CompletableFuture<Long>> proposer,
+            Path logPath,
+            Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender,
+            BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender,
+            Function<byte[], CompletableFuture<Long>> fusedDecideCommitSender)
+            throws IOException {
         this.proposer = proposer;
         this.logPath = logPath;
         this.commitBatchSender = commitBatchSender;
         this.remoteQuerySender = remoteQuerySender;
+        this.fusedDecideCommitSender = fusedDecideCommitSender;
         if (logPath == null) {
             this.channel = null;
         } else {
@@ -149,6 +161,45 @@ public final class TransactionMetadataService implements AutoCloseable {
             Map<String, List<TxnMessages.Mutation>> regionMutations) {
         return propose(TxnMetaCommand.decideCommit(
                 txnId, primary, startTS, commitTS, regionMutations));
+    }
+
+    /** 是否支持与 Metadata/TSO 同址融合的 {@code TXN_METADATA_DECIDE_COMMIT}（省去独立 commitTS RTT）。 */
+    public boolean supportsFusedDecideCommit() {
+        return fusedDecideCommitSender != null;
+    }
+
+    /**
+     * 融合 TSO 授时与 Presumed Abort 原子决策落盘（Wave 10E Round 2）：
+     * 单次 RPC 在 {@code MetadataRuntime} 上严格于 prewrite 之后分配单调 {@code commitTS} 并
+     * 原子 WAL-before-Apply 持久化 {@code PREPARE}，返回权威 {@code commitTS}。
+     */
+    public CompletableFuture<Long> decideCommitWithTso(
+            String txnId, byte[] primary, long startTS,
+            Map<String, List<TxnMessages.Mutation>> regionMutations) {
+        if (fusedDecideCommitSender == null) {
+            throw new IllegalStateException("fused decideCommit sender not configured");
+        }
+        TxnMetaCommand template = TxnMetaCommand.decideCommit(
+                txnId, primary, startTS, 0L, regionMutations);
+        validateNotAbortedIfCommitPath(template);
+        byte[] payload = TxnMetaCodec.encode(template);
+        return fusedDecideCommitSender.apply(payload).thenApply(commitTS -> {
+            TxnMetaCommand applied = TxnMetaCommand.decideCommit(
+                    txnId, primary, startTS, commitTS, regionMutations)
+                    .withDecisionIndex(commitTS);
+            ReentrantLock lock = txnStripe(txnId);
+            lock.lock();
+            try {
+                validateNotAbortedIfCommitPath(applied);
+                if (channel != null) {
+                    appendLog(TxnMetaCodec.encode(applied));
+                }
+                state.apply(applied);
+            } finally {
+                lock.unlock();
+            }
+            return commitTS;
+        });
     }
 
     public CompletableFuture<Void> commit(String txnId, long commitTS) {
@@ -221,7 +272,9 @@ public final class TransactionMetadataService implements AutoCloseable {
             lock.lock();
             try {
                 validateNotAbortedIfCommitPath(indexed);
-                appendLog(TxnMetaCodec.encode(indexed));
+                if (channel != null) {
+                    appendLog(TxnMetaCodec.encode(indexed));
+                }
                 state.apply(indexed);
             } finally {
                 lock.unlock();
@@ -374,6 +427,7 @@ public final class TransactionMetadataService implements AutoCloseable {
             return;
         }
         LogAppendTicket ticket = new LogAppendTicket(frames);
+        List<LogAppendTicket> batch;
         commitQueueLock.lock();
         try {
             if (closed) {
@@ -394,12 +448,6 @@ public final class TransactionMetadataService implements AutoCloseable {
                 return;
             }
             flushing = true;
-        } finally {
-            commitQueueLock.unlock();
-        }
-        List<LogAppendTicket> batch;
-        commitQueueLock.lock();
-        try {
             batch = new ArrayList<>(pendingAppends.size());
             while (!pendingAppends.isEmpty()) {
                 batch.add(pendingAppends.pollFirst());
@@ -441,7 +489,7 @@ public final class TransactionMetadataService implements AutoCloseable {
                     throw io;
                 } finally {
                     if (writeBuffer.capacity() > MAX_RETAINED_WRITE_BUFFER_BYTES) {
-                        writeBuffer = ByteBuffer.allocate(INITIAL_WRITE_BUFFER_BYTES);
+                        writeBuffer = ByteBuffer.allocateDirect(INITIAL_WRITE_BUFFER_BYTES);
                     }
                 }
             } finally {
@@ -469,7 +517,7 @@ public final class TransactionMetadataService implements AutoCloseable {
     private ByteBuffer ensureWriteBuffer(int requiredBytes) {
         if (writeBuffer.capacity() < requiredBytes) {
             int nextCap = Math.max(requiredBytes, writeBuffer.capacity() * 2);
-            writeBuffer = ByteBuffer.allocate(nextCap);
+            writeBuffer = ByteBuffer.allocateDirect(nextCap);
         }
         return writeBuffer;
     }
