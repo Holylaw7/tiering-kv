@@ -4,6 +4,7 @@ import io.tieringkv.cluster.rpc.MultiRaftEndpoint;
 import io.tieringkv.cluster.rpc.RpcFrame;
 import io.tieringkv.cluster.rpc.RpcMessageType;
 import io.tieringkv.cluster.rpc.TxnRpcHandler;
+import io.tieringkv.cluster.wal.ClusterWalPreallocator;
 import io.tieringkv.mvcc.HybridLogicalClock;
 import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.transaction.metadata.TxnMetaCodec;
@@ -64,8 +65,10 @@ public final class MetadataRuntime {
         MetadataDecisionArchiver decisionArchiver = null;
         TransactionMetadataService service = null;
         try {
+            ClusterWalPreallocator.PreallocConfig walPreallocConfig =
+                    ClusterWalPreallocator.PreallocConfig.resolve(options, System::getProperty, System::getenv);
             service = TransactionMetadataService.recover(
-                    logPath, command -> CompletableFuture.completedFuture(1L));
+                    logPath, command -> CompletableFuture.completedFuture(1L), walPreallocConfig);
             PersistentTsoAllocator tso = new PersistentTsoAllocator(tsoPath);
             if (archiveStore != null) {
                 decisionArchiver = new MetadataDecisionArchiver(
