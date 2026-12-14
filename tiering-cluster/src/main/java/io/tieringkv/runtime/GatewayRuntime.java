@@ -15,6 +15,7 @@ import io.tieringkv.observability.ServerInfoProvider;
 import io.tieringkv.observability.SlowLog;
 import io.tieringkv.observability.tracing.Tracer;
 import io.tieringkv.protocol.RespBulkString;
+import io.tieringkv.protocol.RespDecoder;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.runtime.CoordinatorRuntime.RegionEndpoint;
@@ -68,12 +69,15 @@ public final class GatewayRuntime {
         ServerConfig.TlsConfig tlsConfig = resolveTlsConfig(options, System::getenv);
         int maxInFlight = resolveMaxInFlight(options, System::getProperty, System::getenv);
         boolean asyncGetEnabled = resolveAsyncGetEnabled(options, System::getProperty, System::getenv);
+        boolean fastCommandEnabled = resolveFastCommandEnabled(options, System::getProperty, System::getenv);
         RuntimeCoordinator coordinator = RuntimeCoordinator.start(options);
         int port = TxnRuntimeMain.port(options, "gateway-port", 6379);
-        RunningGateway gateway = startServer(coordinator, port, password, tlsConfig, maxInFlight, asyncGetEnabled);
-        log.info("GatewayRuntime {} ready on {} (tls={}, auth={}, maxInFlight={}, asyncGet={})",
+        RunningGateway gateway = startServer(
+                coordinator, port, password, tlsConfig, maxInFlight, asyncGetEnabled, fastCommandEnabled);
+        log.info("GatewayRuntime {} ready on {} (tls={}, auth={}, maxInFlight={}, asyncGet={}, fastCmd={})",
                 coordinator.nodeId(), gateway.port(),
-                tlsConfig.enabled(), password != null && !password.isBlank(), maxInFlight, asyncGetEnabled);
+                tlsConfig.enabled(), password != null && !password.isBlank(),
+                maxInFlight, asyncGetEnabled, fastCommandEnabled);
         Runtime.getRuntime().addShutdownHook(new Thread(gateway::close));
         gateway.awaitTermination();
     }
@@ -184,6 +188,14 @@ public final class GatewayRuntime {
         return (e == null || e.isBlank()) ? null : e.trim();
     }
 
+    /** 解析 RESP2 FastCommand 直解开关（Wave 11C / ADR-0401）：CLI > JVM -D > ENV > 默认 true。 */
+    static boolean resolveFastCommandEnabled(Map<String, String> options,
+                                             Function<String, String> propLookup,
+                                             Function<String, String> envLookup) {
+        String cli = options == null ? null : options.get("resp-fast-command");
+        return RespDecoder.resolveFastCommandEnabled(cli, null, propLookup, envLookup);
+    }
+
     /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator（默认关闭 TLS）。 */
     public static RunningGateway startServer(RuntimeCoordinator coordinator,
                                              int port,
@@ -220,6 +232,18 @@ public final class GatewayRuntime {
                                              ServerConfig.TlsConfig tlsConfig,
                                              int maxInFlight,
                                              boolean asyncGetEnabled) throws InterruptedException {
+        return startServer(coordinator, port, password, tlsConfig, maxInFlight, asyncGetEnabled,
+                RespDecoder.resolveFastCommandEnabled());
+    }
+
+    /** 可测试启停句柄：完整控制 TLS/mTLS、有界并发上限、异步直通 GET 与 FastCommand 开关（Wave 11C / ADR-0401）。 */
+    public static RunningGateway startServer(RuntimeCoordinator coordinator,
+                                             int port,
+                                             String password,
+                                             ServerConfig.TlsConfig tlsConfig,
+                                             int maxInFlight,
+                                             boolean asyncGetEnabled,
+                                             boolean fastCommandEnabled) throws InterruptedException {
         CoordinatorStorageEngine storage = new CoordinatorStorageEngine(coordinator, asyncGetEnabled);
         AclPolicy aclPolicy = new AclPolicy();
         if (password != null && !password.isBlank()) {
@@ -227,7 +251,8 @@ public final class GatewayRuntime {
         }
         MetricsRegistry metrics = new MetricsRegistry();
         ServerConfig.TlsConfig effectiveTls = tlsConfig == null ? ServerConfig.TlsConfig.disabled() : tlsConfig;
-        ServerConfig config = new ServerConfig("0.0.0.0", port, 10_000, 0, password, effectiveTls);
+        ServerConfig config = new ServerConfig(
+                "0.0.0.0", port, 10_000, 0, password, effectiveTls, fastCommandEnabled);
         TieringKvServer.RuntimeOptions options =
                 new TieringKvServer.RuntimeOptions(config.maxClients(), config.idleTimeoutSeconds());
         RuntimeConfigBridge runtimeConfig = RuntimeConfigBridge.builder()

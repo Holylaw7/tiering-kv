@@ -26,6 +26,7 @@ import io.tieringkv.observability.SstableInfoRenderer;
 import io.tieringkv.observability.ReplicationMetricsRegistry;
 import io.tieringkv.observability.VectorMetricsRegistry;
 import io.tieringkv.network.tcp.TieringKvServer;
+import io.tieringkv.protocol.RespDecoder;
 import io.tieringkv.security.AclPolicy;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.VectorIndexSyncStorageEngine;
@@ -103,8 +104,11 @@ public final class Main {
                         srv.tls().caPath() == null ? null : Path.of(srv.tls().caPath()),
                         srv.tls().requireClientAuth())
                 : ServerConfig.TlsConfig.disabled();
+        boolean respFastCommand = RespDecoder.resolveFastCommandEnabled(
+                cli.get("resp-fast-command"), srv.respFastCommand(), System::getProperty, System::getenv);
         ServerConfig serverConfig = new ServerConfig(
-                srv.host(), srv.port(), srv.maxClients(), srv.timeoutSeconds(), srv.password(), tlsConfig);
+                srv.host(), srv.port(), srv.maxClients(), srv.timeoutSeconds(), srv.password(),
+                tlsConfig, respFastCommand);
         MemoryManager memoryManager = new MemoryManager(config.memory().maxBytes());
         MemTable memTable = MemTable.create(memoryManager);
         WALConfig walConfig = new WALConfig(

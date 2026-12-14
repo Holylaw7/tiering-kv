@@ -104,7 +104,8 @@ public final class TieringKvServer implements AutoCloseable {
                             activeChannels,
                             activeConnections,
                             runtimeOptions::maxClients,
-                            runtimeOptions::idleTimeoutSeconds));
+                            runtimeOptions::idleTimeoutSeconds,
+                            config.respFastCommandEnabled()));
             serverChannel = bootstrap.bind(config.host(), config.port()).sync().channel();
         } catch (Throwable ex) {
             if (bossGroup != null) {

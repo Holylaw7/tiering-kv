@@ -28,9 +28,10 @@ public final class ConnectionInitializer extends ChannelInitializer<SocketChanne
     private final AtomicInteger activeConnections;
     private final IntSupplier maxClients;
     private final IntSupplier idleTimeoutSeconds;
+    private final boolean fastCommandEnabled;
 
     public ConnectionInitializer(CommandEngine engine, MetricsRegistry metrics) {
-        this(engine, metrics, null, null, null, null, null);
+        this(engine, metrics, null, null, null, null, null, RespDecoder.resolveFastCommandEnabled());
     }
 
     public ConnectionInitializer(CommandEngine engine,
@@ -40,6 +41,18 @@ public final class ConnectionInitializer extends ChannelInitializer<SocketChanne
                                  AtomicInteger activeConnections,
                                  IntSupplier maxClients,
                                  IntSupplier idleTimeoutSeconds) {
+        this(engine, metrics, sslContextSupplier, activeChannels, activeConnections,
+                maxClients, idleTimeoutSeconds, RespDecoder.resolveFastCommandEnabled());
+    }
+
+    public ConnectionInitializer(CommandEngine engine,
+                                 MetricsRegistry metrics,
+                                 Supplier<SslContext> sslContextSupplier,
+                                 ChannelGroup activeChannels,
+                                 AtomicInteger activeConnections,
+                                 IntSupplier maxClients,
+                                 IntSupplier idleTimeoutSeconds,
+                                 boolean fastCommandEnabled) {
         this.engine = engine;
         this.metrics = metrics;
         this.sslContextSupplier = sslContextSupplier;
@@ -47,6 +60,7 @@ public final class ConnectionInitializer extends ChannelInitializer<SocketChanne
         this.activeConnections = activeConnections;
         this.maxClients = maxClients;
         this.idleTimeoutSeconds = idleTimeoutSeconds;
+        this.fastCommandEnabled = fastCommandEnabled;
     }
 
     @Override
@@ -69,7 +83,7 @@ public final class ConnectionInitializer extends ChannelInitializer<SocketChanne
         }
         // 出站事件从调用点向 head 方向传播：Encoder 必须在写入方（command-handler）之前
         channel.pipeline().addLast("resp-encoder", new RespEncoder());
-        channel.pipeline().addLast("resp-decoder", new RespDecoder());
+        channel.pipeline().addLast("resp-decoder", new RespDecoder(fastCommandEnabled));
         channel.pipeline().addLast("command-handler",
                 new CommandHandler(engine, metrics, activeConnections, maxClients));
     }
