@@ -30,6 +30,22 @@ public interface StorageEngine {
 
     byte[] get(byte[] key);
 
+    /**
+     * 是否支持真正非阻塞异步点查（Wave 11A / ADR-0399）：
+     * 仅分布式网关 {@code CoordinatorStorageEngine} 按需开启，单机存储引擎保持 {@code false}。
+     */
+    default boolean supportsAsyncGet() {
+        return false;
+    }
+
+    /**
+     * 非阻塞异步点查（Wave 11A / ADR-0399）：返回原始字节值（含空串 {@code byte[0]}）或 {@code null}；
+     * 默认回退同步 {@link #get(byte[])}。
+     */
+    default java.util.concurrent.CompletableFuture<byte[]> getAsync(byte[] key) {
+        return java.util.concurrent.CompletableFuture.completedFuture(get(key));
+    }
+
     boolean delete(byte[] key);
 
     /**

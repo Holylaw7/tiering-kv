@@ -32,10 +32,16 @@ public final class CoordinatorStorageEngine implements StorageEngine {
 
     private final RuntimeCoordinator coordinator;
     private final ClusterSnapshotCoordinator snapshotCoordinator;
+    private final boolean asyncGetEnabled;
 
     public CoordinatorStorageEngine(RuntimeCoordinator coordinator) {
+        this(coordinator, true);
+    }
+
+    public CoordinatorStorageEngine(RuntimeCoordinator coordinator, boolean asyncGetEnabled) {
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
         this.snapshotCoordinator = new ClusterSnapshotCoordinator(coordinator);
+        this.asyncGetEnabled = asyncGetEnabled;
     }
 
     @Override
@@ -59,6 +65,16 @@ public final class CoordinatorStorageEngine implements StorageEngine {
     @Override
     public byte[] get(byte[] key) {
         return coordinator.regionFor(key).getRaw(key).join();
+    }
+
+    @Override
+    public boolean supportsAsyncGet() {
+        return asyncGetEnabled;
+    }
+
+    @Override
+    public CompletableFuture<byte[]> getAsync(byte[] key) {
+        return coordinator.regionFor(key).getRaw(key);
     }
 
     @Override

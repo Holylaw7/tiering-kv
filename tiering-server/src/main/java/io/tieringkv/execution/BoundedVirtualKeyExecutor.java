@@ -41,6 +41,7 @@ public final class BoundedVirtualKeyExecutor implements CommandExecutor {
         final ReentrantLock lock = new ReentrantLock();
         final ArrayDeque<Runnable> queue = new ArrayDeque<>(8);
         boolean scheduled;
+        int activeAsyncReads;
     }
 
     public BoundedVirtualKeyExecutor(String name) {
@@ -62,6 +63,70 @@ public final class BoundedVirtualKeyExecutor implements CommandExecutor {
         String prefix = (name == null || name.isBlank()) ? "gateway-vt-" : name + "-vt-";
         this.virtualExecutor = Executors.newThreadPerTaskExecutor(
                 Thread.ofVirtual().name(prefix, 0).factory());
+    }
+
+    @Override
+    public int tryAcquireAsyncRead(byte[] key) {
+        if (closed.get()) {
+            return -1;
+        }
+        if (queuedTasks.incrementAndGet() > maxQueued) {
+            queuedTasks.decrementAndGet();
+            return -1;
+        }
+        if (closed.get() || !inflightPermits.tryAcquire()) {
+            queuedTasks.decrementAndGet();
+            return -1;
+        }
+        int stripe = ShardRouter.route(key, stripeCount);
+        StripeLane lane = lanes[stripe];
+        lane.lock.lock();
+        try {
+            if (closed.get() || lane.scheduled || !lane.queue.isEmpty()) {
+                inflightPermits.release();
+                queuedTasks.decrementAndGet();
+                return -1;
+            }
+            lane.activeAsyncReads++;
+            activeTasks.incrementAndGet();
+            return stripe;
+        } finally {
+            lane.lock.unlock();
+        }
+    }
+
+    @Override
+    public void releaseAsyncRead(int stripe) {
+        if (stripe < 0 || stripe >= stripeCount) {
+            return;
+        }
+        StripeLane lane = lanes[stripe];
+        boolean needSchedule = false;
+        lane.lock.lock();
+        try {
+            if (lane.activeAsyncReads > 0) {
+                lane.activeAsyncReads--;
+            }
+            if (lane.activeAsyncReads == 0
+                    && !lane.scheduled
+                    && !lane.queue.isEmpty()
+                    && !closed.get()) {
+                lane.scheduled = true;
+                needSchedule = true;
+            }
+        } finally {
+            lane.lock.unlock();
+            activeTasks.decrementAndGet();
+            inflightPermits.release();
+            queuedTasks.decrementAndGet();
+        }
+        if (needSchedule) {
+            try {
+                virtualExecutor.execute(() -> drainStripe(lane));
+            } catch (RejectedExecutionException rejected) {
+                clearStripeOnClose(lane);
+            }
+        }
     }
 
     @Override
@@ -87,7 +152,9 @@ public final class BoundedVirtualKeyExecutor implements CommandExecutor {
                 return false;
             }
             lane.queue.addLast(task);
-            if (!lane.scheduled) {
+            // 若当前有在途异步读（activeAsyncReads > 0），写任务入队等待最后一个异步读释放时立即唤醒；
+            // 且因 queue 非空，后续新异步读自动退回队列尾部，杜绝写饥饿。
+            if (!lane.scheduled && lane.activeAsyncReads == 0) {
                 lane.scheduled = true;
                 needSchedule = true;
             }
