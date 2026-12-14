@@ -526,11 +526,46 @@ public final class Block {
 
     private static KeyValueEntry findEntryV2(
             ByteBuffer buffer, int basePos, int remaining, byte[] targetKey, boolean verifyChecksum) {
-        V2Header header = parseAndValidateHeaderV2(buffer, basePos, remaining, verifyChecksum);
+        // 零对象内联校验头部（消除每次热查找分配 V2Header 记录对象）
+        if (remaining < HEADER_SIZE_V2) {
+            throw new ColdCorruptionException("block v2 too short");
+        }
+        int entryCount = buffer.getInt(basePos + 5);
+        if (entryCount < 0) {
+            throw new ColdCorruptionException("negative block v2 entry count");
+        }
+        if (verifyChecksum) {
+            long expectedCrc = buffer.getLong(basePos + V2_CRC_OFFSET);
+            long actualCrc = ChecksumValidator.crc32c(
+                    buffer, basePos + V2_CRC_PAYLOAD_OFFSET, remaining - V2_CRC_PAYLOAD_OFFSET);
+            if (actualCrc != expectedCrc) {
+                throw new ColdCorruptionException("block v2 checksum mismatch");
+            }
+        }
+        byte compression = buffer.get(basePos + 17);
+        if (compression != SstableFormatOptions.COMPRESSION_NONE
+                && compression != SstableFormatOptions.COMPRESSION_LZ4) {
+            throw new ColdCorruptionException("unsupported block v2 compression: " + compression);
+        }
+        int restartInterval = Byte.toUnsignedInt(buffer.get(basePos + 18));
+        if (restartInterval < SstableFormatOptions.MIN_RESTART_INTERVAL) {
+            throw new ColdCorruptionException("invalid block v2 restartInterval: 0");
+        }
+        int uncompressedLen = buffer.getInt(basePos + 19);
+        if (uncompressedLen < Integer.BYTES || uncompressedLen > MAX_UNCOMPRESSED_BLOCK_BYTES) {
+            throw new ColdCorruptionException("invalid block v2 uncompressed length: " + uncompressedLen);
+        }
+        int payloadLen = remaining - HEADER_SIZE_V2;
+        if (compression == SstableFormatOptions.COMPRESSION_NONE && payloadLen != uncompressedLen) {
+            throw new ColdCorruptionException("block v2 uncompressed payload length mismatch: expected="
+                    + uncompressedLen + " actual=" + payloadLen);
+        }
+
         ByteBuffer bodyBuf;
         int bodyStart;
-        if (header.compression == SstableFormatOptions.COMPRESSION_LZ4) {
-            byte[] body = decompressV2Body(buffer, basePos, remaining, header);
+        if (compression == SstableFormatOptions.COMPRESSION_LZ4) {
+            byte[] body = new byte[uncompressedLen];
+            Lz4BlockCodec.decompress(buffer, basePos + HEADER_SIZE_V2, payloadLen, body, 0, uncompressedLen);
             bodyBuf = ByteBuffer.wrap(body).order(ByteOrder.BIG_ENDIAN);
             bodyStart = 0;
         } else {
@@ -538,15 +573,13 @@ public final class Block {
             bodyStart = basePos + HEADER_SIZE_V2;
         }
         int numRestarts = verifyChecksum
-                ? verifyRestartArray(
-                        bodyBuf, bodyStart, header.uncompressedLen, header.entryCount, header.restartInterval)
-                : quickCheckRestartHeader(
-                        bodyBuf, bodyStart, header.uncompressedLen, header.entryCount, header.restartInterval);
-        if (header.entryCount == 0) {
+                ? verifyRestartArray(bodyBuf, bodyStart, uncompressedLen, entryCount, restartInterval)
+                : quickCheckRestartHeader(bodyBuf, bodyStart, uncompressedLen, entryCount, restartInterval);
+        if (entryCount == 0) {
             return null;
         }
 
-        int restartArrayStart = bodyStart + header.uncompressedLen - Integer.BYTES - numRestarts * Integer.BYTES;
+        int restartArrayStart = bodyStart + uncompressedLen - Integer.BYTES - numRestarts * Integer.BYTES;
         int entriesLen = restartArrayStart - bodyStart;
 
         // 1. O(log R) Restart 二分定位最大满足 restartKey[r] <= targetKey 的重启桶

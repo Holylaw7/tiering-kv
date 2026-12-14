@@ -1,5 +1,6 @@
 package io.tieringkv.storage.cold;
 
+import io.tieringkv.cache.block.CacheKey;
 import io.tieringkv.storage.cold.filter.KeyFilter;
 import io.tieringkv.storage.memory.KeyValueEntry;
 
@@ -20,6 +21,7 @@ public class SSTableReader implements AutoCloseable {
     private final SSTableMeta meta;
     private final FileChannel channel;
     private final BlockIndex index;
+    private final CacheKey[] blockCacheKeys;
     private final KeyFilter bloom;
     private final SSTableWriter.FooterInfo footerInfo;
 
@@ -30,6 +32,13 @@ public class SSTableReader implements AutoCloseable {
         this.meta = meta;
         this.channel = channel;
         this.index = index;
+        List<BlockIndex.IndexEntry> idxEntries = index.entries();
+        CacheKey[] keys = new CacheKey[idxEntries.size()];
+        long tableId = meta.id();
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = new CacheKey(tableId, idxEntries.get(i).offset());
+        }
+        this.blockCacheKeys = keys;
         this.bloom = bloom;
         this.footerInfo = footerInfo;
     }
@@ -89,6 +98,19 @@ public class SSTableReader implements AutoCloseable {
     /** 定位 key 所在块（供 BlockCache 键计算）。 */
     BlockIndex.IndexEntry locateBlock(byte[] key) {
         return index.findBlock(key);
+    }
+
+    /** 定位 key 所在块下标，配合 {@link #cacheKeyAt(int)} 实现热路径零 {@code CacheKey} 分配。 */
+    int locateBlockIndex(byte[] key) {
+        return index.findBlockIndex(key);
+    }
+
+    BlockIndex.IndexEntry blockEntryAt(int blockIndex) {
+        return index.entries().get(blockIndex);
+    }
+
+    CacheKey cacheKeyAt(int blockIndex) {
+        return blockCacheKeys[blockIndex];
     }
 
     /** 读取块为 ByteBuffer（FileChannel 实现：堆拷贝；mmap 实现：零拷贝切片）。 */

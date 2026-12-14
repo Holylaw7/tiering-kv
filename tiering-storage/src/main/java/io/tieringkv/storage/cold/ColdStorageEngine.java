@@ -126,6 +126,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
     private final TreeMap<ByteBuffer, KeyValueEntry> pending = new TreeMap<>(Keys::compareBuffers);
     private final List<SSTableMeta> tables = new ArrayList<>(); // 旧 → 新
+    /** 与 {@code tables} 严格同步的紧凑读槽数组：读路径单次 volatile 读直取 {@code SSTableReader}，零 Map/装箱/Lambda 开销。 */
+    private TableSlot[] tableSlots = new TableSlot[0];
     private final Map<Long, SSTableReader> readers = new ConcurrentHashMap<>();
     private final Map<Long, Integer> readerPins = new HashMap<>();
     private final List<RetiredReader> retiredReaders = new ArrayList<>();
@@ -190,6 +192,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         this.clearEpoch = manifestState.clearEpoch();
         List<SSTableMeta> loaded = manifestState.tables();
         tables.addAll(loaded);
+        syncTableSlotsLocked();
         nextTableId = loaded.stream().mapToLong(SSTableMeta::id).max().orElse(0) + 1;
         this.startupOrphansCleaned = sweepOrphanFilesOnStartup(config.directory(), loaded);
         this.compactionManager = new CompactionManager(this);
@@ -305,15 +308,20 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 return pendingEntry;
             }
         }
-        for (int i = tables.size() - 1; i >= 0; i--) {
-            SSTableMeta meta = tables.get(i);
-            if (!inKeyRange(meta, key)) {
+        TableSlot[] slots = this.tableSlots;
+        for (int i = slots.length - 1; i >= 0; i--) {
+            TableSlot slot = slots[i];
+            if (!inKeyRange(slot.meta, key)) {
                 rangePrunedTables.incrementAndGet();
                 continue;
             }
+            SSTableReader reader = slot.reader;
+            if (reader == null) {
+                reader = readerForSlot(slot);
+            }
             KeyValueEntry entry = blockCache == null
-                    ? readEntry(meta, key)
-                    : readEntryWithCache(meta, key);
+                    ? readEntry(slot.meta, reader, key)
+                    : readEntryWithCache(slot.meta, reader, key);
             if (entry != null) {
                 return entry;
             }
@@ -417,6 +425,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
             nextTableId++;
             tables.add(meta);
+            syncTableSlotsLocked();
             Manifest.write(config.directory(), clearEpoch, tables);
             invalidateLiveCount();
             compactIfNeededLocked();
@@ -597,6 +606,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 closeAndDeleteQuietly(reader, path, input.id());
             }
         }
+        syncTableSlotsLocked();
         cleanupRetiredLocked();
     }
 
@@ -669,6 +679,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
             nextTableId++;
             tables.add(meta);
+            syncTableSlotsLocked();
             pending.clear();
             pendingBytes = 0;
             Manifest.write(config.directory(), clearEpoch, tables);
@@ -678,23 +689,22 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
-    private KeyValueEntry readEntry(SSTableMeta meta, byte[] key) {
+    private KeyValueEntry readEntry(SSTableMeta meta, SSTableReader reader, byte[] key) {
         try {
-            return readerFor(meta).get(key);
+            return reader.get(key);
         } catch (IOException e) {
             throw new ColdCorruptionException("read " + meta.fileName() + " failed: " + e.getMessage());
         }
     }
 
-    /** BlockCache 路径（B3 + v7.0.1 + Wave 10D 零分配读锁优化）：命中走预建只读视图与静态方法引用零分配查找。 */
-    private KeyValueEntry readEntryWithCache(SSTableMeta meta, byte[] key) {
+    /** BlockCache 路径（B3 + v7.0.1 + Wave 10D 零分配读锁优化）：预建 CacheKey + 只读视图 + 静态方法引用。 */
+    private KeyValueEntry readEntryWithCache(SSTableMeta meta, SSTableReader reader, byte[] key) {
         try {
-            SSTableReader reader = readerFor(meta);
             if (!reader.mightContain(key)) {
                 return null;
             }
-            BlockIndex.IndexEntry blockEntry = reader.locateBlock(key);
-            CacheKey cacheKey = new CacheKey(meta.id(), blockEntry.offset());
+            int blockIdx = reader.locateBlockIndex(key);
+            CacheKey cacheKey = reader.cacheKeyAt(blockIdx);
             KeyValueEntry cached = blockCache.queryReadOnly(
                     cacheKey,
                     key,
@@ -709,6 +719,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             if (ioStats != null) {
                 ioStats.recordCacheMiss();
             }
+            BlockIndex.IndexEntry blockEntry = reader.blockEntryAt(blockIdx);
             long t0 = System.nanoTime();
             ByteBuffer raw = reader.readBlockBuffer(blockEntry);
             if (ioStats != null) {
@@ -721,6 +732,32 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         } catch (IOException e) {
             throw new ColdCorruptionException(
                     "read " + meta.fileName() + " failed: " + e.getMessage());
+        }
+    }
+
+    private SSTableReader readerForSlot(TableSlot slot) {
+        SSTableReader reader = readerFor(slot.meta);
+        slot.reader = reader;
+        return reader;
+    }
+
+    private void syncTableSlotsLocked() {
+        int n = tables.size();
+        TableSlot[] next = new TableSlot[n];
+        for (int i = 0; i < n; i++) {
+            SSTableMeta meta = tables.get(i);
+            next[i] = new TableSlot(meta, readers.get(meta.id()));
+        }
+        this.tableSlots = next;
+    }
+
+    private static final class TableSlot {
+        final SSTableMeta meta;
+        volatile SSTableReader reader;
+
+        TableSlot(SSTableMeta meta, SSTableReader reader) {
+            this.meta = meta;
+            this.reader = reader;
         }
     }
 
@@ -1053,6 +1090,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
         }
         tables.clear();
+        this.tableSlots = new TableSlot[0];
         this.clearEpoch = targetEpoch;
         try {
             Manifest.write(config.directory(), this.clearEpoch, tables);
@@ -1087,6 +1125,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     reader.close();
                 }
                 readers.clear();
+                this.tableSlots = new TableSlot[0];
                 cleanupRetiredLocked();
                 closed = true;
             }
