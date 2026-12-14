@@ -156,13 +156,13 @@ public final class MvccStorageEngine {
         storage.put(MvccKey.encode(userKey, startTS, commitTS, writeType),
                 value == null ? new byte[0] : value);
         MvccEntry added = new MvccEntry(userKey, value, startTS, commitTS, writeType);
-        insertEntry(new ByteKey(userKey), added);
+        insertEntry(ByteKey.wrapOwned(added.keyBytes()), added);
     }
 
     /** 删除指定版本（rollback/GC）：物理移除，不产生 tombstone。 */
     public void deleteVersion(byte[] userKey, long commitTS) {
         List<byte[]> removedPhysical = new ArrayList<>(2);
-        ByteKey bk = new ByteKey(userKey);
+        ByteKey bk = ByteKey.lookup(userKey);
         if (linkedIndex != null) {
             linkedIndex.computeIfPresent(bk, (key, head) ->
                     removeByCommitTs(head, commitTS, removedPhysical));
@@ -221,12 +221,18 @@ public final class MvccStorageEngine {
                 continue;
             }
             Set<Long> doomed = new HashSet<>(targets.size() * 2);
+            long minDoomedTs = Long.MAX_VALUE;
             for (int i = 0; i < targets.size(); i++) {
-                doomed.add(targets.get(i).commitTS());
+                long ts = targets.get(i).commitTS();
+                doomed.add(ts);
+                if (ts < minDoomedTs) {
+                    minDoomedTs = ts;
+                }
             }
+            final long minTs = minDoomedTs;
             if (linkedIndex != null) {
                 linkedIndex.computeIfPresent(userKey, (k, head) ->
-                        removeDoomedLinked(head, doomed, guardLatestVisible, physicalKeys));
+                        removeDoomedLinked(head, doomed, minTs, guardLatestVisible, physicalKeys));
             } else {
                 legacyIndex.computeIfPresent(userKey, (k, current) ->
                         removeDoomedLegacy(current, doomed, guardLatestVisible, physicalKeys));
@@ -331,7 +337,7 @@ public final class MvccStorageEngine {
 
     /** 用户键全部版本（{@code commitTS} 升序，含 tombstone 与 LOCK）。 */
     public List<MvccEntry> versions(byte[] userKey) {
-        ByteKey bk = new ByteKey(userKey);
+        ByteKey bk = ByteKey.lookup(userKey);
         if (linkedIndex != null) {
             return toAscendingList(linkedIndex.get(bk));
         }
@@ -341,7 +347,7 @@ public final class MvccStorageEngine {
 
     /** Snapshot 读：最大 {@code commitTS <= readTS} 的可见版本（无锁 O(1) 短路直读不可变链）。 */
     public MvccEntry read(byte[] userKey, long readTS) {
-        ByteKey bk = new ByteKey(userKey);
+        ByteKey bk = ByteKey.lookup(userKey);
         if (linkedIndex != null) {
             VersionNode cursor = linkedIndex.get(bk);
             while (cursor != null) {
@@ -373,13 +379,22 @@ public final class MvccStorageEngine {
 
     /** 最近已提交版本（Redis 默认读：无锁 O(1) 直读不可变版本链）。 */
     public byte[] latestValue(byte[] userKey) {
-        ByteKey bk = new ByteKey(userKey);
+        byte[] raw = latestValueReadOnly(userKey);
+        return raw == null ? null : raw.clone();
+    }
+
+    /**
+     * 最近已提交版本只读零拷贝访问（Wave 11B Round 2）：
+     * 仅供 RPC 编码器立即序列化使用；调用方严禁修改返回数组。
+     */
+    public byte[] latestValueReadOnly(byte[] userKey) {
+        ByteKey bk = ByteKey.lookup(userKey);
         if (linkedIndex != null) {
             VersionNode cursor = linkedIndex.get(bk);
             while (cursor != null) {
                 MvccEntry version = cursor.entry;
                 if (version.writeType() != WriteType.LOCK) {
-                    return version.isDelete() ? null : version.value();
+                    return version.isDelete() ? null : version.valueBytes();
                 }
                 cursor = cursor.next;
             }
@@ -394,14 +409,14 @@ public final class MvccStorageEngine {
             if (version.writeType() == WriteType.LOCK) {
                 continue; // provisional 不可见
             }
-            return version.isDelete() ? null : version.value();
+            return version.isDelete() ? null : version.valueBytes();
         }
         return null;
     }
 
     /** 最近可见已提交版本的 {@code commitTS}（无可见版本返回 -1；无锁 O(1)，供 1PC/2PC 写写冲突校验）。 */
     public long latestVisibleCommitTs(byte[] userKey) {
-        ByteKey bk = new ByteKey(userKey);
+        ByteKey bk = ByteKey.lookup(userKey);
         if (linkedIndex != null) {
             VersionNode cursor = linkedIndex.get(bk);
             while (cursor != null) {
@@ -532,12 +547,24 @@ public final class MvccStorageEngine {
 
     private static VersionNode removeByCommitTs(VersionNode head, long commitTS,
                                                 List<byte[]> removedPhysical) {
+        // Wave 11B Round 2 快路径：2PC commit 删除链头唯一 provisional LOCK（O(1) 零 ArrayList 分配）
+        if (head.entry.commitTS() == commitTS
+                && (head.next == null || head.next.entry.commitTS() < commitTS)) {
+            MvccEntry e = head.entry;
+            removedPhysical.add(MvccKey.encode(e.keyBytes(), e.startTS(),
+                    e.commitTS(), e.writeType()));
+            return head.next;
+        }
+        // 降序链短路扫描：一遇 entry.commitTS() < commitTS 立即跳出（绝不扫全链）
         int idx = 0;
         int lastMatch = -1;
         VersionNode cursor = head;
         while (cursor != null) {
-            if (cursor.entry.commitTS() == commitTS) {
+            long ts = cursor.entry.commitTS();
+            if (ts == commitTS) {
                 lastMatch = idx;
+            } else if (ts < commitTS) {
+                break;
             }
             cursor = cursor.next;
             idx++;
@@ -566,6 +593,7 @@ public final class MvccStorageEngine {
 
     private static VersionNode removeDoomedLinked(VersionNode head,
                                                   Set<Long> doomed,
+                                                  long minDoomedTs,
                                                   boolean guardLatestVisible,
                                                   List<byte[]> physicalKeys) {
         int idx = 0;
@@ -574,6 +602,10 @@ public final class MvccStorageEngine {
         VersionNode cursor = head;
         while (cursor != null) {
             MvccEntry e = cursor.entry;
+            long ts = e.commitTS();
+            if (ts < minDoomedTs) {
+                break; // 降序链短路：下方不可能命中任何 doomed 集合
+            }
             boolean removable;
             if (guardLatestVisible) {
                 if (!e.isVisible()) {
@@ -582,10 +614,10 @@ public final class MvccStorageEngine {
                     seenLatestVisible = true;
                     removable = false; // 强制保留当前链最新可见已提交版本
                 } else {
-                    removable = doomed.contains(e.commitTS());
+                    removable = doomed.contains(ts);
                 }
             } else {
-                removable = doomed.contains(e.commitTS());
+                removable = doomed.contains(ts);
             }
             if (removable) {
                 lastMatch = idx;
