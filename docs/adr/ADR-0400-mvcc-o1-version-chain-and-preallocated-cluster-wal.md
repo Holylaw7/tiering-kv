@@ -1,6 +1,6 @@
 # ADR-0400: Wave 11B — `MvccStorageEngine` O(1) 不可变版本链与集群预分配定长 WAL（`RegionCommitLog` / `txn-meta.log`）
 
-- **状态**：Approved（Tech Lead 按 `1 / 1(A) / 1` + 3 条实现红线拍板开工；待验收后置 `Accepted`）
+- **状态**：Accepted（`v7.2.0` · Wave 11B 验收通过，[v7.2.0-wave11b-report.md](../benchmark/v7.2.0-wave11b-report.md)）
 - **目标版本**：`v7.2.0` · Wave 11B
 - **前置决议**：
   - [ADR-0350](ADR-0350-container-level-disk-fault-injection.md)（容器级磁盘故障 Fail-Closed 与严格 WAL-before-Apply）
@@ -339,3 +339,6 @@ mvn -B -pl tiering-protocol,tiering-storage,tiering-server,tiering-cluster \
    - **红线 1（实写零块分配物理 Extent，严禁稀疏文件）**：`ensureCapacity()` 扩容必须以复用 64 KiB Direct 零缓冲实际填满扩容区间，随后单次 `force(true)` 固化 `i_size` 与物理 extent；遇 `ENOSPC` 立即 `truncate(prevAllocatedSize)` 回退并抛异常；
    - **红线 2（`VersionNode` 乱序保序与纯迭代遍历）**：`commitTs >= head.commitTs` 走 O(1) 头插，乱序 `commitTs < head.commitTs` 以不可变前缀拷贝插到正确降序位置（同 `commitTs` 决胜语义 100% 等价）；全部遍历统一使用 `while` 迭代，禁止递归防深链栈溢出；
    - **红线 3（`TKML v2` 崩溃边界与 `RegionCommitLog` 零钉死证伪）**：证伪测试显式覆盖未封口前沿半写自愈、中段/零尾后非零/紧凑文件 Fail-Closed、重启续写定位至 `logicalEnd`、以及 4-JVM JFR 下 `VirtualThreadPinned = 0`。
+3. **Round 2 JFR 闭环补充（`bb37bf37`）**：
+   - 首轮 4-JVM JFR 暴露 `MvccStorageEngine.removeByCommitTs` 未利用降序单调性提前终止（占 `cl-p1` `11.8%` / `cl-p2` `18.5%` CPU）及热路径 `ByteKey.<init>` / `MvccEntry.value` 冗余数组克隆；
+   - 第 2 轮落地 `removeByCommitTs` O(1) 链头弹出 + 降序 `< commitTS` 早停、`removeDoomedLinked` `minDoomedTs` 早停、包内零克隆瞬时查找键 `ByteKey.lookup` / `wrapOwned`（公开构造与 `key()` 保持严格防御性克隆）及仅限 RPC 编码路径使用的 `latestValueReadOnly()`，将 `cl-p1` 版本链写分配压降 **`-97.1%`**（`697.10 → 19.97 MB`）、`CL_MSET_2PC (c=16)` 推升至 **`4,513.9 ops/s`（`2.56×`，P50 `-62.3%`）**、`CL_SET_1R (c=16)` 推升至 **`10,899.4 ops/s`（`1.99×`，P50 `-49.9%`）**。
