@@ -46,6 +46,19 @@ public interface StorageEngine {
         return java.util.concurrent.CompletableFuture.completedFuture(get(key));
     }
 
+    /**
+     * 回调式零 Future 异步点查（Wave 11A Round 2 JFR 调优）：
+     * 免除每请求中间 {@link java.util.concurrent.CompletableFuture} 分配，默认委托 {@link #getAsync(byte[])}。
+     */
+    default void getAsync(byte[] key, java.util.function.BiConsumer<byte[], Throwable> callback) {
+        java.util.concurrent.CompletableFuture<byte[]> future = getAsync(key);
+        if (future == null) {
+            callback.accept(null, null);
+            return;
+        }
+        future.whenComplete(callback);
+    }
+
     boolean delete(byte[] key);
 
     /**

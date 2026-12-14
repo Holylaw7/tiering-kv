@@ -7,6 +7,7 @@ import io.tieringkv.transaction.rpc.TxnMessages;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
 /** 单 Region 事务客户端（ADR-0083）：本 Region 内 mutations 打包。 */
@@ -105,6 +106,11 @@ public final class RegionTxnClient {
     /** TXN_GET（Wave 11A / ADR-0399）：二进制无损读最新已提交值（空串返回 {@code byte[0]}，不存在返回 {@code null}）。 */
     public CompletableFuture<byte[]> getRaw(byte[] key) {
         return client.getRaw(key);
+    }
+
+    /** TXN_GET 回调式零 Future 入口（Wave 11A Round 2）。 */
+    public void getRawAsync(byte[] key, BiConsumer<byte[], Throwable> callback) {
+        client.getRawAsync(key, callback);
     }
 
     /** TXN_GET（兼容旧 UTF-8 响应签名）：读最新已提交值（ADR-0093 运行时）。 */

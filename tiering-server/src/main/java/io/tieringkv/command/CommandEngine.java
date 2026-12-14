@@ -23,7 +23,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.Locale;
 import java.util.function.BiConsumer;
 
@@ -273,12 +273,13 @@ public final class CommandEngine {
     }
 
     /**
-     * Gateway 无冲突异步读直通路径（Wave 11A / ADR-0399）：
+     * Gateway 无冲突异步读直通路径（Wave 11A / ADR-0399 + Round 2 零 Future 回调调优）：
      * <ul>
      *   <li>同步完成 ACL 校验；</li>
      *   <li>经 {@link CommandExecutor#tryAcquireAsyncRead(byte[])} 占领空闲条带与全局许可；</li>
-     *   <li>通过 {@link AtomicBoolean} 保证无论同步抛异常、返回 null、异常完成还是正常完成，
-     *       {@link CommandExecutor#releaseAsyncRead(int)} 严格恰好执行一次（零许可/条带泄漏）。</li>
+     *   <li>单回调对象内置 {@link AtomicIntegerFieldUpdater}，保证无论同步抛异常、返回 null、
+     *       异常完成还是正常完成，{@link CommandExecutor#releaseAsyncRead(int)} 严格恰好执行一次，
+     *       同时免除每请求 {@code CompletableFuture}/{@code AtomicBoolean}/Lambda 分配。</li>
      * </ul>
      */
     private boolean tryExecuteAsyncGet(RespCommand command,
@@ -298,52 +299,71 @@ public final class CommandEngine {
             return false;
         }
         long startNanos = slowLog != null ? System.nanoTime() : 0L;
-        CompletableFuture<byte[]> future;
+        AsyncGetCallback completion = new AsyncGetCallback(stripe, startNanos, command, callback);
         try {
-            future = storage.getAsync(key);
+            storage.getAsync(key, completion);
         } catch (Throwable syncError) {
-            executor.releaseAsyncRead(stripe);
-            callback.accept(null, syncError);
-            return true;
+            completion.onFailureOnce(syncError);
         }
-        if (future == null) {
-            executor.releaseAsyncRead(stripe);
+        return true;
+    }
+
+    private static final AtomicIntegerFieldUpdater<AsyncGetCallback> ASYNC_GET_RELEASED =
+            AtomicIntegerFieldUpdater.newUpdater(AsyncGetCallback.class, "released");
+
+    private final class AsyncGetCallback implements BiConsumer<byte[], Throwable> {
+        private final int stripe;
+        private final long startNanos;
+        private final RespCommand command;
+        private final BiConsumer<RespValue, Throwable> downstream;
+        volatile int released;
+
+        AsyncGetCallback(int stripe,
+                         long startNanos,
+                         RespCommand command,
+                         BiConsumer<RespValue, Throwable> downstream) {
+            this.stripe = stripe;
+            this.startNanos = startNanos;
+            this.command = command;
+            this.downstream = downstream;
+        }
+
+        private boolean claimRelease() {
+            if (ASYNC_GET_RELEASED.compareAndSet(this, 0, 1)) {
+                executor.releaseAsyncRead(stripe);
+                return true;
+            }
+            return false;
+        }
+
+        void onFailureOnce(Throwable error) {
+            if (claimRelease()) {
+                downstream.accept(null, error);
+            }
+        }
+
+        @Override
+        public void accept(byte[] value, Throwable error) {
+            if (!claimRelease()) {
+                return;
+            }
             if (slowLog != null) {
                 slowLog.record("get", command.args(), System.nanoTime() - startNanos);
             }
-            callback.accept(RespNull.BULK_STRING, null);
-            return true;
-        }
-        AtomicBoolean released = new AtomicBoolean();
-        try {
-            future.whenComplete((value, error) -> {
-                if (released.compareAndSet(false, true)) {
-                    executor.releaseAsyncRead(stripe);
-                }
-                if (slowLog != null) {
-                    slowLog.record("get", command.args(), System.nanoTime() - startNanos);
-                }
-                if (error != null) {
-                    callback.accept(null, error);
-                    return;
-                }
-                if (value == null) {
-                    callback.accept(RespNull.BULK_STRING, null);
-                    return;
-                }
-                if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
-                    callback.accept(TypeSupport.wrongType(), null);
-                    return;
-                }
-                callback.accept(new RespBulkString(value), null);
-            });
-        } catch (Throwable attachError) {
-            if (released.compareAndSet(false, true)) {
-                executor.releaseAsyncRead(stripe);
+            if (error != null) {
+                downstream.accept(null, error);
+                return;
             }
-            callback.accept(null, attachError);
+            if (value == null) {
+                downstream.accept(RespNull.BULK_STRING, null);
+                return;
+            }
+            if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
+                downstream.accept(TypeSupport.wrongType(), null);
+                return;
+            }
+            downstream.accept(new RespBulkString(value), null);
         }
-        return true;
     }
 
     /**

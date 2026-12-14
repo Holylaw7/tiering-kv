@@ -75,7 +75,8 @@ public final class RpcServer implements AutoCloseable {
     public void start() throws InterruptedException {
         try {
             NettyTransportFactory.ServerTransport transport =
-                    NettyTransportFactory.openServerTransport(1, 0, RpcClient.resolveTransportOverride());
+                    NettyTransportFactory.openServerTransport(
+                            1, RpcClient.defaultRpcWorkerThreads(), RpcClient.resolveTransportOverride());
             this.transportName = transport.resolution().activeName();
             this.boss = transport.bossGroup();
             this.worker = transport.workerGroup();
@@ -113,7 +114,7 @@ public final class RpcServer implements AutoCloseable {
                         @Override
                         protected void initChannel(SocketChannel ch) {
                             ch.pipeline().addLast("flush-consolidation",
-                                    new FlushConsolidationHandler(EXPLICIT_FLUSH_AFTER_FLUSHES, true));
+                                    new FlushConsolidationHandler(EXPLICIT_FLUSH_AFTER_FLUSHES, false));
                             if (sslContext != null) {
                                 ch.pipeline().addLast("ssl", sslContext.newHandler(ch.alloc()));
                             }

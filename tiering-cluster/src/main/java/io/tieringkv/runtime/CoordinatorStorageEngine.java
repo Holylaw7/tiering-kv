@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 /**
  * 分布式事务网关存储适配器（v6.1.0 A1）：将标准 {@link StorageEngine} 操作桥接到
@@ -75,6 +76,11 @@ public final class CoordinatorStorageEngine implements StorageEngine {
     @Override
     public CompletableFuture<byte[]> getAsync(byte[] key) {
         return coordinator.regionFor(key).getRaw(key);
+    }
+
+    @Override
+    public void getAsync(byte[] key, BiConsumer<byte[], Throwable> callback) {
+        coordinator.regionFor(key).getRawAsync(key, callback);
     }
 
     @Override

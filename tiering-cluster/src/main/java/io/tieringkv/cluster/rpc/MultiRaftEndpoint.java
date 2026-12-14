@@ -20,6 +20,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
 
 /**
  * 多 Raft 共享 RPC 端点（ADR-0058 + Wave 11A / ADR-0399 零克隆信封与混合同步快路径）：
@@ -41,6 +42,8 @@ public final class MultiRaftEndpoint implements AutoCloseable {
     private final Map<String, ProposeHandler> proposeHandlers =
             new ConcurrentHashMap<>();
     private final Map<String, byte[]> groupIdBytesCache = new ConcurrentHashMap<>();
+    private final Map<String, byte[]> groupIdPrefixCache = new ConcurrentHashMap<>();
+    private volatile GroupIdEntry[] fastGroupIds = new GroupIdEntry[0];
     private volatile RpcPermissionGuard rpcGuard;
     private volatile boolean strictUnauthenticated;
 
@@ -88,6 +91,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
 
     public void register(String groupId, RaftNode node) {
         localGroups.put(groupId, node);
+        registerFastGroupId(groupId);
     }
 
     public void unregister(String groupId) {
@@ -97,6 +101,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
     /** 注册事务处理器（ADR-0083）：与 Raft 组共用单端口。 */
     public void registerTxnHandler(String groupId, TxnRpcHandler handler) {
         txnHandlers.put(groupId, handler);
+        registerFastGroupId(groupId);
     }
 
     public void unregisterTxnHandler(String groupId) {
@@ -111,6 +116,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
     public void registerProposeHandler(String groupId,
                                        ProposeHandler handler) {
         proposeHandlers.put(groupId, handler);
+        registerFastGroupId(groupId);
     }
 
     public void unregisterProposeHandler(String groupId) {
@@ -139,6 +145,25 @@ public final class MultiRaftEndpoint implements AutoCloseable {
     public CompletableFuture<RpcFrame> callTxn(
             String target, String groupId, RpcMessageType type, byte[] payload) {
         return callFrame(target, groupId, type, payload);
+    }
+
+    /** 回调式零 Future 事务 RPC 调用（Wave 11A Round 2）：零信封拼装拷贝 + 零 Future 分配。 */
+    public void callTxnAsync(
+            String target, String groupId, RpcMessageType type, byte[] payload,
+            BiConsumer<RpcFrame, Throwable> callback) {
+        InetSocketAddress address = addresses.get(target);
+        if (address == null) {
+            callback.accept(null, new IllegalArgumentException("unknown peer " + target));
+            return;
+        }
+        RpcFrame frame = RpcFrame.wrapOwnedWithPrefix(RequestId.next().value(), type,
+                cachedGroupIdPrefix(groupId), payload);
+        boolean blockingIoRpc = type == RpcMessageType.TXN_CHECKPOINT
+                || type == RpcMessageType.TXN_PITR_FLUSH;
+        long timeoutMillis = blockingIoRpc
+                ? CHECKPOINT_RPC_TIMEOUT_MILLIS : RPC_TIMEOUT_MILLIS;
+        int retries = (blockingIoRpc || !type.idempotent()) ? 0 : RPC_RETRIES;
+        client.callAsync(address, frame, timeoutMillis, retries, callback);
     }
 
     /** 带令牌调用（ADR-0119）：信封 v1。 */
@@ -184,8 +209,8 @@ public final class MultiRaftEndpoint implements AutoCloseable {
             return CompletableFuture.failedFuture(
                     new IllegalArgumentException("unknown peer " + target));
         }
-        RpcFrame frame = RpcFrame.wrapOwned(RequestId.next().value(), type,
-                encodeEnvelope(groupId, payload));
+        RpcFrame frame = RpcFrame.wrapOwnedWithPrefix(RequestId.next().value(), type,
+                cachedGroupIdPrefix(groupId), payload);
         boolean blockingIoRpc = type == RpcMessageType.TXN_CHECKPOINT
                 || type == RpcMessageType.TXN_PITR_FLUSH;
         long timeoutMillis = blockingIoRpc
@@ -332,6 +357,60 @@ public final class MultiRaftEndpoint implements AutoCloseable {
                 message.getBytes(StandardCharsets.UTF_8));
     }
 
+    private byte[] cachedGroupIdPrefix(String groupId) {
+        byte[] cached = groupIdPrefixCache.get(groupId);
+        if (cached != null) {
+            return cached;
+        }
+        byte[] id = cachedGroupIdBytes(groupId);
+        int idLen = id.length;
+        byte[] prefix = new byte[4 + idLen];
+        prefix[0] = (byte) (idLen >>> 24);
+        prefix[1] = (byte) (idLen >>> 16);
+        prefix[2] = (byte) (idLen >>> 8);
+        prefix[3] = (byte) idLen;
+        System.arraycopy(id, 0, prefix, 4, idLen);
+        if (groupIdPrefixCache.size() < 4096) {
+            byte[] prev = groupIdPrefixCache.putIfAbsent(groupId, prefix);
+            if (prev != null) {
+                return prev;
+            }
+        }
+        return prefix;
+    }
+
+    private synchronized void registerFastGroupId(String groupId) {
+        if (groupId == null) {
+            return;
+        }
+        GroupIdEntry[] current = fastGroupIds;
+        for (GroupIdEntry entry : current) {
+            if (entry.groupId.equals(groupId)) {
+                return;
+            }
+        }
+        if (current.length >= 64) {
+            return;
+        }
+        GroupIdEntry[] next = Arrays.copyOf(current, current.length + 1);
+        next[current.length] = new GroupIdEntry(groupId, groupId.getBytes(StandardCharsets.UTF_8));
+        fastGroupIds = next;
+    }
+
+    private String resolveGroupId(byte[] bytes, int offset, int length) {
+        GroupIdEntry[] entries = fastGroupIds;
+        for (int i = 0; i < entries.length; i++) {
+            byte[] utf8 = entries[i].utf8;
+            if (utf8.length == length && Arrays.equals(bytes, offset, offset + length, utf8, 0, length)) {
+                return entries[i].groupId;
+            }
+        }
+        return new String(bytes, offset, length, StandardCharsets.UTF_8);
+    }
+
+    private record GroupIdEntry(String groupId, byte[] utf8) {
+    }
+
     private byte[] cachedGroupIdBytes(String groupId) {
         byte[] cached = groupIdBytesCache.get(groupId);
         if (cached != null) {
@@ -345,22 +424,6 @@ public final class MultiRaftEndpoint implements AutoCloseable {
             }
         }
         return encoded;
-    }
-
-    private byte[] encodeEnvelope(String groupId, byte[] payload) {
-        byte[] id = cachedGroupIdBytes(groupId);
-        int idLen = id.length;
-        int payloadLen = payload.length;
-        byte[] out = new byte[4 + idLen + payloadLen];
-        out[0] = (byte) (idLen >>> 24);
-        out[1] = (byte) (idLen >>> 16);
-        out[2] = (byte) (idLen >>> 8);
-        out[3] = (byte) idLen;
-        System.arraycopy(id, 0, out, 4, idLen);
-        if (payloadLen > 0) {
-            System.arraycopy(payload, 0, out, 4 + idLen, payloadLen);
-        }
-        return out;
     }
 
     /** 信封 v1（ADR-0119）：0x54 标记 + 可选令牌 + 载荷。 */
@@ -393,7 +456,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         return out;
     }
 
-    private static Envelope decodeEnvelope(byte[] bytes) {
+    private Envelope decodeEnvelope(byte[] bytes) {
         if (bytes.length < 4) {
             throw new IllegalArgumentException("truncated rpc envelope: " + bytes.length);
         }
@@ -406,7 +469,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
             if (idLen < 0 || idEnd + 2 > bytes.length) {
                 throw new IllegalArgumentException("invalid v1 envelope groupId length: " + idLen);
             }
-            String groupId = new String(bytes, 5, idLen, StandardCharsets.UTF_8);
+            String groupId = resolveGroupId(bytes, 5, idLen);
             int tokenLen = ((bytes[idEnd] & 0xFF) << 8) | (bytes[idEnd + 1] & 0xFF);
             int tokenStart = idEnd + 2;
             int payloadStart = tokenStart + tokenLen;
@@ -426,7 +489,7 @@ public final class MultiRaftEndpoint implements AutoCloseable {
         if (idLen < 0 || payloadStart > bytes.length) {
             throw new IllegalArgumentException("invalid envelope groupId length: " + idLen);
         }
-        String groupId = new String(bytes, 4, idLen, StandardCharsets.UTF_8);
+        String groupId = resolveGroupId(bytes, 4, idLen);
         byte[] payload = payloadStart == bytes.length
                 ? RpcFrame.EMPTY_BYTES
                 : Arrays.copyOfRange(bytes, payloadStart, bytes.length);

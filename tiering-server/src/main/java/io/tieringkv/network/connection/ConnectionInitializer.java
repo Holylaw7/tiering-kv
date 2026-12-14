@@ -54,9 +54,10 @@ public final class ConnectionInitializer extends ChannelInitializer<SocketChanne
         if (activeChannels != null) {
             activeChannels.add(channel);
         }
-        // B1：管道头端合并读循环与异步回调期间的出站 flush，降低 write() 系统调用次数
+        // B1 + Wave 11A：合并读循环内的出站 flush；异步完成写回由 ResponseBatcher 已批量聚合并直接写出，
+        // 避免 consolidateWhenNoReadInProgress=true 额外调度 PromiseTask 抬高单跳 P=1 尾延迟
         channel.pipeline().addLast("flush-consolidation",
-                new FlushConsolidationHandler(EXPLICIT_FLUSH_AFTER_FLUSHES, true));
+                new FlushConsolidationHandler(EXPLICIT_FLUSH_AFTER_FLUSHES, false));
         SslContext sslContext = sslContextSupplier == null ? null : sslContextSupplier.get();
         if (sslContext != null) {
             channel.pipeline().addLast("ssl", sslContext.newHandler(channel.alloc()));

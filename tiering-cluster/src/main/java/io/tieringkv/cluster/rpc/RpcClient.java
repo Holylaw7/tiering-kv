@@ -7,11 +7,12 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.socket.SocketChannel;
-import io.netty.handler.flush.FlushConsolidationHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.concurrent.ScheduledFuture;
@@ -32,16 +33,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 
 /**
- * Netty RPC 客户端（ADR-0041/0046 + Wave 11A / ADR-0399）：
+ * Netty RPC 客户端（ADR-0041/0046 + Wave 11A / ADR-0399 + Round 2 零 Future 回调）：
  * <ul>
- *   <li>经 {@link NettyTransportFactory#openClientTransport(int, String)} 在 Linux 默认启用原生 Epoll，
- *       支持 {@code -Dtieringkv.cluster.rpc.transport=nio} / {@code TIERING_CLUSTER_RPC_TRANSPORT=nio} 独立回退；</li>
- *   <li>单对端连接复用 + {@link FlushConsolidationHandler} 合并 {@code writev} 系统调用；</li>
- *   <li>单 Future {@code PendingCall} + 25ms 周期超时清扫 + {@code channelInactive}/{@code exceptionCaught} 断连快败 +
- *       {@code voidPromise()} 免除每请求 Promise 与全局 {@code Delayer} 定时器开销；</li>
- *   <li>非幂等事务 RPC 跳过多余重试包装，全程非阻塞。</li>
+ *   <li>Linux 默认原生 Epoll（有界工作线程，避免每 JVM 生成数十条空闲 EventLoop），
+ *       支持 {@code -Dtieringkv.cluster.rpc.transport=nio} 独立回退；</li>
+ *   <li>{@link #callAsync} 回调快路径零 {@link CompletableFuture} 分配，直发不经过延迟 {@code PromiseTask} 二次调度；</li>
+ *   <li>25ms 周期超时清扫 + {@code channelInactive}/{@code exceptionCaught} 断连快败 + {@code voidPromise()}。</li>
  * </ul>
  */
 public final class RpcClient implements AutoCloseable {
@@ -49,7 +49,6 @@ public final class RpcClient implements AutoCloseable {
     public static final String TRANSPORT_PROPERTY = "tieringkv.cluster.rpc.transport";
     public static final String TRANSPORT_ENV = "TIERING_CLUSTER_RPC_TRANSPORT";
 
-    private static final int EXPLICIT_FLUSH_AFTER_FLUSHES = 256;
     private static final long TIMEOUT_SWEEP_INTERVAL_MILLIS = 25L;
     private static final long CLOSE_TIMEOUT_MILLIS = 5_000L;
     private static final WriteBufferWaterMark DEFAULT_WATER_MARK =
@@ -68,15 +67,37 @@ public final class RpcClient implements AutoCloseable {
     private final ScheduledFuture<?> timeoutSweeper;
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    private static final class PendingCall extends CompletableFuture<RpcFrame> {
+    private static final class PendingCall {
         final Channel channel;
         final long deadlineNanos;
         final long timeoutMillis;
+        final CompletableFuture<RpcFrame> future;
+        final BiConsumer<RpcFrame, Throwable> callback;
 
-        PendingCall(Channel channel, long deadlineNanos, long timeoutMillis) {
+        PendingCall(Channel channel, long deadlineNanos, long timeoutMillis,
+                    CompletableFuture<RpcFrame> future,
+                    BiConsumer<RpcFrame, Throwable> callback) {
             this.channel = channel;
             this.deadlineNanos = deadlineNanos;
             this.timeoutMillis = timeoutMillis;
+            this.future = future;
+            this.callback = callback;
+        }
+
+        void succeed(RpcFrame frame) {
+            if (future != null) {
+                future.complete(frame);
+            } else {
+                callback.accept(frame, null);
+            }
+        }
+
+        void fail(Throwable error) {
+            if (future != null) {
+                future.completeExceptionally(error);
+            } else {
+                callback.accept(null, error);
+            }
         }
     }
 
@@ -92,8 +113,9 @@ public final class RpcClient implements AutoCloseable {
         this.security = security;
         this.tlsConfig = tlsConfig;
         this.hmacConfig = hmacConfig;
+        int workers = defaultRpcWorkerThreads();
         NettyTransportFactory.ClientTransport transport =
-                NettyTransportFactory.openClientTransport(0, resolveTransportOverride());
+                NettyTransportFactory.openClientTransport(workers, resolveTransportOverride());
         this.group = transport.workerGroup();
         this.channelClass = transport.channelClass();
         this.transportName = transport.resolution().activeName();
@@ -102,6 +124,10 @@ public final class RpcClient implements AutoCloseable {
                 TIMEOUT_SWEEP_INTERVAL_MILLIS,
                 TIMEOUT_SWEEP_INTERVAL_MILLIS,
                 TimeUnit.MILLISECONDS);
+    }
+
+    static int defaultRpcWorkerThreads() {
+        return Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors()));
     }
 
     /** 解析集群内部 RPC 传输覆盖模式：优先 {@code -Dtieringkv.cluster.rpc.transport}，其次环境变量。 */
@@ -131,6 +157,36 @@ public final class RpcClient implements AutoCloseable {
     public CompletableFuture<RpcFrame> call(InetSocketAddress address, RpcFrame frame,
                                             long timeoutMillis, int retries) {
         return doCall(address, frame, timeoutMillis, retries);
+    }
+
+    /**
+     * 回调式零 Future 发送入口（Wave 11A Round 2 JFR 调优）：
+     * 活跃连接 + 非幂等 RPC 直接写入并经单回调对象回收响应，跳过 {@link CompletableFuture} 分配。
+     */
+    public void callAsync(InetSocketAddress address, RpcFrame frame,
+                          long timeoutMillis, int retries,
+                          BiConsumer<RpcFrame, Throwable> callback) {
+        if (closed.get()) {
+            callback.accept(null, new ClosedChannelException());
+            return;
+        }
+        Channel channel = channels.get(address);
+        if (channel != null && channel.isActive() && (!frame.type().idempotent() || retries <= 0)) {
+            long effectiveTimeout = Math.max(1L, timeoutMillis);
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeout);
+            PendingCall call = new PendingCall(channel, deadlineNanos, effectiveTimeout, null, callback);
+            long requestId = frame.requestId();
+            pending.put(requestId, call);
+            if (closed.get() || !channel.isActive()) {
+                if (pending.remove(requestId, call)) {
+                    call.fail(new ClosedChannelException());
+                }
+            } else {
+                channel.writeAndFlush(frame, channel.voidPromise());
+            }
+            return;
+        }
+        doCall(address, frame, timeoutMillis, retries).whenComplete(callback);
     }
 
     private CompletableFuture<RpcFrame> doCall(InetSocketAddress address, RpcFrame frame,
@@ -166,23 +222,22 @@ public final class RpcClient implements AutoCloseable {
                                                       int retries) {
         long effectiveTimeout = Math.max(1L, timeoutMillis);
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeout);
-        PendingCall call = new PendingCall(channel, deadlineNanos, effectiveTimeout);
+        CompletableFuture<RpcFrame> future = new CompletableFuture<>();
+        PendingCall call = new PendingCall(channel, deadlineNanos, effectiveTimeout, future, null);
         long requestId = frame.requestId();
         pending.put(requestId, call);
-        // Dekker 二次检查：防止 channelInactive 先于 pending.put 发生导致请求悬挂至超时
         if (closed.get() || !channel.isActive()) {
             if (pending.remove(requestId, call)) {
-                call.completeExceptionally(new ClosedChannelException());
+                call.fail(new ClosedChannelException());
             }
         } else {
-            // voidPromise 省去每请求 DefaultChannelPromise；底层写失败触发 exceptionCaught -> close -> channelInactive 快败
             channel.writeAndFlush(frame, channel.voidPromise());
         }
         if (!frame.type().idempotent() || retries <= 0) {
-            return call;
+            return future;
         }
         CompletableFuture<RpcFrame> withRetry = new CompletableFuture<>();
-        call.whenComplete((result, error) -> {
+        future.whenComplete((result, error) -> {
             if (error == null) {
                 withRetry.complete(result);
             } else if (!closed.get()) {
@@ -205,8 +260,8 @@ public final class RpcClient implements AutoCloseable {
 
     private CompletableFuture<RpcFrame> retry(InetSocketAddress address, RpcFrame frame,
                                               long timeoutMillis, int retries) {
-        RpcFrame retryFrame = RpcFrame.wrapOwned(RequestId.next().value(),
-                frame.type(), frame.rawPayload());
+        RpcFrame retryFrame = RpcFrame.wrapOwnedWithPrefix(RequestId.next().value(),
+                frame.type(), frame.rawPrefix(), frame.rawPayload());
         return doCall(address, retryFrame, timeoutMillis, retries);
     }
 
@@ -218,7 +273,7 @@ public final class RpcClient implements AutoCloseable {
         for (Map.Entry<Long, PendingCall> entry : pending.entrySet()) {
             PendingCall call = entry.getValue();
             if (now - call.deadlineNanos >= 0L && pending.remove(entry.getKey(), call)) {
-                call.completeExceptionally(new TimeoutException(
+                call.fail(new TimeoutException(
                         "RPC request " + entry.getKey() + " timed out after " + call.timeoutMillis + "ms"));
             }
         }
@@ -231,7 +286,7 @@ public final class RpcClient implements AutoCloseable {
         for (Map.Entry<Long, PendingCall> entry : pending.entrySet()) {
             PendingCall call = entry.getValue();
             if (call.channel == dead && pending.remove(entry.getKey(), call)) {
-                call.completeExceptionally(cause);
+                call.fail(cause);
             }
         }
     }
@@ -279,8 +334,7 @@ public final class RpcClient implements AutoCloseable {
                     .handler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
-                            ch.pipeline().addLast("flush-consolidation",
-                                    new FlushConsolidationHandler(EXPLICIT_FLUSH_AFTER_FLUSHES, true));
+                            ch.pipeline().addLast("coalescing-flush", new CoalescingFlushHandler());
                             if (security.sslEnabled() || tlsConfig != null) {
                                 try {
                                     SslContextBuilder builder = SslContextBuilder.forClient();
@@ -371,7 +425,7 @@ public final class RpcClient implements AutoCloseable {
         ClosedChannelException closedEx = new ClosedChannelException();
         for (Map.Entry<Long, PendingCall> entry : pending.entrySet()) {
             if (pending.remove(entry.getKey(), entry.getValue())) {
-                entry.getValue().completeExceptionally(closedEx);
+                entry.getValue().fail(closedEx);
             }
         }
         synchronized (connecting) {
@@ -434,7 +488,7 @@ public final class RpcClient implements AutoCloseable {
         protected void channelRead0(ChannelHandlerContext ctx, RpcFrame response) {
             PendingCall call = pending.remove(response.requestId());
             if (call != null) {
-                call.complete(response);
+                call.succeed(response);
             }
         }
 
@@ -453,6 +507,59 @@ public final class RpcClient implements AutoCloseable {
             failPendingForChannel(dead, cause);
             ctx.fireExceptionCaught(cause);
             ctx.close();
+        }
+    }
+
+    /**
+     * 零分配单 EventLoop 出站合并刷写器（Wave 11A Round 2 JFR 调优）：
+     * <ul>
+     *   <li>仅在所属通道 EventLoop 线程执行（零原子操作、零竞态）；</li>
+     *   <li>高并发时，首笔写将缓存的 {@code flushTask} 排入 FIFO {@code taskQueue} 尾部，
+     *       自然合并队列中已在途的多笔写为单次 {@code writev} 系统调用；</li>
+     *   <li>低并发时，{@code runAllTasks()} 在同一次循环迭代内立即执行 {@code flushTask}，
+     *       无额外 {@code epoll_wait} 往返且免除 {@code FlushConsolidationHandler.submit()} 的每批 {@code PromiseTask} 分配。</li>
+     * </ul>
+     */
+    private static final class CoalescingFlushHandler extends ChannelOutboundHandlerAdapter {
+        private static final int MAX_PENDING_FLUSHES = 64;
+        private int pendingFlushes;
+        private boolean flushScheduled;
+        private Runnable flushTask;
+
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+            ctx.write(msg, promise);
+        }
+
+        @Override
+        public void flush(ChannelHandlerContext ctx) {
+            if (++pendingFlushes >= MAX_PENDING_FLUSHES) {
+                pendingFlushes = 0;
+                ctx.flush();
+                return;
+            }
+            if (!flushScheduled) {
+                flushScheduled = true;
+                if (flushTask == null) {
+                    flushTask = () -> {
+                        flushScheduled = false;
+                        if (pendingFlushes > 0) {
+                            pendingFlushes = 0;
+                            ctx.flush();
+                        }
+                    };
+                }
+                ctx.executor().execute(flushTask);
+            }
+        }
+
+        @Override
+        public void close(ChannelHandlerContext ctx, ChannelPromise promise) throws Exception {
+            if (pendingFlushes > 0) {
+                pendingFlushes = 0;
+                ctx.flush();
+            }
+            super.close(ctx, promise);
         }
     }
 }

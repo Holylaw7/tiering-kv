@@ -9,6 +9,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 
@@ -94,6 +95,11 @@ public final class TxnParticipantClient {
         return callDecoded(RpcMessageType.TXN_GET, key, TxnRpcCodec::decodeRawGetFrame);
     }
 
+    /** TXN_GET 回调式零 Future 入口（Wave 11A Round 2）：直通 {@link TxnTransport#callAsync}。 */
+    public void getRawAsync(byte[] key, BiConsumer<byte[], Throwable> callback) {
+        executeAttemptAsync(RpcMessageType.TXN_GET, key, 0, callback);
+    }
+
     /** 兼容旧 UTF-8 响应签名。 */
     public CompletableFuture<TxnMessages.Response> get(byte[] key) {
         return call(RpcMessageType.TXN_GET, key.clone());
@@ -162,6 +168,51 @@ public final class TxnParticipantClient {
                 result.completeExceptionally(decodeError);
             }
         });
+    }
+
+    private void executeAttemptAsync(
+            RpcMessageType type,
+            byte[] payload,
+            int attempt,
+            BiConsumer<byte[], Throwable> callback) {
+        try {
+            transport.callAsync(target, regionId, type, payload, (frame, error) -> {
+                if (error != null) {
+                    handleAttemptFailureAsync(type, payload, attempt, error, callback);
+                    return;
+                }
+                byte[] value;
+                try {
+                    value = TxnRpcCodec.decodeRawGetFrame(frame);
+                } catch (Throwable decodeError) {
+                    callback.accept(null, decodeError);
+                    return;
+                }
+                callback.accept(value, null);
+            });
+        } catch (Throwable syncError) {
+            handleAttemptFailureAsync(type, payload, attempt, syncError, callback);
+        }
+    }
+
+    private void handleAttemptFailureAsync(
+            RpcMessageType type,
+            byte[] payload,
+            int attempt,
+            Throwable error,
+            BiConsumer<byte[], Throwable> callback) {
+        Throwable root = error instanceof CompletionException
+                && error.getCause() != null
+                ? error.getCause() : error;
+        if (attempt < MAX_RETRIES && root instanceof IllegalStateException) {
+            if (onRetry != null) {
+                onRetry.accept(1);
+            }
+            RETRY_DELAY_EXECUTOR.execute(() ->
+                    executeAttemptAsync(type, payload, attempt + 1, callback));
+            return;
+        }
+        callback.accept(null, error);
     }
 
     private <T> void handleAttemptFailure(

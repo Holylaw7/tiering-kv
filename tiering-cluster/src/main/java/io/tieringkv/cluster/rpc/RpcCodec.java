@@ -7,7 +7,7 @@ import io.netty.handler.codec.MessageToByteEncoder;
 
 import java.util.List;
 
-/** RPC 帧编解码（ADR-0041 + Wave 11A / ADR-0399 零克隆编码与 Fail-Closed 校验）：长度前缀 + requestId + type + payload。 */
+/** RPC 帧编解码（ADR-0041 + Wave 11A / ADR-0399 零克隆编码、前缀直写与 Fail-Closed 校验）。 */
 public final class RpcCodec {
 
     private static final int HEADER_BYTES = 13;
@@ -19,11 +19,17 @@ public final class RpcCodec {
     public static final class Encoder extends MessageToByteEncoder<RpcFrame> {
         @Override
         protected void encode(ChannelHandlerContext ctx, RpcFrame frame, ByteBuf out) {
+            byte[] prefix = frame.rawPrefix();
             byte[] raw = frame.rawPayload();
-            out.writeInt(HEADER_BYTES + raw.length);
+            int prefixLen = prefix == null ? 0 : prefix.length;
+            int totalPayloadLen = prefixLen + raw.length;
+            out.writeInt(HEADER_BYTES + totalPayloadLen);
             out.writeLong(frame.requestId());
             out.writeByte(frame.type().wireValue());
-            out.writeInt(raw.length);
+            out.writeInt(totalPayloadLen);
+            if (prefixLen > 0) {
+                out.writeBytes(prefix);
+            }
             if (raw.length > 0) {
                 out.writeBytes(raw);
             }
