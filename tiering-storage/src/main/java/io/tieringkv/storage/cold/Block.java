@@ -425,8 +425,17 @@ public final class Block {
     // ==================== 统一块内点查（自动分派 v1 线性 / v2 Restart 二分 + LCP 跳过） ====================
 
     /**
+     * 供 {@code BlockCache} 已验签只读视图调用的零分配快捷入口（ADR-0397 Wave 10D）：
+     * 与 {@link #findEntry(ByteBuffer, byte[], boolean)} 传入 {@code false} 等价，便于静态方法引用避免捕获 Lambda 分配。
+     */
+    public static KeyValueEntry findEntryCached(ByteBuffer data, byte[] targetKey) {
+        return findEntry(data, targetKey, false);
+    }
+
+    /**
      * 块内按需定位查找（B3 优化 + Wave 10D Block v2 Restart 二分）：
-     * 直接在 {@link ByteBuffer} 上定位目标键，未命中 0 对象分配，命中仅分配 1 条 {@link KeyValueEntry}。
+     * 直接在 {@link ByteBuffer} 上按绝对偏移定位目标键（不修改 {@code position}/{@code limit}、
+     * 零 {@code duplicate()} 分配），未命中 0 对象分配，命中仅分配 1 条 {@link KeyValueEntry}。
      *
      * @param verifyChecksum 首次磁盘读取传 {@code true} 校验 CRC32C；命中已验签 BlockCache 传 {@code false} 省去重复校验
      */
@@ -434,7 +443,8 @@ public final class Block {
         if (data == null) {
             throw new ColdCorruptionException("null block buffer");
         }
-        ByteBuffer buffer = data.duplicate().order(ByteOrder.BIG_ENDIAN);
+        ByteBuffer buffer = data.order() == ByteOrder.BIG_ENDIAN
+                ? data : data.duplicate().order(ByteOrder.BIG_ENDIAN);
         int basePos = buffer.position();
         int remaining = buffer.remaining();
         if (remaining < HEADER_SIZE) {
@@ -445,7 +455,7 @@ public final class Block {
         }
         byte version = buffer.get(basePos + 4);
         if (version == VERSION) {
-            return findEntryV1(buffer, targetKey, verifyChecksum);
+            return findEntryV1(buffer, basePos, remaining, targetKey, verifyChecksum);
         }
         if (version == VERSION_V2) {
             return findEntryV2(buffer, basePos, remaining, targetKey, verifyChecksum);
@@ -457,50 +467,59 @@ public final class Block {
         return findEntry(data, targetKey, true);
     }
 
-    private static KeyValueEntry findEntryV1(ByteBuffer buffer, byte[] targetKey, boolean verifyChecksum) {
-        int count = validateHeaderV1(buffer, verifyChecksum);
+    private static KeyValueEntry findEntryV1(
+            ByteBuffer buffer, int basePos, int remaining, byte[] targetKey, boolean verifyChecksum) {
+        int count = buffer.getInt(basePos + 5);
+        if (count < 0) {
+            throw new ColdCorruptionException("negative block entry count");
+        }
+        if (verifyChecksum) {
+            long expected = buffer.getLong(basePos + 9);
+            if (ChecksumValidator.crc32c(buffer, basePos + HEADER_SIZE, remaining - HEADER_SIZE) != expected) {
+                throw new ColdCorruptionException("block checksum mismatch");
+            }
+        }
+        int end = basePos + remaining;
+        int pos = basePos + HEADER_SIZE;
         int targetLen = targetKey.length;
         for (int i = 0; i < count; i++) {
-            if (buffer.remaining() < 1 + 4 + 4 + ENTRY_FIXED_META_BYTES) {
+            if (end - pos < 1 + 4 + 4 + ENTRY_FIXED_META_BYTES) {
                 throw new ColdCorruptionException("truncated v1 entry header");
             }
-            byte type = buffer.get();
+            byte type = buffer.get(pos);
             if (type != 1 && type != 2) {
                 throw new ColdCorruptionException("bad entry type");
             }
-            int keyLength = buffer.getInt();
-            int valueLength = buffer.getInt();
+            int keyLength = buffer.getInt(pos + 1);
+            int valueLength = buffer.getInt(pos + 5);
             if (keyLength < 0 || valueLength < 0) {
                 throw new ColdCorruptionException("negative length");
             }
-            int metaPos = buffer.position();
+            int metaPos = pos + 9;
             int keyPos = metaPos + ENTRY_FIXED_META_BYTES;
-            if ((long) ENTRY_FIXED_META_BYTES + (long) keyLength + (long) valueLength > buffer.remaining()) {
+            if ((long) keyLength + (long) valueLength > end - keyPos) {
                 throw new ColdCorruptionException("truncated v1 entry payload");
             }
             if (keyLength == targetLen && regionEquals(buffer, keyPos, targetKey)) {
-                long create = buffer.getLong();
-                long update = buffer.getLong();
-                long expire = buffer.getLong();
-                long version = buffer.getLong();
+                long create = buffer.getLong(metaPos);
+                long update = buffer.getLong(metaPos + 8);
+                long expire = buffer.getLong(metaPos + 16);
+                long version = buffer.getLong(metaPos + 24);
                 byte[] key = new byte[keyLength];
-                buffer.get(key);
+                buffer.get(keyPos, key, 0, keyLength);
                 boolean deleted = type == 2;
                 byte[] value;
                 if (deleted) {
                     value = null;
-                    if (valueLength > 0) {
-                        buffer.position(buffer.position() + valueLength);
-                    }
+                } else if (valueLength == 0) {
+                    value = new byte[0];
                 } else {
                     value = new byte[valueLength];
-                    if (valueLength > 0) {
-                        buffer.get(value);
-                    }
+                    buffer.get(keyPos + keyLength, value, 0, valueLength);
                 }
                 return KeyValueEntry.fromOwned(key, value, create, update, expire, version, deleted);
             }
-            buffer.position(keyPos + keyLength + valueLength);
+            pos = keyPos + keyLength + valueLength;
         }
         return null;
     }
@@ -558,8 +577,8 @@ public final class Block {
             }
             int cmp = compareRegionUnsigned(bodyBuf, keyPos, unsharedLen, targetKey);
             if (cmp == 0) {
-                return decodeEntryTail(bodyBuf, keyPos + unsharedLen, restartArrayStart,
-                        targetKey.clone(), valueLen).entry;
+                return decodeEntryTailForFind(bodyBuf, keyPos + unsharedLen, restartArrayStart,
+                        targetKey.clone(), valueLen);
             }
             if (cmp < 0) {
                 bestRestart = mid;
@@ -645,8 +664,8 @@ public final class Block {
                 }
                 if (k == minRem) {
                     if (unsharedLen == targetRem) {
-                        return decodeEntryTail(bodyBuf, keyPos + unsharedLen, bucketEnd,
-                                targetKey.clone(), valueLen).entry;
+                        return decodeEntryTailForFind(bodyBuf, keyPos + unsharedLen, bucketEnd,
+                                targetKey.clone(), valueLen);
                     }
                     if (unsharedLen > targetRem) {
                         return null;
@@ -791,6 +810,74 @@ public final class Block {
             throw new ColdCorruptionException("block v2 invalid numRestarts: " + numRestarts);
         }
         return numRestarts;
+    }
+
+    /** 零中间对象分配（无 VarInt64Cursor / DecodedEntryTail）的命中条目尾部解码。 */
+    private static KeyValueEntry decodeEntryTailForFind(
+            ByteBuffer buf, int pos, int end, byte[] key, int valueLen) {
+        if (pos >= end) {
+            throw new ColdCorruptionException("truncated block v2 entry flags");
+        }
+        int flags = Byte.toUnsignedInt(buf.get(pos++));
+        if ((flags & ~FLAGS_VALID_MASK) != 0) {
+            throw new ColdCorruptionException("unknown block v2 entry flags: " + flags);
+        }
+        boolean deleted = (flags & FLAG_DELETED) != 0;
+        if (deleted && valueLen != 0) {
+            throw new ColdCorruptionException("block v2 tombstone with non-zero valueLen");
+        }
+        boolean hasExpire = (flags & FLAG_HAS_EXPIRE) != 0;
+        boolean sameCreateUpdate = (flags & FLAG_SAME_CREATE_UPDATE) != 0;
+
+        int nextPos = skipVarInt64(buf, pos, end);
+        long createTs = zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
+        pos = nextPos;
+
+        long updateTs;
+        if (sameCreateUpdate) {
+            updateTs = createTs;
+        } else {
+            nextPos = skipVarInt64(buf, pos, end);
+            updateTs = createTs + zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
+            pos = nextPos;
+        }
+
+        long expireTs;
+        if (hasExpire) {
+            nextPos = skipVarInt64(buf, pos, end);
+            expireTs = zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
+            pos = nextPos;
+        } else {
+            expireTs = -1L;
+        }
+
+        nextPos = skipVarInt64(buf, pos, end);
+        long version = zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
+        pos = nextPos;
+
+        if (valueLen > end - pos) {
+            throw new ColdCorruptionException("truncated block v2 entry value");
+        }
+        byte[] value;
+        if (deleted) {
+            value = null;
+        } else if (valueLen == 0) {
+            value = new byte[0];
+        } else {
+            value = new byte[valueLen];
+            buf.get(pos, value, 0, valueLen);
+        }
+        return KeyValueEntry.fromOwned(key, value, createTs, updateTs, expireTs, version, deleted);
+    }
+
+    private static long readVarInt64Exact(ByteBuffer buf, int start, int end) {
+        long result = 0L;
+        int shift = 0;
+        for (int p = start; p < end; p++) {
+            result |= (long) (buf.get(p) & 0x7F) << shift;
+            shift += 7;
+        }
+        return result;
     }
 
     private static DecodedEntryTail decodeEntryTail(
@@ -946,10 +1033,18 @@ public final class Block {
         return pos;
     }
 
-    /** 零分配读取非负 VarInt32：高 32 位为解码值，低 32 位为新偏移；超 5 字节或溢出 31 位有符号正整数抛异常。 */
+    /** 零分配读取非负 VarInt32：高 32 位为解码值，低 32 位为新偏移；单字节快路径免循环，超 5 字节或溢出抛异常。 */
     private static long readVarInt32(ByteBuffer buf, int pos, int end) {
-        int result = 0;
-        for (int shift = 0; shift < 28; shift += 7) {
+        if (pos >= end) {
+            throw new ColdCorruptionException("truncated varint32");
+        }
+        byte b0 = buf.get(pos);
+        if (b0 >= 0) {
+            return (((long) b0) << 32) | ((pos + 1) & 0xFFFF_FFFFL);
+        }
+        int result = b0 & 0x7F;
+        pos++;
+        for (int shift = 7; shift < 28; shift += 7) {
             if (pos >= end) {
                 throw new ColdCorruptionException("truncated varint32");
             }

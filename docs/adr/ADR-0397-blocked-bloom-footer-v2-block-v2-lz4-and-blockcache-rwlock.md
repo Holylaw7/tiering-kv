@@ -55,15 +55,15 @@ Wave 10C（`ADR-0396`）落地后，冷层 4 KiB 块已 100% 命中 `DirectBuffe
 
 > **决策**：采用 **Option A**。冷盘享受 LZ4 体积与 I/O 收益，热缓存享受 0 解压 + 0 CRC + 0 分配的 O(log R) 原位二分；对随机/加密不可压缩载荷自动退回 `COMPRESSION = NONE`（零无效 CPU 与零膨胀）。
 
-### 2.3 `BlockCache` 分片并发锁方案对比
+### 2.3 `BlockCache` 分片与冷层并发锁方案对比（含 JFR 实证调优）
 
-| 维度 | Option A（推荐）：**`ReentrantReadWriteLock` + `VarHandle` 饱和懒写 `freq`** | Option B：`StampedLock` 悲观读锁 | Option C：`StampedLock` 乐观读 |
+| 维度 | Option A（初版）：`ReentrantReadWriteLock` + `VarHandle` 饱和懒写 `freq` | Option B（最终 JFR 实证定版）：**悲观 `StampedLock`（`readLock()`/`writeLock()`）+ 16 分条冷层锁 + `queryReadOnly` 预建只读视图** | Option C：`StampedLock` 乐观读 |
 | :--- | :--- | :--- | :--- |
-| **`P0-10` 零堆外 UAF** | **100% 严格保证**（`writeLock` 独占回收） | 100% 严格保证 | **❌ 违背红线**（并发 `release` + 复写致堆外脏读/UAF） |
-| **并发读扩展性** | 多核并发读无阻塞；`freq == 3` 后 **0 写操作、0 MESI 乒乓** | 略轻 2–3 ns，但非可重入 | 不可用 |
-| **可重入与虚拟线程安全** | 100% 可重入、0 `VirtualThreadPinned`、与 `ColdStorageEngine` 风格一致 | 非可重入（若回调重入将死锁） | 不可用 |
+| **`P0-10` 零堆外 UAF** | 100% 严格保证 | **100% 严格保证**（严禁 `tryOptimisticRead()`，`memoryPool.release()` 严格在 `writeLock` 内） | **❌ 违背红线**（并发 `release` + 复写致堆外脏读/UAF） |
+| **64 线程 `ThreadLocal` 开销** | JFR 实测 17 把 `RRWL` 触发 **`36.4%` CPU + `2.7 GB`** `ThreadLocalHoldCounter` 冲突 | **0 `ThreadLocal`、0 `asReadOnlyBuffer()`、0 `duplicate()`**，彻底消灭锁内分配与 64 线程缓存行乒乓 | 不可用 |
+| **虚拟线程与死锁安全** | 0 `VirtualThreadPinned` | **0 `VirtualThreadPinned`**；内部 `S3FifoShard` 与 `ColdStorageEngine` 均无回调重入，写锁严格按 `0..15` 升序无死锁 | 不可用 |
 
-> **决策**：采用 **Option A**。彻底消除 `S3FifoShard` `synchronized` 读串行化，同时 100% 坚守 `P0-10` 与零虚拟线程钉死红线。
+> **决策**：初版落地 `ReentrantReadWriteLock` 后经 JDK 25 JFR 实测捕获 17 把 `RRWL` 的 `ThreadLocalHoldCounter` 占 `36.4%` CPU 与 `2.7 GB` 分配，同时单把 `ColdStorageEngine.rwLock` 在 64 线程下成为状态字单核瓶颈。遂演进为 **Option B（悲观 `StampedLock` + 16 分条冷层锁 + `queryReadOnly` 零分配只读视图）**，100% 严守 `P0-10` 零堆外 UAF 与零虚拟线程钉死红线。
 
 ---
 
@@ -187,18 +187,11 @@ Offset  Len   Field
 - **压缩端**：`VarHandle` 4B/8B 向量化读比、`int[4096]`（16 KiB）哈希表由 `SSTableWriter` 实例私有复用（杜绝虚拟线程 `ThreadLocal` 泄漏）；内置不可压缩加速步进 `step = 1 + (attempts >>> 6)`；若压缩后体积未节省至少 `max(16, rawLen >>> 4)`（~6.25%），自动回退 `COMPRESSION = NONE (0)`；
 - **解压端**：直接从 `ByteBuffer`（兼容 `MappedByteBuffer` / `DirectByteBuffer`）解压至目标 `byte[]`（无需先拷贝压缩数组）；支持重叠匹配（`offset < matchLen`，如 RLE 填充）；任何越界、`offset == 0`、`offset > dstPos` 或最终解压长度不等于 `UNCOMPRESSED_LEN` 均抛出 `ColdCorruptionException`（严禁裸抛 `IndexOutOfBoundsException`）。
 
-### 3.4 `BlockCache` 分片读写锁升级（`S3FifoShard`）
-- 将 `S3FifoShard` 的分片锁由 `synchronized` 升级为 `private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock()`（保持 `MAX_SHARDS = 16`）：
-  - **共享读路径（`get`、`query`、`size`）**：获取 `rwLock.readLock()`；`index.get(key)` 无锁并发读 `HashMap`；`Node.freq` 改为 `volatile int freq` 并通过静态 `VarHandle` 执行饱和懒更新：
-    ```java
-    int f = node.freq;
-    if (f < MAX_FREQ) {
-        NODE_FREQ.compareAndSet(node, f, f + 1);
-    }
-    ```
-    热块在命中 3 次达到 `MAX_FREQ` 后进入**纯只读稳态（0 CAS、0 volatile 写、0 缓存行失效）**，无 SpotBugs `VO_VOLATILE_INCREMENT` 告警。
-  - **独占写路径（`put`、`invalidate`、`clear` 及内部 `evictNode`）**：获取 `rwLock.writeLock()`；所有 `memoryPool.release(node.buffer)` 严格在 `writeLock` 内执行，`P0-10` 零堆外 UAF 铁律 100% 保持。
-  - **全局锁序**：`ColdStorageEngine.rwLock` → `BlockCache.S3FifoShard[i].rwLock`（`i` 严格升序 `0..15`）→ `MemoryPool`（无锁 CAS），永不反转，数学无死锁。
+### 3.4 `BlockCache` 与冷层读写锁升级（`S3FifoShard` + 16 分条 `ColdStorageEngine` 悲观 `StampedLock`）
+- 将 `S3FifoShard` 分片锁升级为无 `ThreadLocal` 的悲观 `StampedLock`（保持 `MAX_SHARDS = 16`，**严禁调用 `tryOptimisticRead()`**），同时将 `ColdStorageEngine` 全局单把 `ReentrantReadWriteLock` 升级为 64B 缓存行隔离的 16 分条悲观 `StampedLock[]`（读路径按 `Thread.threadId() & 15` 独立读锁，写路径按 `0..15` 严格升序加齐写锁）：
+  - **共享读路径（`get`、`query`、`queryReadOnly`、`size`）**：获取悲观 `readLock()`；`Node` 写入时预建不可变大端 `readOnlyView`，`ColdStorageEngine` 通过 `queryReadOnly(cacheKey, key, Block::findEntryCached, CACHE_MISS)` 实现零 `asReadOnlyBuffer()`、零捕获 Lambda 与零 `duplicate()` 查找；`Node.freq` 改为 `volatile int freq` 并通过静态 `VarHandle` 饱和懒更新（达到 `MAX_FREQ=3` 后进入纯只读稳态，0 CAS、0 缓存行失效）；
+  - **独占写路径（`put`、`invalidate`、`clear` 及内部 `evictNode`）**：获取 `writeLock()`；所有 `memoryPool.release(node.buffer)` 严格在 `writeLock` 内执行，`P0-10` 零堆外 UAF 铁律 100% 保持；
+  - **全局锁序**：`ColdStorageEngine.rwStripes[0..15]` → `BlockCache.S3FifoShard[0..15].rwLock`（`i` 严格升序）→ `MemoryPool`（无锁 CAS），永不反转，数学无死锁。
 
 ---
 
