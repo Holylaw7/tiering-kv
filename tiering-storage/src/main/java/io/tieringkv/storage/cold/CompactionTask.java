@@ -44,7 +44,7 @@ public final class CompactionTask {
             long now = System.currentTimeMillis();
             try (SSTableWriter writer = new SSTableWriter(config.directory(), outputId,
                     bloomInsertions,
-                    config.bloomBitsPerKey(), config.blockTargetBytes())) {
+                    config.bloomBitsPerKey(), config.blockTargetBytes(), config.formatOptions())) {
                 while (merged.hasNext()) {
                     KeyValueEntry entry = merged.next();
                     if (entry.deleted()) {

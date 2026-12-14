@@ -273,6 +273,7 @@ public final class ConsistentSnapshotManager {
                     List<KeyValueEntry> pendingEntries = coldPin.pendingSnapshot();
                     double bloomBits = coldPin.bloomBitsPerKey();
                     int blockBytes = coldPin.blockTargetBytes();
+                    var formatOptions = coldPin.formatOptions();
                     coldPin.close();
 
                     if (!pendingEntries.isEmpty()) {
@@ -281,7 +282,7 @@ public final class ConsistentSnapshotManager {
                         SSTableMeta pendingMeta;
                         try (SSTableWriter writer = new SSTableWriter(
                                 coldTmpDir, localPendingId, Math.max(1, pendingEntries.size()),
-                                bloomBits, blockBytes)) {
+                                bloomBits, blockBytes, formatOptions)) {
                             for (KeyValueEntry entry : pendingEntries) {
                                 writer.writeEntry(entry);
                             }

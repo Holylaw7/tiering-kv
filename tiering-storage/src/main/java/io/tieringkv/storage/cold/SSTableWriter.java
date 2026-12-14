@@ -52,7 +52,7 @@ public final class SSTableWriter implements AutoCloseable {
             int expectedInsertions,
             double bitsPerKey,
             int blockTargetBytes) throws IOException {
-        this(directory, id, expectedInsertions, bitsPerKey, blockTargetBytes, SstableFormatOptions.v1());
+        this(directory, id, expectedInsertions, bitsPerKey, blockTargetBytes, SstableFormatOptions.resolveDefault());
     }
 
     public SSTableWriter(
@@ -67,7 +67,7 @@ public final class SSTableWriter implements AutoCloseable {
         this.rawOut = new FileOutputStream(path.toFile());
         this.out = new BufferedOutputStream(rawOut, 64 * 1024);
         this.blockTargetBytes = blockTargetBytes;
-        this.formatOptions = formatOptions == null ? SstableFormatOptions.v1() : formatOptions;
+        this.formatOptions = formatOptions == null ? SstableFormatOptions.resolveDefault() : formatOptions;
         this.bloom = this.formatOptions.bloomFormat() == KeyFilter.FORMAT_BLOCKED_BLOOM_V2
                 ? new BlockedBloomFilter(expectedInsertions, bitsPerKey)
                 : new BloomFilter(expectedInsertions, bitsPerKey);

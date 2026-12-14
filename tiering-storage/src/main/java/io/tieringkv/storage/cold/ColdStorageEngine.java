@@ -30,15 +30,39 @@ import java.util.stream.Stream;
  */
 public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
+    /** Wave 10D Blocked Bloom 默认位密度（10.5 bpk 精确理论 FPR = 0.7810%，严格优于 v1 0.82%）。 */
+    public static final double DEFAULT_BLOOM_BITS_PER_KEY = 10.5;
+
     public record Config(
             Path directory,
             int blockTargetBytes,
             double bloomBitsPerKey,
             long pendingThresholdBytes,
-            int compactionThreshold) {
+            int compactionThreshold,
+            SstableFormatOptions formatOptions) {
+
+        public Config {
+            formatOptions = formatOptions == null ? SstableFormatOptions.resolveDefault() : formatOptions;
+        }
+
+        public Config(
+                Path directory,
+                int blockTargetBytes,
+                double bloomBitsPerKey,
+                long pendingThresholdBytes,
+                int compactionThreshold) {
+            this(directory, blockTargetBytes, bloomBitsPerKey, pendingThresholdBytes,
+                    compactionThreshold, SstableFormatOptions.resolveDefault());
+        }
+
+        public Config withFormatOptions(SstableFormatOptions options) {
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    pendingThresholdBytes, compactionThreshold, options);
+        }
 
         public static Config defaults(Path directory) {
-            return new Config(directory, 4096, 10, 4L << 20, 8);
+            return new Config(directory, 4096, DEFAULT_BLOOM_BITS_PER_KEY, 4L << 20, 8,
+                    SstableFormatOptions.resolveDefault());
         }
     }
 
@@ -331,7 +355,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             SSTableMeta meta;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     Math.max(1, entries.size()), config.bloomBitsPerKey(),
-                    config.blockTargetBytes())) {
+                    config.blockTargetBytes(), config.formatOptions())) {
                 for (KeyValueEntry entry : entries) {
                     writer.writeEntry(entry);
                 }
@@ -578,7 +602,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             List<KeyValueEntry> entries = new ArrayList<>(pending.values());
             SSTableMeta meta;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
-                    entries.size(), config.bloomBitsPerKey(), config.blockTargetBytes())) {
+                    entries.size(), config.bloomBitsPerKey(), config.blockTargetBytes(),
+                    config.formatOptions())) {
                 for (KeyValueEntry entry : entries) {
                     writer.writeEntry(entry);
                 }
@@ -630,8 +655,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             if (ioStats != null) {
                 ioStats.recordRead(System.nanoTime() - t0);
             }
-            KeyValueEntry found = Block.findEntry(raw, key, true);
-            blockCache.put(cacheKey, raw);
+            ByteBuffer prepared = Block.verifyAndDecompress(raw);
+            KeyValueEntry found = Block.findEntry(prepared, key, false);
+            blockCache.put(cacheKey, prepared);
             return found;
         } catch (IOException e) {
             throw new ColdCorruptionException(
@@ -665,6 +691,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         private final Path coldDirectory;
         private final double bloomBitsPerKey;
         private final int blockTargetBytes;
+        private final SstableFormatOptions formatOptions;
         private final Runnable releaseAction;
         private final AtomicBoolean released = new AtomicBoolean(false);
 
@@ -675,6 +702,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 Path coldDirectory,
                 double bloomBitsPerKey,
                 int blockTargetBytes,
+                SstableFormatOptions formatOptions,
                 Runnable releaseAction) {
             this.clearEpoch = clearEpoch;
             this.pendingSnapshot = List.copyOf(pendingSnapshot);
@@ -682,6 +710,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             this.coldDirectory = coldDirectory;
             this.bloomBitsPerKey = bloomBitsPerKey;
             this.blockTargetBytes = blockTargetBytes;
+            this.formatOptions = formatOptions;
             this.releaseAction = releaseAction;
         }
 
@@ -707,6 +736,10 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
         public int blockTargetBytes() {
             return blockTargetBytes;
+        }
+
+        public SstableFormatOptions formatOptions() {
+            return formatOptions;
         }
 
         public boolean isReleased() {
@@ -743,6 +776,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     config.directory(),
                     config.bloomBitsPerKey(),
                     config.blockTargetBytes(),
+                    config.formatOptions(),
                     () -> releasePins(pinnedIds));
         } finally {
             rwLock.writeLock().unlock();
