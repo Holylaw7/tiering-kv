@@ -10,6 +10,9 @@ import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.transaction.lifecycle.TransactionLifecycleManager;
 import io.tieringkv.transaction.lifecycle.TxnTimeoutScheduler;
 import io.tieringkv.transaction.metadata.TransactionMetadataService;
+import io.tieringkv.transaction.metadata.TxnMetaCodec;
+import io.tieringkv.transaction.metadata.TxnMetaEntry;
+import io.tieringkv.transaction.router.AsyncTxnFinalizer;
 import io.tieringkv.transaction.router.DistributedTxnRouter;
 import io.tieringkv.transaction.router.RegionTxnClient;
 import io.tieringkv.transaction.router.RpcTxnTransport;
@@ -20,6 +23,7 @@ import io.tieringkv.transaction.rpc.TxnRpcCodec;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -29,6 +33,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -67,6 +73,9 @@ public final class CoordinatorRuntime {
         private final ArchiveStore archiveStore;
         private final String metadataPeer;
         private final AtomicLong lastTsoAllocated;
+        private final boolean onePhaseCommitEnabled;
+        private final DistributedTxnRouter.Txn2PcOptions twoPcOptions;
+        private final AsyncTxnFinalizer asyncFinalizer;
 
         private RuntimeCoordinator(String nodeId, MultiRaftEndpoint endpoint,
                                    List<RegionTxnClient> regions,
@@ -79,7 +88,10 @@ public final class CoordinatorRuntime {
                                    ClusterArchiveConfig archiveConfig,
                                    ArchiveStore archiveStore,
                                    String metadataPeer,
-                                   AtomicLong lastTsoAllocated) {
+                                   AtomicLong lastTsoAllocated,
+                                   boolean onePhaseCommitEnabled,
+                                   DistributedTxnRouter.Txn2PcOptions twoPcOptions,
+                                   AsyncTxnFinalizer asyncFinalizer) {
             this.nodeId = nodeId;
             this.endpoint = endpoint;
             this.regions = regions;
@@ -93,6 +105,9 @@ public final class CoordinatorRuntime {
             this.archiveStore = archiveStore;
             this.metadataPeer = metadataPeer;
             this.lastTsoAllocated = lastTsoAllocated;
+            this.onePhaseCommitEnabled = onePhaseCommitEnabled;
+            this.twoPcOptions = twoPcOptions;
+            this.asyncFinalizer = asyncFinalizer;
         }
 
         public static RuntimeCoordinator start(Map<String, String> options)
@@ -123,26 +138,45 @@ public final class CoordinatorRuntime {
                 MultiRaftEndpoint endpoint = new MultiRaftEndpoint(nodeId, rpcPort, addresses);
                 endpoint.start();
                 RpcTxnTransport transport = new RpcTxnTransport(endpoint);
-                // Wave 7A（ADR-0386）：全局单调远端 TSO（严格 batch=1 按需申请，严禁本地预取）
+                // Wave 7A（ADR-0386）+ Wave 10B（ADR-0395）：全局单调远端 TSO（在途并发合批、零本地预取）
                 AtomicLong lastTso = new AtomicLong();
-                TimestampOracle oracle = TimestampOracle.remote(
-                        () -> {
-                            long ts = requestRemoteTimestamp(endpoint, tsoPeer);
-                            lastTso.accumulateAndGet(ts, Math::max);
-                            return ts;
-                        });
+                InFlightTsoBatcher tsoBatcher = new InFlightTsoBatcher(endpoint, tsoPeer, lastTso);
+                TimestampOracle oracle = TimestampOracle.remote(tsoBatcher::nextTimestamp);
+                boolean onePhaseEnabled = resolveOnePhaseCommitEnabled(
+                        options, System::getenv, System::getProperty);
+                boolean presumedAbortEnabled = resolvePresumedAbortEnabled(
+                        options, System::getProperty, System::getenv);
+                boolean asyncFinalizeEnabled = resolveAsyncFinalizeEnabled(
+                        options, System::getProperty, System::getenv);
+                DistributedTxnRouter.Txn2PcOptions twoPcOptions =
+                        new DistributedTxnRouter.Txn2PcOptions(
+                                presumedAbortEnabled, asyncFinalizeEnabled);
                 TransactionMetricsRegistry metrics =
                         new TransactionMetricsRegistry();
-                // 远程元数据：TXN_METADATA RPC → 远端 apply，本地缓存
+                // 远程元数据：TXN_METADATA / TXN_METADATA_COMMIT_BATCH / TXN_METADATA_QUERY / 融合 DECIDE_COMMIT
                 String metadataPeer = metadataPeerKey(metadataNode, metadataPort);
+                Function<byte[], CompletableFuture<Long>> fusedDecideCommitSender =
+                        tsoPeer.equals(metadataPeer)
+                                ? payload -> endpoint.callTxn(metadataPeer,
+                                        "meta", RpcMessageType.TXN_METADATA_DECIDE_COMMIT, payload)
+                                        .thenApply(frame -> decodeFusedDecideCommit(frame, lastTso))
+                                : null;
                 TransactionMetadataService metadata =
                         new TransactionMetadataService(
                                 payload -> endpoint.callTxn(metadataPeer,
                                         "meta", RpcMessageType.TXN_METADATA,
                                         payload)
-                                        .thenApply(
-                                                CoordinatorRuntime
-                                                        ::decodeMetadataDecision));
+                                        .thenApply(CoordinatorRuntime::decodeMetadataDecision),
+                                null,
+                                batch -> endpoint.callTxn(metadataPeer,
+                                        "meta", RpcMessageType.TXN_METADATA_COMMIT_BATCH,
+                                        TxnMetaCodec.encodeCommitBatch(batch))
+                                        .thenAccept(CoordinatorRuntime::decodeMetadataDecision),
+                                (txnId, abortIfUnknown) -> endpoint.callTxn(metadataPeer,
+                                        "meta", RpcMessageType.TXN_METADATA_QUERY,
+                                        TxnMetaCodec.encodeQueryRequest(txnId, abortIfUnknown))
+                                        .thenApply(CoordinatorRuntime::decodeMetadataQuery),
+                                fusedDecideCommitSender);
                 String[] specs = regionsSpec.split(",");
                 int regionCount = specs.length;
                 List<RegionTxnClient> regions = new ArrayList<>(regionCount);
@@ -162,18 +196,23 @@ public final class CoordinatorRuntime {
                     regionEndpoints.add(new RegionEndpoint(regionId, hostPort[0], regionPort, regionIndex));
                 }
                 metrics.recordRegionCount(regions.size());
+                // ADR-0394：CoordinatorRuntime 生命周期采用纯内存管理，避免每笔事务在 REGISTER/PREPARE/COMMIT
+                // 之外额外触发 2 次同步 TXN_METADATA fsync（事务决策已完整持久化于 TransactionMetadataService）。
                 TransactionLifecycleManager lifecycle =
-                        new TransactionLifecycleManager(metadata);
+                        new TransactionLifecycleManager();
+                AsyncTxnFinalizer asyncFinalizer = asyncFinalizeEnabled
+                        ? new AsyncTxnFinalizer(metadata::commitBatch) : null;
                 DistributedTxnRouter router = new DistributedTxnRouter(oracle,
                         key -> regions.get(HashSlotRouter.slot(key.key()) % regions.size()),
                         regions, metadata, metrics,
-                        lifecycle, 60_000, 300_000);
+                        lifecycle, 60_000, 300_000, onePhaseEnabled,
+                        twoPcOptions, asyncFinalizer);
                 TxnTimeoutScheduler scheduler = new TxnTimeoutScheduler(
                         lifecycle, router, metrics);
                 scheduler.start(1_000);
                 return new RuntimeCoordinator(nodeId, endpoint, regions, regionEndpoints,
                         oracle, router, metadata, metrics, scheduler, archiveConfig, archiveStore,
-                        metadataPeer, lastTso);
+                        metadataPeer, lastTso, onePhaseEnabled, twoPcOptions, asyncFinalizer);
             } catch (Exception ex) {
                 if (archiveStore != null) {
                     try {
@@ -184,20 +223,6 @@ public final class CoordinatorRuntime {
                 }
                 throw ex;
             }
-        }
-
-        private static long requestRemoteTimestamp(MultiRaftEndpoint endpoint, String tsoPeer) {
-            RpcFrame reply = endpoint.callTxn(tsoPeer, "meta", RpcMessageType.TXN_TSO, new byte[0])
-                    .orTimeout(5, TimeUnit.SECONDS)
-                    .join();
-            if (reply.type() == RpcMessageType.ERROR) {
-                throw new IllegalStateException("remote TSO error: "
-                        + new String(reply.payload(), StandardCharsets.UTF_8));
-            }
-            if (reply.type() != RpcMessageType.TXN_TSO_RESPONSE) {
-                throw new IllegalStateException("unexpected TSO response type: " + reply.type());
-            }
-            return TxnRpcCodec.decodeTsoResponse(reply.payload());
         }
 
         public String nodeId() {
@@ -235,6 +260,21 @@ public final class CoordinatorRuntime {
 
         public long lastTsoAllocated() {
             return lastTsoAllocated.get();
+        }
+
+        /** 单 Region 1PC 一键回退开关状态（Wave 10B / ADR-0395，默认 true）。 */
+        public boolean onePhaseCommitEnabled() {
+            return onePhaseCommitEnabled;
+        }
+
+        /** 跨 Region 2PC 优化配置（Wave 10E / ADR-0398：Presumed Abort + Async Finalize）。 */
+        public DistributedTxnRouter.Txn2PcOptions twoPcOptions() {
+            return twoPcOptions;
+        }
+
+        /** 异步批量 Finalize 执行器（未启用时为 null）。 */
+        public AsyncTxnFinalizer asyncFinalizer() {
+            return asyncFinalizer;
         }
 
         /**
@@ -317,6 +357,9 @@ public final class CoordinatorRuntime {
 
         public void close() throws Exception {
             scheduler.close();
+            if (asyncFinalizer != null) {
+                asyncFinalizer.close();
+            }
             metadata.close();
             endpoint.close();
             if (archiveStore != null) {
@@ -379,5 +422,234 @@ public final class CoordinatorRuntime {
                     "metadata proposal failed: " + message));
         }
         return 1L;
+    }
+
+    static TxnMetaEntry decodeMetadataQuery(RpcFrame frame) {
+        if (frame.type() == RpcMessageType.ERROR) {
+            String message = new String(frame.payload(), StandardCharsets.UTF_8);
+            throw new CompletionException(new IOException(
+                    "metadata query failed: " + message));
+        }
+        return TxnMetaCodec.decodeQueryResponse(frame.payload());
+    }
+
+    static long decodeFusedDecideCommit(RpcFrame frame, AtomicLong lastTso) {
+        if (frame.type() == RpcMessageType.ERROR) {
+            String message = new String(frame.payload(), StandardCharsets.UTF_8);
+            throw new CompletionException(new IOException(
+                    "metadata decideCommit failed: " + message));
+        }
+        if (frame.type() != RpcMessageType.TXN_METADATA_DECIDE_COMMIT_RESPONSE) {
+            throw new CompletionException(new IOException(
+                    "unexpected decideCommit response type: " + frame.type()));
+        }
+        long commitTS = TxnMetaCodec.decodeDecideCommitResponse(frame.payload());
+        if (lastTso != null) {
+            lastTso.accumulateAndGet(commitTS, Math::max);
+        }
+        return commitTS;
+    }
+
+    /**
+     * 解析跨 Region 2PC Presumed Abort 开关（Wave 10E / ADR-0398）：
+     * 严格优先级 {@code CLI > JVM -D > ENV > 默认(true)}，非法布尔值 Fail-Closed 抛 {@link IllegalArgumentException}。
+     */
+    static boolean resolvePresumedAbortEnabled(Map<String, String> options,
+                                               Function<String, String> propLookup,
+                                               Function<String, String> envLookup) {
+        return resolveStrictBooleanOption(
+                options, "presumed-abort", "tiering.txn.presumed-abort",
+                propLookup, "tiering.txn.presumed-abort",
+                envLookup, "TIERING_TXN_PRESUMED_ABORT",
+                true);
+    }
+
+    /**
+     * 解析跨 Region 2PC 异步批量 Finalize 开关（Wave 10E / ADR-0398）：
+     * 严格优先级 {@code CLI > JVM -D > ENV > 默认(true)}，非法布尔值 Fail-Closed 抛 {@link IllegalArgumentException}。
+     */
+    static boolean resolveAsyncFinalizeEnabled(Map<String, String> options,
+                                               Function<String, String> propLookup,
+                                               Function<String, String> envLookup) {
+        return resolveStrictBooleanOption(
+                options, "async-finalize", "tiering.txn.async-finalize",
+                propLookup, "tiering.txn.async-finalize",
+                envLookup, "TIERING_TXN_ASYNC_FINALIZE",
+                true);
+    }
+
+    private static boolean resolveStrictBooleanOption(Map<String, String> options,
+                                                      String cliKey,
+                                                      String cliAltKey,
+                                                      Function<String, String> propLookup,
+                                                      String sysPropKey,
+                                                      Function<String, String> envLookup,
+                                                      String envKey,
+                                                      boolean defaultValue) {
+        String raw = options == null ? null : options.get(cliKey);
+        if (raw == null || raw.isBlank()) {
+            raw = options == null ? null : options.get(cliAltKey);
+        }
+        if ((raw == null || raw.isBlank()) && propLookup != null) {
+            raw = propLookup.apply(sysPropKey);
+        }
+        if ((raw == null || raw.isBlank()) && envLookup != null) {
+            raw = envLookup.apply(envKey);
+        }
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        String norm = raw.trim();
+        if ("true".equalsIgnoreCase(norm)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(norm)) {
+            return false;
+        }
+        throw new IllegalArgumentException(
+                "invalid boolean value for " + cliKey + ": '" + raw + "' (expected true or false)");
+    }
+
+    /**
+     * 解析单 Region 1PC 开关（ADR-0395）：
+     * 优先级 CLI {@code --one-phase-commit} / {@code --tiering.txn.one-phase-commit}
+     * → 环境变量 {@code TIERING_TXN_ONE_PHASE_COMMIT}
+     * → 系统属性 {@code tiering.txn.one-phase-commit}，缺省 {@code true}。
+     */
+    static boolean resolveOnePhaseCommitEnabled(Map<String, String> options,
+                                                Function<String, String> envLookup,
+                                                Function<String, String> propLookup) {
+        String raw = options == null ? null : options.get("one-phase-commit");
+        if (raw == null || raw.isBlank()) {
+            raw = options == null ? null : options.get("tiering.txn.one-phase-commit");
+        }
+        if ((raw == null || raw.isBlank()) && envLookup != null) {
+            raw = envLookup.apply("TIERING_TXN_ONE_PHASE_COMMIT");
+        }
+        if ((raw == null || raw.isBlank()) && propLookup != null) {
+            raw = propLookup.apply("tiering.txn.one-phase-commit");
+        }
+        if (raw == null || raw.isBlank()) {
+            return true;
+        }
+        return !"false".equalsIgnoreCase(raw.trim());
+    }
+
+    /**
+     * Gateway 侧在途 TSO 合批器（Wave 10B / ADR-0395，对标 TiKV PD Batch TSO）：
+     * 仅合并同一时刻已到达的并发等待者为单次 {@code TXN_TSO_BATCH(K)} RPC，
+     * 绝不在本地缓存/预取未分配时间戳，100% 遵守 {@code ADR-0386} 外部一致性，
+     * 且全程使用 {@link ReentrantLock} + {@link CompletableFuture} 避免虚拟线程 carrier pinning。
+     */
+    static final class InFlightTsoBatcher {
+        private static final int MAX_BATCH_SIZE = 256;
+
+        private final MultiRaftEndpoint endpoint;
+        private final String tsoPeer;
+        private final AtomicLong lastTso;
+        private final ReentrantLock lock = new ReentrantLock();
+        private final ArrayDeque<CompletableFuture<Long>> pending = new ArrayDeque<>(32);
+        private boolean inFlight;
+
+        InFlightTsoBatcher(MultiRaftEndpoint endpoint, String tsoPeer, AtomicLong lastTso) {
+            this.endpoint = endpoint;
+            this.tsoPeer = tsoPeer;
+            this.lastTso = lastTso;
+        }
+
+        long nextTimestamp() {
+            CompletableFuture<Long> ticket = new CompletableFuture<>();
+            List<CompletableFuture<Long>> toDispatch = null;
+            lock.lock();
+            try {
+                pending.addLast(ticket);
+                if (!inFlight) {
+                    inFlight = true;
+                    toDispatch = drainPendingLocked();
+                }
+            } finally {
+                lock.unlock();
+            }
+            if (toDispatch != null) {
+                dispatchBatch(toDispatch);
+            }
+            return ticket.orTimeout(5, TimeUnit.SECONDS).join();
+        }
+
+        private List<CompletableFuture<Long>> drainPendingLocked() {
+            int n = Math.min(MAX_BATCH_SIZE, pending.size());
+            List<CompletableFuture<Long>> batch = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                batch.add(pending.pollFirst());
+            }
+            return batch;
+        }
+
+        private void dispatchBatch(List<CompletableFuture<Long>> batch) {
+            int count = batch.size();
+            CompletableFuture<RpcFrame> rpc;
+            if (count == 1) {
+                rpc = endpoint.callTxn(tsoPeer, "meta", RpcMessageType.TXN_TSO, new byte[0])
+                        .orTimeout(5, TimeUnit.SECONDS);
+            } else {
+                rpc = endpoint.callTxn(tsoPeer, "meta", RpcMessageType.TXN_TSO_BATCH,
+                                TxnRpcCodec.encodeTsoBatchRequest(count))
+                        .orTimeout(5, TimeUnit.SECONDS);
+            }
+            rpc.whenComplete((reply, error) -> {
+                try {
+                    if (error != null) {
+                        failAll(batch, error);
+                    } else if (reply.type() == RpcMessageType.ERROR) {
+                        failAll(batch, new IllegalStateException("remote TSO error: "
+                                + new String(reply.payload(), StandardCharsets.UTF_8)));
+                    } else if (count == 1 && reply.type() == RpcMessageType.TXN_TSO_RESPONSE) {
+                        long ts = TxnRpcCodec.decodeTsoResponse(reply.payload());
+                        lastTso.accumulateAndGet(ts, Math::max);
+                        batch.get(0).complete(ts);
+                    } else if (reply.type() == RpcMessageType.TXN_TSO_BATCH_RESPONSE) {
+                        TxnMessages.TsoBatch tsoBatch =
+                                TxnRpcCodec.decodeTsoBatchResponse(reply.payload());
+                        if (tsoBatch.count() < count) {
+                            failAll(batch, new IllegalStateException(
+                                    "short TSO batch response: expected " + count
+                                            + " got " + tsoBatch.count()));
+                        } else {
+                            long base = tsoBatch.baseTs();
+                            lastTso.accumulateAndGet(base + count - 1L, Math::max);
+                            for (int i = 0; i < count; i++) {
+                                batch.get(i).complete(base + i);
+                            }
+                        }
+                    } else {
+                        failAll(batch, new IllegalStateException(
+                                "unexpected TSO response type: " + reply.type()));
+                    }
+                } catch (Throwable ex) {
+                    failAll(batch, ex);
+                } finally {
+                    List<CompletableFuture<Long>> nextBatch = null;
+                    lock.lock();
+                    try {
+                        if (!pending.isEmpty()) {
+                            nextBatch = drainPendingLocked();
+                        } else {
+                            inFlight = false;
+                        }
+                    } finally {
+                        lock.unlock();
+                    }
+                    if (nextBatch != null) {
+                        dispatchBatch(nextBatch);
+                    }
+                }
+            });
+        }
+
+        private static void failAll(List<CompletableFuture<Long>> batch, Throwable error) {
+            for (int i = 0; i < batch.size(); i++) {
+                batch.get(i).completeExceptionally(error);
+            }
+        }
     }
 }

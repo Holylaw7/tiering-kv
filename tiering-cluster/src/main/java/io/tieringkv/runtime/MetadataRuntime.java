@@ -8,6 +8,7 @@ import io.tieringkv.mvcc.HybridLogicalClock;
 import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.transaction.metadata.TxnMetaCodec;
 import io.tieringkv.transaction.metadata.TxnMetaCommand;
+import io.tieringkv.transaction.metadata.TxnMetaEntry;
 import io.tieringkv.transaction.metadata.TransactionMetadataService;
 import io.tieringkv.transaction.rpc.TxnMessages;
 import io.tieringkv.transaction.rpc.TxnRpcCodec;
@@ -86,6 +87,13 @@ public final class MetadataRuntime {
                                 RpcMessageType.TXN_TSO_RESPONSE,
                                 TxnRpcCodec.encodeTsoResponse(ts));
                     }
+                    if (request.type() == RpcMessageType.TXN_TSO_BATCH) {
+                        int count = TxnRpcCodec.decodeTsoBatchRequest(payload);
+                        long baseTs = tso.allocateBatch(count);
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_TSO_BATCH_RESPONSE,
+                                TxnRpcCodec.encodeTsoBatchResponse(baseTs, count));
+                    }
                     if (request.type() == RpcMessageType.TXN_PITR_FLUSH) {
                         if (activeArchiver == null) {
                             return new RpcFrame(request.requestId(),
@@ -108,9 +116,45 @@ public final class MetadataRuntime {
                                             "metadata decision flush failed: " + ex.getMessage())));
                         }
                     }
+                    if (request.type() == RpcMessageType.TXN_METADATA_COMMIT_BATCH) {
+                        java.util.List<TxnMetaCodec.CommitBatchEntry> batch =
+                                TxnMetaCodec.decodeCommitBatch(payload);
+                        activeService.applyLocalCommitBatch(batch);
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_METADATA_COMMIT_BATCH_RESPONSE,
+                                TxnRpcCodec.encodeResponse(TxnMessages.Response.ok()));
+                    }
+                    if (request.type() == RpcMessageType.TXN_METADATA_QUERY) {
+                        TxnMetaCodec.QueryRequest query =
+                                TxnMetaCodec.decodeQueryRequest(payload);
+                        TxnMetaEntry entry = activeService.queryOrAbortUnknownLocal(
+                                query.txnId(), query.abortIfUnknown());
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_METADATA_QUERY_RESPONSE,
+                                TxnMetaCodec.encodeQueryResponse(entry));
+                    }
+                    if (request.type() == RpcMessageType.TXN_METADATA_DECIDE_COMMIT) {
+                        TxnMetaCommand cmd = TxnMetaCodec.decode(payload);
+                        if (cmd.type() != TxnMetaCommand.Type.PREPARE) {
+                            throw new IllegalArgumentException(
+                                    "TXN_METADATA_DECIDE_COMMIT requires PREPARE command, got " + cmd.type());
+                        }
+                        long commitTS = tso.allocateOne();
+                        TxnMetaCommand withTs = TxnMetaCommand.decideCommit(
+                                cmd.txnId(), cmd.primary(), cmd.startTS(), commitTS, cmd.regionMutations());
+                        activeService.applyLocal(withTs);
+                        if (activeArchiver != null) {
+                            activeArchiver.recordDecision(activeService.state().get(withTs.txnId()));
+                        }
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_METADATA_DECIDE_COMMIT_RESPONSE,
+                                TxnMetaCodec.encodeDecideCommitResponse(commitTS));
+                    }
                     if (request.type() != RpcMessageType.TXN_METADATA) {
                         throw new IllegalArgumentException(
-                                "expected TXN_METADATA, TXN_TSO or TXN_PITR_FLUSH, got " + request.type());
+                                "expected TXN_METADATA, TXN_METADATA_COMMIT_BATCH, TXN_METADATA_QUERY, "
+                                        + "TXN_METADATA_DECIDE_COMMIT, TXN_TSO, TXN_TSO_BATCH or TXN_PITR_FLUSH, got "
+                                        + request.type());
                     }
                     TxnMetaCommand cmd = TxnMetaCodec.decode(payload);
                     activeService.applyLocal(cmd);
@@ -173,13 +217,22 @@ public final class MetadataRuntime {
         }
 
         synchronized long allocateOne() {
-            long ts = clock.now();
-            if (ts <= lastAllocated) {
-                ts = lastAllocated + 1L;
-                clock.update(ts);
+            return allocateBatch(1);
+        }
+
+        /**
+         * 批量分配连续单调时间戳区间 {@code [base, base + count - 1]}（Wave 10B / ADR-0395）：
+         * 仅服务于服务端/网关同时在途等待者，区间上界触及安全窗前同步持久化 {@code persistedCeiling}。
+         */
+        synchronized long allocateBatch(int count) {
+            int n = Math.max(1, Math.min(4096, count));
+            long base = clock.now();
+            if (base <= lastAllocated) {
+                base = lastAllocated + 1L;
             }
-            if (ts >= persistedCeiling) {
-                long nextCeiling = ts + TSO_PERSIST_WINDOW_HLC;
+            long last = base + n - 1L;
+            if (last >= persistedCeiling) {
+                long nextCeiling = last + TSO_PERSIST_WINDOW_HLC;
                 try {
                     persistCeiling(stateFile, nextCeiling);
                 } catch (IOException ex) {
@@ -187,8 +240,9 @@ public final class MetadataRuntime {
                 }
                 persistedCeiling = nextCeiling;
             }
-            lastAllocated = ts;
-            return ts;
+            clock.update(last);
+            lastAllocated = last;
+            return base;
         }
 
         synchronized long lastAllocated() {

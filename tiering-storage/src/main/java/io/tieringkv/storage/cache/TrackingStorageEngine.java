@@ -38,6 +38,13 @@ public final class TrackingStorageEngine extends AbstractStorageDecorator {
     }
 
     @Override
+    public void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        delegate.putOwned(key, value, ttlMillis);
+        record(AccessEvent.AccessOperation.PUT, key, KeyValueEntry.sizeOf(key, value));
+        evictionManager.maybeEvict();
+    }
+
+    @Override
     public long applyWriteBatch(int shardHint, java.util.List<io.tieringkv.storage.WriteOp> ops) {
         long deletedMask = delegate.applyWriteBatch(shardHint, ops);
         boolean hasPut = false;

@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.LongAdder;
  * {@code hash(key) % N} 路由，每分片单 worker——同键 FIFO 有序、异键并行；
  * 每分片独立 {@link LongAdder} 提交计数 + 单写者完成计数，零全局原子争用且保证 {@link #awaitIdle} 无竞态窗口。
  */
-public final class KeyShardExecutor implements AutoCloseable {
+public final class KeyShardExecutor implements CommandExecutor {
 
     private static final int DEFAULT_MAX_WRITE_BATCH = 64;
 
@@ -42,6 +42,12 @@ public final class KeyShardExecutor implements AutoCloseable {
         }
     }
 
+    @Override
+    public boolean supportsWriteBatching() {
+        return true;
+    }
+
+    @Override
     public boolean submit(byte[] key, Runnable task) {
         if (closed.get()) {
             return false;

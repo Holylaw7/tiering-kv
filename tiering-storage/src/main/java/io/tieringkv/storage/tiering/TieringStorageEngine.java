@@ -63,6 +63,13 @@ public final class TieringStorageEngine extends AbstractStorageDecorator {
     }
 
     @Override
+    public void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        awaitWritableForKey(key);
+        delegate.putOwned(key, value, ttlMillis);
+        controller.onWriteCompleted();
+    }
+
+    @Override
     public long applyWriteBatch(int shardHint, java.util.List<io.tieringkv.storage.WriteOp> ops) {
         boolean hasPut = false;
         for (int i = 0; i < ops.size(); i++) {

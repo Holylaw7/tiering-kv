@@ -20,7 +20,7 @@ public final class SetCommand implements Command {
     @Override
     public RespValue execute(List<byte[]> args, StorageEngine storage) {
         if (args.size() == 2) {
-            storage.put(args.get(0), args.get(1));
+            storage.putOwned(args.get(0), args.get(1), StorageEngine.NO_TTL);
             return new RespSimpleString("OK");
         }
         if (args.size() == 4) {
@@ -34,7 +34,7 @@ public final class SetCommand implements Command {
                 } else {
                     return new RespError("ERR syntax error");
                 }
-                storage.put(args.get(0), args.get(1), ttlMillis);
+                storage.putOwned(args.get(0), args.get(1), ttlMillis);
                 return new RespSimpleString("OK");
             } catch (InvalidExpireTimeException e) {
                 return new RespError("ERR invalid expire time in 'set' command");

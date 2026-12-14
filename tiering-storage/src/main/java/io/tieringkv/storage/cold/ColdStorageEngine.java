@@ -21,7 +21,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.StampedLock;
 import java.util.stream.Stream;
 
 /**
@@ -30,15 +30,39 @@ import java.util.stream.Stream;
  */
 public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
+    /** Wave 10D Blocked Bloom 默认位密度（10.5 bpk 精确理论 FPR = 0.7810%，严格优于 v1 0.82%）。 */
+    public static final double DEFAULT_BLOOM_BITS_PER_KEY = 10.5;
+
     public record Config(
             Path directory,
             int blockTargetBytes,
             double bloomBitsPerKey,
             long pendingThresholdBytes,
-            int compactionThreshold) {
+            int compactionThreshold,
+            SstableFormatOptions formatOptions) {
+
+        public Config {
+            formatOptions = formatOptions == null ? SstableFormatOptions.resolveDefault() : formatOptions;
+        }
+
+        public Config(
+                Path directory,
+                int blockTargetBytes,
+                double bloomBitsPerKey,
+                long pendingThresholdBytes,
+                int compactionThreshold) {
+            this(directory, blockTargetBytes, bloomBitsPerKey, pendingThresholdBytes,
+                    compactionThreshold, SstableFormatOptions.resolveDefault());
+        }
+
+        public Config withFormatOptions(SstableFormatOptions options) {
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    pendingThresholdBytes, compactionThreshold, options);
+        }
 
         public static Config defaults(Path directory) {
-            return new Config(directory, 4096, 10, 4L << 20, 8);
+            return new Config(directory, 4096, DEFAULT_BLOOM_BITS_PER_KEY, 4L << 20, 8,
+                    SstableFormatOptions.resolveDefault());
         }
     }
 
@@ -47,10 +71,63 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             KeyValueEntry.fromOwned(new byte[0], null, 0L, 0L, -1L, 0L, true);
 
     private final Config config;
-    /** B3 读写分离锁：并发冷点查共享读锁无阻塞，flush/compaction/元数据变更持写锁。 */
-    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
+    /**
+     * Wave 10D 16 分条无 ThreadLocal 悲观读写锁：
+     * 读路径按 {@code Thread.threadId() & 15} 落入独立分条悲观读锁（彻底消除单 {@code ReentrantReadWriteLock}
+     * 在 64 线程冷读下的状态字缓存行乒乓与 {@code ThreadLocalHoldCounter} 分配）；
+     * 写路径（flush/compaction/clear/pin）按 {@code 0..15} 严格升序加齐全部写锁，保证 100% 强互斥与无死锁。
+     */
+    private static final int READ_LOCK_STRIPES = 16;
+    private static final int READ_LOCK_MASK = READ_LOCK_STRIPES - 1;
+    private final StripedLock[] rwStripes = initStripes();
+
+    private static StripedLock[] initStripes() {
+        StripedLock[] stripes = new StripedLock[READ_LOCK_STRIPES];
+        for (int i = 0; i < READ_LOCK_STRIPES; i++) {
+            stripes[i] = new StripedLock();
+        }
+        return stripes;
+    }
+
+    private int readStripeIndex() {
+        long tid = Thread.currentThread().threadId();
+        return (int) ((tid ^ (tid >>> 4)) & READ_LOCK_MASK);
+    }
+
+    private long lockReadStripe(int stripe) {
+        return rwStripes[stripe].lock.readLock();
+    }
+
+    private void unlockReadStripe(int stripe, long stamp) {
+        rwStripes[stripe].lock.unlockRead(stamp);
+    }
+
+    private long[] lockAllWriteStripes() {
+        long[] stamps = new long[READ_LOCK_STRIPES];
+        for (int i = 0; i < READ_LOCK_STRIPES; i++) {
+            stamps[i] = rwStripes[i].lock.writeLock();
+        }
+        return stamps;
+    }
+
+    private void unlockAllWriteStripes(long[] stamps) {
+        for (int i = READ_LOCK_STRIPES - 1; i >= 0; i--) {
+            rwStripes[i].lock.unlockWrite(stamps[i]);
+        }
+    }
+
+    /** 64B 缓存行隔离的分条悲观读写锁，避免相邻分条 false sharing。 */
+    private static final class StripedLock {
+        @SuppressWarnings("unused")
+        long p0, p1, p2, p3, p4, p5, p6;
+        final StampedLock lock = new StampedLock();
+        @SuppressWarnings("unused")
+        long q0, q1, q2, q3, q4, q5, q6;
+    }
     private final TreeMap<ByteBuffer, KeyValueEntry> pending = new TreeMap<>(Keys::compareBuffers);
     private final List<SSTableMeta> tables = new ArrayList<>(); // 旧 → 新
+    /** 与 {@code tables} 严格同步的紧凑读槽数组：读路径单次 volatile 读直取 {@code SSTableReader}，零 Map/装箱/Lambda 开销。 */
+    private TableSlot[] tableSlots = new TableSlot[0];
     private final Map<Long, SSTableReader> readers = new ConcurrentHashMap<>();
     private final Map<Long, Integer> readerPins = new HashMap<>();
     private final List<RetiredReader> retiredReaders = new ArrayList<>();
@@ -77,6 +154,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     /** Compaction 是否正在执行（INFO 用，TD-097）。 */
     private final java.util.concurrent.atomic.AtomicBoolean compacting =
             new java.util.concurrent.atomic.AtomicBoolean();
+    /** 范围围栏剪枝跳过表计数（ADR-0396 Wave 10C / Wave 10D LongAdder 消除 64 线程缓存行乒乓）。 */
+    private final java.util.concurrent.atomic.LongAdder rangePrunedTables =
+            new java.util.concurrent.atomic.LongAdder();
     /** 合并回调（TD-096）：由上层接线到 StorageMetrics，避免冷层反向依赖 tiering。 */
     private volatile CompactionListener compactionListener;
 
@@ -112,6 +192,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         this.clearEpoch = manifestState.clearEpoch();
         List<SSTableMeta> loaded = manifestState.tables();
         tables.addAll(loaded);
+        syncTableSlotsLocked();
         nextTableId = loaded.stream().mapToLong(SSTableMeta::id).max().orElse(0) + 1;
         this.startupOrphansCleaned = sweepOrphanFilesOnStartup(config.directory(), loaded);
         this.compactionManager = new CompactionManager(this);
@@ -143,13 +224,14 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
      */
     public KeyValueEntry entry(byte[] key) {
         long now = System.currentTimeMillis();
-        rwLock.readLock().lock();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
         try {
             KeyValueEntry entry = findEntryLocked(key);
             // 首个命中的条目决定结果：tombstone/过期视为不存在（不再查旧表）
             return entry != null && entry.isLive(now) ? entry : null;
         } finally {
-            rwLock.readLock().unlock();
+            unlockReadStripe(stripe, stamp);
         }
     }
 
@@ -220,14 +302,26 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     private KeyValueEntry findEntryLocked(byte[] key) {
-        KeyValueEntry entry = pending.get(Keys.wrap(key));
-        if (entry != null) {
-            return entry;
+        if (!pending.isEmpty()) {
+            KeyValueEntry pendingEntry = pending.get(Keys.wrap(key));
+            if (pendingEntry != null) {
+                return pendingEntry;
+            }
         }
-        for (int i = tables.size() - 1; i >= 0; i--) {
-            entry = blockCache == null
-                    ? readEntry(tables.get(i), key)
-                    : readEntryWithCache(tables.get(i), key);
+        TableSlot[] slots = this.tableSlots;
+        for (int i = slots.length - 1; i >= 0; i--) {
+            TableSlot slot = slots[i];
+            if (!inKeyRange(slot.meta, key)) {
+                rangePrunedTables.increment();
+                continue;
+            }
+            SSTableReader reader = slot.reader;
+            if (reader == null) {
+                reader = readerForSlot(slot);
+            }
+            KeyValueEntry entry = blockCache == null
+                    ? readEntry(slot.meta, reader, key)
+                    : readEntryWithCache(slot.meta, reader, key);
             if (entry != null) {
                 return entry;
             }
@@ -235,9 +329,30 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         return null;
     }
 
+    /** 范围围栏剪枝（ADR-0396 Wave 10C）：无符号字典序校验 [firstKey, lastKey]，越界表零 I/O 零 Bloom 跳过。 */
+    static boolean inKeyRange(SSTableMeta meta, byte[] key) {
+        if (meta.entryCount() <= 0) {
+            return false;
+        }
+        byte[] first = meta.firstKey();
+        if (first != null && first.length > 0 && Keys.compare(key, first) < 0) {
+            return false;
+        }
+        byte[] last = meta.lastKey();
+        if (last != null && last.length > 0 && Keys.compare(key, last) > 0) {
+            return false;
+        }
+        return true;
+    }
+
+    /** 诊断用：范围围栏剪枝累计跳过的 SSTable 表数。 */
+    long rangePrunedTableCount() {
+        return rangePrunedTables.sum();
+    }
+
     @Override
     public void put(KeyValueEntry entry) {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
             pending.put(Keys.wrap(entry.key()), entry);
@@ -247,7 +362,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 flushPendingLocked();
             }
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
@@ -259,7 +374,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     /** 快照迭代（pending + 所有表，最新优先），过滤 tombstone 与过期。 */
     public StorageIterator iterator() {
         long now = System.currentTimeMillis();
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             List<KeyValueEntry> pendingSnapshot = new ArrayList<>(pending.values());
             List<MergingIterator.Source> sources = new ArrayList<>();
@@ -290,19 +405,19 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 throw e;
             }
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
     /** 直接把有序快照写成新表（FlushManager 用）；表内键唯一、升序。 */
     public SSTableMeta writeTable(List<KeyValueEntry> entries) throws IOException {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
             SSTableMeta meta;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     Math.max(1, entries.size()), config.bloomBitsPerKey(),
-                    config.blockTargetBytes())) {
+                    config.blockTargetBytes(), config.formatOptions())) {
                 for (KeyValueEntry entry : entries) {
                     writer.writeEntry(entry);
                 }
@@ -310,30 +425,31 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
             nextTableId++;
             tables.add(meta);
+            syncTableSlotsLocked();
             Manifest.write(config.directory(), clearEpoch, tables);
             invalidateLiveCount();
             compactIfNeededLocked();
             return meta;
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
     public boolean compactIfNeeded() {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             return compactIfNeededLocked();
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
     public SSTableMeta compactAll() throws IOException {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             return compactAllLocked();
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
@@ -344,7 +460,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             throw new IllegalArgumentException(
                     "leveled compaction required");
         }
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             int from = leveled.nextMergeLevel();
             if (from < 0) {
@@ -380,7 +496,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 compacting.set(false);
             }
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
@@ -389,41 +505,45 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
     /** 冷层 pending 条目数（O(1)，供观测用）。 */
     public int pendingCount() {
-        rwLock.readLock().lock();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
         try {
             return pending.size();
         } finally {
-            rwLock.readLock().unlock();
+            unlockReadStripe(stripe, stamp);
         }
     }
 
     /** 冷层 pending 字节数（O(1)，供观测用）。 */
     public long pendingByteSize() {
-        rwLock.readLock().lock();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
         try {
             return pendingBytes;
         } finally {
-            rwLock.readLock().unlock();
+            unlockReadStripe(stripe, stamp);
         }
     }
 
     /** 冷层是否持有任何待刷条目或 SSTable（O(1)，不触发 tablesSnapshot 复制）。 */
     public boolean hasColdData() {
-        rwLock.readLock().lock();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
         try {
             return !pending.isEmpty() || !tables.isEmpty();
         } finally {
-            rwLock.readLock().unlock();
+            unlockReadStripe(stripe, stamp);
         }
     }
 
     public List<SSTableMeta> tablesSnapshot() {
         tablesSnapshotCalls.incrementAndGet();
-        rwLock.readLock().lock();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
         try {
             return List.copyOf(tables);
         } finally {
-            rwLock.readLock().unlock();
+            unlockReadStripe(stripe, stamp);
         }
     }
 
@@ -486,6 +606,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 closeAndDeleteQuietly(reader, path, input.id());
             }
         }
+        syncTableSlotsLocked();
         cleanupRetiredLocked();
     }
 
@@ -532,12 +653,12 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
     /** 同步将内存中暂存缓冲刷盘为持久化 SSTable 与 Manifest（N1-B 物理快照使用）。 */
     public void flushPending() {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
             flushPendingLocked();
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
@@ -549,7 +670,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             List<KeyValueEntry> entries = new ArrayList<>(pending.values());
             SSTableMeta meta;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
-                    entries.size(), config.bloomBitsPerKey(), config.blockTargetBytes())) {
+                    entries.size(), config.bloomBitsPerKey(), config.blockTargetBytes(),
+                    config.formatOptions())) {
                 for (KeyValueEntry entry : entries) {
                     writer.writeEntry(entry);
                 }
@@ -557,6 +679,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
             nextTableId++;
             tables.add(meta);
+            syncTableSlotsLocked();
             pending.clear();
             pendingBytes = 0;
             Manifest.write(config.directory(), clearEpoch, tables);
@@ -566,26 +689,26 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
-    private KeyValueEntry readEntry(SSTableMeta meta, byte[] key) {
+    private KeyValueEntry readEntry(SSTableMeta meta, SSTableReader reader, byte[] key) {
         try {
-            return readerFor(meta).get(key);
+            return reader.get(key);
         } catch (IOException e) {
             throw new ColdCorruptionException("read " + meta.fileName() + " failed: " + e.getMessage());
         }
     }
 
-    /** BlockCache 路径（B3 + v7.0.1 零拷贝优化）：命中锁内直接查找省去整块堆拷贝；未命中先校验查找再回填缓存。 */
-    private KeyValueEntry readEntryWithCache(SSTableMeta meta, byte[] key) {
+    /** BlockCache 路径（B3 + v7.0.1 + Wave 10D 零分配读锁优化）：预建 CacheKey + 只读视图 + 静态方法引用。 */
+    private KeyValueEntry readEntryWithCache(SSTableMeta meta, SSTableReader reader, byte[] key) {
         try {
-            SSTableReader reader = readerFor(meta);
             if (!reader.mightContain(key)) {
                 return null;
             }
-            BlockIndex.IndexEntry blockEntry = reader.locateBlock(key);
-            CacheKey cacheKey = new CacheKey(meta.id(), blockEntry.offset());
-            KeyValueEntry cached = blockCache.query(
+            int blockIdx = reader.locateBlockIndex(key);
+            CacheKey cacheKey = reader.cacheKeyAt(blockIdx);
+            KeyValueEntry cached = blockCache.queryReadOnly(
                     cacheKey,
-                    buf -> Block.findEntry(buf, key, false),
+                    key,
+                    Block::findEntryCached,
                     CACHE_MISS);
             if (cached != CACHE_MISS) {
                 if (ioStats != null) {
@@ -596,13 +719,15 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             if (ioStats != null) {
                 ioStats.recordCacheMiss();
             }
+            BlockIndex.IndexEntry blockEntry = reader.blockEntryAt(blockIdx);
             long t0 = System.nanoTime();
             ByteBuffer raw = reader.readBlockBuffer(blockEntry);
             if (ioStats != null) {
                 ioStats.recordRead(System.nanoTime() - t0);
             }
-            KeyValueEntry found = Block.findEntry(raw, key, true);
-            blockCache.put(cacheKey, raw);
+            ByteBuffer prepared = Block.verifyAndDecompress(raw);
+            KeyValueEntry found = Block.findEntry(prepared, key, false);
+            blockCache.put(cacheKey, prepared);
             return found;
         } catch (IOException e) {
             throw new ColdCorruptionException(
@@ -610,7 +735,37 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
+    private SSTableReader readerForSlot(TableSlot slot) {
+        SSTableReader reader = readerFor(slot.meta);
+        slot.reader = reader;
+        return reader;
+    }
+
+    private void syncTableSlotsLocked() {
+        int n = tables.size();
+        TableSlot[] next = new TableSlot[n];
+        for (int i = 0; i < n; i++) {
+            SSTableMeta meta = tables.get(i);
+            next[i] = new TableSlot(meta, readers.get(meta.id()));
+        }
+        this.tableSlots = next;
+    }
+
+    private static final class TableSlot {
+        final SSTableMeta meta;
+        volatile SSTableReader reader;
+
+        TableSlot(SSTableMeta meta, SSTableReader reader) {
+            this.meta = meta;
+            this.reader = reader;
+        }
+    }
+
     private SSTableReader readerFor(SSTableMeta meta) {
+        SSTableReader existing = readers.get(meta.id());
+        if (existing != null) {
+            return existing;
+        }
         return readers.computeIfAbsent(meta.id(), id -> {
             try {
                 return useMmap
@@ -636,6 +791,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         private final Path coldDirectory;
         private final double bloomBitsPerKey;
         private final int blockTargetBytes;
+        private final SstableFormatOptions formatOptions;
         private final Runnable releaseAction;
         private final AtomicBoolean released = new AtomicBoolean(false);
 
@@ -646,6 +802,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 Path coldDirectory,
                 double bloomBitsPerKey,
                 int blockTargetBytes,
+                SstableFormatOptions formatOptions,
                 Runnable releaseAction) {
             this.clearEpoch = clearEpoch;
             this.pendingSnapshot = List.copyOf(pendingSnapshot);
@@ -653,6 +810,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             this.coldDirectory = coldDirectory;
             this.bloomBitsPerKey = bloomBitsPerKey;
             this.blockTargetBytes = blockTargetBytes;
+            this.formatOptions = formatOptions;
             this.releaseAction = releaseAction;
         }
 
@@ -680,6 +838,10 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             return blockTargetBytes;
         }
 
+        public SstableFormatOptions formatOptions() {
+            return formatOptions;
+        }
+
         public boolean isReleased() {
             return released.get();
         }
@@ -697,7 +859,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
      * 严禁在锁内执行任何磁盘 I/O。
      */
     public ColdSnapshotPin acquireSnapshotPin() {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
             List<KeyValueEntry> pendingCopy = new ArrayList<>(pending.values());
@@ -714,9 +876,10 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     config.directory(),
                     config.bloomBitsPerKey(),
                     config.blockTargetBytes(),
+                    config.formatOptions(),
                     () -> releasePins(pinnedIds));
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
@@ -727,7 +890,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
     /** 诊断用：当前持有的 SSTable 读/快照总引用计数。 */
     public int activePinCount() {
-        rwLock.readLock().lock();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
         try {
             int total = 0;
             for (Integer count : readerPins.values()) {
@@ -735,17 +899,18 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
             return total;
         } finally {
-            rwLock.readLock().unlock();
+            unlockReadStripe(stripe, stamp);
         }
     }
 
     /** 诊断用：等待 Pin 释放或延迟删除的退休 SSTable 条目数。 */
     public int retiredReaderCount() {
-        rwLock.readLock().lock();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
         try {
             return retiredReaders.size();
         } finally {
-            rwLock.readLock().unlock();
+            unlockReadStripe(stripe, stamp);
         }
     }
 
@@ -791,12 +956,12 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         if (pinnedIds.isEmpty()) {
             return;
         }
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             releasePinsLocked(pinnedIds);
             cleanupRetiredLocked();
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
@@ -858,11 +1023,12 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
     /** 当前冷层 Manifest v2 已持久收敛的 clearEpoch。 */
     public long clearEpoch() {
-        rwLock.readLock().lock();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
         try {
             return clearEpoch;
         } finally {
-            rwLock.readLock().unlock();
+            unlockReadStripe(stripe, stamp);
         }
     }
 
@@ -874,7 +1040,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
      * @return 若实际执行了补清返回 {@code true}
      */
     public boolean reconcileClearEpoch(long walCommittedClearEpoch) {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
             if (walCommittedClearEpoch <= this.clearEpoch) {
@@ -883,28 +1049,28 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             clearToEpochLocked(walCommittedClearEpoch);
             return true;
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
     /** 运行期清空冷层并推进 Manifest v2 clearEpoch（已包含 force + ATOMIC_MOVE + 父目录 fsync）。 */
     public void clearToEpoch(long targetEpoch) {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
             clearToEpochLocked(Math.max(this.clearEpoch, targetEpoch));
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
     public void clear() {
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
             clearToEpochLocked(this.clearEpoch);
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 
@@ -924,6 +1090,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
         }
         tables.clear();
+        this.tableSlots = new TableSlot[0];
         this.clearEpoch = targetEpoch;
         try {
             Manifest.write(config.directory(), this.clearEpoch, tables);
@@ -947,7 +1114,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         if (liveCountRefresher != null) {
             liveCountRefresher.interrupt();
         }
-        rwLock.writeLock().lock();
+        long[] stamps = lockAllWriteStripes();
         try {
             try {
                 if (!closed && !pending.isEmpty()) {
@@ -958,11 +1125,12 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     reader.close();
                 }
                 readers.clear();
+                this.tableSlots = new TableSlot[0];
                 cleanupRetiredLocked();
                 closed = true;
             }
         } finally {
-            rwLock.writeLock().unlock();
+            unlockAllWriteStripes(stamps);
         }
     }
 

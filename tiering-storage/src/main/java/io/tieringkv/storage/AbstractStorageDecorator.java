@@ -49,6 +49,11 @@ public abstract class AbstractStorageDecorator
     }
 
     @Override
+    public void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        delegate.putOwned(key, value, ttlMillis);
+    }
+
+    @Override
     public byte[] get(byte[] key) {
         return delegate.get(key);
     }
@@ -77,6 +82,11 @@ public abstract class AbstractStorageDecorator
     @Override
     public long versionOf(byte[] key) {
         return delegate.versionOf(key);
+    }
+
+    @Override
+    public long writeEpochOf(byte[] key) {
+        return delegate.writeEpochOf(key);
     }
 
     @Override

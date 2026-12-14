@@ -190,24 +190,76 @@ public final class TieringKvServer implements AutoCloseable {
         shutdownLatch.await();
     }
 
+    public static final long DEFAULT_SHUTDOWN_TIMEOUT_MILLIS = 5_000L;
+
     public void stopAccepting() {
         if (serverChannel != null) {
-            serverChannel.close().syncUninterruptibly();
+            try {
+                serverChannel.close().await(DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException ignored) {
+                // 停接新连接路径尽力关闭，避免 EventLoop 异常阻断停机
+            }
         }
     }
 
     public void shutdown() {
-        if (serverChannel != null) {
-            serverChannel.close().awaitUninterruptibly();
+        shutdown(DEFAULT_SHUTDOWN_TIMEOUT_MILLIS);
+    }
+
+    /**
+     * 有界优雅停机（v7.1.0 P0 加固）：
+     * 对监听通道与活跃连接关闭施加有界超时，并在 {@code finally} 中确保释放
+     * {@code bossGroup} / {@code workerGroup} 与 {@code shutdownLatch}，
+     * 杜绝 EventLoop 因 OOM 等异常终止后 {@code DefaultChannelGroup.close()} 永久挂起。
+     */
+    public void shutdown(long timeoutMillis) {
+        long boundedMs = Math.max(100L, timeoutMillis);
+        boolean interrupted = false;
+        try {
+            if (serverChannel != null) {
+                try {
+                    serverChannel.close().await(boundedMs, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (RuntimeException ignored) {
+                    // EventLoop 异常终止时继续后续清理
+                }
+            }
+            try {
+                activeChannels.close().await(boundedMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+            } catch (RuntimeException ignored) {
+                // 防止 DefaultChannelGroup.close 在已终止 EventLoop 上抛出 RejectedExecutionException 中断停机
+            }
+        } finally {
+            if (bossGroup != null) {
+                try {
+                    bossGroup.shutdownGracefully(0L, Math.min(2_000L, boundedMs), TimeUnit.MILLISECONDS)
+                            .await(boundedMs, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (RuntimeException ignored) {
+                    // 尽力关闭
+                }
+            }
+            if (workerGroup != null) {
+                try {
+                    workerGroup.shutdownGracefully(0L, Math.min(2_000L, boundedMs), TimeUnit.MILLISECONDS)
+                            .await(boundedMs, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                } catch (RuntimeException ignored) {
+                    // 尽力关闭
+                }
+            }
+            shutdownLatch.countDown();
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
-        activeChannels.close().awaitUninterruptibly();
-        if (bossGroup != null) {
-            bossGroup.shutdownGracefully();
-        }
-        if (workerGroup != null) {
-            workerGroup.shutdownGracefully();
-        }
-        shutdownLatch.countDown();
     }
 
     @Override

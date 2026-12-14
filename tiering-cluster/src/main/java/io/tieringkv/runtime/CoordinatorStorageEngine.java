@@ -46,6 +46,12 @@ public final class CoordinatorStorageEngine implements StorageEngine {
 
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
+        if (coordinator.onePhaseCommitEnabled()) {
+            RegionTxnClient region = coordinator.regionFor(key);
+            coordinator.router().commitSingleRegion1pc(region,
+                    List.of(new TxnMessages.Mutation(key, value, false)));
+            return;
+        }
         Transaction txn = coordinator.router().begin();
         txn.put(key, value);
         coordinator.router().commit(txn);
@@ -62,6 +68,12 @@ public final class CoordinatorStorageEngine implements StorageEngine {
 
     @Override
     public boolean delete(byte[] key) {
+        if (coordinator.onePhaseCommitEnabled()) {
+            RegionTxnClient region = coordinator.regionFor(key);
+            coordinator.router().commitSingleRegion1pc(region,
+                    List.of(new TxnMessages.Mutation(key, null, true)));
+            return true;
+        }
         Transaction txn = coordinator.router().begin();
         txn.delete(key);
         coordinator.router().commit(txn);
@@ -75,11 +87,33 @@ public final class CoordinatorStorageEngine implements StorageEngine {
 
     @Override
     public int applyBatch(BatchWriteRequest request) {
-        if (request.mutations().isEmpty()) {
+        List<Mutation> rawMutations = request.mutations();
+        if (rawMutations.isEmpty()) {
             return 0;
         }
+        if (coordinator.onePhaseCommitEnabled()) {
+            RegionTxnClient firstRegion = coordinator.regionFor(rawMutations.get(0).key());
+            boolean singleRegion = true;
+            for (int i = 1; i < rawMutations.size(); i++) {
+                if (coordinator.regionFor(rawMutations.get(i).key()) != firstRegion) {
+                    singleRegion = false;
+                    break;
+                }
+            }
+            if (singleRegion) {
+                List<TxnMessages.Mutation> txnMutations = new ArrayList<>(rawMutations.size());
+                for (int i = 0; i < rawMutations.size(); i++) {
+                    Mutation m = rawMutations.get(i);
+                    boolean del = m.type() != Mutation.Type.PUT;
+                    txnMutations.add(new TxnMessages.Mutation(
+                            m.key(), del ? null : m.value(), del));
+                }
+                coordinator.router().commitSingleRegion1pc(firstRegion, txnMutations);
+                return rawMutations.size();
+            }
+        }
         Transaction txn = coordinator.router().begin();
-        for (Mutation mutation : request.mutations()) {
+        for (Mutation mutation : rawMutations) {
             if (mutation.type() == Mutation.Type.PUT) {
                 txn.put(mutation.key(), mutation.value());
             } else {
@@ -87,7 +121,7 @@ public final class CoordinatorStorageEngine implements StorageEngine {
             }
         }
         coordinator.router().commit(txn);
-        return request.mutations().size();
+        return rawMutations.size();
     }
 
     @Override

@@ -80,6 +80,15 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
+        putInternal(key, value, ttlMillis, false);
+    }
+
+    @Override
+    public void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        putInternal(key, value, ttlMillis, true);
+    }
+
+    private void putInternal(byte[] key, byte[] value, long ttlMillis, boolean owned) {
         // 带 TTL 覆盖写时若冷层存在旧版本，需同步写冷层墓碑，防止热层过期后旧值复活；
         // 有 WAL 时在 L3(keyLock) 内原子完成热写与冷层墓碑（L3 -> L4），消除快照切面竞态（ADR-0376）
         if (ttlMillis != NO_TTL) {
@@ -89,7 +98,11 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
                     if (cold.entry(key) != null) {
                         cold.delete(key);
                     }
-                    delegate.put(key, value, ttlMillis);
+                    if (owned) {
+                        delegate.putOwned(key, value, ttlMillis);
+                    } else {
+                        delegate.put(key, value, ttlMillis);
+                    }
                 });
                 return;
             }
@@ -97,7 +110,11 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
                 cold.delete(key);
             }
         }
-        delegate.put(key, value, ttlMillis);
+        if (owned) {
+            delegate.putOwned(key, value, ttlMillis);
+        } else {
+            delegate.put(key, value, ttlMillis);
+        }
     }
 
     @Override
@@ -121,6 +138,8 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
                     if (delete(op.key()) && i < 64) {
                         deletedMask |= (1L << i);
                     }
+                } else if (op.owned()) {
+                    putOwned(op.key(), op.value(), op.ttlMillis());
                 } else {
                     put(op.key(), op.value(), op.ttlMillis());
                 }

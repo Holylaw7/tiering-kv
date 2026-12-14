@@ -104,17 +104,34 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
+        putInternal(key, value, ttlMillis, false);
+    }
+
+    @Override
+    public void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        putInternal(key, value, ttlMillis, true);
+    }
+
+    private void putInternal(byte[] key, byte[] value, long ttlMillis, boolean owned) {
         if (walStorage != null && (vectorStore.size() > 0 || isVector(value))) {
             ensureWritableBeforeLock(key);
             walStorage.walManager().withKeyLock(key, () -> {
                 byte[] old = vectorStore.size() > 0 ? delegate.get(key) : null;
-                delegate.put(key, value, ttlMillis);
+                if (owned) {
+                    delegate.putOwned(key, value, ttlMillis);
+                } else {
+                    delegate.put(key, value, ttlMillis);
+                }
                 syncValueChange(key, old, value);
             });
             return;
         }
         byte[] old = vectorStore.size() > 0 ? delegate.get(key) : null;
-        delegate.put(key, value, ttlMillis);
+        if (owned) {
+            delegate.putOwned(key, value, ttlMillis);
+        } else {
+            delegate.put(key, value, ttlMillis);
+        }
         syncValueChange(key, old, value);
     }
 
@@ -140,6 +157,8 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
                 if (delete(op.key()) && i < 64) {
                     deletedMask |= (1L << i);
                 }
+            } else if (op.owned()) {
+                putOwned(op.key(), op.value(), op.ttlMillis());
             } else {
                 put(op.key(), op.value(), op.ttlMillis());
             }

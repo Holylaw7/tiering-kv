@@ -1,9 +1,14 @@
 package io.tieringkv.runtime;
 
 import io.tieringkv.cluster.rpc.MultiRaftEndpoint;
+import io.tieringkv.mvcc.LockRecord;
 import io.tieringkv.mvcc.LockTable;
+import io.tieringkv.mvcc.MvccGcManager;
 import io.tieringkv.mvcc.MvccStorageEngine;
+import io.tieringkv.mvcc.SafePoint;
 import io.tieringkv.mvcc.WriteType;
+import io.tieringkv.mvcc.gc.BatchGcExecutor;
+import io.tieringkv.mvcc.gc.GcConfig;
 import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.transaction.participant.TransactionParticipant;
@@ -31,6 +36,9 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,6 +53,9 @@ public final class ParticipantRuntime {
     static final int SNAPSHOT_MAGIC = 0x544B5653; // "TKVS"
     static final int SNAPSHOT_VERSION_V1 = 1;
     static final int SNAPSHOT_VERSION_V2 = 2;
+    private static final long DEFAULT_MVCC_GC_INTERVAL_MS = 5_000L;
+    /** HLC 逻辑空间 5 秒安全保留窗（5_000 * 1_000_000），避免回收近期可能被快照读引用的版本。 */
+    private static final long MVCC_GC_HLC_RETENTION = 5_000L * 1_000_000L;
 
     private ParticipantRuntime() {
     }
@@ -72,6 +83,8 @@ public final class ParticipantRuntime {
         ArchiveStore archiveStore = archiveConfig.openStore();
         RegionCommitLog commitLog = null;
         RegionCommitLogArchiver commitLogArchiver = null;
+        BatchGcExecutor mvccGcExecutor = null;
+        ScheduledExecutorService mvccGcScheduler = null;
         try {
             MvccStorageEngine engine = new MvccStorageEngine(MemTable.create());
             long snapshotSafeTs = 0L;
@@ -112,10 +125,31 @@ public final class ParticipantRuntime {
             endpoint.registerTxnHandler(regionId,
                     new TxnParticipantRpcHandler(participant));
             endpoint.start();
+
+            long gcIntervalMs = Long.parseLong(options.getOrDefault(
+                    "mvcc-gc-interval-ms", Long.toString(DEFAULT_MVCC_GC_INTERVAL_MS)));
+            mvccGcExecutor = new BatchGcExecutor(engine, new GcConfig(512, 1, 16L << 20));
+            if (gcIntervalMs > 0L) {
+                final BatchGcExecutor activeGc = mvccGcExecutor;
+                mvccGcScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "participant-mvcc-gc-" + regionId);
+                    t.setDaemon(true);
+                    return t;
+                });
+                mvccGcScheduler.scheduleWithFixedDelay(
+                        () -> runSafeMvccGcTick(participant, activeGc),
+                        gcIntervalMs, gcIntervalMs, TimeUnit.MILLISECONDS);
+            }
             return new RunningParticipant(
                     nodeId, regionId, endpoint, participant, snapshotFile, restored,
-                    archiveStore, commitLog, commitLogArchiver);
+                    archiveStore, commitLog, commitLogArchiver, mvccGcExecutor, mvccGcScheduler);
         } catch (Exception ex) {
+            if (mvccGcScheduler != null) {
+                mvccGcScheduler.shutdownNow();
+            }
+            if (mvccGcExecutor != null) {
+                mvccGcExecutor.close();
+            }
             if (commitLogArchiver != null) {
                 commitLogArchiver.close();
             }
@@ -135,6 +169,39 @@ public final class ParticipantRuntime {
             }
             throw ex;
         }
+    }
+
+    /**
+     * 安全 MVCC GC 单轮推进（ADR-0394）：
+     * 活跃 Safe-TS 快照期间跳过；安全点严格受限于所有活跃锁最小 {@code startTS}
+     * 及 HLC 保留窗口，且 {@link BatchGcExecutor} 始终保留每键最新可见版本。
+     */
+    static long runSafeMvccGcTick(TransactionParticipant participant,
+                                  BatchGcExecutor gcExecutor) {
+        if (participant == null || gcExecutor == null
+                || participant.hasActiveCheckpoint()) {
+            return 0L;
+        }
+        long maxCommitted = participant.maxCommittedTs();
+        if (maxCommitted <= 0L) {
+            return 0L;
+        }
+        long minLockTs = Long.MAX_VALUE;
+        for (LockRecord lock : participant.locks().snapshot().values()) {
+            if (lock.startTS() < minLockTs) {
+                minLockTs = lock.startTS();
+            }
+        }
+        long retainedFloor = maxCommitted >= MVCC_GC_HLC_RETENTION
+                ? maxCommitted - MVCC_GC_HLC_RETENTION
+                : maxCommitted;
+        long safeTs = Math.min(minLockTs, retainedFloor);
+        if (safeTs <= 0L) {
+            return 0L;
+        }
+        gcExecutor.updateSafePoint(new SafePoint(safeTs));
+        MvccGcManager.GcResult res = gcExecutor.gc();
+        return res.collectedVersions();
     }
 
     static Path snapshotPath(Path dataDir, String regionId) {
@@ -358,11 +425,15 @@ public final class ParticipantRuntime {
         private final ArchiveStore archiveStore;
         private final RegionCommitLog commitLog;
         private final RegionCommitLogArchiver commitLogArchiver;
+        private final BatchGcExecutor mvccGcExecutor;
+        private final ScheduledExecutorService mvccGcScheduler;
 
         RunningParticipant(String nodeId, String regionId, MultiRaftEndpoint endpoint,
                            TransactionParticipant participant, Path snapshotFile,
                            int restoredEntries, ArchiveStore archiveStore,
-                           RegionCommitLog commitLog, RegionCommitLogArchiver commitLogArchiver) {
+                           RegionCommitLog commitLog, RegionCommitLogArchiver commitLogArchiver,
+                           BatchGcExecutor mvccGcExecutor,
+                           ScheduledExecutorService mvccGcScheduler) {
             this.nodeId = nodeId;
             this.regionId = regionId;
             this.endpoint = endpoint;
@@ -372,6 +443,8 @@ public final class ParticipantRuntime {
             this.archiveStore = archiveStore;
             this.commitLog = commitLog;
             this.commitLogArchiver = commitLogArchiver;
+            this.mvccGcExecutor = mvccGcExecutor;
+            this.mvccGcScheduler = mvccGcScheduler;
         }
 
         public String nodeId() {
@@ -412,6 +485,12 @@ public final class ParticipantRuntime {
 
         @Override
         public void close() {
+            if (mvccGcScheduler != null) {
+                mvccGcScheduler.shutdownNow();
+            }
+            if (mvccGcExecutor != null) {
+                mvccGcExecutor.close();
+            }
             if (commitLogArchiver != null) {
                 commitLogArchiver.close();
             }

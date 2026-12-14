@@ -48,6 +48,13 @@ public final class TxnParticipantClient {
                 TxnRpcCodec.encodeCommit(request));
     }
 
+    /** 单 Region 1PC 原子提交 RPC（Wave 10B / ADR-0395）。 */
+    public CompletableFuture<TxnMessages.Response> commit1pc(
+            TxnMessages.Commit1Pc request) {
+        return call(RpcMessageType.TXN_COMMIT_1PC,
+                TxnRpcCodec.encodeCommit1Pc(request));
+    }
+
     public CompletableFuture<TxnMessages.Response> rollback(
             TxnMessages.Rollback request) {
         return call(RpcMessageType.TXN_ROLLBACK,

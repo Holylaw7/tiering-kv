@@ -1,6 +1,7 @@
 package io.tieringkv.config;
 
 import io.tieringkv.storage.archive.WalArchiver;
+import io.tieringkv.storage.cold.SstableFormatOptions;
 import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
 import io.tieringkv.storage.wal.WALConfig;
 import org.yaml.snakeyaml.Yaml;
@@ -216,13 +217,38 @@ public record TieringConfig(
             String coldDir,
             String migrationDir,
             String snapshotDir,
-            int maxRetainedSnapshots) {
+            int maxRetainedSnapshots,
+            int sstableFormatVersion,
+            String sstableCompression,
+            int sstableRestartInterval) {
 
         public Storage(String dataDir, String walDir, String coldDir, String migrationDir) {
             this(dataDir, walDir, coldDir, migrationDir,
                     Path.of((dataDir == null || dataDir.isBlank()) ? "./data" : dataDir)
                             .resolve("snapshots").toString(),
-                    ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS);
+                    ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS,
+                    SstableFormatOptions.FORMAT_V2,
+                    SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_LZ4),
+                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL);
+        }
+
+        public Storage(
+                String dataDir,
+                String walDir,
+                String coldDir,
+                String migrationDir,
+                String snapshotDir,
+                int maxRetainedSnapshots) {
+            this(dataDir, walDir, coldDir, migrationDir, snapshotDir, maxRetainedSnapshots,
+                    SstableFormatOptions.FORMAT_V2,
+                    SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_LZ4),
+                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL);
+        }
+
+        public SstableFormatOptions sstableFormatOptions() {
+            byte comp = SstableFormatOptions.parseCompression(
+                    sstableCompression == null ? "lz4" : sstableCompression);
+            return SstableFormatOptions.of(sstableFormatVersion, comp, sstableRestartInterval);
         }
 
         public static Storage defaults() {
@@ -238,7 +264,10 @@ public record TieringConfig(
                     root.resolve("cold").toString(),
                     root.resolve("migration").toString(),
                     root.resolve("snapshots").toString(),
-                    ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS);
+                    ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS,
+                    SstableFormatOptions.FORMAT_V2,
+                    SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_LZ4),
+                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL);
         }
     }
 
@@ -375,6 +404,9 @@ public record TieringConfig(
                 && !policy.equals("segment-lfu") && !policy.equals("arc")) {
             throw new IllegalArgumentException("invalid cache.eviction-policy: " + cache.evictionPolicy());
         }
+        if (storage != null) {
+            storage.sstableFormatOptions();
+        }
     }
 
     /**
@@ -391,15 +423,23 @@ public record TieringConfig(
 
     private static TieringConfig defaultsWithEnv() {
         TieringConfig base = defaults();
-        String envPass = System.getenv("TIERING_PASSWORD");
-        if (envPass == null || envPass.isBlank()) {
-            return base;
-        }
         Server srv = base.server();
+        String envPass = System.getenv("TIERING_PASSWORD");
+        Server resolvedServer = (envPass == null || envPass.isBlank())
+                ? srv
+                : new Server(srv.host(), srv.port(), srv.maxClients(), srv.timeoutSeconds(), envPass, srv.tls());
+        SstableFormatOptions sstOpts = SstableFormatOptions.resolveDefault();
+        Storage st = base.storage();
+        Storage resolvedStorage = new Storage(
+                st.dataDir(), st.walDir(), st.coldDir(), st.migrationDir(),
+                st.snapshotDir(), st.maxRetainedSnapshots(),
+                sstOpts.formatVersion(),
+                SstableFormatOptions.compressionName(sstOpts.compression()),
+                sstOpts.restartInterval());
         return new TieringConfig(
-                new Server(srv.host(), srv.port(), srv.maxClients(), srv.timeoutSeconds(), envPass, srv.tls()),
+                resolvedServer,
                 base.workers(), base.memory(), base.wal(), base.cache(),
-                base.tiering(), base.gc(), base.txn(), base.storage(), base.vector(), base.observability());
+                base.tiering(), base.gc(), base.txn(), resolvedStorage, base.vector(), base.observability());
     }
 
     /**
@@ -464,6 +504,35 @@ public record TieringConfig(
 
         String dataDir = str(storage.get("data-dir"), base.storage().dataDir());
         Storage defaultPaths = Storage.ofDataDir(dataDir);
+        Integer yamlFormatVer = parseOptionalFormatVersion(storage.get("sstable-format-version"));
+        String yamlComp = str(storage.get("sstable-compression"), null);
+        Integer yamlRestart = storage.get("sstable-restart-interval") == null
+                ? null
+                : num(storage.get("sstable-restart-interval"), SstableFormatOptions.DEFAULT_RESTART_INTERVAL,
+                        "storage.sstable-restart-interval");
+        // ADR-0397 红线 1：JVM -D > ENV > YAML > 默认值，保障容器紧急回退开关压过默认 YAML
+        String overrideFormat = firstNonBlank(
+                System.getProperty(SstableFormatOptions.SYSPROP_FORMAT),
+                System.getenv(SstableFormatOptions.ENV_FORMAT));
+        int resolvedSstFormat = overrideFormat != null
+                ? SstableFormatOptions.parseFormatVersion(overrideFormat)
+                : (yamlFormatVer != null ? yamlFormatVer : defaultPaths.sstableFormatVersion());
+        String overrideComp = firstNonBlank(
+                System.getProperty(SstableFormatOptions.SYSPROP_COMPRESSION),
+                System.getenv(SstableFormatOptions.ENV_COMPRESSION));
+        String resolvedSstComp = overrideComp != null
+                ? overrideComp.trim().toLowerCase(Locale.ROOT)
+                : (yamlComp != null ? yamlComp.trim().toLowerCase(Locale.ROOT) : defaultPaths.sstableCompression());
+        if (resolvedSstFormat == SstableFormatOptions.FORMAT_V1 && overrideComp == null && yamlComp == null) {
+            resolvedSstComp = SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_NONE);
+        }
+        String overrideRestart = firstNonBlank(
+                System.getProperty(SstableFormatOptions.SYSPROP_RESTART_INTERVAL),
+                System.getenv(SstableFormatOptions.ENV_RESTART_INTERVAL));
+        int resolvedSstRestart = overrideRestart != null
+                ? SstableFormatOptions.parseRestartInterval(overrideRestart)
+                : (yamlRestart != null ? yamlRestart : defaultPaths.sstableRestartInterval());
+
         Storage resolvedStorage = new Storage(
                 dataDir,
                 str(storage.get("wal-dir"), defaultPaths.walDir()),
@@ -471,7 +540,10 @@ public record TieringConfig(
                 str(storage.get("migration-dir"), defaultPaths.migrationDir()),
                 str(storage.get("snapshot-dir"), defaultPaths.snapshotDir()),
                 num(storage.get("max-retained-snapshots"), defaultPaths.maxRetainedSnapshots(),
-                        "storage.max-retained-snapshots"));
+                        "storage.max-retained-snapshots"),
+                resolvedSstFormat,
+                resolvedSstComp,
+                resolvedSstRestart);
         Vector resolvedVector = new Vector(
                 str(vector.get("index-dir"), Path.of(dataDir, "vector").toString()),
                 num(vector.get("max-level"), base.vector().maxLevel(), "vector.max-level"),
@@ -593,7 +665,9 @@ public record TieringConfig(
     public String describe() {
         return String.format(
                 "server.host=%s server.port=%d server.max-clients=%d server.timeout-seconds=%d "
-                        + "server.auth=%s server.tls=%s storage.data-dir=%s vector.index-dir=%s "
+                        + "server.auth=%s server.tls=%s storage.data-dir=%s "
+                        + "storage.sstable-format=v%d storage.sstable-compression=%s "
+                        + "storage.sstable-restart-interval=%d vector.index-dir=%s "
                         + "shard-count=%d flush-workers=%d migration-workers=%d "
                         + "memory.limit=%d wal.fsync=%s wal.shards=%d wal.io-mode=%s wal.preallocate=%s "
                         + "wal.batch-max=%d cache.block-size=%d "
@@ -604,7 +678,9 @@ public record TieringConfig(
                         + "txn.max-duration-seconds=%d",
                 server().host(), server().port(), server().maxClients(), server().timeoutSeconds(),
                 (server().password() != null && !server().password().isBlank()) ? "enabled" : "disabled",
-                server().tls().enabled(), storage().dataDir(), vector().indexDir(),
+                server().tls().enabled(), storage().dataDir(),
+                storage().sstableFormatVersion(), storage().sstableCompression(),
+                storage().sstableRestartInterval(), vector().indexDir(),
                 workers().shardCount(), workers().flushWorkers(), workers().migrationWorkers(),
                 memory().maxBytes(), wal().fsyncPolicy(), wal().shardCount(), wal().ioMode(),
                 wal().preallocate(), wal().batchMaxEntries(), cache().blockCacheCapacity(),
@@ -659,6 +735,29 @@ public record TieringConfig(
             return n.doubleValue();
         }
         throw new IllegalArgumentException("expected number for '" + field + "', got: " + value);
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    private static Integer parseOptionalFormatVersion(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Number n) {
+            return n.intValue();
+        }
+        if (value instanceof String s && !s.isBlank()) {
+            return SstableFormatOptions.parseFormatVersion(s);
+        }
+        throw new IllegalArgumentException(
+                "expected integer or v1/v2 for 'storage.sstable-format-version', got: " + value);
     }
 
     private static boolean bool(Object value, boolean fallback, String field) {

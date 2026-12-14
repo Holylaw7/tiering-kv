@@ -131,7 +131,8 @@ public final class Main {
                 new CachePolicy(config.cache().blockCacheCapacity()), memoryPool);
         IOStatistics ioStats = new IOStatistics();
         ColdStorageEngine cold = new ColdStorageEngine(
-                ColdStorageEngine.Config.defaults(Path.of(config.storage().coldDir())),
+                ColdStorageEngine.Config.defaults(Path.of(config.storage().coldDir()))
+                        .withFormatOptions(config.storage().sstableFormatOptions()),
                 blockCache, ioStats, true);
         boolean coldReconciled = cold.reconcileClearEpoch(walManager.committedClearEpoch());
         walManager.advanceEpochFloor(cold.clearEpoch());

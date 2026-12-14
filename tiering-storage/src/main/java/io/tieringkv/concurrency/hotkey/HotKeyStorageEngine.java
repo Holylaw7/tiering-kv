@@ -19,8 +19,15 @@ public final class HotKeyStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public void put(byte[] key, byte[] value, long ttlMillis) {
-        cache.invalidate(key);
+        cache.invalidateCacheOnly(key);
         delegate.put(key, value, ttlMillis);
+        cache.invalidate(key);
+    }
+
+    @Override
+    public void putOwned(byte[] key, byte[] value, long ttlMillis) {
+        cache.invalidateCacheOnly(key);
+        delegate.putOwned(key, value, ttlMillis);
         cache.invalidate(key);
     }
 
@@ -29,7 +36,7 @@ public final class HotKeyStorageEngine extends AbstractStorageDecorator {
         boolean hadCached = !cache.isEmpty();
         if (hadCached) {
             for (int i = 0; i < ops.size(); i++) {
-                cache.invalidate(ops.get(i).key());
+                cache.invalidateCacheOnly(ops.get(i).key());
             }
         }
         long deletedMask = delegate.applyWriteBatch(shardHint, ops);

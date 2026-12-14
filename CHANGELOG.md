@@ -5,6 +5,32 @@
 
 ## [Unreleased]
 
+## [7.1.0] - 2026-12-14
+
+### Added & Performance
+
+- **Wave 10A — 分布式集群有界化、有界虚拟线程网关与并行 2PC（[ADR-0394](docs/adr/ADR-0394-cluster-hardening-2pc-parallel-and-fdatasync.md)，[v7.1.0-wave10a-report.md](docs/benchmark/v7.1.0-wave10a-report.md)）**：
+  - 全量有界化 `TransactionParticipant.states` / `TransactionLifecycleManager` / `TransactionMetadataState` 终态集合并接入周期性安全 MVCC GC；修正 `FileRaftLog` `IOException` 传播；
+  - Gateway 升级 256 分条有界虚拟线程执行器 `BoundedVirtualKeyExecutor`（`VirtualThreadPinned = 0`）；并行化多 Region `prewrite`/`commit`/`rollback`，切换 `FileChannel.force(false)`（`fdatasync`），消除枚举克隆与 MVCC 拷贝风暴。
+- **Wave 10B — 单 Region 1PC 快路径、Dekker Safe-TS 栅栏与在途 TSO 合批（[ADR-0395](docs/adr/ADR-0395-single-region-1pc-dekker-fence-and-tso-batching.md)，[v7.1.0-wave10b-report.md](docs/benchmark/v7.1.0-wave10b-report.md)）**：
+  - 新增 `TXN_COMMIT_1PC (44/45)` 与 `TXN_TSO_BATCH (46/47)`；落地 Dekker Safe-TS 栅栏 + 最大 3 次 `STALE_TS_RETRY` 与严格 WAL-before-Apply，双盘 `block-device-chaos` 覆盖 `txn-meta` 与 `participant-a` 只读故障；提供 `tiering.txn.one-phase-commit` 一键回退。
+- **Wave 10C — 128 KiB HeavyKeeper、无锁 `writeEpoch` 热缓存、4 KiB 堆外池与零拷贝（[ADR-0396](docs/adr/ADR-0396-heavykeeper-lockfree-hotcache-offheap-pool-and-zero-copy.md)，[v7.1.0-wave10c-report.md](docs/benchmark/v7.1.0-wave10c-report.md)）**：
+  - `AccessCounter` 升级 128 KiB 定长 `HeavyKeeper`（1M 扫描堆占用 `-99.2%`）；`HotKeyReadCache` 升级无锁 `writeEpoch` + 无锁 `minHotCount` 快拒与 1/32 采样（64T Zipf 读 **`32.62M ops/s` / `19.48×`**）；修正 `DirectBufferPool` 4 KiB 桶对齐（堆外 `-75.0%`），落地 `putOwned` 零拷贝（写分配 `-64.1%`）与冷层围栏剪枝。
+- **Wave 10D — 64B Blocked Bloom、45B Footer v2、Block v2 LZ4 与分条 `StampedLock` BlockCache（[ADR-0397](docs/adr/ADR-0397-blocked-bloom-footer-v2-block-v2-lz4-and-blockcache-rwlock.md)，[v7.1.0-wave10d-report.md](docs/benchmark/v7.1.0-wave10d-report.md)）**：
+  - 零第三方依赖实现 64B 缓存行对齐 `BlockedBloomFilter`（`10.5 bpk`，阴性探测 `+49.8%`、0 假阴性）、定长 45B Footer v2（100% 向前兼容 v1 SSTable 与 S3 PITR）、纯 Java `Lz4BlockCodec` + Block v2 前缀差分/SWAR/Restart 二分（冷盘 `-85.2% ~ -87.4%`，未命中 `0 B` 分配）；
+  - `BlockCache` 升级高 4 位正交分片 + 64B 隔离 16 分条悲观 `StampedLock`（64T 同热块 **`24.26M ops/s` / `6.40×`**，P99.9 `-99.4%`）；支持 `TIERING_SSTABLE_FORMAT=v1` 秒级回退。
+- **Wave 10E — 跨 Region 2PC Presumed Abort、同址 TSO 融合与有界批量异步 Finalize（[ADR-0398](docs/adr/ADR-0398-cross-region-2pc-presumed-abort-and-async-finalize.md)，[v7.1.0-wave10e-report.md](docs/benchmark/v7.1.0-wave10e-report.md)）**：
+  - 跨 Region 2PC 压降至 `2×` 串行 `fdatasync` + 同址融合 `TXN_METADATA_DECIDE_COMMIT (52/53)` + 有界 `AsyncTxnFinalizer`（`16,384` 上限、`50 ms / 512` 合批、同步背压、指数退避重试、停机排空）；
+  - 严守四条分布式一致性红线：过期孤儿锁 `TXN_METADATA_QUERY (50/51)` 原子落盘独立 `ROLLED_BACK` 墓碑防迟到 `DECIDE_COMMIT` 脑裂、`PREPARED` 重放严格 MVCC 幂等、`TransactionMetadataService.applyLocal()` 严格 WAL-before-Apply，及 `block-device-chaos` Phase B 跨 Region `MSET` 覆盖；提供 `--presumed-abort` / `--async-finalize` 独立开关。
+- **全栈同机 16 场景 3 轮交替 A/B 对比实证（[v7.1.0-fullstack-comparison-report.md](docs/benchmark/v7.1.0-fullstack-comparison-report.md)）**：相对 `v7.0.2`，集群 `SET_1R (c=64)` **`37.94×`**、`MSET_2PC (c=64)` **`16.52×`**、`SET_1R (c=16)` **`13.75×`**、`MIX50 (c=16)` **`12.65×`**、`MSET_2PC (c=16)` **`5.30×`**、`GET (c=64, P=8)` **`2.06×`**，冷盘体积 **`-87.4%`**，单机热读流水线达 **`1.18M ops/s`（`+21.6%`）**。
+
+### Fixed
+
+- **发版前 P0 生产收口加固（`f0812b25`）**：
+  - `MemoryManager.isOverLimit()` 堆兜底改由 `MemoryPoolMXBean` Old/Tenured 池 `collectionUsage`（首轮 Old GC 前回退 Old 池当前晋升占用，50 ms 节流采样），彻底根治 JDK 25 Generational ZGC 高吞吐年轻代瞬态垃圾引发的假 `OOM`；
+  - `CommandHandler` 新增单连接流水线在途上限（默认 `4096`，`-Dtieringkv.server.max-inflight-per-connection` 可配）与 Netty `autoRead` 高低水位平滑反压；
+  - `TieringKvServer.shutdown()` 监听与活跃连接关闭施加有界超时并在 `finally` 必然释放事件循环与 `shutdownLatch`，杜绝 EventLoop 异常终止后停机永久卡死。
+
 ## [7.0.2] - 2026-12-07
 
 ### Changed (`console-web`)
