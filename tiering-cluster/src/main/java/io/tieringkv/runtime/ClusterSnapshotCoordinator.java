@@ -2,6 +2,7 @@ package io.tieringkv.runtime;
 
 import io.tieringkv.runtime.CoordinatorRuntime.RuntimeCoordinator;
 import io.tieringkv.storage.archive.ArchiveStore;
+import io.tieringkv.transaction.router.DistributedTxnRouter;
 import io.tieringkv.transaction.router.RegionTxnClient;
 import io.tieringkv.transaction.rpc.TxnMessages;
 import io.tieringkv.transaction.rpc.TxnRpcCodec;
@@ -87,6 +88,15 @@ public final class ClusterSnapshotCoordinator {
             }
             if (response == null || !response.succeeded()) {
                 String msg = response == null ? "null response" : response.message();
+                DistributedTxnRouter.ExpiredLockHint hint =
+                        DistributedTxnRouter.parseExpiredLockHint(msg);
+                if (hint != null) {
+                    try {
+                        coordinator.router().resolveExpiredLock(hint.txnId(), hint.startTS());
+                    } catch (RuntimeException ignored) {
+                        // 尽力释放过期孤儿锁，当前快照仍 Fail-Closed 报错由上层重试
+                    }
+                }
                 throw new IOException("region " + regionId + " safe-ts checkpoint failed: " + msg);
             }
             TxnMessages.CheckpointReceipt receipt =

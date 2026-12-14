@@ -10,6 +10,9 @@ import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.transaction.lifecycle.TransactionLifecycleManager;
 import io.tieringkv.transaction.lifecycle.TxnTimeoutScheduler;
 import io.tieringkv.transaction.metadata.TransactionMetadataService;
+import io.tieringkv.transaction.metadata.TxnMetaCodec;
+import io.tieringkv.transaction.metadata.TxnMetaEntry;
+import io.tieringkv.transaction.router.AsyncTxnFinalizer;
 import io.tieringkv.transaction.router.DistributedTxnRouter;
 import io.tieringkv.transaction.router.RegionTxnClient;
 import io.tieringkv.transaction.router.RpcTxnTransport;
@@ -71,6 +74,8 @@ public final class CoordinatorRuntime {
         private final String metadataPeer;
         private final AtomicLong lastTsoAllocated;
         private final boolean onePhaseCommitEnabled;
+        private final DistributedTxnRouter.Txn2PcOptions twoPcOptions;
+        private final AsyncTxnFinalizer asyncFinalizer;
 
         private RuntimeCoordinator(String nodeId, MultiRaftEndpoint endpoint,
                                    List<RegionTxnClient> regions,
@@ -84,7 +89,9 @@ public final class CoordinatorRuntime {
                                    ArchiveStore archiveStore,
                                    String metadataPeer,
                                    AtomicLong lastTsoAllocated,
-                                   boolean onePhaseCommitEnabled) {
+                                   boolean onePhaseCommitEnabled,
+                                   DistributedTxnRouter.Txn2PcOptions twoPcOptions,
+                                   AsyncTxnFinalizer asyncFinalizer) {
             this.nodeId = nodeId;
             this.endpoint = endpoint;
             this.regions = regions;
@@ -99,6 +106,8 @@ public final class CoordinatorRuntime {
             this.metadataPeer = metadataPeer;
             this.lastTsoAllocated = lastTsoAllocated;
             this.onePhaseCommitEnabled = onePhaseCommitEnabled;
+            this.twoPcOptions = twoPcOptions;
+            this.asyncFinalizer = asyncFinalizer;
         }
 
         public static RuntimeCoordinator start(Map<String, String> options)
@@ -135,18 +144,32 @@ public final class CoordinatorRuntime {
                 TimestampOracle oracle = TimestampOracle.remote(tsoBatcher::nextTimestamp);
                 boolean onePhaseEnabled = resolveOnePhaseCommitEnabled(
                         options, System::getenv, System::getProperty);
+                boolean presumedAbortEnabled = resolvePresumedAbortEnabled(
+                        options, System::getProperty, System::getenv);
+                boolean asyncFinalizeEnabled = resolveAsyncFinalizeEnabled(
+                        options, System::getProperty, System::getenv);
+                DistributedTxnRouter.Txn2PcOptions twoPcOptions =
+                        new DistributedTxnRouter.Txn2PcOptions(
+                                presumedAbortEnabled, asyncFinalizeEnabled);
                 TransactionMetricsRegistry metrics =
                         new TransactionMetricsRegistry();
-                // 远程元数据：TXN_METADATA RPC → 远端 apply，本地缓存
+                // 远程元数据：TXN_METADATA / TXN_METADATA_COMMIT_BATCH / TXN_METADATA_QUERY
                 String metadataPeer = metadataPeerKey(metadataNode, metadataPort);
                 TransactionMetadataService metadata =
                         new TransactionMetadataService(
                                 payload -> endpoint.callTxn(metadataPeer,
                                         "meta", RpcMessageType.TXN_METADATA,
                                         payload)
-                                        .thenApply(
-                                                CoordinatorRuntime
-                                                        ::decodeMetadataDecision));
+                                        .thenApply(CoordinatorRuntime::decodeMetadataDecision),
+                                null,
+                                batch -> endpoint.callTxn(metadataPeer,
+                                        "meta", RpcMessageType.TXN_METADATA_COMMIT_BATCH,
+                                        TxnMetaCodec.encodeCommitBatch(batch))
+                                        .thenAccept(CoordinatorRuntime::decodeMetadataDecision),
+                                (txnId, abortIfUnknown) -> endpoint.callTxn(metadataPeer,
+                                        "meta", RpcMessageType.TXN_METADATA_QUERY,
+                                        TxnMetaCodec.encodeQueryRequest(txnId, abortIfUnknown))
+                                        .thenApply(CoordinatorRuntime::decodeMetadataQuery));
                 String[] specs = regionsSpec.split(",");
                 int regionCount = specs.length;
                 List<RegionTxnClient> regions = new ArrayList<>(regionCount);
@@ -170,16 +193,19 @@ public final class CoordinatorRuntime {
                 // 之外额外触发 2 次同步 TXN_METADATA fsync（事务决策已完整持久化于 TransactionMetadataService）。
                 TransactionLifecycleManager lifecycle =
                         new TransactionLifecycleManager();
+                AsyncTxnFinalizer asyncFinalizer = asyncFinalizeEnabled
+                        ? new AsyncTxnFinalizer(metadata::commitBatch) : null;
                 DistributedTxnRouter router = new DistributedTxnRouter(oracle,
                         key -> regions.get(HashSlotRouter.slot(key.key()) % regions.size()),
                         regions, metadata, metrics,
-                        lifecycle, 60_000, 300_000, onePhaseEnabled);
+                        lifecycle, 60_000, 300_000, onePhaseEnabled,
+                        twoPcOptions, asyncFinalizer);
                 TxnTimeoutScheduler scheduler = new TxnTimeoutScheduler(
                         lifecycle, router, metrics);
                 scheduler.start(1_000);
                 return new RuntimeCoordinator(nodeId, endpoint, regions, regionEndpoints,
                         oracle, router, metadata, metrics, scheduler, archiveConfig, archiveStore,
-                        metadataPeer, lastTso, onePhaseEnabled);
+                        metadataPeer, lastTso, onePhaseEnabled, twoPcOptions, asyncFinalizer);
             } catch (Exception ex) {
                 if (archiveStore != null) {
                     try {
@@ -232,6 +258,16 @@ public final class CoordinatorRuntime {
         /** 单 Region 1PC 一键回退开关状态（Wave 10B / ADR-0395，默认 true）。 */
         public boolean onePhaseCommitEnabled() {
             return onePhaseCommitEnabled;
+        }
+
+        /** 跨 Region 2PC 优化配置（Wave 10E / ADR-0398：Presumed Abort + Async Finalize）。 */
+        public DistributedTxnRouter.Txn2PcOptions twoPcOptions() {
+            return twoPcOptions;
+        }
+
+        /** 异步批量 Finalize 执行器（未启用时为 null）。 */
+        public AsyncTxnFinalizer asyncFinalizer() {
+            return asyncFinalizer;
         }
 
         /**
@@ -314,6 +350,9 @@ public final class CoordinatorRuntime {
 
         public void close() throws Exception {
             scheduler.close();
+            if (asyncFinalizer != null) {
+                asyncFinalizer.close();
+            }
             metadata.close();
             endpoint.close();
             if (archiveStore != null) {
@@ -376,6 +415,75 @@ public final class CoordinatorRuntime {
                     "metadata proposal failed: " + message));
         }
         return 1L;
+    }
+
+    static TxnMetaEntry decodeMetadataQuery(RpcFrame frame) {
+        if (frame.type() == RpcMessageType.ERROR) {
+            String message = new String(frame.payload(), StandardCharsets.UTF_8);
+            throw new CompletionException(new IOException(
+                    "metadata query failed: " + message));
+        }
+        return TxnMetaCodec.decodeQueryResponse(frame.payload());
+    }
+
+    /**
+     * 解析跨 Region 2PC Presumed Abort 开关（Wave 10E / ADR-0398）：
+     * 严格优先级 {@code CLI > JVM -D > ENV > 默认(true)}，非法布尔值 Fail-Closed 抛 {@link IllegalArgumentException}。
+     */
+    static boolean resolvePresumedAbortEnabled(Map<String, String> options,
+                                               Function<String, String> propLookup,
+                                               Function<String, String> envLookup) {
+        return resolveStrictBooleanOption(
+                options, "presumed-abort", "tiering.txn.presumed-abort",
+                propLookup, "tiering.txn.presumed-abort",
+                envLookup, "TIERING_TXN_PRESUMED_ABORT",
+                true);
+    }
+
+    /**
+     * 解析跨 Region 2PC 异步批量 Finalize 开关（Wave 10E / ADR-0398）：
+     * 严格优先级 {@code CLI > JVM -D > ENV > 默认(true)}，非法布尔值 Fail-Closed 抛 {@link IllegalArgumentException}。
+     */
+    static boolean resolveAsyncFinalizeEnabled(Map<String, String> options,
+                                               Function<String, String> propLookup,
+                                               Function<String, String> envLookup) {
+        return resolveStrictBooleanOption(
+                options, "async-finalize", "tiering.txn.async-finalize",
+                propLookup, "tiering.txn.async-finalize",
+                envLookup, "TIERING_TXN_ASYNC_FINALIZE",
+                true);
+    }
+
+    private static boolean resolveStrictBooleanOption(Map<String, String> options,
+                                                      String cliKey,
+                                                      String cliAltKey,
+                                                      Function<String, String> propLookup,
+                                                      String sysPropKey,
+                                                      Function<String, String> envLookup,
+                                                      String envKey,
+                                                      boolean defaultValue) {
+        String raw = options == null ? null : options.get(cliKey);
+        if (raw == null || raw.isBlank()) {
+            raw = options == null ? null : options.get(cliAltKey);
+        }
+        if ((raw == null || raw.isBlank()) && propLookup != null) {
+            raw = propLookup.apply(sysPropKey);
+        }
+        if ((raw == null || raw.isBlank()) && envLookup != null) {
+            raw = envLookup.apply(envKey);
+        }
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        String norm = raw.trim();
+        if ("true".equalsIgnoreCase(norm)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(norm)) {
+            return false;
+        }
+        throw new IllegalArgumentException(
+                "invalid boolean value for " + cliKey + ": '" + raw + "' (expected true or false)");
     }
 
     /**

@@ -28,6 +28,31 @@ public final class DistributedTxnRouter {
     /** Gateway 收到 Dekker Safe-TS 栅栏 STALE_TS_RETRY 时的最大重试次数（ADR-0395 红线 ①）。 */
     public static final int MAX_STALE_TS_RETRIES = 3;
 
+    /**
+     * 跨 Region 2PC 优化开关（Wave 10E / ADR-0398）：
+     * <ul>
+     *   <li>{@code presumedAbort}：跳过 {@code REGISTER}，提交决策点原子写入完整 {@code DECIDE_COMMIT}；</li>
+     *   <li>{@code asyncFinalize}：参与者全量落盘提交后立即 ACK 客户端，异步合批发送 {@code COMMIT_BATCH}。</li>
+     * </ul>
+     */
+    public record Txn2PcOptions(boolean presumedAbort, boolean asyncFinalize) {
+        public static Txn2PcOptions legacy() {
+            return new Txn2PcOptions(false, false);
+        }
+
+        public static Txn2PcOptions presumedAbortSyncFinalize() {
+            return new Txn2PcOptions(true, false);
+        }
+
+        public static Txn2PcOptions wave10eDefault() {
+            return new Txn2PcOptions(true, true);
+        }
+    }
+
+    /** 参与者上报的过期锁提示（用于触发权威 Metadata 裁决与自愈，ADR-0398 红线 1）。 */
+    public record ExpiredLockHint(String txnId, long startTS) {
+    }
+
     private final TimestampOracle oracle;
     private final Function<ByteKey, RegionTxnClient> regionOf;
     private final Map<String, RegionTxnClient> regionsById;
@@ -37,6 +62,8 @@ public final class DistributedTxnRouter {
     private final long ttlMillis;
     private final long maxDurationMillis;
     private final boolean onePhaseCommitEnabled;
+    private final Txn2PcOptions twoPcOptions;
+    private final AsyncTxnFinalizer asyncFinalizer;
     // 全局唯一：重启后的 Router 不得复用旧 txnId（否则与已提交事务冲突）
     private static final AtomicLong TXN_IDS = new AtomicLong();
 
@@ -47,7 +74,7 @@ public final class DistributedTxnRouter {
             TransactionMetadataService metadata,
             TransactionMetricsRegistry metrics) {
         this(oracle, regionOf, regions, metadata, metrics, null, 60_000,
-                300_000, true);
+                300_000, true, Txn2PcOptions.presumedAbortSyncFinalize(), null);
     }
 
     public DistributedTxnRouter(
@@ -60,7 +87,8 @@ public final class DistributedTxnRouter {
             long ttlMillis,
             long maxDurationMillis) {
         this(oracle, regionOf, regions, metadata, metrics, lifecycle,
-                ttlMillis, maxDurationMillis, true);
+                ttlMillis, maxDurationMillis, true,
+                Txn2PcOptions.presumedAbortSyncFinalize(), null);
     }
 
     public DistributedTxnRouter(
@@ -73,6 +101,23 @@ public final class DistributedTxnRouter {
             long ttlMillis,
             long maxDurationMillis,
             boolean onePhaseCommitEnabled) {
+        this(oracle, regionOf, regions, metadata, metrics, lifecycle,
+                ttlMillis, maxDurationMillis, onePhaseCommitEnabled,
+                Txn2PcOptions.presumedAbortSyncFinalize(), null);
+    }
+
+    public DistributedTxnRouter(
+            TimestampOracle oracle,
+            Function<ByteKey, RegionTxnClient> regionOf,
+            List<RegionTxnClient> regions,
+            TransactionMetadataService metadata,
+            TransactionMetricsRegistry metrics,
+            TransactionLifecycleManager lifecycle,
+            long ttlMillis,
+            long maxDurationMillis,
+            boolean onePhaseCommitEnabled,
+            Txn2PcOptions twoPcOptions,
+            AsyncTxnFinalizer asyncFinalizer) {
         this.oracle = oracle;
         this.regionOf = regionOf;
         this.metadata = metadata;
@@ -81,6 +126,9 @@ public final class DistributedTxnRouter {
         this.ttlMillis = ttlMillis;
         this.maxDurationMillis = maxDurationMillis;
         this.onePhaseCommitEnabled = onePhaseCommitEnabled;
+        this.twoPcOptions = twoPcOptions == null
+                ? Txn2PcOptions.presumedAbortSyncFinalize() : twoPcOptions;
+        this.asyncFinalizer = asyncFinalizer;
         Map<String, RegionTxnClient> byId = new LinkedHashMap<>();
         for (RegionTxnClient region : regions) {
             byId.put(region.regionId(), region);
@@ -90,6 +138,14 @@ public final class DistributedTxnRouter {
 
     public boolean onePhaseCommitEnabled() {
         return onePhaseCommitEnabled;
+    }
+
+    public Txn2PcOptions twoPcOptions() {
+        return twoPcOptions;
+    }
+
+    public AsyncTxnFinalizer asyncFinalizer() {
+        return asyncFinalizer;
     }
 
     /**
@@ -109,6 +165,7 @@ public final class DistributedTxnRouter {
             metrics.recordRegionCount(1);
         }
         String lastStaleMsg = "";
+        boolean expiredResolved = false;
         for (int attempt = 0; attempt <= MAX_STALE_TS_RETRIES; attempt++) {
             long ts = oracle.nextTimestamp();
             String txnId = "dtx-1pc-" + TXN_IDS.incrementAndGet();
@@ -122,6 +179,14 @@ public final class DistributedTxnRouter {
             if (response.status() == TxnMessages.Status.STALE_TS_RETRY) {
                 lastStaleMsg = response.message();
                 continue;
+            }
+            if (response.status() == TxnMessages.Status.CONFLICT && !expiredResolved && metadata != null) {
+                ExpiredLockHint hint = parseExpiredLockHint(response.message());
+                if (hint != null && resolveExpiredLock(hint.txnId(), hint.startTS())) {
+                    expiredResolved = true;
+                    attempt--; // 释放孤儿锁后不消耗 STALE_TS_RETRY 额度，最多一次
+                    continue;
+                }
             }
             if (metrics != null) {
                 metrics.recordRollback();
@@ -152,7 +217,11 @@ public final class DistributedTxnRouter {
         return txn;
     }
 
-    /** 网络 2PC：prewrite 全成功 → metadata PREPARE → commit 全部。 */
+    /**
+     * 网络 2PC（ADR-0083 + Wave 10A 并行 + Wave 10E Presumed Abort 与有界批量异步 Finalize）：
+     * Presumed Abort 模式下跳过 {@code REGISTER}，仅经历 {@code DECIDE_COMMIT}（Metadata `fdatasync #1`）
+     * 与并行 Participant `RegionCommitLog`（`fdatasync #2`）共 2 次串行落盘即可 ACK 客户端。
+     */
     public void commit(Transaction txn) {
         long t0 = System.nanoTime();
         Map<String, List<TxnMessages.Mutation>> byRegion =
@@ -161,62 +230,24 @@ public final class DistributedTxnRouter {
         if (metrics != null) {
             metrics.recordRegionCount(regions.size());
         }
-        if (metadata != null) {
+        boolean presumedAbort = twoPcOptions.presumedAbort();
+        if (metadata != null && !presumedAbort) {
             metadata.register(txn.txnId(), primaryOf(txn, byRegion),
                     txn.startTS(), byRegion).join();
         }
         List<RegionTxnClient> prepared = new ArrayList<>(regions.size());
         boolean decisionDurable = false;
         try {
-            if (regions.size() == 1) {
-                RegionTxnClient region = regions.get(0);
-                long p0 = System.nanoTime();
-                TxnMessages.Response response = region.prewrite(txn,
-                        byRegion.get(region.regionId())).join();
-                if (metrics != null) {
-                    metrics.recordPrepare(System.nanoTime() - p0);
-                }
-                if (!response.succeeded()) {
-                    throw new TxnRpcException("prewrite failed on "
-                            + region.regionId() + ": " + response.message());
-                }
-                prepared.add(region);
-            } else {
-                long p0 = System.nanoTime();
-                List<CompletableFuture<TxnMessages.Response>> prewriteFutures =
-                        new ArrayList<>(regions.size());
-                for (RegionTxnClient region : regions) {
-                    prewriteFutures.add(region.prewrite(txn,
-                            byRegion.get(region.regionId())));
-                }
-                RuntimeException firstFailure = null;
-                for (int i = 0; i < regions.size(); i++) {
-                    RegionTxnClient region = regions.get(i);
-                    try {
-                        TxnMessages.Response response = prewriteFutures.get(i).join();
-                        if (response.succeeded()) {
-                            prepared.add(region);
-                        } else if (firstFailure == null) {
-                            firstFailure = new TxnRpcException("prewrite failed on "
-                                    + region.regionId() + ": " + response.message());
-                        }
-                    } catch (RuntimeException ex) {
-                        if (firstFailure == null) {
-                            firstFailure = ex;
-                        }
-                    }
-                }
-                if (metrics != null) {
-                    metrics.recordPrepare(System.nanoTime() - p0);
-                }
-                if (firstFailure != null) {
-                    throw firstFailure;
-                }
-            }
+            prewriteAllRegions(txn, byRegion, regions, prepared);
             long commitTS = oracle.nextTimestamp();
             txn.markPrepared(commitTS);
             if (metadata != null) {
-                metadata.prepare(txn.txnId(), commitTS).join();
+                if (presumedAbort) {
+                    metadata.decideCommit(txn.txnId(), primaryOf(txn, byRegion),
+                            txn.startTS(), commitTS, byRegion).join();
+                } else {
+                    metadata.prepare(txn.txnId(), commitTS).join();
+                }
                 decisionDurable = true;
             }
             List<String> involvedRegions = List.copyOf(byRegion.keySet());
@@ -255,7 +286,11 @@ public final class DistributedTxnRouter {
                 }
             }
             if (metadata != null) {
-                metadata.commit(txn.txnId(), commitTS).join();
+                if (twoPcOptions.asyncFinalize() && asyncFinalizer != null) {
+                    asyncFinalizer.enqueue(txn.txnId(), commitTS);
+                } else {
+                    metadata.commit(txn.txnId(), commitTS).join();
+                }
             }
             txn.markCommitted(commitTS);
             if (lifecycle != null) {
@@ -267,7 +302,7 @@ public final class DistributedTxnRouter {
         } catch (RuntimeException e) {
             if (metadata == null || !decisionDurable) {
                 rollbackRegionsParallel(txn, prepared);
-                if (metadata != null) {
+                if (metadata != null && !presumedAbort) {
                     try {
                         metadata.rollback(txn.txnId()).join();
                     } catch (RuntimeException ignored) {
@@ -284,6 +319,188 @@ public final class DistributedTxnRouter {
                 }
             }
             throw e;
+        }
+    }
+
+    private void prewriteAllRegions(Transaction txn,
+                                    Map<String, List<TxnMessages.Mutation>> byRegion,
+                                    List<RegionTxnClient> regions,
+                                    List<RegionTxnClient> prepared) {
+        long p0 = System.nanoTime();
+        boolean expiredResolved = false;
+        List<RegionTxnClient> pending = regions;
+        while (true) {
+            List<RegionTxnClient> retryableExpired = null;
+            List<ExpiredLockHint> expiredHints = null;
+            RuntimeException firstFailure = null;
+            if (pending.size() == 1) {
+                RegionTxnClient region = pending.get(0);
+                TxnMessages.Response response = region.prewrite(txn,
+                        byRegion.get(region.regionId())).join();
+                if (response.succeeded()) {
+                    prepared.add(region);
+                } else {
+                    ExpiredLockHint hint = (!expiredResolved && metadata != null
+                            && response.status() == TxnMessages.Status.CONFLICT)
+                            ? parseExpiredLockHint(response.message()) : null;
+                    if (hint != null) {
+                        retryableExpired = List.of(region);
+                        expiredHints = List.of(hint);
+                    } else {
+                        firstFailure = new TxnRpcException("prewrite failed on "
+                                + region.regionId() + ": " + response.message());
+                    }
+                }
+            } else {
+                List<CompletableFuture<TxnMessages.Response>> prewriteFutures =
+                        new ArrayList<>(pending.size());
+                for (RegionTxnClient region : pending) {
+                    prewriteFutures.add(region.prewrite(txn,
+                            byRegion.get(region.regionId())));
+                }
+                for (int i = 0; i < pending.size(); i++) {
+                    RegionTxnClient region = pending.get(i);
+                    try {
+                        TxnMessages.Response response = prewriteFutures.get(i).join();
+                        if (response.succeeded()) {
+                            prepared.add(region);
+                        } else {
+                            ExpiredLockHint hint = (!expiredResolved && metadata != null
+                                    && response.status() == TxnMessages.Status.CONFLICT)
+                                    ? parseExpiredLockHint(response.message()) : null;
+                            if (hint != null) {
+                                if (retryableExpired == null) {
+                                    retryableExpired = new ArrayList<>();
+                                    expiredHints = new ArrayList<>();
+                                }
+                                retryableExpired.add(region);
+                                expiredHints.add(hint);
+                            } else if (firstFailure == null) {
+                                firstFailure = new TxnRpcException("prewrite failed on "
+                                        + region.regionId() + ": " + response.message());
+                            }
+                        }
+                    } catch (RuntimeException ex) {
+                        if (firstFailure == null) {
+                            firstFailure = ex;
+                        }
+                    }
+                }
+            }
+            if (firstFailure != null) {
+                if (metrics != null) {
+                    metrics.recordPrepare(System.nanoTime() - p0);
+                }
+                throw firstFailure;
+            }
+            if (retryableExpired == null) {
+                if (metrics != null) {
+                    metrics.recordPrepare(System.nanoTime() - p0);
+                }
+                return;
+            }
+            expiredResolved = true;
+            for (ExpiredLockHint hint : expiredHints) {
+                resolveExpiredLock(hint.txnId(), hint.startTS());
+            }
+            pending = retryableExpired;
+        }
+    }
+
+    /**
+     * 权威裁决过期孤儿锁（Wave 10E / ADR-0398 红线 1）：
+     * 通过 {@code TXN_METADATA_QUERY(abortIfUnknown=true)} 原子落盘中止墓碑或读回已决策状态；
+     * 若为 {@code PREPARED}/{@code COMMITTED} 则幂等前滚提交，若为 {@code ROLLED_BACK} 则全 Region 回滚释放锁。
+     */
+    public boolean resolveExpiredLock(String lockTxnId, long lockStartTS) {
+        if (metadata == null || lockTxnId == null || lockTxnId.isBlank()) {
+            return false;
+        }
+        TxnMetaEntry entry = metadata.queryStatus(lockTxnId, true).join();
+        if (entry != null && (entry.state() == TxnMetaEntry.State.PREPARED
+                || entry.state() == TxnMetaEntry.State.COMMITTED)) {
+            List<String> involved = List.copyOf(entry.regionMutations().keySet());
+            boolean allOk = true;
+            for (Map.Entry<String, List<TxnMessages.Mutation>> region
+                    : entry.regionMutations().entrySet()) {
+                RegionTxnClient client = regionsById.get(region.getKey());
+                if (client == null) {
+                    allOk = false;
+                    continue;
+                }
+                TxnMessages.Response resp = client.commit(
+                        entry.txnId(), entry.startTS(), entry.commitTS(),
+                        entry.primary(), region.getValue(), involved).join();
+                if (!resp.succeeded()) {
+                    allOk = false;
+                }
+            }
+            if (allOk && entry.state() == TxnMetaEntry.State.PREPARED) {
+                if (twoPcOptions.asyncFinalize() && asyncFinalizer != null) {
+                    asyncFinalizer.enqueue(entry.txnId(), entry.commitTS());
+                } else {
+                    try {
+                        metadata.commit(entry.txnId(), entry.commitTS()).join();
+                    } catch (RuntimeException ignored) {
+                        // 幂等
+                    }
+                }
+            }
+            return allOk;
+        }
+        // ROLLED_BACK（含刚刚原子落盘的 Presumed Abort 墓碑）或 REGISTERED：并行回滚释放孤儿锁
+        List<CompletableFuture<TxnMessages.Response>> rollbacks =
+                new ArrayList<>(regionsById.size());
+        for (RegionTxnClient client : regionsById.values()) {
+            try {
+                rollbacks.add(client.rollback(lockTxnId, lockStartTS, new byte[0]));
+            } catch (RuntimeException ignored) {
+                // 尽力释放
+            }
+        }
+        for (CompletableFuture<TxnMessages.Response> f : rollbacks) {
+            try {
+                f.join();
+            } catch (RuntimeException ignored) {
+                // 幂等
+            }
+        }
+        return true;
+    }
+
+    /** 从参与者冲突或快照超时错误消息解析过期锁提示，未命中返回 null。 */
+    public static ExpiredLockHint parseExpiredLockHint(String message) {
+        if (message == null || message.isBlank()) {
+            return null;
+        }
+        String prefix = "expired lock held by ";
+        int idx = message.indexOf(prefix);
+        if (idx < 0) {
+            prefix = "expiredTxn=";
+            idx = message.indexOf(prefix);
+        }
+        if (idx < 0) {
+            return null;
+        }
+        int txnStart = idx + prefix.length();
+        int tsMarker = message.indexOf(" startTS=", txnStart);
+        if (tsMarker <= txnStart) {
+            return null;
+        }
+        String txnId = message.substring(txnStart, tsMarker).trim();
+        int tsStart = tsMarker + " startTS=".length();
+        int tsEnd = tsStart;
+        while (tsEnd < message.length() && Character.isDigit(message.charAt(tsEnd))) {
+            tsEnd++;
+        }
+        if (txnId.isEmpty() || tsEnd == tsStart) {
+            return null;
+        }
+        try {
+            long startTS = Long.parseLong(message.substring(tsStart, tsEnd));
+            return new ExpiredLockHint(txnId, startTS);
+        } catch (NumberFormatException ignored) {
+            return null;
         }
     }
 

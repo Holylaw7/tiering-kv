@@ -207,16 +207,23 @@ public final class TransactionParticipant {
         }
         try {
             PrewriteExecutor prewrite = new PrewriteExecutor();
+            long now = System.currentTimeMillis();
             for (TxnMessages.Mutation mutation : request.mutations()) {
                 LockRecord existing = locks.check(mutation.key());
-                if (existing != null
-                        && existing.txnId().equals(request.txnId())) {
-                    continue; // 部分 prewrite 后重试：跳过已锁定 key
+                if (existing != null) {
+                    if (existing.txnId().equals(request.txnId())) {
+                        continue; // 部分 prewrite 后重试：跳过已锁定 key
+                    }
+                    if (existing.expired(now)) {
+                        return TxnMessages.Response.conflict("expired lock held by "
+                                + existing.txnId() + " startTS=" + existing.startTS());
+                    }
+                    return TxnMessages.Response.conflict("lock held by " + existing.txnId());
                 }
                 prewrite.prewrite(engine, locks, mutation.key(),
                         mutation.value(), mutation.deleted(), request.txnId(),
                         request.primary(), request.startTS(), lockTtlMillis,
-                        System.currentTimeMillis(), java.util.Set.of());
+                        now, java.util.Set.of());
             }
             states.put(request.txnId(), TxnMessages.ParticipantState.LOCKED);
             journal(TxnStateRecord.State.PREWRITE, request.txnId(),
@@ -336,6 +343,10 @@ public final class TransactionParticipant {
                         ts, lockTtlMillis, LockType.WRITE, now);
                 if (!locks.acquire(key, lock)) {
                     LockRecord holder = locks.check(key);
+                    if (holder != null && holder.expired(now)) {
+                        return TxnMessages.Response.conflict("expired lock held by "
+                                + holder.txnId() + " startTS=" + holder.startTS());
+                    }
                     return TxnMessages.Response.conflict("lock held by "
                             + (holder == null ? "concurrent txn" : holder.txnId()));
                 }
@@ -505,9 +516,13 @@ public final class TransactionParticipant {
             long deadline = System.nanoTime() + waitMillis * 1_000_000L;
             while (hasBlockingLockAtOrBefore(safeTs)) {
                 if (System.nanoTime() >= deadline) {
+                    LockRecord expired = findExpiredBlockingLockAtOrBefore(
+                            safeTs, System.currentTimeMillis());
+                    String expiredHint = expired == null ? ""
+                            : " expiredTxn=" + expired.txnId() + " startTS=" + expired.startTS();
                     return TxnMessages.Response.error(
                             "LOCK_WAIT_TIMEOUT: active lock with startTS <= safeTs=" + safeTs
-                                    + " on region=" + regionId);
+                                    + " on region=" + regionId + expiredHint);
                 }
                 try {
                     Thread.sleep(5L);
@@ -570,6 +585,15 @@ public final class TransactionParticipant {
             }
         }
         return false;
+    }
+
+    private LockRecord findExpiredBlockingLockAtOrBefore(long safeTs, long nowMillis) {
+        for (LockRecord lock : locks.snapshot().values()) {
+            if (lock.startTS() <= safeTs && lock.expired(nowMillis)) {
+                return lock;
+            }
+        }
+        return null;
     }
 
     private void journal(TxnStateRecord.State state, String txnId,
