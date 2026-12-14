@@ -125,14 +125,15 @@ public final class BlockCache {
         if (shardMask == 0) {
             return shards[0];
         }
-        int h = key.hashCode();
-        h ^= (h >>> 16);
-        return shards[h & shardMask];
+        // 使用高 4 位选分片，与 HashMap.hash() 所用低位严格正交，杜绝 15/16 桶空闲与红黑树退化
+        return shards[(key.hashCode() >>> 28) & shardMask];
     }
 
-    /** 单分片 S3-FIFO 引擎（Wave 10D 升级为无 ThreadLocal 悲观 StampedLock）：Small 10% + Main 90% + Ghost。 */
+    /** 单分片 S3-FIFO 引擎（Wave 10D 升级为 16 分条缓存行隔离悲观 StampedLock）：Small 10% + Main 90% + Ghost。 */
     private static final class S3FifoShard {
 
+        private static final int DEFAULT_READ_STRIPES = 16;
+        private static final int SMALL_READ_STRIPES = 4;
         private static final VarHandle NODE_FREQ;
 
         static {
@@ -143,7 +144,8 @@ public final class BlockCache {
             }
         }
 
-        private final StampedLock rwLock = new StampedLock();
+        private final PaddedStampedLock[] readStripes;
+        private final int stripeMask;
 
         private final int capacity;
         private final int smallCapacity;
@@ -158,6 +160,12 @@ public final class BlockCache {
         private final LinkedHashSet<CacheKey> ghostSet;
 
         S3FifoShard(int capacity, MemoryPool memoryPool, CacheStatistics statistics) {
+            int stripeCount = capacity >= 32 ? DEFAULT_READ_STRIPES : SMALL_READ_STRIPES;
+            this.readStripes = new PaddedStampedLock[stripeCount];
+            for (int i = 0; i < stripeCount; i++) {
+                this.readStripes[i] = new PaddedStampedLock();
+            }
+            this.stripeMask = stripeCount - 1;
             this.capacity = capacity;
             this.smallCapacity = capacity <= 0 ? 0 : Math.max(1, capacity / 10);
             this.mainCapacity = Math.max(0, capacity - this.smallCapacity);
@@ -170,8 +178,29 @@ public final class BlockCache {
             this.ghostSet = new LinkedHashSet<>(Math.max(8, this.ghostCapacity + 2));
         }
 
+        private int readStripeIndex() {
+            long tid = Thread.currentThread().threadId();
+            return (int) ((tid ^ (tid >>> 4)) & stripeMask);
+        }
+
+        private long[] lockAllWriteStripes() {
+            int n = readStripes.length;
+            long[] stamps = new long[n];
+            for (int i = 0; i < n; i++) {
+                stamps[i] = readStripes[i].lock.writeLock();
+            }
+            return stamps;
+        }
+
+        private void unlockAllWriteStripes(long[] stamps) {
+            for (int i = stamps.length - 1; i >= 0; i--) {
+                readStripes[i].lock.unlockWrite(stamps[i]);
+            }
+        }
+
         ByteBuffer get(CacheKey key) {
-            long stamp = rwLock.readLock();
+            int stripe = readStripeIndex();
+            long stamp = readStripes[stripe].lock.readLock();
             try {
                 Node node = index.get(key);
                 if (node == null) {
@@ -188,12 +217,13 @@ public final class BlockCache {
                 src.get(pos, copy, 0, len);
                 return ByteBuffer.wrap(copy);
             } finally {
-                rwLock.unlockRead(stamp);
+                readStripes[stripe].lock.unlockRead(stamp);
             }
         }
 
         <T> T query(CacheKey key, Function<ByteBuffer, T> reader, T missSentinel) {
-            long stamp = rwLock.readLock();
+            int stripe = readStripeIndex();
+            long stamp = readStripes[stripe].lock.readLock();
             try {
                 Node node = index.get(key);
                 if (node == null) {
@@ -205,12 +235,13 @@ public final class BlockCache {
                 // v6.5.1 P0-10 + v7.0.1 + Wave 10D：多核在分片悲观读锁内并行只读访问，池化内存绝不逃逸锁边界
                 return reader.apply(node.buffer.asReadOnlyBuffer());
             } finally {
-                rwLock.unlockRead(stamp);
+                readStripes[stripe].lock.unlockRead(stamp);
             }
         }
 
         <P, T> T queryReadOnly(CacheKey key, P param, BiFunction<ByteBuffer, P, T> reader, T missSentinel) {
-            long stamp = rwLock.readLock();
+            int stripe = readStripeIndex();
+            long stamp = readStripes[stripe].lock.readLock();
             try {
                 Node node = index.get(key);
                 if (node == null) {
@@ -222,12 +253,12 @@ public final class BlockCache {
                 // 零分配复用预建只读视图；回调仅执行绝对偏移读且严禁逃逸读锁
                 return reader.apply(node.readOnlyView, param);
             } finally {
-                rwLock.unlockRead(stamp);
+                readStripes[stripe].lock.unlockRead(stamp);
             }
         }
 
         void put(CacheKey key, ByteBuffer data) {
-            long stamp = rwLock.writeLock();
+            long[] stamps = lockAllWriteStripes();
             try {
                 if (capacity <= 0 || index.containsKey(key)) {
                     return;
@@ -257,7 +288,7 @@ public final class BlockCache {
                     }
                 }
             } finally {
-                rwLock.unlockWrite(stamp);
+                unlockAllWriteStripes(stamps);
             }
         }
 
@@ -342,7 +373,7 @@ public final class BlockCache {
         }
 
         void invalidate(long tableId) {
-            long stamp = rwLock.writeLock();
+            long[] stamps = lockAllWriteStripes();
             try {
                 boolean anyRemoved = false;
                 Iterator<Map.Entry<CacheKey, Node>> it = index.entrySet().iterator();
@@ -362,12 +393,12 @@ public final class BlockCache {
                 }
                 ghostSet.removeIf(k -> k.tableId() == tableId);
             } finally {
-                rwLock.unlockWrite(stamp);
+                unlockAllWriteStripes(stamps);
             }
         }
 
         void clear() {
-            long stamp = rwLock.writeLock();
+            long[] stamps = lockAllWriteStripes();
             try {
                 for (Node node : index.values()) {
                     node.removed = true;
@@ -378,18 +409,27 @@ public final class BlockCache {
                 mainQueue.clear();
                 ghostSet.clear();
             } finally {
-                rwLock.unlockWrite(stamp);
+                unlockAllWriteStripes(stamps);
             }
         }
 
         int size() {
-            long stamp = rwLock.readLock();
+            long stamp = readStripes[0].lock.readLock();
             try {
                 return index.size();
             } finally {
-                rwLock.unlockRead(stamp);
+                readStripes[0].lock.unlockRead(stamp);
             }
         }
+    }
+
+    /** 64B 缓存行隔离的悲观读写锁槽，消除单分片热块 64 线程并发读的 CAS 缓存行乒乓。 */
+    private static final class PaddedStampedLock {
+        @SuppressWarnings("unused")
+        long p0, p1, p2, p3, p4, p5, p6;
+        final StampedLock lock = new StampedLock();
+        @SuppressWarnings("unused")
+        long q0, q1, q2, q3, q4, q5, q6;
     }
 
     private static final class Node {

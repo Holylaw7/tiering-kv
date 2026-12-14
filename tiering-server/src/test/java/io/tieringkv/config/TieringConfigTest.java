@@ -183,7 +183,7 @@ class TieringConfigTest {
                   data-dir: ./data
                   sstable-format-version: 2
                   sstable-compression: lz4
-                  sstable-restart-interval: 16
+                  sstable-restart-interval: 8
                 """);
         TieringConfig cfg = TieringConfig.load(v2Yaml);
         cfg.validate();

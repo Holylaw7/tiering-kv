@@ -174,9 +174,9 @@ Offset  Len   Field
    - 若为 Block v2（`COMPRESSION=1`）：先校验磁盘字节 CRC32C 与 `UNCOMPRESSED_LEN <= MAX_UNCOMPRESSED_BLOCK_BYTES`（`64 MiB`，防畸形块 OOM），再解压出 `23 + UNCOMPRESSED_LEN` 字节（头部 `COMPRESSION` 置为 `0` 并重算未压缩载荷 CRC32C 以保证自洽，缓存命中仍走 `verifyChecksum=false` 快速路径免重算），放入 `BlockCache`；任何异常路径确保零堆外泄漏；
    - 严格 Fail-Closed 畸形解码防护：超长 VarInt（32 位 > 5B / 64 位 > 10B）、`sharedLen > prevKey.length`、`restartOffset` 越界或非单调、非空块 `numRestarts <= 0`、`flags` 未知保留位及 LZ4 非法偏移均统一抛出 `ColdCorruptionException`，严禁裸抛 `BufferUnderflowException` / `IndexOutOfBoundsException`。
    - `SSTableWriter` 精确累计未压缩 Block v2 字节数（`23 + entriesBytes + restartCount * 4 + 4`），即将超过 `blockTargetBytes`（4,096 B）前立即刷块，确保所有标准解压块 **100% `<= 4,096 B`** 命中 `DirectBufferPool` 4K 桶。
-2. **Restart 二分查找**：
-   - 从 Body 末尾读 `numRestarts`，在 `[0, numRestarts - 1]` 二分；每个重启点 `sharedLen == 0`，直接对 `ByteBuffer` 中的 `unsharedKeyBytes` 与 `targetKey` 做无符号字典序比对（**0 分配**），定位最大满足 `restartKey[r] <= targetKey` 的重启点 `r`（若 `targetKey < restartKey[0]` 立即返回 `null`）。
-3. **桶内最多 `R=16` 步增量 LCP 扫描（0 键缓冲区分配）**：
+2. **Restart 二分查找（8B 大端 SWAR 比较 + 同步 LCP）**：
+   - 从 Body 末尾读 `numRestarts`，在 `[0, numRestarts - 1]` 二分；每个重启点 `sharedLen == 0`，使用标准 JDK `VarHandle` 8 字节大端字宽 + `Long.numberOfLeadingZeros(a ^ b) >>> 3` 直接对 `ByteBuffer` 中的 `unsharedKeyBytes` 与 `targetKey` 做无符号字典序比对并同步产出精确 `LCP`（**0 分配**），缓存命中重启桶的位置与 `LCP` 避免二次解析（若 `targetKey < restartKey[0]` 立即返回 `null`）。
+3. **桶内最多 `R=8` 步增量 LCP 扫描（0 键缓冲区分配）**：
    - 维护 `matchedPrefix = LCP(prevKey, targetKey)`：
      - `sharedLen > matchedPrefix`：`curKey < targetKey` 必然成立，直接跳过本条（0 字节键比较）；
      - `sharedLen < matchedPrefix`：`curKey > targetKey` 必然成立，**立即提前终止返回 `null`**；
@@ -187,11 +187,11 @@ Offset  Len   Field
 - **压缩端**：`VarHandle` 4B/8B 向量化读比、`int[4096]`（16 KiB）哈希表由 `SSTableWriter` 实例私有复用（杜绝虚拟线程 `ThreadLocal` 泄漏）；内置不可压缩加速步进 `step = 1 + (attempts >>> 6)`；若压缩后体积未节省至少 `max(16, rawLen >>> 4)`（~6.25%），自动回退 `COMPRESSION = NONE (0)`；
 - **解压端**：直接从 `ByteBuffer`（兼容 `MappedByteBuffer` / `DirectByteBuffer`）解压至目标 `byte[]`（无需先拷贝压缩数组）；支持重叠匹配（`offset < matchLen`，如 RLE 填充）；任何越界、`offset == 0`、`offset > dstPos` 或最终解压长度不等于 `UNCOMPRESSED_LEN` 均抛出 `ColdCorruptionException`（严禁裸抛 `IndexOutOfBoundsException`）。
 
-### 3.4 `BlockCache` 与冷层读写锁升级（`S3FifoShard` + 16 分条 `ColdStorageEngine` 悲观 `StampedLock`）
-- 将 `S3FifoShard` 分片锁升级为无 `ThreadLocal` 的悲观 `StampedLock`（保持 `MAX_SHARDS = 16`，**严禁调用 `tryOptimisticRead()`**），同时将 `ColdStorageEngine` 全局单把 `ReentrantReadWriteLock` 升级为 64B 缓存行隔离的 16 分条悲观 `StampedLock[]`（读路径按 `Thread.threadId() & 15` 独立读锁，写路径按 `0..15` 严格升序加齐写锁）：
-  - **共享读路径（`get`、`query`、`queryReadOnly`、`size`）**：获取悲观 `readLock()`；`Node` 写入时预建不可变大端 `readOnlyView`，`ColdStorageEngine` 通过 `queryReadOnly(cacheKey, key, Block::findEntryCached, CACHE_MISS)` 实现零 `asReadOnlyBuffer()`、零捕获 Lambda 与零 `duplicate()` 查找；`Node.freq` 改为 `volatile int freq` 并通过静态 `VarHandle` 饱和懒更新（达到 `MAX_FREQ=3` 后进入纯只读稳态，0 CAS、0 缓存行失效）；
-  - **独占写路径（`put`、`invalidate`、`clear` 及内部 `evictNode`）**：获取 `writeLock()`；所有 `memoryPool.release(node.buffer)` 严格在 `writeLock` 内执行，`P0-10` 零堆外 UAF 铁律 100% 保持；
-  - **全局锁序**：`ColdStorageEngine.rwStripes[0..15]` → `BlockCache.S3FifoShard[0..15].rwLock`（`i` 严格升序）→ `MemoryPool`（无锁 CAS），永不反转，数学无死锁。
+### 3.4 `BlockCache` 与冷层读写锁升级（分条悲观 `StampedLock` + 正交分片哈希）
+- 将 `S3FifoShard` 分片锁升级为无 `ThreadLocal` 的 64B 缓存行隔离 **16 分条悲观 `StampedLock`**（保持 `MAX_SHARDS = 16`，**严禁调用 `tryOptimisticRead()`**），同时将 `ColdStorageEngine` 全局单把 `ReentrantReadWriteLock` 升级为 64B 缓存行隔离的 16 分条悲观 `StampedLock[]`（读路径按 `Thread.threadId() & 15` 独立读锁，写路径按 `0..15` 严格升序加齐写锁），并将 `rangePrunedTables` 升级为 `LongAdder`；`CacheKey` 采用 splitmix64 雪崩哈希且 `BlockCache.shardFor` 使用高 4 位选分片（与 `HashMap.hash()` 低位严格正交，杜绝 15/16 桶空闲与红黑树退化）：
+  - **共享读路径（`get`、`query`、`queryReadOnly`、`size`）**：仅获取本线程所属分条的悲观 `readLock()`，即使 64 线程同时轰炸同一热块也无单锁状态字 CAS 缓存行乒乓；`Node` 写入时预建不可变大端 `readOnlyView`，`ColdStorageEngine` 通过 `TableSlot[]` 直取 `SSTableReader`、预建 `CacheKey[]` 与 `queryReadOnly(cacheKey, key, Block::findEntryCached, CACHE_MISS)` 实现零 `asReadOnlyBuffer()`、零捕获 Lambda 与零 `duplicate()` 查找；`Node.freq` 改为 `volatile int freq` 并通过静态 `VarHandle` 饱和懒更新（达到 `MAX_FREQ=3` 后进入纯只读稳态，0 CAS、0 缓存行失效）；
+  - **独占写路径（`put`、`invalidate`、`clear` 及内部 `evictNode`）**：按 `0..N-1` 严格升序加齐该分片全部写锁（逆序释放）；所有 `memoryPool.release(node.buffer)` 严格在全分条 `writeLock` 内执行，`P0-10` 零堆外 UAF 铁律 100% 保持；
+  - **全局锁序**：`ColdStorageEngine.rwStripes[0..15]` → `BlockCache.S3FifoShard[0..15].readStripes[0..15]`（严格升序）→ `MemoryPool`（无锁 CAS），永不反转，数学无死锁。
 
 ---
 
@@ -203,7 +203,7 @@ Offset  Len   Field
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **SSTable 写入格式版本** | `storage.sstable-format-version` (`1` \| `2`) | `TIERING_SSTABLE_FORMAT` (`v1` \| `v2` \| `1` \| `2`) | `-Dtiering.sstable.format=v1\|v2` | `v2` | 设为 `v1` 后所有新 Flush、Compaction 与快照 `pending` 落盘立即写回标准 **v1（Footer v1 + Bloom v1 + Block v1）**，读路径仍 100% 双版本兼容 |
 | **Block v2 压缩算法** | `storage.sstable-compression` (`lz4` \| `none`) | `TIERING_SSTABLE_COMPRESSION` | `-Dtiering.sstable.compression=lz4\|none` | `lz4` | 设为 `none` 后保留前缀差分与 Restart 二分，关闭 LZ4 压缩 |
-| **Block v2 Restart 间隔** | `storage.sstable-restart-interval` (`1..255`) | `TIERING_SSTABLE_RESTART_INTERVAL` | `-Dtiering.sstable.restart-interval=16` | `16` | 调整块内二分粒度 |
+| **Block v2 Restart 间隔** | `storage.sstable-restart-interval` (`1..255`) | `TIERING_SSTABLE_RESTART_INTERVAL` | `-Dtiering.sstable.restart-interval=8` | `8` | 调整块内二分粒度（4 KiB 块实测 JFR 调优：`8` 较 `16` 将桶内平均线性扫描减半且 LZ4 体积开销 `<0.3%`） |
 
 - **安全降级保障**：
   1. 非法配置值在 `TieringConfig.validate()` / `SstableFormatOptions.parse()` 阶段 **Fail-Closed** 抛出 `IllegalArgumentException`；

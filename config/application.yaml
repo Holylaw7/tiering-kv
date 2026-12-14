@@ -65,7 +65,7 @@ storage:
   # max-retained-snapshots: 5   # 默认保留最近 5 份真一致物理快照；<=0 表示不自动清理（ADR-0376）
   # sstable-format-version: 2   # SSTable 写入格式：2（64B Blocked Bloom + Footer v2 + Block v2/LZ4）| 1（回退 v1）；可被 TIERING_SSTABLE_FORMAT 或 -Dtiering.sstable.format 覆写（ADR-0397）
   # sstable-compression: lz4    # Block v2 压缩算法：lz4 | none（可被 TIERING_SSTABLE_COMPRESSION / -Dtiering.sstable.compression 覆写）
-  # sstable-restart-interval: 16 # Block v2 Restart 二分步长 [1..255]
+  # sstable-restart-interval: 8  # Block v2 Restart 二分步长 [1..255]
 
 vector:
   # index-dir: ./data/vector

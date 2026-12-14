@@ -3,6 +3,8 @@ package io.tieringkv.storage.cold;
 import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.wal.ChecksumValidator;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -35,6 +37,8 @@ public final class Block {
     private static final int FLAG_HAS_EXPIRE = 0x02;
     private static final int FLAG_SAME_CREATE_UPDATE = 0x04;
     private static final int FLAGS_VALID_MASK = FLAG_DELETED | FLAG_HAS_EXPIRE | FLAG_SAME_CREATE_UPDATE;
+    private static final VarHandle LONG_BE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
     private Block() {
     }
@@ -582,10 +586,15 @@ public final class Block {
         int restartArrayStart = bodyStart + uncompressedLen - Integer.BYTES - numRestarts * Integer.BYTES;
         int entriesLen = restartArrayStart - bodyStart;
 
-        // 1. O(log R) Restart 二分定位最大满足 restartKey[r] <= targetKey 的重启桶
+        // 1. O(log R) Restart 二分（8B 大端字宽比较 + 同步计算 LCP，免去命中重启桶后的二次解码）
+        int targetLen = targetKey.length;
         int low = 0;
         int high = numRestarts - 1;
         int bestRestart = -1;
+        int bestKeyPos = 0;
+        int bestKeyLen = 0;
+        int bestValLen = 0;
+        int bestMatchedPrefix = 0;
         while (low <= high) {
             int mid = (low + high) >>> 1;
             int relOff = bodyBuf.getInt(restartArrayStart + mid * Integer.BYTES);
@@ -608,13 +617,44 @@ public final class Block {
             if (unsharedLen > restartArrayStart - keyPos) {
                 throw new ColdCorruptionException("block v2 restart key out of bounds");
             }
-            int cmp = compareRegionUnsigned(bodyBuf, keyPos, unsharedLen, targetKey);
+            int min = Math.min(unsharedLen, targetLen);
+            int i = 0;
+            int limit8 = min & ~7;
+            int cmp = 0;
+            while (i < limit8) {
+                long a = bodyBuf.getLong(keyPos + i);
+                long b = (long) LONG_BE.get(targetKey, i);
+                if (a != b) {
+                    i += Long.numberOfLeadingZeros(a ^ b) >>> 3;
+                    cmp = Long.compareUnsigned(a, b);
+                    break;
+                }
+                i += 8;
+            }
+            if (cmp == 0) {
+                while (i < min) {
+                    int a = Byte.toUnsignedInt(bodyBuf.get(keyPos + i));
+                    int b = Byte.toUnsignedInt(targetKey[i]);
+                    if (a != b) {
+                        cmp = a - b;
+                        break;
+                    }
+                    i++;
+                }
+                if (cmp == 0) {
+                    cmp = Integer.compare(unsharedLen, targetLen);
+                }
+            }
             if (cmp == 0) {
                 return decodeEntryTailForFind(bodyBuf, keyPos + unsharedLen, restartArrayStart,
                         targetKey.clone(), valueLen);
             }
             if (cmp < 0) {
                 bestRestart = mid;
+                bestKeyPos = keyPos;
+                bestKeyLen = unsharedLen;
+                bestValLen = valueLen;
+                bestMatchedPrefix = i;
                 low = mid + 1;
             } else {
                 high = mid - 1;
@@ -624,7 +664,7 @@ public final class Block {
             return null;
         }
 
-        // 2. 桶内至多 (restartInterval - 1) 步零分配增量 LCP 跳过扫描
+        // 2. 桶内至多 (restartInterval - 1) 步零分配增量 LCP 跳过扫描（直接复用二分阶段缓存的重启点位置与 LCP）
         int bucketStartRel = bodyBuf.getInt(restartArrayStart + bestRestart * Integer.BYTES);
         int bucketEnd;
         if (bestRestart + 1 < numRestarts) {
@@ -637,24 +677,9 @@ public final class Block {
             bucketEnd = restartArrayStart;
         }
 
-        // 读取重启点条目 0（已知 restartKey < targetKey），初始化 matchedPrefix 与 prevKeyLen
-        int pos = bodyStart + bucketStartRel;
-        long r0Shared = readVarInt32(bodyBuf, pos, bucketEnd);
-        if (unpackVal(r0Shared) != 0) {
-            throw new ColdCorruptionException("block v2 non-zero sharedLen at restart point");
-        }
-        pos = unpackPos(r0Shared);
-        long r0Unshared = readVarInt32(bodyBuf, pos, bucketEnd);
-        int prevKeyLen = unpackVal(r0Unshared);
-        pos = unpackPos(r0Unshared);
-        long r0ValueLen = readVarInt32(bodyBuf, pos, bucketEnd);
-        int r0ValLen = unpackVal(r0ValueLen);
-        int r0KeyPos = unpackPos(r0ValueLen);
-        if (prevKeyLen > bucketEnd - r0KeyPos) {
-            throw new ColdCorruptionException("block v2 restart key out of bounds");
-        }
-        int matchedPrefix = commonPrefixRegion(bodyBuf, r0KeyPos, prevKeyLen, targetKey, 0);
-        pos = skipEntryTail(bodyBuf, r0KeyPos + prevKeyLen, bucketEnd, r0ValLen);
+        int prevKeyLen = bestKeyLen;
+        int matchedPrefix = bestMatchedPrefix;
+        int pos = skipEntryTail(bodyBuf, bestKeyPos + bestKeyLen, bucketEnd, bestValLen);
 
         while (pos < bucketEnd) {
             long rShared = readVarInt32(bodyBuf, pos, bucketEnd);
@@ -862,31 +887,91 @@ public final class Block {
         boolean hasExpire = (flags & FLAG_HAS_EXPIRE) != 0;
         boolean sameCreateUpdate = (flags & FLAG_SAME_CREATE_UPDATE) != 0;
 
-        int nextPos = skipVarInt64(buf, pos, end);
-        long createTs = zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
-        pos = nextPos;
+        // 单趟内联解码 createTs（高频热路径免去二次扫描）
+        if (pos >= end) {
+            throw new ColdCorruptionException("truncated varint64");
+        }
+        long rawCreate;
+        byte c0 = buf.get(pos);
+        if (c0 >= 0) {
+            rawCreate = c0;
+            pos++;
+        } else {
+            rawCreate = c0 & 0x7FL;
+            pos++;
+            int shift = 7;
+            while (true) {
+                if (pos >= end) {
+                    throw new ColdCorruptionException("truncated varint64");
+                }
+                int b = Byte.toUnsignedInt(buf.get(pos++));
+                if (shift == 63) {
+                    if ((b & 0xFE) != 0) {
+                        throw new ColdCorruptionException("overlong varint64");
+                    }
+                    rawCreate |= (long) b << 63;
+                    break;
+                }
+                rawCreate |= (long) (b & 0x7F) << shift;
+                if ((b & 0x80) == 0) {
+                    break;
+                }
+                shift += 7;
+            }
+        }
+        long createTs = zigZagDecode(rawCreate);
 
         long updateTs;
         if (sameCreateUpdate) {
             updateTs = createTs;
         } else {
-            nextPos = skipVarInt64(buf, pos, end);
+            int nextPos = skipVarInt64(buf, pos, end);
             updateTs = createTs + zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
             pos = nextPos;
         }
 
         long expireTs;
         if (hasExpire) {
-            nextPos = skipVarInt64(buf, pos, end);
+            int nextPos = skipVarInt64(buf, pos, end);
             expireTs = zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
             pos = nextPos;
         } else {
             expireTs = -1L;
         }
 
-        nextPos = skipVarInt64(buf, pos, end);
-        long version = zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
-        pos = nextPos;
+        // 单趟内联解码 version（高频热路径免去二次扫描）
+        if (pos >= end) {
+            throw new ColdCorruptionException("truncated varint64");
+        }
+        long rawVersion;
+        byte v0 = buf.get(pos);
+        if (v0 >= 0) {
+            rawVersion = v0;
+            pos++;
+        } else {
+            rawVersion = v0 & 0x7FL;
+            pos++;
+            int shift = 7;
+            while (true) {
+                if (pos >= end) {
+                    throw new ColdCorruptionException("truncated varint64");
+                }
+                int b = Byte.toUnsignedInt(buf.get(pos++));
+                if (shift == 63) {
+                    if ((b & 0xFE) != 0) {
+                        throw new ColdCorruptionException("overlong varint64");
+                    }
+                    rawVersion |= (long) b << 63;
+                    break;
+                }
+                rawVersion |= (long) (b & 0x7F) << shift;
+                if ((b & 0x80) == 0) {
+                    break;
+                }
+                shift += 7;
+            }
+        }
+        long version = zigZagDecode(rawVersion);
 
         if (valueLen > end - pos) {
             throw new ColdCorruptionException("truncated block v2 entry value");
@@ -977,28 +1062,6 @@ public final class Block {
             throw new ColdCorruptionException("truncated block v2 entry value");
         }
         return pos + valueLen;
-    }
-
-    private static int compareRegionUnsigned(ByteBuffer buf, int offset, int length, byte[] target) {
-        int min = Math.min(length, target.length);
-        for (int i = 0; i < min; i++) {
-            int a = Byte.toUnsignedInt(buf.get(offset + i));
-            int b = Byte.toUnsignedInt(target[i]);
-            if (a != b) {
-                return Integer.compare(a, b);
-            }
-        }
-        return Integer.compare(length, target.length);
-    }
-
-    private static int commonPrefixRegion(
-            ByteBuffer buf, int offset, int length, byte[] target, int targetOffset) {
-        int max = Math.min(length, target.length - targetOffset);
-        int i = 0;
-        while (i < max && buf.get(offset + i) == target[targetOffset + i]) {
-            i++;
-        }
-        return i;
     }
 
     private static boolean regionEquals(ByteBuffer buffer, int offset, byte[] target) {
@@ -1135,11 +1198,26 @@ public final class Block {
     }
 
     private static int skipVarInt64(ByteBuffer buf, int pos, int end) {
+        if (pos < end && buf.get(pos) >= 0) {
+            return pos + 1;
+        }
+        if (pos + 10 <= end) {
+            for (int i = 0; i < 9; i++) {
+                if (buf.get(pos++) >= 0) {
+                    return pos;
+                }
+            }
+            int b = Byte.toUnsignedInt(buf.get(pos++));
+            if ((b & 0xFE) != 0) {
+                throw new ColdCorruptionException("overlong varint64");
+            }
+            return pos;
+        }
         for (int i = 0; i < 9; i++) {
             if (pos >= end) {
                 throw new ColdCorruptionException("truncated varint64");
             }
-            if ((buf.get(pos++) & 0x80) == 0) {
+            if (buf.get(pos++) >= 0) {
                 return pos;
             }
         }

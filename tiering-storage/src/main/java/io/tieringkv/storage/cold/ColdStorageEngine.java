@@ -154,9 +154,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     /** Compaction 是否正在执行（INFO 用，TD-097）。 */
     private final java.util.concurrent.atomic.AtomicBoolean compacting =
             new java.util.concurrent.atomic.AtomicBoolean();
-    /** 范围围栏剪枝跳过表计数（ADR-0396 Wave 10C 诊断计数）。 */
-    private final java.util.concurrent.atomic.AtomicLong rangePrunedTables =
-            new java.util.concurrent.atomic.AtomicLong();
+    /** 范围围栏剪枝跳过表计数（ADR-0396 Wave 10C / Wave 10D LongAdder 消除 64 线程缓存行乒乓）。 */
+    private final java.util.concurrent.atomic.LongAdder rangePrunedTables =
+            new java.util.concurrent.atomic.LongAdder();
     /** 合并回调（TD-096）：由上层接线到 StorageMetrics，避免冷层反向依赖 tiering。 */
     private volatile CompactionListener compactionListener;
 
@@ -312,7 +312,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         for (int i = slots.length - 1; i >= 0; i--) {
             TableSlot slot = slots[i];
             if (!inKeyRange(slot.meta, key)) {
-                rangePrunedTables.incrementAndGet();
+                rangePrunedTables.increment();
                 continue;
             }
             SSTableReader reader = slot.reader;
@@ -347,7 +347,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
     /** 诊断用：范围围栏剪枝累计跳过的 SSTable 表数。 */
     long rangePrunedTableCount() {
-        return rangePrunedTables.get();
+        return rangePrunedTables.sum();
     }
 
     @Override

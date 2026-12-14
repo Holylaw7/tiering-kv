@@ -9,7 +9,7 @@ import java.util.function.Function;
  * SSTable 落盘格式配置与一键回退开关（ADR-0397 Wave 10D）。
  *
  * <p>严格覆写优先级：
- * {@code 显式编程构造参数 > JVM -D 系统属性 > 环境变量 > YAML > 默认值 (v2 / lz4 / restart=16)}，
+ * {@code 显式编程构造参数 > JVM -D 系统属性 > 环境变量 > YAML > 默认值 (v2 / lz4 / restart=8)}，
  * 确保容器挂载默认 YAML 后注入 {@code TIERING_SSTABLE_FORMAT=v1} 或 {@code -Dtiering.sstable.format=v1}
  * 可无条件生效回退至 v1 写盘。
  */
@@ -29,7 +29,7 @@ public record SstableFormatOptions(
     public static final byte COMPRESSION_NONE = 0;
     public static final byte COMPRESSION_LZ4 = 1;
 
-    public static final int DEFAULT_RESTART_INTERVAL = 16;
+    public static final int DEFAULT_RESTART_INTERVAL = 8;
     public static final int MIN_RESTART_INTERVAL = 1;
     public static final int MAX_RESTART_INTERVAL = 255;
 
@@ -94,12 +94,12 @@ public record SstableFormatOptions(
         throw new IllegalArgumentException("unsupported sstable formatVersion: " + formatVersion);
     }
 
-    /** 解析全局默认（JVM -D > ENV > 默认 v2 / lz4 / 16）。 */
+    /** 解析全局默认（JVM -D > ENV > 默认 v2 / lz4 / 8）。 */
     public static SstableFormatOptions resolveDefault() {
         return resolveWithYaml(null, null, null);
     }
 
-    /** 解析配置（JVM -D > ENV > YAML > 默认 v2 / lz4 / 16）。 */
+    /** 解析配置（JVM -D > ENV > YAML > 默认 v2 / lz4 / 8）。 */
     public static SstableFormatOptions resolveWithYaml(
             Integer yamlVersion, String yamlCompression, Integer yamlRestartInterval) {
         return resolve(System::getProperty, System::getenv, yamlVersion, yamlCompression, yamlRestartInterval);
