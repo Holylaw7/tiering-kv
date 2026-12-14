@@ -1,6 +1,8 @@
 package io.tieringkv.storage.cold;
 
+import io.tieringkv.storage.cold.filter.BlockedBloomFilter;
 import io.tieringkv.storage.cold.filter.BloomFilter;
+import io.tieringkv.storage.cold.filter.KeyFilter;
 import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.wal.ChecksumValidator;
 
@@ -23,15 +25,18 @@ public final class SSTableWriter implements AutoCloseable {
 
     public static final int FOOTER_SIZE = 45;
     public static final int FOOTER_MAGIC = 0x544B5346; // "TKSF"
+    public static final byte FOOTER_VERSION_V1 = 1;
+    public static final byte FOOTER_VERSION_V2 = 2;
 
     private final long id;
     private final Path path;
     private final FileOutputStream rawOut;
     private final OutputStream out;
     private final int blockTargetBytes;
+    private final SstableFormatOptions formatOptions;
     private final List<BlockIndex.IndexEntry> index = new ArrayList<>();
     private final List<KeyValueEntry> blockBuffer = new ArrayList<>();
-    private final BloomFilter bloom;
+    private final KeyFilter bloom;
     private int blockBytes;
     private long offset;
     private long entryCount;
@@ -45,12 +50,25 @@ public final class SSTableWriter implements AutoCloseable {
             int expectedInsertions,
             double bitsPerKey,
             int blockTargetBytes) throws IOException {
+        this(directory, id, expectedInsertions, bitsPerKey, blockTargetBytes, SstableFormatOptions.v1());
+    }
+
+    public SSTableWriter(
+            Path directory,
+            long id,
+            int expectedInsertions,
+            double bitsPerKey,
+            int blockTargetBytes,
+            SstableFormatOptions formatOptions) throws IOException {
         this.id = id;
         this.path = directory.resolve(String.format("%08d.sst", id));
         this.rawOut = new FileOutputStream(path.toFile());
         this.out = new BufferedOutputStream(rawOut, 64 * 1024);
         this.blockTargetBytes = blockTargetBytes;
-        this.bloom = new BloomFilter(expectedInsertions, bitsPerKey);
+        this.formatOptions = formatOptions == null ? SstableFormatOptions.v1() : formatOptions;
+        this.bloom = this.formatOptions.bloomFormat() == KeyFilter.FORMAT_BLOCKED_BLOOM_V2
+                ? new BlockedBloomFilter(expectedInsertions, bitsPerKey)
+                : new BloomFilter(expectedInsertions, bitsPerKey);
     }
 
     public void writeEntry(KeyValueEntry entry) throws IOException {
@@ -86,7 +104,16 @@ public final class SSTableWriter implements AutoCloseable {
         long bloomOffset = offset;
         offset += bloomBytes.length;
 
-        out.write(encodeFooter(indexOffset, indexBytes.length, bloomOffset, bloomBytes.length));
+        byte[] footerBytes = formatOptions.formatVersion() == SstableFormatOptions.FORMAT_V2
+                ? encodeFooterV2(
+                        indexOffset, indexBytes.length,
+                        bloomOffset, bloomBytes.length,
+                        formatOptions.bloomFormat(),
+                        formatOptions.blockFormat(),
+                        formatOptions.compression(),
+                        (byte) 0)
+                : encodeFooter(indexOffset, indexBytes.length, bloomOffset, bloomBytes.length);
+        out.write(footerBytes);
         offset += FOOTER_SIZE;
         out.flush();
         // 先 fsync SSTable 数据与元数据，再允许上层 Manifest.write 落盘，消除掉电 0 字节表窗口（v6.5.1 P1-03）
@@ -133,7 +160,7 @@ public final class SSTableWriter implements AutoCloseable {
     public static byte[] encodeFooter(long indexOffset, int indexSize, long bloomOffset, int bloomSize) {
         ByteBuffer buffer = ByteBuffer.allocate(FOOTER_SIZE).order(ByteOrder.BIG_ENDIAN);
         buffer.putInt(FOOTER_MAGIC);
-        buffer.put((byte) 1);
+        buffer.put(FOOTER_VERSION_V1);
         buffer.putLong(indexOffset);
         buffer.putLong(indexSize);
         buffer.putLong(bloomOffset);
@@ -143,28 +170,118 @@ public final class SSTableWriter implements AutoCloseable {
         return buffer.array();
     }
 
+    /**
+     * 定长 45B Footer v2（ADR-0397 Wave 10D）：复用 {@code indexSize}/{@code bloomSize} 高 4 字节，
+     * 自描述 {@code bloomFormat} / {@code blockFormat} / {@code compression} / {@code flags} / {@code reserved}。
+     */
+    public static byte[] encodeFooterV2(
+            long indexOffset,
+            int indexSize,
+            long bloomOffset,
+            int bloomSize,
+            byte bloomFormat,
+            byte blockFormat,
+            byte compression,
+            byte flags) {
+        if (indexOffset < 0L || indexSize < 0 || bloomOffset < 0L || bloomSize < 0) {
+            throw new IllegalArgumentException("negative footer offset or size");
+        }
+        ByteBuffer buffer = ByteBuffer.allocate(FOOTER_SIZE).order(ByteOrder.BIG_ENDIAN);
+        buffer.putInt(FOOTER_MAGIC);
+        buffer.put(FOOTER_VERSION_V2);
+        buffer.putLong(indexOffset);
+        buffer.putInt(indexSize);
+        buffer.put(bloomFormat);
+        buffer.put(blockFormat);
+        buffer.put(compression);
+        buffer.put(flags);
+        buffer.putLong(bloomOffset);
+        buffer.putInt(bloomSize);
+        buffer.putInt(0); // reserved
+        long crc = ChecksumValidator.crc32c(buffer.array(), 0, buffer.position());
+        buffer.putLong(crc);
+        return buffer.array();
+    }
+
     public static FooterInfo decodeFooter(byte[] footer) {
-        if (footer.length != FOOTER_SIZE) {
+        if (footer == null || footer.length != FOOTER_SIZE) {
             throw new ColdCorruptionException("bad footer size");
         }
         ByteBuffer buffer = ByteBuffer.wrap(footer).order(ByteOrder.BIG_ENDIAN);
         if (buffer.getInt() != FOOTER_MAGIC) {
             throw new ColdCorruptionException("bad footer magic");
         }
-        if (buffer.get() != 1) {
-            throw new ColdCorruptionException("bad footer version");
-        }
-        long indexOffset = buffer.getLong();
-        long indexSize = buffer.getLong();
-        long bloomOffset = buffer.getLong();
-        long bloomSize = buffer.getLong();
-        long expected = buffer.getLong();
-        if (!ChecksumValidator.matches(footer, 0, FOOTER_SIZE - 8, expected)) {
+        byte version = buffer.get();
+        long expectedCrc = ByteBuffer.wrap(footer, FOOTER_SIZE - 8, 8).order(ByteOrder.BIG_ENDIAN).getLong();
+        if (!ChecksumValidator.matches(footer, 0, FOOTER_SIZE - 8, expectedCrc)) {
             throw new ColdCorruptionException("footer checksum mismatch");
         }
-        return new FooterInfo(indexOffset, indexSize, bloomOffset, bloomSize);
+        if (version == FOOTER_VERSION_V1) {
+            long indexOffset = buffer.getLong();
+            long indexSize = buffer.getLong();
+            long bloomOffset = buffer.getLong();
+            long bloomSize = buffer.getLong();
+            if (indexOffset < 0L || indexSize < 0L || indexSize > Integer.MAX_VALUE
+                    || bloomOffset < 0L || bloomSize < 0L || bloomSize > Integer.MAX_VALUE) {
+                throw new ColdCorruptionException("invalid footer v1 bounds");
+            }
+            return new FooterInfo(
+                    FOOTER_VERSION_V1,
+                    indexOffset, indexSize, bloomOffset, bloomSize,
+                    KeyFilter.FORMAT_BLOOM_V1, SstableFormatOptions.BLOCK_FORMAT_V1,
+                    SstableFormatOptions.COMPRESSION_NONE, (byte) 0);
+        }
+        if (version == FOOTER_VERSION_V2) {
+            long indexOffset = buffer.getLong();
+            int indexSize = buffer.getInt();
+            byte bloomFormat = buffer.get();
+            byte blockFormat = buffer.get();
+            byte compression = buffer.get();
+            byte flags = buffer.get();
+            long bloomOffset = buffer.getLong();
+            int bloomSize = buffer.getInt();
+            int reserved = buffer.getInt();
+            if (indexOffset < 0L || indexSize < 0 || bloomOffset < 0L || bloomSize < 0) {
+                throw new ColdCorruptionException("invalid footer v2 bounds");
+            }
+            if (bloomFormat != KeyFilter.FORMAT_BLOOM_V1 && bloomFormat != KeyFilter.FORMAT_BLOCKED_BLOOM_V2) {
+                throw new ColdCorruptionException("unsupported footer v2 bloomFormat: " + bloomFormat);
+            }
+            if (blockFormat != SstableFormatOptions.BLOCK_FORMAT_V1
+                    && blockFormat != SstableFormatOptions.BLOCK_FORMAT_V2) {
+                throw new ColdCorruptionException("unsupported footer v2 blockFormat: " + blockFormat);
+            }
+            if (compression != SstableFormatOptions.COMPRESSION_NONE
+                    && compression != SstableFormatOptions.COMPRESSION_LZ4) {
+                throw new ColdCorruptionException("unsupported footer v2 compression: " + compression);
+            }
+            if (flags != 0 || reserved != 0) {
+                throw new ColdCorruptionException(
+                        "unsupported footer v2 extension bits: flags=" + flags + " reserved=" + reserved);
+            }
+            return new FooterInfo(
+                    FOOTER_VERSION_V2,
+                    indexOffset, indexSize, bloomOffset, bloomSize,
+                    bloomFormat, blockFormat, compression, flags);
+        }
+        throw new ColdCorruptionException("bad footer version: " + version);
     }
 
-    public record FooterInfo(long indexOffset, long indexSize, long bloomOffset, long bloomSize) {
+    public record FooterInfo(
+            int version,
+            long indexOffset,
+            long indexSize,
+            long bloomOffset,
+            long bloomSize,
+            byte bloomFormat,
+            byte blockFormat,
+            byte compression,
+            byte flags) {
+
+        public FooterInfo(long indexOffset, long indexSize, long bloomOffset, long bloomSize) {
+            this(FOOTER_VERSION_V1, indexOffset, indexSize, bloomOffset, bloomSize,
+                    KeyFilter.FORMAT_BLOOM_V1, SstableFormatOptions.BLOCK_FORMAT_V1,
+                    SstableFormatOptions.COMPRESSION_NONE, (byte) 0);
+        }
     }
 }

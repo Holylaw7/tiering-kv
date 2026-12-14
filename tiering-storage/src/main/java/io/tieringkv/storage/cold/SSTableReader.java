@@ -1,6 +1,6 @@
 package io.tieringkv.storage.cold;
 
-import io.tieringkv.storage.cold.filter.BloomFilter;
+import io.tieringkv.storage.cold.filter.KeyFilter;
 import io.tieringkv.storage.memory.KeyValueEntry;
 
 import java.io.IOException;
@@ -20,15 +20,18 @@ public class SSTableReader implements AutoCloseable {
     private final SSTableMeta meta;
     private final FileChannel channel;
     private final BlockIndex index;
-    private final BloomFilter bloom;
+    private final KeyFilter bloom;
+    private final SSTableWriter.FooterInfo footerInfo;
 
     protected SSTableReader(Path path, SSTableMeta meta, FileChannel channel,
-                            BlockIndex index, BloomFilter bloom) {
+                            BlockIndex index, KeyFilter bloom,
+                            SSTableWriter.FooterInfo footerInfo) {
         this.path = path;
         this.meta = meta;
         this.channel = channel;
         this.index = index;
         this.bloom = bloom;
+        this.footerInfo = footerInfo;
     }
 
     public static SSTableReader open(SSTableMeta meta, Path directory) throws IOException {
@@ -43,14 +46,33 @@ public class SSTableReader implements AutoCloseable {
             byte[] footer = readFully(channel, fileSize - SSTableWriter.FOOTER_SIZE,
                     SSTableWriter.FOOTER_SIZE);
             SSTableWriter.FooterInfo footerInfo = SSTableWriter.decodeFooter(footer);
+            validateFooterBounds(footerInfo, fileSize);
             byte[] indexBytes = readFully(channel, footerInfo.indexOffset(), (int) footerInfo.indexSize());
             byte[] bloomBytes = readFully(channel, footerInfo.bloomOffset(), (int) footerInfo.bloomSize());
             return new SSTableReader(path, meta, channel,
-                    BlockIndex.decode(indexBytes), BloomFilter.deserialize(bloomBytes));
+                    BlockIndex.decode(indexBytes),
+                    KeyFilter.deserialize(footerInfo.bloomFormat(), bloomBytes),
+                    footerInfo);
         } catch (Exception e) {
             channel.close();
             throw e;
         }
+    }
+
+    /** 统一校验 Footer 指向的 Index / Bloom 区间在合法数据域 [0, fileSize - FOOTER_SIZE] 内（防溢出与越界）。 */
+    public static void validateFooterBounds(SSTableWriter.FooterInfo info, long fileSize) {
+        long dataEnd = fileSize - SSTableWriter.FOOTER_SIZE;
+        if (dataEnd < 0L
+                || info.indexOffset() < 0L || info.indexSize() < 0L
+                || info.indexOffset() > dataEnd || info.indexSize() > dataEnd - info.indexOffset()
+                || info.bloomOffset() < 0L || info.bloomSize() < 0L
+                || info.bloomOffset() > dataEnd || info.bloomSize() > dataEnd - info.bloomOffset()) {
+            throw new ColdCorruptionException("footer region out of file bounds: fileSize=" + fileSize);
+        }
+    }
+
+    public SSTableWriter.FooterInfo footerInfo() {
+        return footerInfo;
     }
 
     public KeyValueEntry get(byte[] key) throws IOException {

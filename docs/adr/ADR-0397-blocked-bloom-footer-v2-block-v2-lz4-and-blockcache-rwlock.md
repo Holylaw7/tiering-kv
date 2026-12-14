@@ -113,15 +113,15 @@ Offset  Len   Field
   - 每块 = **64 字节 = 512 bit = 8 个连续 `long`**；
   - `numBlocks = Math.max(1, (int) Math.ceil(expectedInsertions * bitsPerKey / 512.0))`；
   - `long[] words = new long[numBlocks * 8]`；
-  - `hashCount = Math.max(1, Math.min(14, (int) Math.round(bitsPerKey * LN2) - (bitsPerKey >= 9.0 && bitsPerKey <= 11.0 ? 1 : 0)))`（在 `10.0–10.5 bpk` 下精确取最优点 **`k = 6`**，在 `12 bpk` 下取 `k = 7`）。
-- **单 Pass 128-bit 哈希 + 零乘法 9-bit 位切片探测**：
-  - 使用标准 JDK `MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN)` 每次读取 8 字节（零 Unsafe、零依赖），执行一趟 MurmurHash3-x64-128 风格混合，输出独立 128-bit `(h1, h2)`；
+  - `hashCount = Math.max(1, Math.min(14, (int) Math.floor(bitsPerKey * 0.62)))`（在 `10.0–11.0 bpk` 下精确取最优点 **`k = 6`**，在 `12 bpk` 下取 `k = 7`）。
+- **单 Pass 8B 字宽哈希 + 零乘法 9-bit 位切片探测**：
+  - 使用标准 JDK `MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN)` 每次读取 8 字节（零 Unsafe、零依赖），输出 64-bit 全雪崩 `h1` 并由 `fmix64(h1 ^ 0x9e3779b97f4a7c15L)` 派生 `h2`；
   - 缓存行定位（FastRange 零除法）：`int blockIdx = (int) (((h1 >>> 32) * numBlocks) >>> 32); int base = blockIdx << 3;`
-  - 块内 `k` 次位探测：每 7 次探测从 64-bit `state = h2` 直接右移提取 7 组互不重叠的 9-bit 位置 `bit = (int) (state & 511L)`（`state >>>= 9`；若 `k > 7`，每 7 步用 `splitmix64(state ^ h1)` 刷新状态），测试 `words[base + (bit >>> 6)] & (1L << (bit & 63))`；首次遇 0 立即短路返回 `false`，所有探测均命中同一 64B 缓存行。
-- **序列化格式（`"TKBF"` v2 + CRC32C）**：
+  - 块内 `k` 次位探测：每 7 次探测从 64-bit `state = h2` 直接右移提取 7 组互不重叠的 9-bit 位置 `bit = (int) (state & 511L)`（`state >>>= 9`；若 `k > 7`，每 7 步用 `fmix64(state ^ h1)` 刷新状态），测试 `words[base + (bit >>> 6)] & (1L << (bit & 63))`；首次遇 0 立即短路返回 `false`，所有探测均命中同一 64B 缓存行。
+- **序列化格式（`"TKBF"` v2 + 全载荷连续 CRC32C）**：
   ```text
-  [MAGIC "TKBF" 4B (0x544B4246)][VERSION = 2 (1B)][HASH_COUNT (1B)][RESERVED = 0 (2B)]
-  [NUM_BLOCKS (4B)][CRC32C (8B, 覆盖 [12..end))][WORDS: numBlocks * 8 * 8B (Big-Endian)]
+  [MAGIC "TKBF" 4B (0x544B4246)][VERSION = 2 (1B)][CRC32C (8B, 覆盖 [13..end))]
+  [HASH_COUNT (1B)][RESERVED = 0 (2B)][NUM_BLOCKS (4B)][WORDS: numBlocks * 8 * 8B (Big-Endian)]
   ```
   - 头部固定 `20 B`；反序列化校验魔数、版本、长度精确等于 `20 + numBlocks * 64L` 与 `CRC32C`，并拒绝 `numBlocks <= 0` 或 `hashCount <= 0`。
 

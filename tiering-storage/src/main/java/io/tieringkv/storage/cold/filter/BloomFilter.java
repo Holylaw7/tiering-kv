@@ -1,5 +1,7 @@
 package io.tieringkv.storage.cold.filter;
 
+import io.tieringkv.storage.cold.ColdCorruptionException;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -9,7 +11,7 @@ import java.util.Arrays;
  * 以无符号高位乘法 {@code ((h >>> 32) * bitCount) >>> 32} 替代每次探测的 64 位整数除法；
  * bits-per-key=10 时 FPR &lt; 1%，序列化格式 100% 保持不变。
  */
-public final class BloomFilter {
+public final class BloomFilter implements KeyFilter {
 
     private static final double LN2 = Math.log(2);
 
@@ -33,6 +35,7 @@ public final class BloomFilter {
         this.hashCount = hashCount;
     }
 
+    @Override
     public void put(byte[] key) {
         long h1 = fnv1a64(key);
         long h2 = splitmix64(h1);
@@ -44,6 +47,7 @@ public final class BloomFilter {
         }
     }
 
+    @Override
     public boolean mightContain(byte[] key) {
         long h1 = fnv1a64(key);
         long h2 = splitmix64(h1);
@@ -59,6 +63,7 @@ public final class BloomFilter {
     }
 
     /** 序列化：[BIT_COUNT 4B][HASH_COUNT 4B][BITS]。 */
+    @Override
     public byte[] serialize() {
         ByteBuffer buffer = ByteBuffer.allocate(8 + bits.length * 8).order(ByteOrder.BIG_ENDIAN);
         buffer.putInt(bitCount);
@@ -70,14 +75,31 @@ public final class BloomFilter {
     }
 
     public static BloomFilter deserialize(byte[] data) {
+        if (data == null || data.length < 8) {
+            throw new ColdCorruptionException("bloom v1 too short");
+        }
         ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
         int bitCount = buffer.getInt();
         int hashCount = buffer.getInt();
-        long[] bits = new long[(bitCount + 63) / 64];
+        if (bitCount <= 0 || hashCount <= 0) {
+            throw new ColdCorruptionException("invalid bloom v1 metadata");
+        }
+        int wordCount = (int) (((long) bitCount + 63L) / 64L);
+        long expectedLen = 8L + (long) wordCount * Long.BYTES;
+        if (data.length != expectedLen) {
+            throw new ColdCorruptionException("bloom v1 length mismatch: expected="
+                    + expectedLen + " actual=" + data.length);
+        }
+        long[] bits = new long[wordCount];
         for (int i = 0; i < bits.length; i++) {
             bits[i] = buffer.getLong();
         }
         return new BloomFilter(bits, bitCount, hashCount);
+    }
+
+    @Override
+    public byte formatId() {
+        return FORMAT_BLOOM_V1;
     }
 
     public int hashCount() {
