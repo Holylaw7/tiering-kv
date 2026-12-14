@@ -17,50 +17,83 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /**
- * 全局事务元数据服务（ADR-0084）：命令经 Raft 提案 + 本地日志兜底，
- * 状态机可恢复，Coordinator 崩溃后可续跑。
+ * 全局事务元数据服务（ADR-0084 + ADR-0350 + Wave 10E ADR-0398）：
+ * 命令经 Raft 提案 + 本地日志严格 WAL-before-Apply（先 {@code fdatasync} 再改内存状态），
+ * 全链路使用 {@link ReentrantLock} 零虚拟线程钉死，支持 Presumed Abort 原子提交决策、
+ * 过期孤儿锁原子中止墓碑（防迟到 {@code DECIDE_COMMIT} 脑裂）与批量异步 Finalize。
  */
 public final class TransactionMetadataService implements AutoCloseable {
 
     private static final int INITIAL_WRITE_BUFFER_BYTES = 16 * 1024;
     private static final int MAX_RETAINED_WRITE_BUFFER_BYTES = 256 * 1024;
+    private static final int TXN_STRIPE_COUNT = 256;
 
-    private final java.util.function.Function<byte[], CompletableFuture<Long>>
-            proposer;
+    private final Function<byte[], CompletableFuture<Long>> proposer;
+    private final Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender;
+    private final BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender;
     private final TransactionMetadataState state = new TransactionMetadataState();
     private final Path logPath;
     private final FileChannel channel;
-    private final Object ioLock = new Object();
+    private final ReentrantLock ioLock = new ReentrantLock();
     private ByteBuffer writeBuffer = ByteBuffer.allocate(INITIAL_WRITE_BUFFER_BYTES);
-    private final Object commitQueueLock = new Object();
+    private final ReentrantLock commitQueueLock = new ReentrantLock();
+    private final Condition commitDoneCondition = commitQueueLock.newCondition();
     private final ArrayDeque<LogAppendTicket> pendingAppends = new ArrayDeque<>();
+    private final ReentrantLock[] txnStripes = createTxnStripes();
     private boolean flushing;
     private volatile boolean closed;
 
     private static final class LogAppendTicket {
-        final byte[] payload;
+        final byte[][] frames;
         boolean done;
         Throwable error;
 
-        LogAppendTicket(byte[] payload) {
-            this.payload = payload;
+        LogAppendTicket(byte[][] frames) {
+            this.frames = frames;
         }
     }
 
-    public TransactionMetadataService(
-            java.util.function.Function<byte[], CompletableFuture<Long>>
-                    proposer) throws IOException {
-        this(proposer, null);
+    private static ReentrantLock[] createTxnStripes() {
+        ReentrantLock[] stripes = new ReentrantLock[TXN_STRIPE_COUNT];
+        for (int i = 0; i < stripes.length; i++) {
+            stripes[i] = new ReentrantLock();
+        }
+        return stripes;
+    }
+
+    private ReentrantLock txnStripe(String txnId) {
+        int hash = txnId == null ? 0 : txnId.hashCode();
+        return txnStripes[(hash & 0x7fffffff) & (TXN_STRIPE_COUNT - 1)];
     }
 
     public TransactionMetadataService(
-            java.util.function.Function<byte[], CompletableFuture<Long>>
-                    proposer,
+            Function<byte[], CompletableFuture<Long>> proposer) throws IOException {
+        this(proposer, null, null, null);
+    }
+
+    public TransactionMetadataService(
+            Function<byte[], CompletableFuture<Long>> proposer,
             Path logPath) throws IOException {
+        this(proposer, logPath, null, null);
+    }
+
+    public TransactionMetadataService(
+            Function<byte[], CompletableFuture<Long>> proposer,
+            Path logPath,
+            Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender,
+            BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender)
+            throws IOException {
         this.proposer = proposer;
         this.logPath = logPath;
+        this.commitBatchSender = commitBatchSender;
+        this.remoteQuerySender = remoteQuerySender;
         if (logPath == null) {
             this.channel = null;
         } else {
@@ -107,8 +140,57 @@ public final class TransactionMetadataService implements AutoCloseable {
         return propose(TxnMetaCommand.prepare(txnId, commitTS));
     }
 
+    /**
+     * Presumed Abort 原子提交决策（Wave 10E / ADR-0398）：
+     * 单次提案持久化完整 {@code primary / startTS / commitTS / regionMutations}，跳过 {@code REGISTER}。
+     */
+    public CompletableFuture<Void> decideCommit(
+            String txnId, byte[] primary, long startTS, long commitTS,
+            Map<String, List<TxnMessages.Mutation>> regionMutations) {
+        return propose(TxnMetaCommand.decideCommit(
+                txnId, primary, startTS, commitTS, regionMutations));
+    }
+
     public CompletableFuture<Void> commit(String txnId, long commitTS) {
         return propose(TxnMetaCommand.commit(txnId, commitTS));
+    }
+
+    /** 批量异步 Finalize 提交（Wave 10E / ADR-0398）：远端合批 RPC 或本地单次 GroupCommit 落盘。 */
+    public CompletableFuture<Void> commitBatch(List<TxnMetaCodec.CommitBatchEntry> batch) {
+        if (batch == null || batch.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (commitBatchSender != null) {
+            return commitBatchSender.apply(batch).thenRun(() -> {
+                long idx = System.currentTimeMillis();
+                for (int i = 0; i < batch.size(); i++) {
+                    TxnMetaCodec.CommitBatchEntry e = batch.get(i);
+                    ReentrantLock lock = txnStripe(e.txnId());
+                    lock.lock();
+                    try {
+                        state.apply(TxnMetaCommand.commit(e.txnId(), e.commitTS())
+                                .withDecisionIndex(idx));
+                    } finally {
+                        lock.unlock();
+                    }
+                }
+            });
+        }
+        applyLocalCommitBatch(batch);
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * 权威查询事务元数据状态（Wave 10E / ADR-0398 红线 1）：
+     * {@code abortIfUnknown=true} 时，若权威节点上该事务为 {@code UNKNOWN}，则先原子落盘
+     * {@code ROLLED_BACK} 墓碑再返回 {@code ROLLED_BACK}，严防迟到 {@code DECIDE_COMMIT} 脑裂。
+     */
+    public CompletableFuture<TxnMetaEntry> queryStatus(String txnId, boolean abortIfUnknown) {
+        if (remoteQuerySender != null) {
+            return remoteQuerySender.apply(txnId, abortIfUnknown);
+        }
+        return CompletableFuture.completedFuture(
+                queryOrAbortUnknownLocal(txnId, abortIfUnknown));
     }
 
     public CompletableFuture<Void> rollback(String txnId) {
@@ -130,21 +212,124 @@ public final class TransactionMetadataService implements AutoCloseable {
     }
 
     private CompletableFuture<Void> propose(TxnMetaCommand command) {
+        validateNotAbortedIfCommitPath(command);
         byte[] payload = TxnMetaCodec.encode(command);
-        // ADR-0087：Raft-first —— 提案成功（拿到 decisionIndex）后才 apply
-        // 状态并追加本地镜像；失败不产生任何本地状态（无幻影）。
+        // ADR-0087 + ADR-0350 + ADR-0398：Raft-first + 严格 WAL-before-Apply（先落盘再改内存状态）
         return proposer.apply(payload).thenAccept(index -> {
             TxnMetaCommand indexed = command.withDecisionIndex(index);
-            state.apply(indexed);
-            appendLog(TxnMetaCodec.encode(indexed));
+            ReentrantLock lock = txnStripe(command.txnId());
+            lock.lock();
+            try {
+                validateNotAbortedIfCommitPath(indexed);
+                appendLog(TxnMetaCodec.encode(indexed));
+                state.apply(indexed);
+            } finally {
+                lock.unlock();
+            }
         });
     }
 
-    /** 直接应用远端元数据命令（ADR-0093：MetadataRuntime 侧）。 */
+    /**
+     * 直接应用远端元数据命令（ADR-0093 + ADR-0350 + ADR-0398 红线 1 & 3）：
+     * 按 {@code txnId} 分条串行校验，严格先 {@code appendLog}（{@code fdatasync}）落盘，
+     * 成功后才更新内存 {@link TransactionMetadataState}，磁盘故障下零幽灵状态。
+     */
     public void applyLocal(TxnMetaCommand command) {
-        state.apply(command.withDecisionIndex(
-                System.currentTimeMillis()));
-        appendLog(TxnMetaCodec.encode(command));
+        ReentrantLock lock = txnStripe(command.txnId());
+        lock.lock();
+        try {
+            validateNotAbortedIfCommitPath(command);
+            TxnMetaCommand indexed = command.withDecisionIndex(System.currentTimeMillis());
+            appendLog(TxnMetaCodec.encode(indexed));
+            state.apply(indexed);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * 批量应用异步 Finalize {@code COMMIT}（Wave 10E / ADR-0398 红线 3 & 4）：
+     * 全部条目合并为单次 {@code appendLogBatch} 进入既有 GroupCommit {@code fdatasync}，
+     * 落盘成功后批量推进内存终态并触发有界淘汰，全链路零 {@code synchronized}。
+     */
+    public void applyLocalCommitBatch(List<TxnMetaCodec.CommitBatchEntry> batch) {
+        if (batch == null || batch.isEmpty()) {
+            return;
+        }
+        long decisionIdx = System.currentTimeMillis();
+        int n = batch.size();
+        TxnMetaCommand[] commands = new TxnMetaCommand[n];
+        byte[][] frames = new byte[n][];
+        for (int i = 0; i < n; i++) {
+            TxnMetaCodec.CommitBatchEntry entry = batch.get(i);
+            TxnMetaCommand cmd = TxnMetaCommand.commit(entry.txnId(), entry.commitTS())
+                    .withDecisionIndex(decisionIdx);
+            commands[i] = cmd;
+            frames[i] = TxnMetaCodec.encode(cmd);
+        }
+        appendLogBatch(frames);
+        for (int i = 0; i < n; i++) {
+            TxnMetaCommand cmd = commands[i];
+            ReentrantLock lock = txnStripe(cmd.txnId());
+            lock.lock();
+            try {
+                state.apply(cmd);
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    /**
+     * 权威元数据查询与过期孤儿锁原子中止墓碑落盘（Wave 10E / ADR-0398 红线 1）：
+     * {@code abortIfUnknown=true} 且事务未知时，在同一 {@code txnStripe} 锁内先持久化
+     * {@code ROLLED_BACK} 墓碑再返回，与迟到 {@code DECIDE_COMMIT} 严格线性化，绝不脑裂。
+     */
+    public TxnMetaEntry queryOrAbortUnknownLocal(String txnId, boolean abortIfUnknown) {
+        if (!abortIfUnknown) {
+            TxnMetaEntry existing = state.get(txnId);
+            if (existing != null) {
+                return existing;
+            }
+            if (state.isAborted(txnId)) {
+                return abortedEntry(txnId);
+            }
+            return null;
+        }
+        ReentrantLock lock = txnStripe(txnId);
+        lock.lock();
+        try {
+            TxnMetaEntry existing = state.get(txnId);
+            if (existing != null) {
+                return existing;
+            }
+            if (state.isAborted(txnId)) {
+                return abortedEntry(txnId);
+            }
+            TxnMetaCommand tombstone = TxnMetaCommand.abortTombstone(txnId)
+                    .withDecisionIndex(System.currentTimeMillis());
+            appendLog(TxnMetaCodec.encode(tombstone));
+            state.apply(tombstone);
+            TxnMetaEntry created = state.get(txnId);
+            return created != null ? created : abortedEntry(txnId);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void validateNotAbortedIfCommitPath(TxnMetaCommand command) {
+        if (command.type() == TxnMetaCommand.Type.PREPARE
+                || (command.type() == TxnMetaCommand.Type.REGISTER
+                && !TxnMetaEntry.State.ROLLED_BACK.name().equals(command.lifecycleState()))) {
+            if (state.isAborted(command.txnId())) {
+                throw new IllegalStateException("txn already aborted: " + command.txnId());
+            }
+        }
+    }
+
+    private static TxnMetaEntry abortedEntry(String txnId) {
+        return new TxnMetaEntry(txnId, new byte[0], 0L, 0L, -1L,
+                TxnMetaEntry.State.ROLLED_BACK, Map.of());
     }
 
     /** 从 Raft 已应用命令重建状态（ADR-0087）：索引=命令在日志中的位置。 */
@@ -175,17 +360,22 @@ public final class TransactionMetadataService implements AutoCloseable {
         }
     }
 
-    /**
-     * Leader-Follower Group Commit（ADR-0350 + v7.0.1 + ADR-0394）：
-     * 并发写入合并为单次 {@code FileChannel.write + force(false)}（{@code fdatasync}），
-     * 写盘失败时截断回滚半帧并严格向整批调用方传播异常，严守“返回即落盘、ENOSPC 真实失败不静默”语义。
-     */
     private void appendLog(byte[] payload) {
-        if (channel == null) {
+        appendLogBatch(new byte[][]{payload});
+    }
+
+    /**
+     * Leader-Follower Group Commit（ADR-0350 + v7.0.1 + ADR-0394 + Wave 10E ADR-0398）：
+     * 全程使用 {@link ReentrantLock} + {@link Condition}（零虚拟线程钉死），并发单帧与合批帧合并为单次
+     * {@code FileChannel.write + force(false)}（{@code fdatasync}），写盘失败截断回滚半帧并向整批严格传播异常。
+     */
+    private void appendLogBatch(byte[][] frames) {
+        if (channel == null || frames.length == 0) {
             return;
         }
-        LogAppendTicket ticket = new LogAppendTicket(payload);
-        synchronized (commitQueueLock) {
+        LogAppendTicket ticket = new LogAppendTicket(frames);
+        commitQueueLock.lock();
+        try {
             if (closed) {
                 throw new IllegalStateException("metadata log append failed",
                         new IOException("metadata log is closed"));
@@ -193,7 +383,7 @@ public final class TransactionMetadataService implements AutoCloseable {
             pendingAppends.addLast(ticket);
             while (!ticket.done && flushing) {
                 try {
-                    commitQueueLock.wait();
+                    commitDoneCondition.await();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new IllegalStateException("metadata log append interrupted", e);
@@ -204,27 +394,39 @@ public final class TransactionMetadataService implements AutoCloseable {
                 return;
             }
             flushing = true;
+        } finally {
+            commitQueueLock.unlock();
         }
         List<LogAppendTicket> batch;
-        synchronized (commitQueueLock) {
+        commitQueueLock.lock();
+        try {
             batch = new ArrayList<>(pendingAppends.size());
             while (!pendingAppends.isEmpty()) {
                 batch.add(pendingAppends.pollFirst());
             }
+        } finally {
+            commitQueueLock.unlock();
         }
         Throwable failure = null;
         try {
-            synchronized (ioLock) {
+            ioLock.lock();
+            try {
                 int totalBytes = 0;
                 for (int i = 0; i < batch.size(); i++) {
-                    totalBytes += 4 + batch.get(i).payload.length;
+                    byte[][] ticketFrames = batch.get(i).frames;
+                    for (int j = 0; j < ticketFrames.length; j++) {
+                        totalBytes += 4 + ticketFrames[j].length;
+                    }
                 }
                 ByteBuffer buf = ensureWriteBuffer(totalBytes);
                 buf.clear();
                 for (int i = 0; i < batch.size(); i++) {
-                    byte[] p = batch.get(i).payload;
-                    buf.putInt(p.length);
-                    buf.put(p);
+                    byte[][] ticketFrames = batch.get(i).frames;
+                    for (int j = 0; j < ticketFrames.length; j++) {
+                        byte[] p = ticketFrames[j];
+                        buf.putInt(p.length);
+                        buf.put(p);
+                    }
                 }
                 buf.flip();
                 long prevPos = channel.position();
@@ -232,8 +434,7 @@ public final class TransactionMetadataService implements AutoCloseable {
                     while (buf.hasRemaining()) {
                         channel.write(buf);
                     }
-                    // ADR-0350 + ADR-0394：fdatasync 强制落盘，避免 ext4 delayed allocation 静默吞 ENOSPC，
-                    // 同时跳过无关元数据（如 mtime）刷盘。
+                    // ADR-0350 + ADR-0394：fdatasync 强制落盘，避免 ext4 delayed allocation 静默吞 ENOSPC
                     channel.force(false);
                 } catch (IOException io) {
                     rollbackPartialWrite(prevPos);
@@ -243,18 +444,23 @@ public final class TransactionMetadataService implements AutoCloseable {
                         writeBuffer = ByteBuffer.allocate(INITIAL_WRITE_BUFFER_BYTES);
                     }
                 }
+            } finally {
+                ioLock.unlock();
             }
         } catch (Throwable t) {
             failure = t;
         } finally {
-            synchronized (commitQueueLock) {
+            commitQueueLock.lock();
+            try {
                 for (int i = 0; i < batch.size(); i++) {
                     LogAppendTicket t = batch.get(i);
                     t.error = failure;
                     t.done = true;
                 }
                 flushing = false;
-                commitQueueLock.notifyAll();
+                commitDoneCondition.signalAll();
+            } finally {
+                commitQueueLock.unlock();
             }
         }
         rethrowIfFailed(failure);
@@ -322,20 +528,24 @@ public final class TransactionMetadataService implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        synchronized (commitQueueLock) {
+        commitQueueLock.lock();
+        try {
             closed = true;
             while (flushing || !pendingAppends.isEmpty()) {
                 try {
-                    commitQueueLock.wait(50L);
+                    commitDoneCondition.await(50L, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
                 }
             }
-            commitQueueLock.notifyAll();
+            commitDoneCondition.signalAll();
+        } finally {
+            commitQueueLock.unlock();
         }
         if (channel != null) {
-            synchronized (ioLock) {
+            ioLock.lock();
+            try {
                 try {
                     if (channel.isOpen()) {
                         channel.force(true);
@@ -343,6 +553,8 @@ public final class TransactionMetadataService implements AutoCloseable {
                 } finally {
                     channel.close();
                 }
+            } finally {
+                ioLock.unlock();
             }
         }
     }

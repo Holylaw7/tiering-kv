@@ -8,6 +8,7 @@ import io.tieringkv.mvcc.HybridLogicalClock;
 import io.tieringkv.storage.archive.ArchiveStore;
 import io.tieringkv.transaction.metadata.TxnMetaCodec;
 import io.tieringkv.transaction.metadata.TxnMetaCommand;
+import io.tieringkv.transaction.metadata.TxnMetaEntry;
 import io.tieringkv.transaction.metadata.TransactionMetadataService;
 import io.tieringkv.transaction.rpc.TxnMessages;
 import io.tieringkv.transaction.rpc.TxnRpcCodec;
@@ -115,9 +116,27 @@ public final class MetadataRuntime {
                                             "metadata decision flush failed: " + ex.getMessage())));
                         }
                     }
+                    if (request.type() == RpcMessageType.TXN_METADATA_COMMIT_BATCH) {
+                        java.util.List<TxnMetaCodec.CommitBatchEntry> batch =
+                                TxnMetaCodec.decodeCommitBatch(payload);
+                        activeService.applyLocalCommitBatch(batch);
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_METADATA_COMMIT_BATCH_RESPONSE,
+                                TxnRpcCodec.encodeResponse(TxnMessages.Response.ok()));
+                    }
+                    if (request.type() == RpcMessageType.TXN_METADATA_QUERY) {
+                        TxnMetaCodec.QueryRequest query =
+                                TxnMetaCodec.decodeQueryRequest(payload);
+                        TxnMetaEntry entry = activeService.queryOrAbortUnknownLocal(
+                                query.txnId(), query.abortIfUnknown());
+                        return new RpcFrame(request.requestId(),
+                                RpcMessageType.TXN_METADATA_QUERY_RESPONSE,
+                                TxnMetaCodec.encodeQueryResponse(entry));
+                    }
                     if (request.type() != RpcMessageType.TXN_METADATA) {
                         throw new IllegalArgumentException(
-                                "expected TXN_METADATA, TXN_TSO, TXN_TSO_BATCH or TXN_PITR_FLUSH, got "
+                                "expected TXN_METADATA, TXN_METADATA_COMMIT_BATCH, TXN_METADATA_QUERY, "
+                                        + "TXN_TSO, TXN_TSO_BATCH or TXN_PITR_FLUSH, got "
                                         + request.type());
                     }
                     TxnMetaCommand cmd = TxnMetaCodec.decode(payload);
