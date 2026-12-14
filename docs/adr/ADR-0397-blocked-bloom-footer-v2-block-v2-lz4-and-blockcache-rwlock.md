@@ -57,13 +57,13 @@ Wave 10C（`ADR-0396`）落地后，冷层 4 KiB 块已 100% 命中 `DirectBuffe
 
 ### 2.3 `BlockCache` 分片与冷层并发锁方案对比（含 JFR 实证调优）
 
-| 维度 | Option A（初版）：`ReentrantReadWriteLock` + `VarHandle` 饱和懒写 `freq` | Option B（最终 JFR 实证定版）：**悲观 `StampedLock`（`readLock()`/`writeLock()`）+ 16 分条冷层锁 + `queryReadOnly` 预建只读视图** | Option C：`StampedLock` 乐观读 |
+| 维度 | Option A（初版）：`ReentrantReadWriteLock` + `VarHandle` 饱和懒写 `freq` | Option B（最终 JFR 实证定版）：**64B 隔离 16 分条悲观 `StampedLock`（`S3FifoShard` + `ColdStorageEngine` 双层分条，`readLock()`/`writeLock()`）+ 正交分片哈希 + `queryReadOnly` 预建只读视图** | Option C：`StampedLock` 乐观读 |
 | :--- | :--- | :--- | :--- |
-| **`P0-10` 零堆外 UAF** | 100% 严格保证 | **100% 严格保证**（严禁 `tryOptimisticRead()`，`memoryPool.release()` 严格在 `writeLock` 内） | **❌ 违背红线**（并发 `release` + 复写致堆外脏读/UAF） |
-| **64 线程 `ThreadLocal` 开销** | JFR 实测 17 把 `RRWL` 触发 **`36.4%` CPU + `2.7 GB`** `ThreadLocalHoldCounter` 冲突 | **0 `ThreadLocal`、0 `asReadOnlyBuffer()`、0 `duplicate()`**，彻底消灭锁内分配与 64 线程缓存行乒乓 | 不可用 |
-| **虚拟线程与死锁安全** | 0 `VirtualThreadPinned` | **0 `VirtualThreadPinned`**；内部 `S3FifoShard` 与 `ColdStorageEngine` 均无回调重入，写锁严格按 `0..15` 升序无死锁 | 不可用 |
+| **`P0-10` 零堆外 UAF** | 100% 严格保证 | **100% 严格保证**（严禁 `tryOptimisticRead()`，`memoryPool.release()` 严格在全分条 `0..15` `writeLock` 内） | **❌ 违背红线**（并发 `release` + 复写致堆外脏读/UAF） |
+| **64 线程 `ThreadLocal` 与单锁 CAS 墙** | JFR 实测 17 把 `RRWL` 触发 **`36.4%` CPU + `2.7 GB`** `ThreadLocalHoldCounter` 冲突；单把 `StampedLock` 仍受限于 `~6.4M ops/s` 单缓存行 CAS 墙 | **0 `ThreadLocal`、0 `asReadOnlyBuffer()`、0 `duplicate()`**，单热块 64 线程并发读均匀分散至 16 条 64B 隔离缓存行（实测 **`24.26M ops/s` / `6.40×`**） | 不可用 |
+| **虚拟线程、重入与死锁安全** | 0 `VirtualThreadPinned` | **0 `VirtualThreadPinned`**；`Block.findEntry` 为纯只读叶子查找无回调重入风险，写路径按 `0..15` 严格升序加全条写锁（逆序释放）数学无死锁 | 不可用 |
 
-> **决策**：初版落地 `ReentrantReadWriteLock` 后经 JDK 25 JFR 实测捕获 17 把 `RRWL` 的 `ThreadLocalHoldCounter` 占 `36.4%` CPU 与 `2.7 GB` 分配，同时单把 `ColdStorageEngine.rwLock` 在 64 线程下成为状态字单核瓶颈。遂演进为 **Option B（悲观 `StampedLock` + 16 分条冷层锁 + `queryReadOnly` 零分配只读视图）**，100% 严守 `P0-10` 零堆外 UAF 与零虚拟线程钉死红线。
+> **决策**：初版落地 `ReentrantReadWriteLock` 后经 3 轮 JDK 25 JFR 实测：第一轮捕获 17 把 `RRWL` 的 `ThreadLocalHoldCounter` 占 `36.4%` CPU 与 `2.7 GB` 分配；第三轮进一步捕获单把 `S3FifoShard` 悲观 `StampedLock` 在 64 线程同热块下撞上 `~6.4M ops/s` 单缓存行 CAS 墙，以及 `BlockCache.shardFor` 低 4 位与 `HashMap.hash()` 冲突导致的红黑树退化。遂演进为 **Option B（双层 64B 隔离 16 分条悲观 `StampedLock` + 高 4 位正交分片哈希 + `queryReadOnly` 预建只读视图）**：严守 **0 `tryOptimisticRead()`**、`P0-10` 零堆外 UAF、写路径 `0..15` 升序全条写锁防死锁、`Block.findEntry` 叶子读无重入风险与零虚拟线程钉死红线。
 
 ---
 
@@ -138,7 +138,7 @@ Offset  Len   Field
  5       4    ENTRY_COUNT      (int32, >= 0)
  9       8    CRC32C           (int64, 覆盖 [17 .. blockLen) 含压缩标记/解压长与磁盘载荷)
 17       1    COMPRESSION      (uint8: 0 = NONE, 1 = LZ4_PURE_JAVA)
-18       1    RESTART_INTERVAL (uint8: 默认 16，有效范围 [1, 255])
+18       1    RESTART_INTERVAL (uint8: 默认 8，有效范围 [1, 255])
 19       4    UNCOMPRESSED_LEN (int32: 解压后 Body 精确字节数；解压炸弹上限校验)
 23       *    PAYLOAD          (COMPRESSION=0 时长度 == UNCOMPRESSED_LEN；
                                 COMPRESSION=1 时为纯 Java LZ4 Raw Block 流)
@@ -190,8 +190,8 @@ Offset  Len   Field
 ### 3.4 `BlockCache` 与冷层读写锁升级（分条悲观 `StampedLock` + 正交分片哈希）
 - 将 `S3FifoShard` 分片锁升级为无 `ThreadLocal` 的 64B 缓存行隔离 **16 分条悲观 `StampedLock`**（保持 `MAX_SHARDS = 16`，**严禁调用 `tryOptimisticRead()`**），同时将 `ColdStorageEngine` 全局单把 `ReentrantReadWriteLock` 升级为 64B 缓存行隔离的 16 分条悲观 `StampedLock[]`（读路径按 `Thread.threadId() & 15` 独立读锁，写路径按 `0..15` 严格升序加齐写锁），并将 `rangePrunedTables` 升级为 `LongAdder`；`CacheKey` 采用 splitmix64 雪崩哈希且 `BlockCache.shardFor` 使用高 4 位选分片（与 `HashMap.hash()` 低位严格正交，杜绝 15/16 桶空闲与红黑树退化）：
   - **共享读路径（`get`、`query`、`queryReadOnly`、`size`）**：仅获取本线程所属分条的悲观 `readLock()`，即使 64 线程同时轰炸同一热块也无单锁状态字 CAS 缓存行乒乓；`Node` 写入时预建不可变大端 `readOnlyView`，`ColdStorageEngine` 通过 `TableSlot[]` 直取 `SSTableReader`、预建 `CacheKey[]` 与 `queryReadOnly(cacheKey, key, Block::findEntryCached, CACHE_MISS)` 实现零 `asReadOnlyBuffer()`、零捕获 Lambda 与零 `duplicate()` 查找；`Node.freq` 改为 `volatile int freq` 并通过静态 `VarHandle` 饱和懒更新（达到 `MAX_FREQ=3` 后进入纯只读稳态，0 CAS、0 缓存行失效）；
-  - **独占写路径（`put`、`invalidate`、`clear` 及内部 `evictNode`）**：按 `0..N-1` 严格升序加齐该分片全部写锁（逆序释放）；所有 `memoryPool.release(node.buffer)` 严格在全分条 `writeLock` 内执行，`P0-10` 零堆外 UAF 铁律 100% 保持；
-  - **全局锁序**：`ColdStorageEngine.rwStripes[0..15]` → `BlockCache.S3FifoShard[0..15].readStripes[0..15]`（严格升序）→ `MemoryPool`（无锁 CAS），永不反转，数学无死锁。
+  - **独占写路径（`put`、`invalidate`、`clear` 及内部 `evictNode`）**：按 `0..N-1`（标准分片 `0..15`）严格升序加齐该分片全部写锁（逆序释放）；所有 `memoryPool.release(node.buffer)` 严格在全分条 `writeLock` 内执行，`P0-10` 零堆外 UAF 铁律 100% 保持；
+  - **重入与全局锁序**：锁内 `Block.findEntry` / `Block.findEntryCached` 为纯只读叶子操作无任何回调重入风险；全局锁序固定为 `ColdStorageEngine.rwStripes[0..15]` → `BlockCache.S3FifoShard[0..15].readStripes[0..15]`（严格升序）→ `MemoryPool`（无锁 CAS），永不反转，数学无死锁。
 
 ---
 
