@@ -100,6 +100,20 @@ class RealContainerDiskChaosTest {
     }
 
     @Test
+    void crossRegionMsetMustFailUnderParticipantDiskFault() {
+        assertThat(expectedMode()).isEqualTo("failure");
+        String keyR1 = keyForRegionParity("disk-fault-2pc-part-r1", 0);
+        String keyR2 = keyForRegionParity("disk-fault-2pc-part-r2", 1);
+        assertThatThrownBy(() -> {
+            try (RespClient client = new RespClient(
+                    gatewayHost(), gatewayPort())) {
+                client.setTimeout(IO_TIMEOUT_MILLIS);
+                client.mset(keyR1, "v-r1-ro", keyR2, "v-r2-ro");
+            }
+        }).isInstanceOf(IOException.class);
+    }
+
+    @Test
     void setGetSucceedsAfterRecovery() throws Exception {
         assertThat(expectedMode()).isEqualTo("recovered");
         IOException last = null;
