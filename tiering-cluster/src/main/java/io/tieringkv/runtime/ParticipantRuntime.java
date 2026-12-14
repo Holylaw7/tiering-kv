@@ -86,7 +86,9 @@ public final class ParticipantRuntime {
         BatchGcExecutor mvccGcExecutor = null;
         ScheduledExecutorService mvccGcScheduler = null;
         try {
-            MvccStorageEngine engine = new MvccStorageEngine(MemTable.create());
+            MvccStorageEngine.VersionChainMode versionChainMode =
+                    MvccStorageEngine.resolveVersionChainMode(options, System::getProperty, System::getenv);
+            MvccStorageEngine engine = new MvccStorageEngine(MemTable.create(), versionChainMode);
             long snapshotSafeTs = 0L;
             int restored = 0;
             if (Files.isRegularFile(snapshotFile)) {
