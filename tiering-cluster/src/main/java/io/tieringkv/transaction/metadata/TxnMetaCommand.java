@@ -37,6 +37,28 @@ public record TxnMetaCommand(
                 null, -1, Map.of());
     }
 
+    /**
+     * Presumed Abort 原子提交决策（Wave 10E / ADR-0398）：
+     * 复用 {@link Type#PREPARE} 一次携带完整 {@code primary / startTS / commitTS / regionMutations}，
+     * 省去前置 {@code REGISTER} 落盘且 100% 保持 {@code txn-meta.log} 与 {@code TKMD v1} 字节兼容。
+     */
+    public static TxnMetaCommand decideCommit(
+            String txnId, byte[] primary, long startTS, long commitTS,
+            Map<String, List<TxnMessages.Mutation>> regionMutations) {
+        return new TxnMetaCommand(Type.PREPARE, txnId, primary, startTS, commitTS,
+                -1, null, -1, regionMutations);
+    }
+
+    /**
+     * Presumed Abort 过期孤儿锁原子中止墓碑（Wave 10E / ADR-0398 红线 1）：
+     * 复用 {@link Type#REGISTER} 携带终态 {@code ROLLED_BACK}，在 {@code txn-meta.log} 持久化后
+     * 拦截任何迟到 {@code DECIDE_COMMIT(txnId)}，不依赖时钟同步。
+     */
+    public static TxnMetaCommand abortTombstone(String txnId) {
+        return new TxnMetaCommand(Type.REGISTER, txnId, new byte[0], 0, 0, -1,
+                TxnMetaEntry.State.ROLLED_BACK.name(), -1, Map.of());
+    }
+
     public static TxnMetaCommand commit(String txnId, long commitTS) {
         return new TxnMetaCommand(Type.COMMIT, txnId, null, 0, commitTS, -1,
                 null, -1, Map.of());

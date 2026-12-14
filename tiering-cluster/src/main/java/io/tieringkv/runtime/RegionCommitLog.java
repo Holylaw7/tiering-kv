@@ -82,7 +82,7 @@ public final class RegionCommitLog implements AutoCloseable {
     private long activeSegmentSeq;
     private Path activePath;
     private FileChannel activeChannel;
-    private ByteBuffer batchBuffer = ByteBuffer.allocate(INITIAL_BATCH_BUFFER_BYTES);
+    private ByteBuffer batchBuffer = ByteBuffer.allocateDirect(INITIAL_BATCH_BUFFER_BYTES);
     private int activeRecordCount;
     private long activeMinCommitTs;
     private long activeMaxCommitTs;
@@ -175,6 +175,7 @@ public final class RegionCommitLog implements AutoCloseable {
                 ? List.of(regionId) : List.copyOf(involvedRegions);
         List<TxnMessages.Mutation> effectiveMutations = mutations == null ? List.of() : List.copyOf(mutations);
         CommitTicket ticket = new CommitTicket(txnId, startTS, commitTS, effectiveRegions, effectiveMutations);
+        List<CommitTicket> batch;
         synchronized (commitQueueLock) {
             if (closed) {
                 throw new IOException("commit log is closed for region=" + regionId);
@@ -192,9 +193,6 @@ public final class RegionCommitLog implements AutoCloseable {
                 return unwrapTicket(ticket);
             }
             flushing = true;
-        }
-        List<CommitTicket> batch;
-        synchronized (commitQueueLock) {
             batch = new ArrayList<>(pendingCommits.size());
             while (!pendingCommits.isEmpty()) {
                 batch.add(pendingCommits.pollFirst());
@@ -273,7 +271,7 @@ public final class RegionCommitLog implements AutoCloseable {
             throw io;
         } finally {
             if (batchBuffer.capacity() > MAX_RETAINED_BATCH_BUFFER_BYTES) {
-                batchBuffer = ByteBuffer.allocate(INITIAL_BATCH_BUFFER_BYTES);
+                batchBuffer = ByteBuffer.allocateDirect(INITIAL_BATCH_BUFFER_BYTES);
             }
         }
         lastSeq = prevLastSeq + n;
@@ -309,7 +307,7 @@ public final class RegionCommitLog implements AutoCloseable {
     private ByteBuffer ensureBatchBuffer(int requiredBytes) {
         if (batchBuffer.capacity() < requiredBytes) {
             int nextCap = Math.max(requiredBytes, batchBuffer.capacity() * 2);
-            batchBuffer = ByteBuffer.allocate(nextCap);
+            batchBuffer = ByteBuffer.allocateDirect(nextCap);
         }
         return batchBuffer;
     }

@@ -50,35 +50,51 @@ public final class LockResolver {
         if (cached == TxnStatusCache.Status.ROLLED_BACK) {
             return new Result(Resolution.ROLLED_BACK, txnId);
         }
-        TxnMetaEntry entry = metadata == null ? null : metadata.state()
-                .get(txnId);
+        TxnMetaEntry entry = metadata == null ? null
+                : metadata.queryStatus(txnId, false).join();
         if (entry != null && (entry.state() == TxnMetaEntry.State.COMMITTED
                 || entry.state() == TxnMetaEntry.State.PREPARED)) {
-            // primary 决策已提交：补完 commit（幂等）
-            for (Map.Entry<String, List<TxnMessages.Mutation>> region
-                    : entry.regionMutations().entrySet()) {
-                RegionTxnClient client = regionsById.get(region.getKey());
-                if (client != null) {
-                    client.commit(txnId, entry.startTS(), entry.commitTS(),
-                            entry.primary(), region.getValue()).join();
-                }
-            }
-            statusCache.set(txnId, TxnStatusCache.Status.COMMITTED, now);
-            return new Result(Resolution.COMMITTED, txnId);
+            return forwardCommit(txnId, entry, now);
         }
         if (entry != null && entry.state() == TxnMetaEntry.State.ROLLED_BACK) {
-            rollbackLocks(txnId, startTS, now);
+            rollbackLocks(txnId, startTS, now, false);
             return new Result(Resolution.ROLLED_BACK, txnId);
         }
-        // 无元数据/仅 orphan 锁：回滚（释放锁）
+        // 无元数据/仅 orphan 锁：回滚前必须原子落盘 ROLLED_BACK 墓碑（ADR-0398 红线 1），严防迟到 DECIDE_COMMIT 脑裂
         if (hasLock.apply(key)) {
-            rollbackLocks(txnId, startTS, now);
+            if (metadata != null) {
+                TxnMetaEntry authoritative = metadata.queryStatus(txnId, true).join();
+                if (authoritative != null && (authoritative.state() == TxnMetaEntry.State.COMMITTED
+                        || authoritative.state() == TxnMetaEntry.State.PREPARED)) {
+                    return forwardCommit(txnId, authoritative, now);
+                }
+                boolean needsMetadataRollback = authoritative == null
+                        || authoritative.state() != TxnMetaEntry.State.ROLLED_BACK;
+                rollbackLocks(txnId, startTS, now, needsMetadataRollback);
+            } else {
+                rollbackLocks(txnId, startTS, now, false);
+            }
             return new Result(Resolution.ROLLED_BACK, txnId);
         }
         return new Result(Resolution.SKIPPED, txnId);
     }
 
-    private void rollbackLocks(String txnId, long startTS, long now) {
+    private Result forwardCommit(String txnId, TxnMetaEntry entry, long now) {
+        List<String> involved = List.copyOf(entry.regionMutations().keySet());
+        for (Map.Entry<String, List<TxnMessages.Mutation>> region
+                : entry.regionMutations().entrySet()) {
+            RegionTxnClient client = regionsById.get(region.getKey());
+            if (client != null) {
+                client.commit(txnId, entry.startTS(), entry.commitTS(),
+                        entry.primary(), region.getValue(), involved).join();
+            }
+        }
+        statusCache.set(txnId, TxnStatusCache.Status.COMMITTED, now);
+        return new Result(Resolution.COMMITTED, txnId);
+    }
+
+    private void rollbackLocks(String txnId, long startTS, long now,
+                               boolean writeMetadataRollback) {
         for (RegionTxnClient client : regionsById.values()) {
             try {
                 client.rollback(txnId, startTS, new byte[]{0}).join();
@@ -86,7 +102,7 @@ public final class LockResolver {
                 // 幂等；恢复兜底
             }
         }
-        if (metadata != null) {
+        if (writeMetadataRollback && metadata != null) {
             try {
                 metadata.rollback(txnId).join();
             } catch (RuntimeException ignored) {
