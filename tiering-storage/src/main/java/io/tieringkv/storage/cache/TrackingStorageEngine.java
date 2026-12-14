@@ -75,6 +75,18 @@ public final class TrackingStorageEngine extends AbstractStorageDecorator {
     }
 
     @Override
+    public <R> R readColdDirectOrHot(byte[] key,
+                                     java.util.function.Function<byte[], R> hotMapper,
+                                     io.tieringkv.storage.ColdValueCopier<R> coldCopier,
+                                     R notFound) {
+        R result = delegate.readColdDirectOrHot(key, hotMapper, coldCopier, notFound);
+        if (result != notFound) {
+            record(AccessEvent.AccessOperation.GET, key, 0);
+        }
+        return result;
+    }
+
+    @Override
     public boolean delete(byte[] key) {
         boolean removed = delegate.delete(key);
         if (removed) {

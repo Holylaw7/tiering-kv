@@ -76,6 +76,14 @@ public final class BlockCache {
     }
 
     /**
+     * 多参零分配块内只读回调（Wave 11C / ADR-0401）：配合静态方法引用免去捕获 Lambda 与中间上下文对象分配。
+     */
+    @FunctionalInterface
+    public interface BlockReadQuery<P1, P2, R> {
+        R apply(ByteBuffer readOnlyView, P1 param1, P2 param2, long timestamp);
+    }
+
+    /**
      * 零分配绝对位置只读访问（ADR-0397 Wave 10D）：直接传入节点预建的只读大端 {@link ByteBuffer} 视图与参数 {@code param}，
      * 消除每次冷读的 {@code DirectByteBuffer.asReadOnlyBuffer()} 与捕获 Lambda 分配；要求 {@code reader} 仅执行绝对偏移读、
      * 不修改视图 {@code position}/{@code limit} 且不将视图逃逸锁外。
@@ -83,6 +91,17 @@ public final class BlockCache {
     public <P, T> T queryReadOnly(
             CacheKey key, P param, BiFunction<ByteBuffer, P, T> reader, T missSentinel) {
         return shardFor(key).queryReadOnly(key, param, reader, missSentinel);
+    }
+
+    /** 多参零分配绝对位置只读访问（Wave 11C / ADR-0401）：严格在分片悲观读锁内执行，绝不逃逸堆外视图。 */
+    public <P1, P2, R> R queryReadOnly(
+            CacheKey key,
+            P1 param1,
+            P2 param2,
+            long timestamp,
+            BlockReadQuery<P1, P2, R> reader,
+            R missSentinel) {
+        return shardFor(key).queryReadOnly(key, param1, param2, timestamp, reader, missSentinel);
     }
 
     public void put(CacheKey key, ByteBuffer data) {
@@ -252,6 +271,30 @@ public final class BlockCache {
                 statistics.hit();
                 // 零分配复用预建只读视图；回调仅执行绝对偏移读且严禁逃逸读锁
                 return reader.apply(node.readOnlyView, param);
+            } finally {
+                readStripes[stripe].lock.unlockRead(stamp);
+            }
+        }
+
+        <P1, P2, R> R queryReadOnly(
+                CacheKey key,
+                P1 param1,
+                P2 param2,
+                long timestamp,
+                BlockReadQuery<P1, P2, R> reader,
+                R missSentinel) {
+            int stripe = readStripeIndex();
+            long stamp = readStripes[stripe].lock.readLock();
+            try {
+                Node node = index.get(key);
+                if (node == null) {
+                    statistics.miss();
+                    return missSentinel;
+                }
+                bumpFreqIfBelowMax(node);
+                statistics.hit();
+                // Wave 11C / P0-10：在分片悲观读锁内完成零切片绝对偏移拷出，堆外视图绝不逃逸
+                return reader.apply(node.readOnlyView, param1, param2, timestamp);
             } finally {
                 readStripes[stripe].lock.unlockRead(stamp);
             }

@@ -59,6 +59,14 @@ public abstract class AbstractStorageDecorator
     }
 
     @Override
+    public <R> R readColdDirectOrHot(byte[] key,
+                                     java.util.function.Function<byte[], R> hotMapper,
+                                     ColdValueCopier<R> coldCopier,
+                                     R notFound) {
+        return delegate.readColdDirectOrHot(key, hotMapper, coldCopier, notFound);
+    }
+
+    @Override
     public boolean delete(byte[] key) {
         return delegate.delete(key);
     }

@@ -31,6 +31,23 @@ public interface StorageEngine {
     byte[] get(byte[] key);
 
     /**
+     * 冷读零拷贝直读 / 热读映射融合 SPI（Wave 11C / ADR-0401）：
+     * <ul>
+     *   <li>热层命中时调用 {@code hotMapper.apply(hotValue)}，100% 保持热缓存/热度统计语义；</li>
+     *   <li>冷层命中时在 {@code BlockCache} 悲观读锁保护期内调用 {@code coldCopier.copyLiveValue(src, off, len)}
+     *       同步拷出至独立响应缓冲，消除 {@code KeyValueEntry}/{@code targetKey.clone()}/中间堆值数组拷贝；</li>
+     *   <li>未命中、已删除或已过期统一返回 {@code notFound}。</li>
+     * </ul>
+     */
+    default <R> R readColdDirectOrHot(byte[] key,
+                                      java.util.function.Function<byte[], R> hotMapper,
+                                      ColdValueCopier<R> coldCopier,
+                                      R notFound) {
+        byte[] value = get(key);
+        return value == null ? notFound : hotMapper.apply(value);
+    }
+
+    /**
      * 是否支持真正非阻塞异步点查（Wave 11A / ADR-0399）：
      * 仅分布式网关 {@code CoordinatorStorageEngine} 按需开启，单机存储引擎保持 {@code false}。
      */

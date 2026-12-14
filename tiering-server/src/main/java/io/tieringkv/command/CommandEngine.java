@@ -14,6 +14,8 @@ import io.tieringkv.protocol.RespValue;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.security.AclPolicy;
 import io.tieringkv.session.ConnectionContext;
+import io.tieringkv.storage.ColdReadOptions;
+import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.WriteOp;
 import io.tieringkv.storage.memory.BatchWriteRequest;
@@ -51,6 +53,20 @@ public final class CommandEngine {
     private static final RespInteger INT_ZERO = new RespInteger(0);
     private static final RespError OOM_RESP = new RespError(OOM_ERROR);
     private static final RespError SERVER_BUSY = new RespError("ERR server busy or shutting down");
+    /**
+     * 冷读零拷贝直写响应缓冲单例回调（Wave 11C / ADR-0401）：
+     * 严格在 {@code BlockCache} 分片悲观 {@code StampedLock.readLock()} 内完成原地 3 字节
+     * {@code TypedValueCodec} 类型校验与 Netty 池化 {@code ByteBuf} 直写，零堆值数组分配、零堆外视图逃逸。
+     */
+    private static final ColdValueCopier<RespValue> COLD_RESP_COPIER = (src, offset, length) -> {
+        if (length == 0) {
+            return RespBulkString.EMPTY;
+        }
+        if (TypedValueCodec.isTyped(src, offset, length)) {
+            return TypeSupport.wrongType();
+        }
+        return RespEncodedBuf.encodeBulkStringFromNio(src, offset, length);
+    };
 
     private final CommandRegistry registry;
     private final StorageEngine storage;
@@ -62,6 +78,7 @@ public final class CommandEngine {
     private final boolean standardSet;
     private final boolean standardDel;
     private final boolean standardMset;
+    private final boolean coldZeroCopyEnabled;
 
     public CommandEngine(CommandRegistry registry, StorageEngine storage) {
         this(registry, storage, null, null, null, null);
@@ -104,6 +121,16 @@ public final class CommandEngine {
                          java.util.function.BooleanSupplier memoryPressure,
                          AclPolicy aclPolicy,
                          SlowLog slowLog) {
+        this(registry, storage, executor, memoryPressure, aclPolicy, slowLog,
+                ColdReadOptions.resolveColdZeroCopyEnabled());
+    }
+
+    public CommandEngine(CommandRegistry registry, StorageEngine storage,
+                         CommandExecutor executor,
+                         java.util.function.BooleanSupplier memoryPressure,
+                         AclPolicy aclPolicy,
+                         SlowLog slowLog,
+                         boolean coldZeroCopyEnabled) {
         this.registry = registry;
         this.storage = storage;
         this.executor = executor;
@@ -114,6 +141,11 @@ public final class CommandEngine {
         this.standardSet = registry.find("set") instanceof SetCommand;
         this.standardDel = registry.find("del") instanceof DelCommand;
         this.standardMset = registry.find("mset") instanceof MsetCommand;
+        this.coldZeroCopyEnabled = coldZeroCopyEnabled;
+    }
+
+    public boolean isColdZeroCopyEnabled() {
+        return coldZeroCopyEnabled;
     }
 
     public RespValue execute(RespCommand command) {
@@ -427,8 +459,14 @@ public final class CommandEngine {
     }
 
     private RespValue executeFastGetValue(byte[] key, boolean allowDirectResponseBuf) {
-        byte[] value = storage.get(key);
-        return toGetRespValue(value);
+        if (allowDirectResponseBuf && coldZeroCopyEnabled) {
+            return storage.readColdDirectOrHot(
+                    key,
+                    CommandEngine::toGetRespValue,
+                    COLD_RESP_COPIER,
+                    RespNull.BULK_STRING);
+        }
+        return toGetRespValue(storage.get(key));
     }
 
     static RespValue toGetRespValue(byte[] value) {

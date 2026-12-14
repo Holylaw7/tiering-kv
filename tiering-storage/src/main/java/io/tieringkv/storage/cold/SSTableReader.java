@@ -1,6 +1,7 @@
 package io.tieringkv.storage.cold;
 
 import io.tieringkv.cache.block.CacheKey;
+import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.cold.filter.KeyFilter;
 import io.tieringkv.storage.memory.KeyValueEntry;
 
@@ -93,6 +94,18 @@ public class SSTableReader implements AutoCloseable {
         }
         BlockIndex.IndexEntry blockEntry = index.findBlock(key);
         return Block.findEntry(readBlockBuffer(blockEntry), key, true);
+    }
+
+    /** 无 BlockCache 路径的存活值零拷贝直出（Wave 11C / ADR-0401）。 */
+    Object getLiveValue(byte[] key, long nowMillis, ColdValueCopier<?> copier) throws IOException {
+        if (!ColdStorageEngine.inKeyRange(meta, key)) {
+            return null;
+        }
+        if (!bloom.mightContain(key)) {
+            return null;
+        }
+        BlockIndex.IndexEntry blockEntry = index.findBlock(key);
+        return Block.findLiveValue(readBlockBuffer(blockEntry), key, copier, nowMillis, true);
     }
 
     /** 定位 key 所在块（供 BlockCache 键计算）。 */

@@ -1,6 +1,8 @@
 package io.tieringkv.storage.tiering;
 
 import io.tieringkv.storage.AbstractStorageDecorator;
+import io.tieringkv.storage.ColdReadOptions;
+import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.cold.ColdStorageEngine;
@@ -29,8 +31,13 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
     private final ColdStorageEngine cold;
     private final WALStorageEngine walStorage;
     private final TieringStorageEngine tieringStorage;
+    private final boolean coldZeroCopyEnabled;
 
     public TieringReadStorageEngine(StorageEngine delegate, ColdStorageEngine cold) {
+        this(delegate, cold, ColdReadOptions.resolveColdZeroCopyEnabled());
+    }
+
+    public TieringReadStorageEngine(StorageEngine delegate, ColdStorageEngine cold, boolean coldZeroCopyEnabled) {
         super(delegate);
         if (cold == null) {
             throw new IllegalArgumentException("cold storage required");
@@ -38,6 +45,11 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         this.cold = cold;
         this.walStorage = locateWalStorage(delegate);
         this.tieringStorage = locateTieringStorage(delegate);
+        this.coldZeroCopyEnabled = coldZeroCopyEnabled;
+    }
+
+    public boolean isColdZeroCopyEnabled() {
+        return coldZeroCopyEnabled;
     }
 
     private static WALStorageEngine locateWalStorage(StorageEngine engine) {
@@ -176,6 +188,25 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
             return null;
         }
         return cold.get(key);
+    }
+
+    @Override
+    public <R> R readColdDirectOrHot(byte[] key,
+                                     java.util.function.Function<byte[], R> hotMapper,
+                                     ColdValueCopier<R> coldCopier,
+                                     R notFound) {
+        byte[] value = delegate.get(key);
+        if (value != null) {
+            return hotMapper.apply(value);
+        }
+        if (delegate.hasTombstone(key)) {
+            return notFound;
+        }
+        if (!coldZeroCopyEnabled) {
+            byte[] coldValue = cold.get(key);
+            return coldValue == null ? notFound : hotMapper.apply(coldValue);
+        }
+        return cold.readLiveValue(key, hotMapper, coldCopier, notFound);
     }
 
     @Override

@@ -2,6 +2,7 @@ package io.tieringkv.storage.cold;
 
 import io.tieringkv.cache.block.BlockCache;
 import io.tieringkv.cache.block.CacheKey;
+import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.io.IOStatistics;
 import io.tieringkv.storage.io.MmapSSTableReader;
@@ -22,6 +23,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.StampedLock;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 /**
@@ -69,6 +71,16 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     /** BlockCache 块未命中哨兵（区分“块未命中需读盘”与“块命中但目标键不在块内返回 null”）。 */
     private static final KeyValueEntry CACHE_MISS =
             KeyValueEntry.fromOwned(new byte[0], null, 0L, 0L, -1L, 0L, true);
+    private static final Object VALUE_CACHE_MISS = new Object();
+    private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final ColdValueCopier<byte[]> COPY_HEAP_BYTES = (src, offset, length) -> {
+        if (length == 0) {
+            return EMPTY_BYTES;
+        }
+        byte[] out = new byte[length];
+        src.get(offset, out, 0, length);
+        return out;
+    };
 
     private final Config config;
     /**
@@ -212,8 +224,60 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
     @Override
     public byte[] get(byte[] key) {
-        KeyValueEntry entry = entry(key);
-        return entry == null ? null : entry.value();
+        return readLiveValue(key, Function.identity(), COPY_HEAP_BYTES, null);
+    }
+
+    /**
+     * 冷层存活值零拷贝直出（Wave 11C / ADR-0401）：
+     * <ul>
+     *   <li>{@code pending} 命中（已在堆内）：校验存活后直接经 {@code pendingMapper} 映射（零额外拷贝）；</li>
+     *   <li>SSTable / {@code BlockCache} 命中：严格在分片悲观 {@code StampedLock.readLock()} 内校验墓碑/TTL 并由
+     *       {@code copier} 同步拷出至独立目标缓冲，消除 {@code KeyValueEntry} 与 {@code targetKey.clone()}；</li>
+     *   <li>任一较新表命中墓碑或已过期条目即刻终止并返回 {@code notFound}，绝不回查旧表复活旧值。</li>
+     * </ul>
+     */
+    @SuppressWarnings("unchecked")
+    public <R> R readLiveValue(byte[] key,
+                               Function<byte[], R> pendingMapper,
+                               ColdValueCopier<R> copier,
+                               R notFound) {
+        long now = System.currentTimeMillis();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
+        try {
+            if (!pending.isEmpty()) {
+                KeyValueEntry pendingEntry = pending.get(Keys.wrap(key));
+                if (pendingEntry != null) {
+                    return pendingEntry.isLive(now)
+                            ? pendingMapper.apply(pendingEntry.value())
+                            : notFound;
+                }
+            }
+            TableSlot[] slots = this.tableSlots;
+            for (int i = slots.length - 1; i >= 0; i--) {
+                TableSlot slot = slots[i];
+                if (!inKeyRange(slot.meta, key)) {
+                    rangePrunedTables.increment();
+                    continue;
+                }
+                SSTableReader reader = slot.reader;
+                if (reader == null) {
+                    reader = readerForSlot(slot);
+                }
+                Object found = blockCache == null
+                        ? readLiveValueNoCache(slot.meta, reader, key, now, copier)
+                        : readLiveValueWithCache(slot.meta, reader, key, now, copier);
+                if (found == Block.ENTRY_NOT_LIVE) {
+                    return notFound;
+                }
+                if (found != null) {
+                    return (R) found;
+                }
+            }
+            return notFound;
+        } finally {
+            unlockReadStripe(stripe, stamp);
+        }
     }
 
     /**
@@ -729,6 +793,56 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             KeyValueEntry found = Block.findEntry(prepared, key, false);
             blockCache.put(cacheKey, prepared);
             return found;
+        } catch (IOException e) {
+            throw new ColdCorruptionException(
+                    "read " + meta.fileName() + " failed: " + e.getMessage());
+        }
+    }
+
+    private Object readLiveValueNoCache(
+            SSTableMeta meta, SSTableReader reader, byte[] key, long nowMillis, ColdValueCopier<?> copier) {
+        try {
+            return reader.getLiveValue(key, nowMillis, copier);
+        } catch (IOException e) {
+            throw new ColdCorruptionException("read " + meta.fileName() + " failed: " + e.getMessage());
+        }
+    }
+
+    /** BlockCache 冷读零拷贝直出路径（Wave 11C / ADR-0401）：与 {@link #readEntryWithCache} 保持 100% 一致指标与缓存准入。 */
+    private Object readLiveValueWithCache(
+            SSTableMeta meta, SSTableReader reader, byte[] key, long nowMillis, ColdValueCopier<?> copier) {
+        try {
+            if (!reader.mightContain(key)) {
+                return null;
+            }
+            int blockIdx = reader.locateBlockIndex(key);
+            CacheKey cacheKey = reader.cacheKeyAt(blockIdx);
+            Object cached = blockCache.queryReadOnly(
+                    cacheKey,
+                    key,
+                    copier,
+                    nowMillis,
+                    Block::findLiveValueCached,
+                    VALUE_CACHE_MISS);
+            if (cached != VALUE_CACHE_MISS) {
+                if (ioStats != null) {
+                    ioStats.recordCacheHit();
+                }
+                return cached;
+            }
+            if (ioStats != null) {
+                ioStats.recordCacheMiss();
+            }
+            BlockIndex.IndexEntry blockEntry = reader.blockEntryAt(blockIdx);
+            long t0 = System.nanoTime();
+            ByteBuffer raw = reader.readBlockBuffer(blockEntry);
+            if (ioStats != null) {
+                ioStats.recordRead(System.nanoTime() - t0);
+            }
+            ByteBuffer prepared = Block.verifyAndDecompress(raw);
+            // 先写入 BlockCache 再执行 copier，确保缓存写入异常时绝不泄漏外部拷贝产出（如 RespEncodedBuf）
+            blockCache.put(cacheKey, prepared);
+            return Block.findLiveValue(prepared, key, copier, nowMillis, false);
         } catch (IOException e) {
             throw new ColdCorruptionException(
                     "read " + meta.fileName() + " failed: " + e.getMessage());

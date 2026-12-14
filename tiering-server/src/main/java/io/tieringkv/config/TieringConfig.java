@@ -1,6 +1,7 @@
 package io.tieringkv.config;
 
 import io.tieringkv.protocol.RespDecoder;
+import io.tieringkv.storage.ColdReadOptions;
 import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.cold.SstableFormatOptions;
 import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
@@ -231,7 +232,8 @@ public record TieringConfig(
             int maxRetainedSnapshots,
             int sstableFormatVersion,
             String sstableCompression,
-            int sstableRestartInterval) {
+            int sstableRestartInterval,
+            boolean coldZeroCopy) {
 
         public Storage(String dataDir, String walDir, String coldDir, String migrationDir) {
             this(dataDir, walDir, coldDir, migrationDir,
@@ -240,7 +242,8 @@ public record TieringConfig(
                     ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS,
                     SstableFormatOptions.FORMAT_V2,
                     SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_LZ4),
-                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL);
+                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL,
+                    true);
         }
 
         public Storage(
@@ -253,7 +256,22 @@ public record TieringConfig(
             this(dataDir, walDir, coldDir, migrationDir, snapshotDir, maxRetainedSnapshots,
                     SstableFormatOptions.FORMAT_V2,
                     SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_LZ4),
-                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL);
+                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL,
+                    true);
+        }
+
+        public Storage(
+                String dataDir,
+                String walDir,
+                String coldDir,
+                String migrationDir,
+                String snapshotDir,
+                int maxRetainedSnapshots,
+                int sstableFormatVersion,
+                String sstableCompression,
+                int sstableRestartInterval) {
+            this(dataDir, walDir, coldDir, migrationDir, snapshotDir, maxRetainedSnapshots,
+                    sstableFormatVersion, sstableCompression, sstableRestartInterval, true);
         }
 
         public SstableFormatOptions sstableFormatOptions() {
@@ -444,12 +462,15 @@ public record TieringConfig(
                 srv.tls(), fastCmd);
         SstableFormatOptions sstOpts = SstableFormatOptions.resolveDefault();
         Storage st = base.storage();
+        boolean coldZeroCopy = ColdReadOptions.resolveColdZeroCopyEnabled(
+                null, st.coldZeroCopy(), System::getProperty, System::getenv);
         Storage resolvedStorage = new Storage(
                 st.dataDir(), st.walDir(), st.coldDir(), st.migrationDir(),
                 st.snapshotDir(), st.maxRetainedSnapshots(),
                 sstOpts.formatVersion(),
                 SstableFormatOptions.compressionName(sstOpts.compression()),
-                sstOpts.restartInterval());
+                sstOpts.restartInterval(),
+                coldZeroCopy);
         return new TieringConfig(
                 resolvedServer,
                 base.workers(), base.memory(), base.wal(), base.cache(),
@@ -547,6 +568,13 @@ public record TieringConfig(
                 ? SstableFormatOptions.parseRestartInterval(overrideRestart)
                 : (yamlRestart != null ? yamlRestart : defaultPaths.sstableRestartInterval());
 
+        Boolean yamlColdZeroCopy = storage.get("cold-zero-copy") == null
+                ? null
+                : bool(storage.get("cold-zero-copy"), defaultPaths.coldZeroCopy(),
+                        "storage.cold-zero-copy");
+        boolean resolvedColdZeroCopy = ColdReadOptions.resolveColdZeroCopyEnabled(
+                null, yamlColdZeroCopy, System::getProperty, System::getenv);
+
         Storage resolvedStorage = new Storage(
                 dataDir,
                 str(storage.get("wal-dir"), defaultPaths.walDir()),
@@ -557,7 +585,8 @@ public record TieringConfig(
                         "storage.max-retained-snapshots"),
                 resolvedSstFormat,
                 resolvedSstComp,
-                resolvedSstRestart);
+                resolvedSstRestart,
+                resolvedColdZeroCopy);
         Vector resolvedVector = new Vector(
                 str(vector.get("index-dir"), Path.of(dataDir, "vector").toString()),
                 num(vector.get("max-level"), base.vector().maxLevel(), "vector.max-level"),
@@ -689,7 +718,7 @@ public record TieringConfig(
                 "server.host=%s server.port=%d server.max-clients=%d server.timeout-seconds=%d "
                         + "server.auth=%s server.tls=%s server.resp-fast-command=%s storage.data-dir=%s "
                         + "storage.sstable-format=v%d storage.sstable-compression=%s "
-                        + "storage.sstable-restart-interval=%d vector.index-dir=%s "
+                        + "storage.sstable-restart-interval=%d storage.cold-zero-copy=%s vector.index-dir=%s "
                         + "shard-count=%d flush-workers=%d migration-workers=%d "
                         + "memory.limit=%d wal.fsync=%s wal.shards=%d wal.io-mode=%s wal.preallocate=%s "
                         + "wal.batch-max=%d cache.block-size=%d "
@@ -702,7 +731,7 @@ public record TieringConfig(
                 (server().password() != null && !server().password().isBlank()) ? "enabled" : "disabled",
                 server().tls().enabled(), server().respFastCommand(), storage().dataDir(),
                 storage().sstableFormatVersion(), storage().sstableCompression(),
-                storage().sstableRestartInterval(), vector().indexDir(),
+                storage().sstableRestartInterval(), storage().coldZeroCopy(), vector().indexDir(),
                 workers().shardCount(), workers().flushWorkers(), workers().migrationWorkers(),
                 memory().maxBytes(), wal().fsyncPolicy(), wal().shardCount(), wal().ioMode(),
                 wal().preallocate(), wal().batchMaxEntries(), cache().blockCacheCapacity(),
