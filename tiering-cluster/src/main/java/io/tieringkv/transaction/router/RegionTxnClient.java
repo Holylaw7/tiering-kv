@@ -102,7 +102,12 @@ public final class RegionTxnClient {
                 txnId, startTS, commitTS, primary, mutations, rollback));
     }
 
-    /** TXN_GET：读最新已提交值（ADR-0093 运行时）。 */
+    /** TXN_GET（Wave 11A / ADR-0399）：二进制无损读最新已提交值（空串返回 {@code byte[0]}，不存在返回 {@code null}）。 */
+    public CompletableFuture<byte[]> getRaw(byte[] key) {
+        return client.getRaw(key);
+    }
+
+    /** TXN_GET（兼容旧 UTF-8 响应签名）：读最新已提交值（ADR-0093 运行时）。 */
     public CompletableFuture<TxnMessages.Response> get(byte[] key) {
         return client.get(key);
     }

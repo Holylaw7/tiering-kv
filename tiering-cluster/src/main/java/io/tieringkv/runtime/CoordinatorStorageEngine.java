@@ -11,7 +11,6 @@ import io.tieringkv.transaction.router.RegionTxnClient;
 import io.tieringkv.transaction.rpc.TxnMessages;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -59,11 +58,7 @@ public final class CoordinatorStorageEngine implements StorageEngine {
 
     @Override
     public byte[] get(byte[] key) {
-        TxnMessages.Response response = coordinator.regionFor(key).get(key).join();
-        if (response.succeeded() && response.message() != null && !response.message().isEmpty()) {
-            return response.message().getBytes(StandardCharsets.UTF_8);
-        }
-        return null;
+        return coordinator.regionFor(key).getRaw(key).join();
     }
 
     @Override
