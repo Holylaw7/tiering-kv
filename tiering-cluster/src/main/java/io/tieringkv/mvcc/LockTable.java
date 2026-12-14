@@ -18,7 +18,7 @@ public final class LockTable {
 
     public boolean release(byte[] key, String txnId) {
         boolean[] removed = {false};
-        locks.computeIfPresent(new ByteKey(key), (k, record) -> {
+        locks.computeIfPresent(ByteKey.lookup(key), (k, record) -> {
             if (record.txnId().equals(txnId)) {
                 removed[0] = true;
                 return null;
@@ -29,14 +29,14 @@ public final class LockTable {
     }
 
     public LockRecord check(byte[] key) {
-        return locks.get(new ByteKey(key));
+        return locks.get(ByteKey.lookup(key));
     }
 
     /** 刷新锁 TTL（ADR-0083 HEARTBEAT）：仅更新创建时刻，保持 txnId 不变。 */
     public boolean refresh(byte[] key, String txnId, long nowMillis,
                            long ttlMillis) {
         boolean[] refreshed = {false};
-        locks.computeIfPresent(new ByteKey(key), (k, record) -> {
+        locks.computeIfPresent(ByteKey.lookup(key), (k, record) -> {
             if (record.txnId().equals(txnId)) {
                 refreshed[0] = true;
                 return new LockRecord(record.key(), record.txnId(),
@@ -50,7 +50,7 @@ public final class LockTable {
 
     /** 强制移除（recovery/超时清理）。 */
     public LockRecord resolve(byte[] key) {
-        return locks.remove(new ByteKey(key));
+        return locks.remove(ByteKey.lookup(key));
     }
 
     public int size() {

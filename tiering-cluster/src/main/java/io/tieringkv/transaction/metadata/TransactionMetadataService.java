@@ -1,10 +1,14 @@
 package io.tieringkv.transaction.metadata;
 
+import io.tieringkv.cluster.wal.ClusterWalPreallocator;
 import io.tieringkv.transaction.rpc.TxnMessages;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -16,34 +20,96 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.zip.CRC32C;
 
 /**
- * 全局事务元数据服务（ADR-0084 + ADR-0350 + Wave 10E ADR-0398）：
+ * 全局事务元数据服务（ADR-0084 + ADR-0350 + Wave 10E ADR-0398 + Wave 11B ADR-0400）：
  * 命令经 Raft 提案 + 本地日志严格 WAL-before-Apply（先 {@code fdatasync} 再改内存状态），
  * 全链路使用 {@link ReentrantLock} 零虚拟线程钉死，支持 Presumed Abort 原子提交决策、
  * 过期孤儿锁原子中止墓碑（防迟到 {@code DECIDE_COMMIT} 脑裂）与批量异步 Finalize。
+ *
+ * <p>Wave 11B（ADR-0400）：新日志升级为自描述 {@code TKML v2}（8B 魔数头 + 硬件 {@code CRC32C} 逐帧校验 +
+ * 渐进物理清零预分配），100% 向前兼容存量 v1 变长日志；重启精确定位 {@code logicalPos}（绝不跳至物理尾零之后），
+ * 正常 {@code close()} 精确截断尾零。
  */
 public final class TransactionMetadataService implements AutoCloseable {
 
+    private static final Logger log = LoggerFactory.getLogger(TransactionMetadataService.class);
+
+    public static final int LOG_MAGIC_V2 = 0x544B4D4C; // "TKML"（1,414,221,132 >> MAX_RECORD_BYTES，与 v1 长度域不相交）
+    public static final int LOG_VERSION_V2 = 2;
+    static final int LOG_HEADER_V2_BYTES = 8;
+    private static final int MAX_RECORD_BYTES = 1 << 20;
     private static final int INITIAL_WRITE_BUFFER_BYTES = 16 * 1024;
     private static final int MAX_RETAINED_WRITE_BUFFER_BYTES = 256 * 1024;
     private static final int TXN_STRIPE_COUNT = 256;
+
+    enum LogFormat {
+        UNINITIALIZED,
+        V1,
+        V2
+    }
+
+    private record LogScanResult(
+            List<TxnMetaCommand> commands,
+            LogFormat format,
+            long logicalEnd,
+            long physicalSize,
+            boolean needsTruncateToLogicalEnd) {
+    }
+
+    /** 精确字节计数输入流（用于追踪合法逻辑尾偏移与零尾/半帧位置）。 */
+    private static final class CountingInputStream extends FilterInputStream {
+        private long bytesRead;
+
+        CountingInputStream(InputStream in) {
+            super(in);
+        }
+
+        long bytesRead() {
+            return bytesRead;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = in.read();
+            if (b != -1) {
+                bytesRead++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = in.read(b, off, len);
+            if (n > 0) {
+                bytesRead += n;
+            }
+            return n;
+        }
+    }
 
     private final Function<byte[], CompletableFuture<Long>> proposer;
     private final Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender;
     private final BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender;
     private final Function<byte[], CompletableFuture<Long>> fusedDecideCommitSender;
+    private final ClusterWalPreallocator.PreallocConfig preallocConfig;
     private final TransactionMetadataState state = new TransactionMetadataState();
     private final Path logPath;
     private final FileChannel channel;
     private final ReentrantLock ioLock = new ReentrantLock();
+    private final CRC32C reusableCrc32c = new CRC32C();
     private ByteBuffer writeBuffer = ByteBuffer.allocateDirect(INITIAL_WRITE_BUFFER_BYTES);
+    private LogFormat logFormat = LogFormat.UNINITIALIZED;
+    private long logicalPos;
+    private long allocatedSize;
     private final ReentrantLock commitQueueLock = new ReentrantLock();
     private final Condition commitDoneCondition = commitQueueLock.newCondition();
     private final ArrayDeque<LogAppendTicket> pendingAppends = new ArrayDeque<>();
@@ -76,13 +142,20 @@ public final class TransactionMetadataService implements AutoCloseable {
 
     public TransactionMetadataService(
             Function<byte[], CompletableFuture<Long>> proposer) throws IOException {
-        this(proposer, null, null, null);
+        this(proposer, null, null, null, null, ClusterWalPreallocator.PreallocConfig.defaults(), null);
     }
 
     public TransactionMetadataService(
             Function<byte[], CompletableFuture<Long>> proposer,
             Path logPath) throws IOException {
-        this(proposer, logPath, null, null);
+        this(proposer, logPath, null, null, null, ClusterWalPreallocator.PreallocConfig.defaults(), null);
+    }
+
+    public TransactionMetadataService(
+            Function<byte[], CompletableFuture<Long>> proposer,
+            Path logPath,
+            ClusterWalPreallocator.PreallocConfig preallocConfig) throws IOException {
+        this(proposer, logPath, null, null, null, preallocConfig, null);
     }
 
     public TransactionMetadataService(
@@ -91,7 +164,8 @@ public final class TransactionMetadataService implements AutoCloseable {
             Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender,
             BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender)
             throws IOException {
-        this(proposer, logPath, commitBatchSender, remoteQuerySender, null);
+        this(proposer, logPath, commitBatchSender, remoteQuerySender, null,
+                ClusterWalPreallocator.PreallocConfig.defaults(), null);
     }
 
     public TransactionMetadataService(
@@ -101,40 +175,105 @@ public final class TransactionMetadataService implements AutoCloseable {
             BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender,
             Function<byte[], CompletableFuture<Long>> fusedDecideCommitSender)
             throws IOException {
+        this(proposer, logPath, commitBatchSender, remoteQuerySender, fusedDecideCommitSender,
+                ClusterWalPreallocator.PreallocConfig.defaults(), null);
+    }
+
+    public TransactionMetadataService(
+            Function<byte[], CompletableFuture<Long>> proposer,
+            Path logPath,
+            Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender,
+            BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender,
+            Function<byte[], CompletableFuture<Long>> fusedDecideCommitSender,
+            ClusterWalPreallocator.PreallocConfig preallocConfig)
+            throws IOException {
+        this(proposer, logPath, commitBatchSender, remoteQuerySender, fusedDecideCommitSender,
+                preallocConfig, null);
+    }
+
+    private TransactionMetadataService(
+            Function<byte[], CompletableFuture<Long>> proposer,
+            Path logPath,
+            Function<List<TxnMetaCodec.CommitBatchEntry>, CompletableFuture<Void>> commitBatchSender,
+            BiFunction<String, Boolean, CompletableFuture<TxnMetaEntry>> remoteQuerySender,
+            Function<byte[], CompletableFuture<Long>> fusedDecideCommitSender,
+            ClusterWalPreallocator.PreallocConfig preallocConfig,
+            LogScanResult preScanned)
+            throws IOException {
         this.proposer = proposer;
         this.logPath = logPath;
         this.commitBatchSender = commitBatchSender;
         this.remoteQuerySender = remoteQuerySender;
         this.fusedDecideCommitSender = fusedDecideCommitSender;
+        this.preallocConfig = Objects.requireNonNull(preallocConfig, "preallocConfig");
         if (logPath == null) {
             this.channel = null;
         } else {
+            LogScanResult scan = preScanned != null ? preScanned : scanLog(logPath);
             FileChannel opened = FileChannel.open(logPath,
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-            opened.position(opened.size());
+            try {
+                this.logFormat = scan.format();
+                this.logicalPos = scan.logicalEnd();
+                this.allocatedSize = Math.max(scan.physicalSize(), opened.size());
+                if (scan.needsTruncateToLogicalEnd() && this.allocatedSize > this.logicalPos) {
+                    opened.truncate(this.logicalPos);
+                    opened.force(true);
+                    this.allocatedSize = this.logicalPos;
+                }
+                opened.position(this.logicalPos);
+            } catch (IOException | RuntimeException ex) {
+                try {
+                    opened.close();
+                } catch (IOException ignored) {
+                    // 清理失败句柄
+                }
+                throw ex;
+            }
             this.channel = opened;
         }
     }
 
-    /** 崩溃恢复：从本地日志重建状态（不重新提案）。 */
+    /** 崩溃恢复：从本地日志重建状态（不重新提案，使用默认/环境变量预分配配置）。 */
     public static TransactionMetadataService recover(
             Path logPath,
-            java.util.function.Function<byte[], CompletableFuture<Long>>
-                    proposer) throws IOException {
-        TransactionMetadataService service =
-                new TransactionMetadataService(proposer, logPath);
+            Function<byte[], CompletableFuture<Long>> proposer) throws IOException {
+        return recover(logPath, proposer, ClusterWalPreallocator.PreallocConfig.defaults());
+    }
+
+    /** 崩溃恢复：单次扫描自描述 {@code TKML v2} 或存量 v1 日志并精确定位 {@code logicalPos}。 */
+    public static TransactionMetadataService recover(
+            Path logPath,
+            Function<byte[], CompletableFuture<Long>> proposer,
+            ClusterWalPreallocator.PreallocConfig preallocConfig) throws IOException {
+        Objects.requireNonNull(logPath, "logPath");
+        Objects.requireNonNull(preallocConfig, "preallocConfig");
+        LogScanResult scan = scanLog(logPath);
+        TransactionMetadataService service = new TransactionMetadataService(
+                proposer, logPath, null, null, null, preallocConfig, scan);
         try {
-            for (TxnMetaCommand command : readLog(logPath)) {
+            for (TxnMetaCommand command : scan.commands()) {
                 service.state.apply(command);
             }
-        } catch (IOException e) {
-            closeQuietly(service);
-            throw e;
         } catch (RuntimeException e) {
             closeQuietly(service);
             throw e;
         }
         return service;
+    }
+
+    public ClusterWalPreallocator.PreallocConfig preallocConfig() {
+        return preallocConfig;
+    }
+
+    /** 当前有效逻辑日志字节位置（测试/观测专用）。 */
+    public long logicalPosition() {
+        ioLock.lock();
+        try {
+            return logicalPos;
+        } finally {
+            ioLock.unlock();
+        }
     }
 
     public TransactionMetadataState state() {
@@ -388,8 +527,7 @@ public final class TransactionMetadataService implements AutoCloseable {
     /** 从 Raft 已应用命令重建状态（ADR-0087）：索引=命令在日志中的位置。 */
     public static TransactionMetadataService recoverFromRaft(
             List<byte[]> raftCommands,
-            java.util.function.Function<byte[], CompletableFuture<Long>>
-                    proposer,
+            Function<byte[], CompletableFuture<Long>> proposer,
             Path logPath) throws IOException {
         TransactionMetadataService service =
                 new TransactionMetadataService(proposer, logPath);
@@ -418,9 +556,10 @@ public final class TransactionMetadataService implements AutoCloseable {
     }
 
     /**
-     * Leader-Follower Group Commit（ADR-0350 + v7.0.1 + ADR-0394 + Wave 10E ADR-0398）：
-     * 全程使用 {@link ReentrantLock} + {@link Condition}（零虚拟线程钉死），并发单帧与合批帧合并为单次
-     * {@code FileChannel.write + force(false)}（{@code fdatasync}），写盘失败截断回滚半帧并向整批严格传播异常。
+     * Leader-Follower Group Commit（ADR-0350 + ADR-0394 + ADR-0398 + Wave 11B ADR-0400）：
+     * 全程使用 {@link ReentrantLock} + {@link Condition}（零虚拟线程钉死），新文件自动采用
+     * {@code TKML v2}（硬件 {@code CRC32C} + 物理清零预分配），稳态单次定位写 + {@code fdatasync}
+     * 零 {@code i_size} 变更；存量 v1 文件自动保持 v1 紧凑续写零混帧风险。
      */
     private void appendLogBatch(byte[][] frames) {
         if (channel == null || frames.length == 0) {
@@ -459,38 +598,72 @@ public final class TransactionMetadataService implements AutoCloseable {
         try {
             ioLock.lock();
             try {
-                int totalBytes = 0;
+                boolean writingV2Header = (logFormat == LogFormat.UNINITIALIZED && preallocConfig.enabled());
+                boolean useV2Frames = writingV2Header || logFormat == LogFormat.V2;
+                boolean usePrealloc = useV2Frames && preallocConfig.enabled();
+
+                int totalBytes = writingV2Header ? LOG_HEADER_V2_BYTES : 0;
+                int perFrameHeader = useV2Frames ? 8 : 4;
                 for (int i = 0; i < batch.size(); i++) {
                     byte[][] ticketFrames = batch.get(i).frames;
                     for (int j = 0; j < ticketFrames.length; j++) {
-                        totalBytes += 4 + ticketFrames[j].length;
+                        totalBytes += perFrameHeader + ticketFrames[j].length;
                     }
                 }
                 ByteBuffer buf = ensureWriteBuffer(totalBytes);
                 buf.clear();
+                if (writingV2Header) {
+                    buf.putInt(LOG_MAGIC_V2);
+                    buf.putInt(LOG_VERSION_V2);
+                }
                 for (int i = 0; i < batch.size(); i++) {
                     byte[][] ticketFrames = batch.get(i).frames;
                     for (int j = 0; j < ticketFrames.length; j++) {
                         byte[] p = ticketFrames[j];
                         buf.putInt(p.length);
+                        if (useV2Frames) {
+                            reusableCrc32c.reset();
+                            reusableCrc32c.update(p, 0, p.length);
+                            buf.putInt((int) reusableCrc32c.getValue());
+                        }
                         buf.put(p);
                     }
                 }
                 buf.flip();
-                long prevPos = channel.position();
+
+                long prevPos = logicalPos;
+                boolean preallocatedThisWrite = false;
                 try {
-                    while (buf.hasRemaining()) {
-                        channel.write(buf);
+                    if (usePrealloc) {
+                        allocatedSize = ClusterWalPreallocator.ensureCapacity(
+                                channel, allocatedSize, prevPos + totalBytes, preallocConfig.maxStepBytes());
+                        preallocatedThisWrite = true;
                     }
-                    // ADR-0350 + ADR-0394：fdatasync 强制落盘，避免 ext4 delayed allocation 静默吞 ENOSPC
+                    ClusterWalPreallocator.writeFullyAt(channel, buf, prevPos);
+                    // ADR-0350 + ADR-0394 + ADR-0400：fdatasync 强制落盘（预分配区间内零 i_size 变更）
                     channel.force(false);
                 } catch (IOException io) {
-                    rollbackPartialWrite(prevPos);
+                    if (usePrealloc) {
+                        if (preallocatedThisWrite) {
+                            ClusterWalPreallocator.zeroRangeBestEffort(channel, prevPos, totalBytes);
+                        }
+                    } else {
+                        rollbackPartialWrite(prevPos);
+                    }
                     throw io;
                 } finally {
                     if (writeBuffer.capacity() > MAX_RETAINED_WRITE_BUFFER_BYTES) {
                         writeBuffer = ByteBuffer.allocateDirect(INITIAL_WRITE_BUFFER_BYTES);
                     }
+                }
+                if (writingV2Header) {
+                    logFormat = LogFormat.V2;
+                } else if (logFormat == LogFormat.UNINITIALIZED) {
+                    logFormat = LogFormat.V1;
+                }
+                logicalPos = prevPos + totalBytes;
+                if (logicalPos > allocatedSize) {
+                    allocatedSize = logicalPos;
                 }
             } finally {
                 ioLock.unlock();
@@ -526,6 +699,7 @@ public final class TransactionMetadataService implements AutoCloseable {
         try {
             channel.truncate(prevPos);
             channel.position(prevPos);
+            allocatedSize = prevPos;
         } catch (IOException ignored) {
             // 磁盘已满/只读时截断尽力而为，不掩盖原始 I/O 异常
         }
@@ -544,34 +718,159 @@ public final class TransactionMetadataService implements AutoCloseable {
         throw new IllegalStateException("metadata log append failed", error);
     }
 
-    private static List<TxnMetaCommand> readLog(Path path) throws IOException {
-        List<TxnMetaCommand> commands = new ArrayList<>();
+    /**
+     * 自描述扫描元数据日志（支持 {@code TKML v2} 硬件 {@code CRC32C} + 存量 v1 向前兼容）：
+     * <ul>
+     *   <li>存量 v1（首 4B {@code != TKML}）：逐帧读取并容忍尾部物理截断；</li>
+     *   <li>{@code TKML v2}：紧凑文件、文件中段、零尾后非零字节均严格 Fail-Closed 抛 {@link IOException}；
+     *       仅在未封口预分配崩溃态且失配帧之后至文件尾 100% 全为 {@code 0x00} 时截断回退至 {@code lastGoodOffset} 并打 {@code WARN} 自愈（ADR-0400 细节点 A）。</li>
+     * </ul>
+     */
+    private static LogScanResult scanLog(Path path) throws IOException {
         if (!Files.exists(path)) {
-            return commands;
+            return new LogScanResult(List.of(), LogFormat.UNINITIALIZED, 0L, 0L, false);
         }
+        long fileSize = Files.size(path);
+        if (fileSize == 0L) {
+            return new LogScanResult(List.of(), LogFormat.UNINITIALIZED, 0L, 0L, false);
+        }
+        if (fileSize < 4L) {
+            return new LogScanResult(List.of(), LogFormat.UNINITIALIZED, 0L, fileSize, true);
+        }
+        List<TxnMetaCommand> commands = new ArrayList<>();
         try (InputStream raw = Files.newInputStream(path);
-             DataInputStream in = new DataInputStream(
-                     new BufferedInputStream(raw))) {
-            while (true) {
-                int length;
+             BufferedInputStream buffered = new BufferedInputStream(raw)) {
+            buffered.mark(8);
+            CountingInputStream counter = new CountingInputStream(buffered);
+            DataInputStream in = new DataInputStream(counter);
+            int firstInt = in.readInt();
+            if (firstInt == LOG_MAGIC_V2) {
+                int version;
                 try {
-                    length = in.readInt();
-                } catch (EOFException e) {
+                    version = in.readInt();
+                } catch (EOFException eof) {
+                    throw new IOException("truncated TKML v2 metadata log header: " + path, eof);
+                }
+                if (version != LOG_VERSION_V2) {
+                    throw new IOException("unsupported metadata log version: " + version);
+                }
+                return scanV2Frames(path, in, counter, fileSize, commands);
+            }
+            // 存量 v1 变长格式：重置流从 offset=0 解析
+            buffered.reset();
+            CountingInputStream v1Counter = new CountingInputStream(buffered);
+            DataInputStream v1In = new DataInputStream(v1Counter);
+            return scanV1Frames(v1In, v1Counter, fileSize, commands);
+        }
+    }
+
+    private static LogScanResult scanV1Frames(DataInputStream in,
+                                              CountingInputStream counter,
+                                              long fileSize,
+                                              List<TxnMetaCommand> commands) throws IOException {
+        long logicalEnd = 0L;
+        boolean needsTruncate = false;
+        while (true) {
+            long frameStart = counter.bytesRead();
+            int length;
+            try {
+                length = in.readInt();
+            } catch (EOFException e) {
+                if (counter.bytesRead() > frameStart) {
+                    needsTruncate = true;
+                }
+                logicalEnd = frameStart;
+                break;
+            }
+            if (length <= 0 || length > MAX_RECORD_BYTES) {
+                throw new IOException("invalid metadata record length: " + length);
+            }
+            byte[] payload = new byte[length];
+            try {
+                in.readFully(payload);
+            } catch (EOFException e) {
+                needsTruncate = true;
+                logicalEnd = frameStart;
+                break; // 存量 v1 尾部截断容忍
+            }
+            commands.add(TxnMetaCodec.decode(payload));
+            logicalEnd = counter.bytesRead();
+        }
+        return new LogScanResult(commands, LogFormat.V1, logicalEnd, fileSize, needsTruncate);
+    }
+
+    private static LogScanResult scanV2Frames(Path path,
+                                              DataInputStream in,
+                                              CountingInputStream counter,
+                                              long fileSize,
+                                              List<TxnMetaCommand> commands) throws IOException {
+        long logicalEnd = LOG_HEADER_V2_BYTES;
+        boolean needsTruncate = false;
+        CRC32C crc = new CRC32C();
+        while (true) {
+            long frameStart = counter.bytesRead();
+            int length;
+            try {
+                length = in.readInt();
+            } catch (EOFException e) {
+                if (counter.bytesRead() > frameStart) {
+                    needsTruncate = true; // 物理半 int 截断尾容忍
+                }
+                logicalEnd = frameStart;
+                break;
+            }
+            if (length == 0) {
+                if (ClusterWalPreallocator.isRemainingAllZero(in)) {
+                    logicalEnd = frameStart;
+                    break; // 合法预分配全零尾，保留已分配物理块供续写
+                }
+                throw new IOException("corrupted metadata log zero-length frame followed by non-zero bytes at offset="
+                        + frameStart);
+            }
+            if (length < 0 || length > MAX_RECORD_BYTES) {
+                throw new IOException("invalid metadata record length: " + length);
+            }
+            int expectedCrc;
+            byte[] payload = new byte[length];
+            try {
+                expectedCrc = in.readInt();
+                in.readFully(payload);
+            } catch (EOFException e) {
+                // 物理尾部半帧截断（兼容 Phase22DiskChaosTest / CoordinatorCrashRecoveryTest）
+                needsTruncate = true;
+                logicalEnd = frameStart;
+                break;
+            }
+            long frameEnd = counter.bytesRead();
+            crc.reset();
+            crc.update(payload, 0, payload.length);
+            int actualCrc = (int) crc.getValue();
+            if (actualCrc != expectedCrc) {
+                // ADR-0400 细节点 A：
+                // 1) 紧凑文件（frameEnd == fileSize，无预分配零尾）→ 严格 Fail-Closed；
+                // 2) 中段损坏（frameEnd < fileSize 且后续含非零字节）→ 严格 Fail-Closed；
+                // 3) 仅未封口预分配崩溃态且 frameEnd 之后至文件尾 100% 全为 0x00 → 截断至 frameStart 并打 WARN 自愈
+                if (frameEnd < fileSize && ClusterWalPreallocator.isRemainingAllZero(in)) {
+                    log.warn("Truncating torn tail frame in unsealed preallocated metadata log {} "
+                                    + "at offset={} (frameEnd={}, fileSize={}, expectedCrc={}, actualCrc={})",
+                            path.getFileName(), frameStart, frameEnd, fileSize,
+                            Integer.toHexString(expectedCrc), Integer.toHexString(actualCrc));
+                    needsTruncate = true;
+                    logicalEnd = frameStart;
                     break;
                 }
-                if (length <= 0 || length > 1 << 20) {
-                    throw new IOException("invalid metadata record length");
-                }
-                byte[] payload = new byte[length];
-                try {
-                    in.readFully(payload);
-                } catch (EOFException e) {
-                    break; // 尾部截断容忍
-                }
-                commands.add(TxnMetaCodec.decode(payload));
+                throw new IOException("metadata log frame CRC32C mismatch at offset=" + frameStart
+                        + ": expected=" + Integer.toHexString(expectedCrc)
+                        + " actual=" + Integer.toHexString(actualCrc));
             }
+            try {
+                commands.add(TxnMetaCodec.decode(payload));
+            } catch (RuntimeException ex) {
+                throw new IOException("corrupted metadata log payload at offset=" + frameStart, ex);
+            }
+            logicalEnd = frameEnd;
         }
-        return commands;
+        return new LogScanResult(commands, LogFormat.V2, logicalEnd, fileSize, needsTruncate);
     }
 
     @Override
@@ -596,7 +895,8 @@ public final class TransactionMetadataService implements AutoCloseable {
             try {
                 try {
                     if (channel.isOpen()) {
-                        channel.force(true);
+                        ClusterWalPreallocator.compactAndForce(channel, logicalPos, allocatedSize);
+                        allocatedSize = logicalPos;
                     }
                 } finally {
                     channel.close();

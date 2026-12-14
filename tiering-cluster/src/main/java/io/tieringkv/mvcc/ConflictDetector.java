@@ -7,11 +7,10 @@ public final class ConflictDetector {
 
     public void checkWriteConflict(MvccStorageEngine engine,
                                    byte[] key, long startTS) {
-        for (MvccEntry entry : engine.versions(key)) {
-            if (entry.commitTS() > startTS && entry.isVisible()) {
-                throw new WriteConflictException(
-                        "write conflict on key at " + entry.commitTS());
-            }
+        long latestCommitTs = engine.latestVisibleCommitTs(key);
+        if (latestCommitTs >= 0L && latestCommitTs > startTS) {
+            throw new WriteConflictException(
+                    "write conflict on key at " + latestCommitTs);
         }
     }
 

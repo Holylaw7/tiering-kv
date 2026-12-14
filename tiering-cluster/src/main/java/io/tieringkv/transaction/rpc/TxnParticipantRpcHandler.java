@@ -19,7 +19,7 @@ public final class TxnParticipantRpcHandler implements TxnRpcHandler {
         if (request.type() == RpcMessageType.TXN_GET) {
             return RpcFrame.wrapOwned(request.requestId(),
                     RpcMessageType.TXN_GET_RESPONSE,
-                    TxnRpcCodec.encodeRawGetResponse(participant.getRaw(payload)));
+                    TxnRpcCodec.encodeRawGetResponse(participant.getRawReadOnly(payload)));
         }
         if (request.type() == RpcMessageType.TXN_SCAN) {
             return RpcFrame.wrapOwned(request.requestId(),

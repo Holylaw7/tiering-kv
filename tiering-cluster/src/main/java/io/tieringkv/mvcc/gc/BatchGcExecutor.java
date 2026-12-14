@@ -6,7 +6,6 @@ import io.tieringkv.mvcc.MvccGcManager;
 import io.tieringkv.mvcc.MvccMetricsRegistry;
 import io.tieringkv.mvcc.MvccStorageEngine;
 import io.tieringkv.mvcc.SafePoint;
-import io.tieringkv.mvcc.WriteType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -65,55 +64,40 @@ public final class BatchGcExecutor implements AutoCloseable {
 
     /** 执行一轮批量 GC；返回 (回收版本数, 回收字节数)。 */
     public MvccGcManager.GcResult gc() {
-        // 直接基于内存版本索引规划，避免底层全表扫描 + MvccKey 解码
-        Map<ByteKey, List<MvccEntry>> snapshot = engine.versionGroups();
-        long collected = 0;
-        long bytes = 0;
-        Map<ByteKey, List<MvccEntry>> planned = new HashMap<>();
-        long plannedBytes = 0;
-        for (Map.Entry<ByteKey, List<MvccEntry>> entry : snapshot.entrySet()) {
-            List<MvccEntry> versions = entry.getValue();
-            List<MvccEntry> doomed = null;
-            // 版本链按 commitTS 升序维护；保留最新可见已提交版本，LOCK 由回滚/恢复负责
-            int lastVisibleIdx = -1;
-            for (int i = versions.size() - 1; i >= 0; i--) {
-                if (versions.get(i).writeType() != WriteType.LOCK) {
-                    lastVisibleIdx = i;
-                    break;
-                }
+        // Wave 11B（ADR-0400）：直扫不可变版本链规划（单版本键 O(1) 零分配跳过），
+        // 避免 engine.versionGroups() 每键物化升序列表
+        final SafePoint currentSafePoint = this.safePoint;
+        final long maxMemBytes = config.maxMemoryBytes();
+        final long[] stats = new long[3]; // [0]=collected, [1]=bytes, [2]=plannedBytes
+        @SuppressWarnings("unchecked")
+        final Map<ByteKey, List<MvccEntry>>[] batchHolder = new Map[]{new HashMap<>()};
+        engine.collectGarbageCandidates(currentSafePoint, (key, doomed) -> {
+            long keyBytes = 0L;
+            for (int i = 0; i < doomed.size(); i++) {
+                MvccEntry v = doomed.get(i);
+                keyBytes += entryBytes(v.keyBytes(), v.valueBytes());
             }
-            for (int i = 0; i < lastVisibleIdx; i++) {
-                MvccEntry version = versions.get(i);
-                if (version.writeType() != WriteType.LOCK
-                        && safePoint.canCollect(version.commitTS())) {
-                    if (doomed == null) {
-                        doomed = new ArrayList<>();
-                    }
-                    doomed.add(version);
-                    plannedBytes += entryBytes(version.keyBytes(),
-                            version.valueBytes());
-                }
+            batchHolder[0].put(key, doomed);
+            stats[2] += keyBytes;
+            if (stats[2] >= maxMemBytes) {
+                MvccGcManager.GcResult result = executeGroups(batchHolder[0]);
+                stats[0] += result.collectedVersions();
+                stats[1] += result.collectedBytes();
+                batchHolder[0] = new HashMap<>();
+                stats[2] = 0L;
             }
-            if (doomed != null) {
-                planned.put(entry.getKey(), doomed);
-                if (plannedBytes >= config.maxMemoryBytes()) {
-                    MvccGcManager.GcResult result = executeGroups(planned);
-                    collected += result.collectedVersions();
-                    bytes += result.collectedBytes();
-                    planned = new HashMap<>();
-                    plannedBytes = 0;
-                }
-            }
+        });
+        if (!batchHolder[0].isEmpty()) {
+            MvccGcManager.GcResult result = executeGroups(batchHolder[0]);
+            stats[0] += result.collectedVersions();
+            stats[1] += result.collectedBytes();
         }
-        if (!planned.isEmpty()) {
-            MvccGcManager.GcResult result = executeGroups(planned);
-            collected += result.collectedVersions();
-            bytes += result.collectedBytes();
-        }
+        long collected = stats[0];
+        long bytes = stats[1];
         if (metrics != null) {
             metrics.recordGc(collected, bytes);
             metrics.setVersions(engine.versionCount());
-            metrics.setSafePoint(safePoint.timestamp());
+            metrics.setSafePoint(currentSafePoint.timestamp());
         }
         return new MvccGcManager.GcResult(collected, bytes);
     }
@@ -148,7 +132,7 @@ public final class BatchGcExecutor implements AutoCloseable {
                 new ArrayList<>(planned.entrySet());
         int parallel = Math.min(config.workerCount(), entries.size());
         if (parallel <= 1) {
-            return engine.deleteVersionGroups(planned);
+            return engine.deleteGcVersionGroups(planned);
         }
         int chunk = (entries.size() + parallel - 1) / parallel;
         List<CompletableFuture<Long>> futures = new ArrayList<>(parallel);
@@ -173,7 +157,7 @@ public final class BatchGcExecutor implements AutoCloseable {
                                 batch.put(batchEntries.get(k).getKey(),
                                         batchEntries.get(k).getValue());
                             }
-                            removed += engine.deleteVersionGroups(batch);
+                            removed += engine.deleteGcVersionGroups(batch);
                         }
                         return removed;
                     }, workers));
