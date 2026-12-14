@@ -132,9 +132,9 @@ class Wave11AGatewayAsyncGetFalsificationTest {
                 assertThat(client.execBulk("HGET", bytes("hash:11a"), bytes("f1"))).isEqualTo(invalidUtf8);
                 assertThat(client.execError("GET", bytes("hash:11a"))).contains("WRONGTYPE");
 
-                // 5. 多客户端高深度流水线同键 SET -> GET 严格 FIFO 线性一致
+                // 5. 多客户端高深度流水线同键 SET -> GET 严格 FIFO 线性一致（覆盖 drainStripe ABA 边界）
                 int clients = 16;
-                int rounds = 40;
+                int rounds = 100;
                 ExecutorService pool = Executors.newFixedThreadPool(clients);
                 try {
                     List<Future<?>> tasks = new ArrayList<>(clients);
