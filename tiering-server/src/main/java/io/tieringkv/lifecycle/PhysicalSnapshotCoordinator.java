@@ -5,6 +5,7 @@ import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
+import io.tieringkv.storage.snapshot.SnapshotManifest;
 import io.tieringkv.storage.wal.WALManager;
 import io.tieringkv.vector.collection.VectorCollectionRegistry;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
@@ -15,6 +16,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -206,9 +209,19 @@ public final class PhysicalSnapshotCoordinator implements AutoCloseable {
                                 + "(local snapshot preserved): {}", result.snapshotId(), archiveEx.getMessage());
                     }
                 }
-                // 单机重启兼容收尾（屏障外）：将冷层 pending 刷入活跃冷目录，不干扰已提交不可变快照
+                // 单机重启兼容收尾（屏障外）：将冷层 pending 刷入活跃冷目录，不干扰已提交不可变快照；
+                // 冷层落盘完成后按已提交快照切面安全裁剪旧封闭 WAL 段（仍受归档水位与并发快照 Pin 保护，v7.2.1）
                 if (cold != null) {
                     cold.flushPending();
+                }
+                if (wal != null && result.manifest() != null && !result.manifest().walPositions().isEmpty()) {
+                    List<SnapshotManifest.WalShardPosition> manifestPos = result.manifest().walPositions();
+                    List<WALManager.WALPosition> walPositions = new ArrayList<>(manifestPos.size());
+                    for (SnapshotManifest.WalShardPosition wp : manifestPos) {
+                        walPositions.add(new WALManager.WALPosition(wp.sequence(), wp.offset()));
+                    }
+                    wal.pruneSegmentsAfterCommittedCheckpoint(
+                            result.manifest().clearEpoch(), walPositions);
                 }
                 if (vectorMetrics != null && vectorRegistry != null
                         && (vectorRegistry.totalVectors() > 0
@@ -219,9 +232,12 @@ public final class PhysicalSnapshotCoordinator implements AutoCloseable {
             }
             if (wal != null && memTable != null) {
                 wal.flushAndForce();
-                wal.checkpoint(memTable);
-            }
-            if (cold != null) {
+                if (cold != null) {
+                    wal.checkpoint(memTable, cold::flushPending);
+                } else {
+                    wal.checkpoint(memTable);
+                }
+            } else if (cold != null) {
                 cold.flushPending();
             }
             if (vectorRegistry != null && vectorCheckpointFile != null) {

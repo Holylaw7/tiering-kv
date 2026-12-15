@@ -8,6 +8,7 @@ import io.tieringkv.storage.WriteOp;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 import java.util.function.UnaryOperator;
 
@@ -21,6 +22,8 @@ public final class WALStorageEngine
     private final WALManager wal;
     private final StorageEngine delegate;
     private final ThreadLocal<LongConsumer> pendingColdClear = new ThreadLocal<>();
+    /** 仅在冷层非空删除时挂载：确保 cold.delete() 在 wal.completeApply() 之前完成（v7.2.1）。 */
+    private final ThreadLocal<Runnable> pendingPostDelete = new ThreadLocal<>();
 
     public WALStorageEngine(WALManager wal, StorageEngine delegate) {
         this.wal = wal;
@@ -74,6 +77,19 @@ public final class WALStorageEngine
         return delegate.get(key);
     }
 
+    /**
+     * 供外层分层装饰器在 {@code L3(keyLock)} 内把冷层墓碑写入纳入同一 WAL 在途低水位令牌边界，
+     * 保证并发 {@code checkpoint()} 在 {@code cold.delete()} 完成前绝不推进安全低水位（v7.2.1）。
+     */
+    public boolean deleteWithPostApplyHook(Runnable postDeleteAction, BooleanSupplier fullDecoratorDelete) {
+        pendingPostDelete.set(postDeleteAction);
+        try {
+            return fullDecoratorDelete.getAsBoolean();
+        } finally {
+            pendingPostDelete.remove();
+        }
+    }
+
     @Override
     public boolean delete(byte[] key) {
         int shardId = wal.routeShard(key);
@@ -81,7 +97,12 @@ public final class WALStorageEngine
             long token = wal.appendSingleAndTrack(
                     shardId, WALEntry.Operation.DELETE, System.currentTimeMillis(), key, null, NO_TTL);
             try {
-                return delegate.delete(key);
+                boolean removed = delegate.delete(key);
+                Runnable postDelete = pendingPostDelete.get();
+                if (postDelete != null) {
+                    postDelete.run();
+                }
+                return removed;
             } finally {
                 wal.completeApply(shardId, token);
             }

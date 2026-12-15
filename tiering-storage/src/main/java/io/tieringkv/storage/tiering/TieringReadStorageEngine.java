@@ -241,7 +241,21 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
     @Override
     public boolean delete(byte[] key) {
         if (walStorage != null) {
-            return walStorage.walManager().withKeyLock(key, () -> deleteInternal(key));
+            return walStorage.walManager().withKeyLock(key, () -> {
+                if (!cold.hasColdData()) {
+                    return delegate.delete(key);
+                }
+                boolean[] removedCold = new boolean[1];
+                boolean removedHot = walStorage.deleteWithPostApplyHook(
+                        () -> {
+                            if (cold.entry(key) != null) {
+                                cold.delete(key);
+                                removedCold[0] = true;
+                            }
+                        },
+                        () -> delegate.delete(key));
+                return removedHot || removedCold[0];
+            });
         }
         return deleteInternal(key);
     }
