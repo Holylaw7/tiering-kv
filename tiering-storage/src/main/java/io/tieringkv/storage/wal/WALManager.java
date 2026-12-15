@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -57,7 +58,11 @@ public final class WALManager implements AutoCloseable {
     private volatile boolean closed;
     private volatile boolean archiveGuardEnabled;
     private volatile WALWriter.DiskIoHook testDiskIoHook;
+    /** 可选冷层持久化钩子（v7.2.1）：在采集安全低水位之后、写 checkpoint.bin 之前刷盘冷层 pending。 */
+    private volatile IoAction beforeCheckpointHook;
     private final long[] archivedSequences;
+    /** 仅在 L2(checkpointLock) 内维护的各分片已落盘 checkpoint 段号下界，防并发旧快照回退覆盖新 checkpoint。 */
+    private final long[] committedCheckpointSequences;
     /** EVERY_SEC 的后台落盘器（TD-103）：逐分片独立刷盘，互不阻塞。 */
     private ScheduledExecutorService flusher;
 
@@ -65,6 +70,7 @@ public final class WALManager implements AutoCloseable {
         this.config = config;
         this.shardCount = config.shardCount();
         this.archivedSequences = new long[this.shardCount];
+        this.committedCheckpointSequences = new long[this.shardCount];
         this.activeFsyncPolicy = config.fsyncPolicy();
         Files.createDirectories(config.directory());
         if (config.ioMode() == WALConfig.IoMode.IO_URING_DIRECT) {
@@ -670,9 +676,137 @@ public final class WALManager implements AutoCloseable {
         void run() throws IOException;
     }
 
+    /**
+     * 物理快照 WAL 段 Pin 句柄（v7.2.1）：持有期间阻止 {@code checkpoint()} 与 {@code clearAll()} 裁剪
+     * {@code >= minSequences[shard]} 的 WAL 段；释放时安全补清此前因 Pin 延迟的旧封闭段。
+     */
+    public static final class WalSegmentPin implements AutoCloseable {
+        private final WALShard[] pinnedShards;
+        private final long[] minSequences;
+        private final AtomicBoolean released = new AtomicBoolean(false);
+
+        private WalSegmentPin(WALShard[] pinnedShards, long[] minSequences) {
+            this.pinnedShards = pinnedShards;
+            this.minSequences = minSequences;
+        }
+
+        /** 屏障内异常回滚专用：仅在 L5b(shardLock) 解除 Pin，绝不触碰 L5a I/O 锁。 */
+        public void releaseWithoutIo() {
+            if (!released.compareAndSet(false, true)) {
+                return;
+            }
+            for (int i = 0; i < pinnedShards.length && i < minSequences.length; i++) {
+                pinnedShards[i].unpinSegments(minSequences[i], false);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (!released.compareAndSet(false, true)) {
+                return;
+            }
+            for (int i = 0; i < pinnedShards.length && i < minSequences.length; i++) {
+                pinnedShards[i].unpinSegments(minSequences[i], true);
+            }
+        }
+    }
+
+    /**
+     * 为并发物理快照纯内存 Pin 住各分片 {@code >= positions[i].sequence()} 的 WAL 段（零磁盘 I/O，仅持 L5b）。
+     */
+    public WalSegmentPin pinSegmentsFrom(List<WALPosition> positions) {
+        WALShard[] current = ensureShardsOpen();
+        long[] mins = new long[current.length];
+        for (int i = 0; i < current.length; i++) {
+            long seq = (positions != null && i < positions.size())
+                    ? Math.max(1L, positions.get(i).sequence())
+                    : 1L;
+            mins[i] = seq;
+            current[i].pinSegmentsFrom(seq);
+        }
+        return new WalSegmentPin(current, mins);
+    }
+
+    /** 注册冷层持久化前置钩子（如 {@code cold::flushPending}），保障停机与在线 checkpoint 先刷冷层再裁剪 WAL。 */
+    public void setBeforeCheckpointHook(IoAction hook) {
+        this.beforeCheckpointHook = hook;
+    }
+
+    /** 累计安全裁剪的旧封闭 WAL 段总数（含 checkpoint 与 clearAll 触发）。 */
+    public long prunedSegmentsTotal() {
+        WALShard[] current = this.shards;
+        if (current == null) {
+            return 0L;
+        }
+        long total = 0L;
+        for (WALShard shard : current) {
+            total += shard.prunedSegments();
+        }
+        return total;
+    }
+
     public void runUnderCheckpointLock(IoAction action) throws IOException {
         synchronized (checkpointLock) {
             action.run();
+        }
+    }
+
+    /**
+     * 仅在未发生新 {@code CLEAR_ALL} 且磁盘上尚未落盘更新的 {@code checkpoint.bin} 时执行兼容同步，
+     * 防止并发物理快照收尾把 {@code walDir/checkpoint.bin} 回退覆盖到早于 {@code FlushManager} 的旧位点（v7.2.1）。
+     */
+    public boolean syncCompatCheckpointIfNotOlder(
+            long expectedClearEpoch,
+            List<WALPosition> snapshotPositions,
+            IoAction syncAction) throws IOException {
+        synchronized (checkpointLock) {
+            if (committedClearEpoch.get() != expectedClearEpoch) {
+                return false;
+            }
+            if (snapshotPositions != null && snapshotPositions.size() == shardCount) {
+                for (int i = 0; i < shardCount; i++) {
+                    if (committedCheckpointSequences[i] > snapshotPositions.get(i).sequence()) {
+                        return false;
+                    }
+                }
+            }
+            syncAction.run();
+            if (snapshotPositions != null && snapshotPositions.size() == shardCount) {
+                for (int i = 0; i < shardCount; i++) {
+                    committedCheckpointSequences[i] = Math.max(
+                            committedCheckpointSequences[i], snapshotPositions.get(i).sequence());
+                }
+            }
+            return true;
+        }
+    }
+
+    /**
+     * 在物理快照提交且冷层 {@code flushPending()} 落盘后，安全裁剪严格早于已提交切面段号的旧封闭 WAL 段；
+     * 内部仍严格受 {@code ADR-0377} 归档水位、并发快照 Pin 与活跃段保护（v7.2.1）。
+     */
+    public int pruneSegmentsAfterCommittedCheckpoint(
+            long expectedClearEpoch,
+            List<WALPosition> committedPositions) {
+        if (committedPositions == null || committedPositions.isEmpty()) {
+            return 0;
+        }
+        synchronized (checkpointLock) {
+            if (closed || committedClearEpoch.get() != expectedClearEpoch) {
+                return 0;
+            }
+            WALShard[] current = this.shards;
+            if (current == null || committedPositions.size() != current.length) {
+                return 0;
+            }
+            int deleted = 0;
+            for (int i = 0; i < current.length; i++) {
+                long seq = committedPositions.get(i).sequence();
+                if (committedCheckpointSequences[i] >= seq) {
+                    deleted += current[i].pruneSegmentsBefore(seq);
+                }
+            }
+            return deleted;
         }
     }
 
@@ -805,7 +939,12 @@ public final class WALManager implements AutoCloseable {
         WALShard[] current = this.shards;
         if (current != null) {
             long[] clearSeqs = commit.clearSegmentSequences();
+            List<WALPosition> postPos = commit.postPositions();
             for (int i = 0; i < current.length && i < clearSeqs.length; i++) {
+                if (i < postPos.size()) {
+                    committedCheckpointSequences[i] = Math.max(
+                            committedCheckpointSequences[i], postPos.get(i).sequence());
+                }
                 current[i].pruneSegmentsBefore(clearSeqs[i]);
             }
         }
@@ -910,17 +1049,27 @@ public final class WALManager implements AutoCloseable {
     }
 
     /**
-     * 在线 Checkpoint（ADR-0016 + v6.5.0 低水位向量无 STW）：
-     * 1) 逐分片采集安全低水位（包含在途未 apply 写的最小起始位点），无全局锁停顿；
-     * 2) 无锁遍历 MemTable 快照；
-     * 3) 原子写入 checkpoint.bin（单分片 v1 / 多分片 v2 + CRC32C）。
+     * 在线 Checkpoint 与旧 WAL 段安全裁剪（ADR-0016 + v6.5.0 低水位向量无 STW + v7.2.1）：
+     * 1) 逐分片采集安全低水位（包含在途未 apply 写/冷层删的最小起始位点），无全局锁停顿；
+     * 2) 若接线了冷层持久化钩子（{@code cold::flushPending}），先将所有早于低水位的冷层待刷墓碑/条目落盘；
+     * 3) 无锁遍历 MemTable 快照并原子写盘 + {@code fsync} {@code checkpoint.bin}（含目录 {@code fsync}）；
+     * 4) 仅在前三步全部成功后，安全裁剪严格早于低水位段号的旧封闭段（受归档水位、快照 Pin 与活跃段三重保护）。
      */
     public void checkpoint(MemTable memTable) throws IOException {
+        checkpoint(memTable, null);
+    }
+
+    /** 同 {@link #checkpoint(MemTable)}，允许调用方显式传入在采集安全低水位之后、写盘之前执行的冷层刷盘钩子。 */
+    public void checkpoint(MemTable memTable, IoAction preWriteHook) throws IOException {
         synchronized (checkpointLock) {
             WALShard[] current = ensureShardsOpen();
             List<WALPosition> safePositions = new ArrayList<>(shardCount);
             for (WALShard shard : current) {
                 safePositions.add(shard.safeCheckpointPosition());
+            }
+            IoAction effectiveHook = preWriteHook != null ? preWriteHook : this.beforeCheckpointHook;
+            if (effectiveHook != null) {
+                effectiveHook.run();
             }
             List<KeyValueEntry> entries = new ArrayList<>();
             try (var iterator = memTable.iterator()) {
@@ -933,6 +1082,11 @@ public final class WALManager implements AutoCloseable {
             } else {
                 CheckpointManager.writeSharded(config.directory(), safePositions, entries);
                 ShardedRecoveryManager.writeMeta(config.directory(), shardCount);
+            }
+            for (int i = 0; i < current.length; i++) {
+                long keepFromSeq = safePositions.get(i).sequence();
+                committedCheckpointSequences[i] = Math.max(committedCheckpointSequences[i], keepFromSeq);
+                current[i].pruneSegmentsBefore(keepFromSeq);
             }
         }
     }

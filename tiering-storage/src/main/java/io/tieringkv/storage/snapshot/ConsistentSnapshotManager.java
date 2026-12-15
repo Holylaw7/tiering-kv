@@ -229,7 +229,8 @@ public final class ConsistentSnapshotManager {
 
             Path tmpDir = snapshotRootDir.resolve(SnapshotManifest.TMP_PREFIX + snapshotId + "-" + UUID.randomUUID());
             boolean committed = false;
-            try (ColdStorageEngine.ColdSnapshotPin coldPin = cut.coldPin();
+            try (WALManager.WalSegmentPin walPin = cut.walPin();
+                 ColdStorageEngine.ColdSnapshotPin coldPin = cut.coldPin();
                  MemTable.SnapshotSession memSession = cut.memSession();
                  VectorCollectionRegistry.RegistrySnapshotSession vecSession = cut.vecSession()) {
 
@@ -363,22 +364,28 @@ public final class ConsistentSnapshotManager {
                 writeLatestAtomically(snapshotId);
 
                 // 2.7 兼容刷新 walDir/checkpoint.bin (+ META) 与 default.vidx（零二次物化，直接字节级复用；
-                //     两者统一在 L2(checkpointLock) 内串行且校验 clearEpoch 未被并发 FLUSHALL 推进，防写回旧纪元，P1-02）
+                //     两者统一在 L2(checkpointLock) 内串行：校验 clearEpoch 未推进，且绝不把较新 Flush checkpoint
+                //     回退覆盖为较旧快照切面位点，保证 WAL 裁剪与恢复严格一致，P1-02 + v7.2.1）
                 if (wal != null) {
                     if (syncWalCheckpointCompat || compatVectorCheckpointFile != null) {
                         final long snapshotClearEpoch = effectiveClearEpoch;
                         final int snapshotShardCount = effectiveShardCount;
                         final boolean vectorPresent = defaultVectorPresent;
-                        wal.runUnderCheckpointLock(() -> {
-                            if (wal.committedClearEpoch() == snapshotClearEpoch) {
-                                if (syncWalCheckpointCompat) {
-                                    syncWalCheckpointCompatFiles(finalDir, wal.directory(), snapshotShardCount);
-                                }
-                                if (compatVectorCheckpointFile != null) {
+                        final List<WALManager.WALPosition> snapshotWalPositions =
+                                cut.walState() == null ? List.of() : cut.walState().shardPositions();
+                        if (syncWalCheckpointCompat) {
+                            wal.syncCompatCheckpointIfNotOlder(
+                                    snapshotClearEpoch,
+                                    snapshotWalPositions,
+                                    () -> syncWalCheckpointCompatFiles(finalDir, wal.directory(), snapshotShardCount));
+                        }
+                        if (compatVectorCheckpointFile != null) {
+                            wal.runUnderCheckpointLock(() -> {
+                                if (wal.committedClearEpoch() == snapshotClearEpoch) {
                                     syncCompatVectorFile(finalDir, vectorPresent);
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
                 } else if (compatVectorCheckpointFile != null) {
                     syncCompatVectorFile(finalDir, defaultVectorPresent);
@@ -414,10 +421,14 @@ public final class ConsistentSnapshotManager {
     }
 
     private CapturedCut captureSubsystemsInBarrier(WALManager.WalCutState walState) {
+        WALManager.WalSegmentPin walPin = null;
         ColdStorageEngine.ColdSnapshotPin coldPin = null;
         MemTable.SnapshotSession memSession = null;
         VectorCollectionRegistry.RegistrySnapshotSession vecSession = null;
         try {
+            if (wal != null && walState != null) {
+                walPin = wal.pinSegmentsFrom(walState.shardPositions());
+            }
             if (cold != null) {
                 coldPin = cold.acquireSnapshotPin();
             }
@@ -428,11 +439,14 @@ public final class ConsistentSnapshotManager {
                 vecSession = vectorRegistry.beginSnapshot();
             }
             long cutEpochMillis = System.currentTimeMillis();
-            return new CapturedCut(walState, coldPin, memSession, vecSession, cutEpochMillis);
+            return new CapturedCut(walState, walPin, coldPin, memSession, vecSession, cutEpochMillis);
         } catch (RuntimeException ex) {
             closeQuietly(vecSession);
             closeQuietly(memSession);
             closeQuietly(coldPin);
+            if (walPin != null) {
+                walPin.releaseWithoutIo();
+            }
             throw ex;
         }
     }
@@ -723,6 +737,7 @@ public final class ConsistentSnapshotManager {
 
     private record CapturedCut(
             WALManager.WalCutState walState,
+            WALManager.WalSegmentPin walPin,
             ColdStorageEngine.ColdSnapshotPin coldPin,
             MemTable.SnapshotSession memSession,
             VectorCollectionRegistry.RegistrySnapshotSession vecSession,
