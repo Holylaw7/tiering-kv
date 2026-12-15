@@ -255,26 +255,35 @@ public final class MigrationScheduler implements AutoCloseable {
 
     private boolean executeVersionGuarded(MigrationTask task) {
         if (wal == null) {
-            KeyValueEntry latest = memTable.getEntry(task.key());
-            if (latest == null || latest.version() != task.version()
-                    || !latest.isLive(System.currentTimeMillis())) {
-                return false;
-            }
-            writeSingleEntryDurable(latest);
-            memTable.removePhysicalIfVersion(task.key(), task.version());
-            return true;
+            java.util.concurrent.atomic.AtomicBoolean result = new java.util.concurrent.atomic.AtomicBoolean();
+            cold.withDemotionLock(() -> {
+                KeyValueEntry latest = memTable.getEntry(task.key());
+                if (latest == null || latest.version() != task.version()
+                        || !latest.isLive(System.currentTimeMillis())) {
+                    return;
+                }
+                writeSingleEntryDurable(latest);
+                memTable.removePhysicalIfVersion(task.key(), task.version());
+                result.set(true);
+            });
+            return result.get();
         }
-        return wal.withKeyLock(task.key(), () -> {
-            long now = System.currentTimeMillis();
-            KeyValueEntry latest = memTable.getEntry(task.key());
-            if (latest == null || latest.version() != task.version() || !latest.isLive(now)) {
-                return false;
-            }
-            // v6.5.1 P0-01：先将条目 fsync 落盘至冷层 SSTable + Manifest，再纯物理淘汰热键，严禁写用户级 WALEntry.DELETE
-            writeSingleEntryDurable(latest);
-            memTable.removePhysicalIfVersion(task.key(), task.version());
-            return true;
-        });
+        java.util.concurrent.atomic.AtomicBoolean result = new java.util.concurrent.atomic.AtomicBoolean();
+        wal.withBackgroundTierReadLock(() -> cold.withDemotionLock(() -> {
+            boolean migrated = wal.withKeyLock(task.key(), () -> {
+                long now = System.currentTimeMillis();
+                KeyValueEntry latest = memTable.getEntry(task.key());
+                if (latest == null || latest.version() != task.version() || !latest.isLive(now)) {
+                    return false;
+                }
+                // v6.5.1 P0-01：先将条目 fsync 落盘至冷层 SSTable + Manifest，再纯物理淘汰热键，严禁写用户级 WALEntry.DELETE
+                writeSingleEntryDurable(latest);
+                memTable.removePhysicalIfVersion(task.key(), task.version());
+                return true;
+            });
+            result.set(migrated);
+        }));
+        return result.get();
     }
 
     private void writeSingleEntryDurable(KeyValueEntry latest) {
@@ -287,9 +296,9 @@ public final class MigrationScheduler implements AutoCloseable {
 
     private void runBatch(List<MigrationTask> tasks) {
         if (wal != null) {
-            wal.withBackgroundTierReadLock(() -> runBatchInternal(tasks));
+            wal.withBackgroundTierReadLock(() -> cold.withDemotionLock(() -> runBatchInternal(tasks)));
         } else {
-            runBatchInternal(tasks);
+            cold.withDemotionLock(() -> runBatchInternal(tasks));
         }
     }
 

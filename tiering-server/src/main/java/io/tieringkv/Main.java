@@ -46,6 +46,7 @@ import io.tieringkv.storage.archive.S3ArchiveStore;
 import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.archive.WalArchiver;
 import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.cold.CompactionRateLimitOptions;
 import io.tieringkv.storage.io.IOStatistics;
 import io.tieringkv.storage.tiering.TieringController;
 import io.tieringkv.storage.tiering.TieringReadStorageEngine;
@@ -135,9 +136,15 @@ public final class Main {
         BlockCache blockCache = new BlockCache(
                 new CachePolicy(config.cache().blockCacheCapacity()), memoryPool);
         IOStatistics ioStats = new IOStatistics();
+        double compactionRateLimitMbps = CompactionRateLimitOptions.resolveMbps(
+                cli.get("compaction-rate-limit-mbps"),
+                config.storage().compactionRateLimitMbps(),
+                System::getProperty,
+                System::getenv);
         ColdStorageEngine cold = new ColdStorageEngine(
                 ColdStorageEngine.Config.defaults(Path.of(config.storage().coldDir()))
-                        .withFormatOptions(config.storage().sstableFormatOptions()),
+                        .withFormatOptions(config.storage().sstableFormatOptions())
+                        .withCompactionRateLimitMbps(compactionRateLimitMbps),
                 blockCache, ioStats, true);
         boolean coldReconciled = cold.reconcileClearEpoch(walManager.committedClearEpoch());
         walManager.advanceEpochFloor(cold.clearEpoch());
@@ -312,7 +319,8 @@ public final class Main {
                     blockCache.statistics()::snapshot,
                     observability,
                     slowLog,
-                    walManager);
+                    walManager,
+                    memoryPool);
             managementHttp.start();
             log.info("Tiering-KV management HTTP listening on {} (/healthz, /readyz, /metrics)",
                     managementHttp.boundPort());

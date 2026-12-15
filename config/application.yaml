@@ -66,6 +66,7 @@ storage:
   # sstable-format-version: 2   # SSTable 写入格式：2（64B Blocked Bloom + Footer v2 + Block v2/LZ4）| 1（回退 v1）；可被 TIERING_SSTABLE_FORMAT 或 -Dtiering.sstable.format 覆写（ADR-0397）
   # sstable-compression: lz4    # Block v2 压缩算法：lz4 | none（可被 TIERING_SSTABLE_COMPRESSION / -Dtiering.sstable.compression 覆写）
   # sstable-restart-interval: 8  # Block v2 Restart 二分步长 [1..255]
+  # compaction-rate-limit-mbps: 0 # 后台 Compaction 写入限速（MB/s，默认 0 不限速；HDD/慢盘推荐如 20，可被 CLI / -Dtieringkv.storage.compaction-rate-limit-mbps / TIERING_COMPACTION_RATE_LIMIT_MBPS 覆写，ADR-0402）
 
 vector:
   # index-dir: ./data/vector

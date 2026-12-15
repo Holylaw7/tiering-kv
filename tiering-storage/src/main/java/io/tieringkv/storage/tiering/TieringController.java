@@ -8,6 +8,7 @@ import io.tieringkv.storage.wal.WALManager;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 分层调度控制器（ADR-0020）：统一管理水位、异步 Flush、异步迁移、
@@ -37,6 +38,8 @@ public final class TieringController implements AutoCloseable {
     private final ColdStorageEngine cold;
     private final TierWorkerPool flushPool;
     private final TierWorkerPool migrationPool;
+    private final TierWorkerPool compactionPool;
+    private final AtomicBoolean compactionScheduled = new AtomicBoolean();
     private final StorageMetrics metrics = new StorageMetrics();
     private final WatermarkManager watermark;
     private final FlushScheduler flushScheduler;
@@ -58,14 +61,17 @@ public final class TieringController implements AutoCloseable {
         this.cold = cold;
         TierWorkerPool createdFlushPool = null;
         TierWorkerPool createdMigrationPool = null;
+        TierWorkerPool createdCompactionPool = null;
         FlushScheduler createdFlushScheduler = null;
         MigrationScheduler createdMigrationScheduler = null;
         StorageGaugeRefresher createdGaugeRefresher = null;
         try {
             createdFlushPool = new TierWorkerPool(config.flushWorkers(), "tiering-flush");
             createdMigrationPool = new TierWorkerPool(config.migrationWorkers(), "tiering-migration");
+            createdCompactionPool = new TierWorkerPool(1, "tiering-compaction");
             this.flushPool = createdFlushPool;
             this.migrationPool = createdMigrationPool;
+            this.compactionPool = createdCompactionPool;
             this.watermark = new WatermarkManager(config.watermarks());
             this.backpressure = new BackPressureController(
                     watermark, memory, memTable::size, metrics::pendingMigrationCount);
@@ -81,6 +87,9 @@ public final class TieringController implements AutoCloseable {
                     0, -1, -1, this::notifyStorageStateChanged);
             this.migrationScheduler = createdMigrationScheduler;
             cold.setCompactionListener(this::onCompaction);
+            cold.setCompactionThrottledListener(metrics::recordCompactionThrottled);
+            cold.setCompactionTrigger(this::scheduleAsyncCompaction);
+            metrics.setCompactionRateLimitMbps(cold.compactionRateLimitMbps());
             createdGaugeRefresher = new StorageGaugeRefresher(
                     cold, metrics, flushScheduler::inProgress,
                     () -> metrics.setMemoryGauges(memory.usedBytes(), memory.maxBytes(), memTable.size()),
@@ -91,6 +100,7 @@ public final class TieringController implements AutoCloseable {
             closeQuietly(createdGaugeRefresher, ex);
             closeQuietly(createdFlushScheduler, ex);
             closeQuietly(createdMigrationScheduler, ex);
+            closeQuietly(createdCompactionPool, ex);
             closeQuietly(createdFlushPool, ex);
             closeQuietly(createdMigrationPool, ex);
             throw ex;
@@ -125,6 +135,22 @@ public final class TieringController implements AutoCloseable {
         metrics.recordCompaction(inputBytes, outputBytes, latencyNanos);
         // F3：合并事件只请求一次后台刷新，不在事件线程里复制表清单
         gaugeRefresher.requestRefresh();
+    }
+
+    /** 单飞合批异步触发后台 Compaction（Wave 11D）：彻底脱离 L1/L3/L4 锁与 flushWorkers=1。 */
+    private void scheduleAsyncCompaction() {
+        if (!compactionScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            compactionPool.execute(() -> {
+                compactionScheduled.set(false);
+                cold.compactIfNeeded();
+            });
+        } catch (RuntimeException | Error ex) {
+            compactionScheduled.set(false);
+            throw ex;
+        }
     }
 
     /** 启动恢复：重放未完成迁移；水位高时立即调度 Flush。 */
@@ -211,6 +237,10 @@ public final class TieringController implements AutoCloseable {
         return migrationPool;
     }
 
+    public TierWorkerPool compactionPool() {
+        return compactionPool;
+    }
+
     /** 供测试/诊断：后台 gauge 刷新器。 */
     public StorageGaugeRefresher gaugeRefresher() {
         return gaugeRefresher;
@@ -218,6 +248,9 @@ public final class TieringController implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        // 红线 2：先停 compactionPool 并立即触发 rateLimiter.cancel() 唤醒在途合并，再关闭其余后台组件与 cold
+        compactionPool.close();
+        cold.cancelCompaction();
         IOException firstIo = null;
         RuntimeException firstRt = null;
         for (AutoCloseable resource : new AutoCloseable[]{
