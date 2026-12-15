@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [7.2.1] - 2026-12-15
+
+### Fixed
+
+- **单机长稳态 WAL 历史封闭段安全裁剪与三重一致性守卫（P0，`2e29289f` / `68f150e9`）**：
+  - 根治未执行 `FLUSHALL` 时单机高写场景下历史封闭 WAL 段只增不删导致磁盘耗尽的 P0 缺陷：`WALManager.checkpoint(MemTable, IoAction)` 严格按「采集各分片安全低水位 → 执行冷层 `cold.flushPending()` 持久钩子 → 原子写盘并 `fsync` `checkpoint.bin`（含目录 `fsync`）→ 安全裁剪严格早于低水位段号的旧封闭段」执行，任一前置步骤失败均零裁剪且永不删活跃段；
+  - `TieringReadStorageEngine.delete()` 与 `WALStorageEngine.deleteWithPostApplyHook()` 将冷层墓碑写入纳入同一 WAL `inFlight` 低水位令牌边界，杜绝并发 `checkpoint` 裁剪导致已删冷键复活；`FlushManager`、`TieringController`（覆盖 `ShutdownManager`）与 `PhysicalSnapshotCoordinator` 全面接线；
+  - `WALShard.effectivePruneBoundaryLocked()` 同时守卫 `ADR-0377` S3 PITR 归档安全水位（`archivedThroughSeq + 1`）与新增的零 I/O `ConsistentSnapshotManager` 并发快照 `WALManager.WalSegmentPin`（遵循 `P1-07` 零 `L5a` 屏障约束），新增 `syncCompatCheckpointIfNotOlder()` 防止旧快照收尾回退覆盖较新 `walDir/checkpoint.bin`；
+  - 新增 `WalCheckpointPruneFalsificationTest`（5/5 全绿），4 模块 `10,859` 项单测与 `SpotBugs High 0 bugs` 全绿，30s 含 `kill -9` 高写浸泡验证 4 分片均精准收敛为仅留 1 个活跃段（总 WAL `~47 MiB`、0 损坏）。
+
 ## [7.2.0] - 2026-12-15
 
 ### Added & Performance

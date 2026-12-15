@@ -89,6 +89,9 @@ public final class TieringController implements AutoCloseable {
             cold.setCompactionListener(this::onCompaction);
             cold.setCompactionThrottledListener(metrics::recordCompactionThrottled);
             cold.setCompactionTrigger(this::scheduleAsyncCompaction);
+            if (wal != null) {
+                wal.setBeforeCheckpointHook(cold::flushPending);
+            }
             metrics.setCompactionRateLimitMbps(cold.compactionRateLimitMbps());
             createdGaugeRefresher = new StorageGaugeRefresher(
                     cold, metrics, flushScheduler::inProgress,

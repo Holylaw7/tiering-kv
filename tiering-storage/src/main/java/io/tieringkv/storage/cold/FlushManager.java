@@ -58,10 +58,11 @@ public final class FlushManager {
                 removed++;
             }
         }
-        // WAL checkpoint 推进低水位前，先将冷层 pending（含刚写入的墓碑及单键迁移项）持久化落盘
-        cold.flushPending();
+        // 采集 WAL 安全低水位后先刷冷层 pending，再原子落盘 checkpoint.bin 并裁剪已覆盖旧 WAL 段（v7.2.1）
         if (wal != null) {
-            wal.checkpoint(memTable);
+            wal.checkpoint(memTable, cold::flushPending);
+        } else {
+            cold.flushPending();
         }
         return new FlushStats(snapshot.size(), bytesFlushed, memTable.size());
     }

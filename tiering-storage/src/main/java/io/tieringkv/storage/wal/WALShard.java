@@ -72,6 +72,9 @@ final class WALShard implements AutoCloseable {
     private volatile boolean archiveGuardEnabled;
     private final AtomicLong archivedThroughSequence = new AtomicLong();
     private final AtomicLong pendingPruneFloor = new AtomicLong();
+    /** 并发物理快照 WAL 段 Pin 下界列表（v7.2.1，仅在 L5b shardLock 内修改，零 I/O）。 */
+    private final ArrayList<Long> pinnedMinSequences = new ArrayList<>(2);
+    private final LongAdder prunedSegments = new LongAdder();
 
     WALShard(int shardId, WALConfig shardConfig) throws IOException {
         this(shardId, shardConfig, null);
@@ -901,8 +904,9 @@ final class WALShard implements AutoCloseable {
     }
 
     /**
-     * 安全删除严格早于 {@code keepFromSequence} 的历史封闭段文件（永不删含屏障的段；
-     * 启用 WAL 归档时强制钳制在 {@code archivedThroughSequence + 1}，防止 FLUSHALL 抢删未归档段，ADR-0377）。
+     * 安全删除严格早于 {@code keepFromSequence} 的历史封闭段文件（永不删活跃段与目标段本身；
+     * 启用 WAL 归档时强制钳制在 {@code archivedThroughSequence + 1}，ADR-0377；
+     * 若存在并发物理快照 Pin，则进一步钳制在最小 Pin 段序号，v7.2.1）。
      */
     int pruneSegmentsBefore(long keepFromSequence) {
         ioLock.lock();
@@ -913,15 +917,16 @@ final class WALShard implements AutoCloseable {
                     return 0;
                 }
                 pendingPruneFloor.accumulateAndGet(keepFromSequence, Math::max);
-                long effectiveKeep = keepFromSequence;
-                if (archiveGuardEnabled) {
-                    effectiveKeep = Math.min(keepFromSequence, archivedThroughSequence.get() + 1L);
-                }
+                long effectiveKeep = effectivePruneBoundaryLocked(keepFromSequence);
                 if (effectiveKeep <= 1L) {
                     return 0;
                 }
                 try {
-                    return segments.deleteSegmentsBefore(effectiveKeep);
+                    int deleted = segments.deleteSegmentsBefore(effectiveKeep);
+                    if (deleted > 0) {
+                        prunedSegments.add(deleted);
+                    }
+                    return deleted;
                 } catch (IOException ignored) {
                     return 0;
                 }
@@ -931,6 +936,88 @@ final class WALShard implements AutoCloseable {
         } finally {
             ioLock.unlock();
         }
+    }
+
+    /** 在 L5b(shardLock) 内计算同时受归档水位与快照 Pin 钳制的安全裁剪上界（严格早于该序号的封闭段可删）。 */
+    private long effectivePruneBoundaryLocked(long requestedFloor) {
+        long effective = requestedFloor;
+        if (archiveGuardEnabled) {
+            effective = Math.min(effective, archivedThroughSequence.get() + 1L);
+        }
+        for (int i = 0; i < pinnedMinSequences.size(); i++) {
+            long pinned = pinnedMinSequences.get(i);
+            if (pinned < effective) {
+                effective = pinned;
+            }
+        }
+        return effective;
+    }
+
+    /** 纯内存 Pin 住 {@code >= minSequence} 的 WAL 段（仅持 L5b shardLock，零磁盘 I/O，兼容 P1-07 写屏障）。 */
+    void pinSegmentsFrom(long minSequence) {
+        long clamped = Math.max(1L, minSequence);
+        shardLock.lock();
+        try {
+            pinnedMinSequences.add(clamped);
+        } finally {
+            shardLock.unlock();
+        }
+    }
+
+    /**
+     * 释放一次 WAL 段 Pin；当 {@code pruneDeferred == true}（屏障外调用）时顺带补清此前被 Pin 延迟的旧封闭段。
+     * 当 {@code pruneDeferred == false}（屏障内异常回滚调用）时仅持 L5b 绝不触碰 L5a I/O 锁。
+     */
+    void unpinSegments(long minSequence, boolean pruneDeferred) {
+        long clamped = Math.max(1L, minSequence);
+        if (!pruneDeferred) {
+            shardLock.lock();
+            try {
+                removeOnePinLocked(clamped);
+            } finally {
+                shardLock.unlock();
+            }
+            return;
+        }
+        ioLock.lock();
+        try {
+            shardLock.lock();
+            try {
+                removeOnePinLocked(clamped);
+                if (!closed) {
+                    long floor = pendingPruneFloor.get();
+                    if (floor > 1L) {
+                        long effectiveKeep = effectivePruneBoundaryLocked(floor);
+                        if (effectiveKeep > 1L) {
+                            try {
+                                int deleted = segments.deleteSegmentsBefore(effectiveKeep);
+                                if (deleted > 0) {
+                                    prunedSegments.add(deleted);
+                                }
+                            } catch (IOException ignored) {
+                            }
+                        }
+                    }
+                }
+            } finally {
+                shardLock.unlock();
+            }
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    private void removeOnePinLocked(long minSequence) {
+        for (int i = 0; i < pinnedMinSequences.size(); i++) {
+            if (pinnedMinSequences.get(i) == minSequence) {
+                pinnedMinSequences.remove(i);
+                return;
+            }
+        }
+    }
+
+    long prunedSegments() {
+        return prunedSegments.sum();
     }
 
     /** 启用归档安全水位守卫并登记已持久归档的起始序号（ADR-0377）。 */
@@ -958,10 +1045,13 @@ final class WALShard implements AutoCloseable {
                 if (!closed && archiveGuardEnabled) {
                     long floor = pendingPruneFloor.get();
                     if (floor > 1L) {
-                        long effectiveKeep = Math.min(floor, archivedThroughSequence.get() + 1L);
+                        long effectiveKeep = effectivePruneBoundaryLocked(floor);
                         if (effectiveKeep > 1L) {
                             try {
-                                segments.deleteSegmentsBefore(effectiveKeep);
+                                int deleted = segments.deleteSegmentsBefore(effectiveKeep);
+                                if (deleted > 0) {
+                                    prunedSegments.add(deleted);
+                                }
                             } catch (IOException ignored) {
                             }
                         }
