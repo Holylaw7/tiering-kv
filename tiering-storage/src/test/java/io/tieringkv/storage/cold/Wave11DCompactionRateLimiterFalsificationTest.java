@@ -8,9 +8,16 @@ import io.tieringkv.storage.io.IOStatistics;
 import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.memory.MemoryManager;
+import io.tieringkv.storage.tiering.MigrationLog;
+import io.tieringkv.storage.tiering.MigrationScheduler;
+import io.tieringkv.storage.tiering.MigrationTask;
+import io.tieringkv.storage.tiering.StorageMetrics;
+import io.tieringkv.storage.tiering.TierWorkerPool;
 import io.tieringkv.storage.tiering.TieringController;
+import io.tieringkv.storage.tiering.TieringReadStorageEngine;
 import io.tieringkv.storage.wal.WALConfig;
 import io.tieringkv.storage.wal.WALManager;
+import io.tieringkv.storage.wal.WALStorageEngine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -355,6 +362,71 @@ class Wave11DCompactionRateLimiterFalsificationTest {
         assertThat(pool.pooledBytes()).isEqualTo(8192L);
         pool.release(reused);
         assertThat(pool.pooledBytes()).isEqualTo(4096L + 8192L);
+    }
+
+    @Test
+    void writeTableFlushesOlderPendingTombstoneFirstPreventingTimeTravelDataLoss() throws Exception {
+        Path coldDir = tempDir.resolve("pending-order-fix");
+        try (ColdStorageEngine cold = new ColdStorageEngine(ColdStorageEngine.Config.defaults(coldDir))) {
+            byte[] k = "soak:k:0001075".getBytes(StandardCharsets.UTF_8);
+            byte[] v1 = "seq-1".getBytes(StandardCharsets.UTF_8);
+            byte[] v4 = "seq-4".getBytes(StandardCharsets.UTF_8);
+            long now = System.currentTimeMillis();
+
+            // 1) 旧值落冷表
+            cold.writeTable(List.of(KeyValueEntry.live(k, v1, now, StorageEngine.NO_TTL, 1L)));
+            assertThat(cold.get(k)).isEqualTo(v1);
+
+            // 2) DEL 写入冷层 pending 墓碑
+            cold.delete(k);
+            assertThat(cold.get(k)).isNull();
+            assertThat(cold.pendingCount()).isEqualTo(1);
+
+            // 3) 键重新 SET 后经 writeTable 落盘，随后 flushPending：旧 pending 墓碑绝不得反过来遮蔽/抹除 v4
+            cold.writeTable(List.of(KeyValueEntry.live(k, v4, now + 10, StorageEngine.NO_TTL, 4L)));
+            assertThat(cold.pendingCount()).isZero();
+            assertThat(cold.get(k)).isEqualTo(v4);
+
+            cold.flushPending();
+            assertThat(cold.get(k)).isEqualTo(v4);
+
+            cold.compactAll();
+            assertThat(cold.get(k)).isEqualTo(v4);
+        }
+    }
+
+    @Test
+    void concurrentFlushAndMigrationNeverEraseLiveKeyOrRegressVersion() throws Exception {
+        Path dir = tempDir.resolve("demotion-lock-race");
+        MemoryManager mm = new MemoryManager(16L << 20);
+        MemTable mem = MemTable.create(mm);
+        try (WALManager wal = new WALManager(new WALConfig(
+                dir.resolve("wal"), 1L << 20, WALConfig.FsyncPolicy.NO));
+             ColdStorageEngine cold = new ColdStorageEngine(ColdStorageEngine.Config.defaults(dir.resolve("cold")));
+             TierWorkerPool migPool = new TierWorkerPool(2, "test-mig");
+             MigrationScheduler mig = new MigrationScheduler(
+                     migPool, new MigrationLog(dir.resolve("mig")), cold, wal, mem, new StorageMetrics(), 3, 0L)) {
+            TieringReadStorageEngine tiered = new TieringReadStorageEngine(new WALStorageEngine(wal, mem), cold);
+            int keyCount = 120;
+            for (int i = 0; i < keyCount; i++) {
+                tiered.put(keyBytes(0, i), ("v1-" + i).getBytes(StandardCharsets.UTF_8));
+            }
+            // 并发触发 FlushManager.flush() 与双 worker MigrationScheduler 对同一批键降级
+            for (int i = 0; i < keyCount; i++) {
+                KeyValueEntry e = mem.getEntry(keyBytes(0, i));
+                if (e != null) {
+                    mig.submit(MigrationTask.pending(e, "memory", "cold"));
+                }
+            }
+            FlushManager.flush(mem, wal, cold);
+            assertThat(migPool.awaitIdle(5000L)).isTrue();
+
+            for (int i = 0; i < keyCount; i++) {
+                assertThat(tiered.get(keyBytes(0, i)))
+                        .as("live key %d must never be erased by concurrent Flush + Migration", i)
+                        .isEqualTo(("v1-" + i).getBytes(StandardCharsets.UTF_8));
+            }
+        }
     }
 
     private static void writeRandomTables(

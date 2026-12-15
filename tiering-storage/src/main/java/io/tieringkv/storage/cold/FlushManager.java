@@ -24,9 +24,10 @@ public final class FlushManager {
     public static FlushStats flush(MemTable memTable, WALManager wal, ColdStorageEngine cold)
             throws IOException {
         if (wal != null) {
-            return wal.withBackgroundTierReadLock(() -> flushInternal(memTable, wal, cold));
+            return wal.withBackgroundTierReadLock(
+                    () -> cold.withDemotionLock(() -> flushInternal(memTable, wal, cold)));
         }
-        return flushInternal(memTable, null, cold);
+        return cold.withDemotionLock(() -> flushInternal(memTable, null, cold));
     }
 
     private static FlushStats flushInternal(MemTable memTable, WALManager wal, ColdStorageEngine cold)
@@ -48,14 +49,13 @@ public final class FlushManager {
         long removed = 0;
         long now = System.currentTimeMillis();
         for (KeyValueEntry entry : snapshot) {
-            if (memTable.removePhysicalIfVersion(entry.key(), entry.version())) {
-                removed++;
-            } else {
-                // Flush 期间若该键被并发删除、过期或覆写为带 TTL 键（如 SETEX），需同步写冷层墓碑防止旧冷值复活（v6.5.1 P1-03）
-                KeyValueEntry latest = memTable.getEntry(entry.key());
-                if (latest == null || latest.deleted() || !latest.isLive(now) || latest.expireTimestamp() >= 0L) {
-                    cold.delete(entry.key());
+            if (wal != null) {
+                boolean evicted = wal.withKeyLock(entry.key(), () -> reconcileFlushedEntry(memTable, cold, entry, now));
+                if (evicted) {
+                    removed++;
                 }
+            } else if (reconcileFlushedEntry(memTable, cold, entry, now)) {
+                removed++;
             }
         }
         // WAL checkpoint 推进低水位前，先将冷层 pending（含刚写入的墓碑及单键迁移项）持久化落盘
@@ -64,5 +64,18 @@ public final class FlushManager {
             wal.checkpoint(memTable);
         }
         return new FlushStats(snapshot.size(), bytesFlushed, memTable.size());
+    }
+
+    private static boolean reconcileFlushedEntry(
+            MemTable memTable, ColdStorageEngine cold, KeyValueEntry entry, long now) {
+        if (memTable.removePhysicalIfVersion(entry.key(), entry.version())) {
+            return true;
+        }
+        // Flush 期间若该键被并发删除、过期或覆写为带 TTL 键（如 SETEX），需在 L3(keyLock) 内同步写冷层墓碑防止旧冷值复活（v6.5.1 P1-03 + Wave 11D）
+        KeyValueEntry latest = memTable.getEntry(entry.key());
+        if (latest == null || latest.deleted() || !latest.isLive(now) || latest.expireTimestamp() >= 0L) {
+            cold.delete(entry.key());
+        }
+        return false;
     }
 }

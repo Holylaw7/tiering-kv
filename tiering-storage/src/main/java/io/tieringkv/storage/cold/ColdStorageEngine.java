@@ -23,6 +23,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
@@ -109,6 +110,39 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     };
 
     private final Config config;
+    /**
+     * L1.5 热→冷降级串行锁（Wave 11D 浸泡证伪加固）：
+     * 串行化 {@link FlushManager} 与 {@link io.tieringkv.storage.tiering.MigrationScheduler} 对同一
+     * {@code MemTable -> ColdStorageEngine} 的降级落盘与物理移除，彻底消除：
+     * (1) 并发物理移除导致另一方误判 {@code latest == null} 错写冷墓碑丢活键；
+     * (2) 较旧 Flush 快照晚于较新 Migration 落盘造成冷层版本倒退。
+     * 严守无环锁序 {@code L1(backgroundTierLock) -> L1.5(demotionLock) -> L2(checkpointLock) -> L3(keyLock) -> L4(rwStripes)}；
+     * 前台读写与后台 Compaction 均不获取本锁，零延迟/吞吐影响。
+     */
+    private final ReentrantLock demotionLock = new ReentrantLock();
+
+    @FunctionalInterface
+    public interface IoSupplier<T> {
+        T get() throws IOException;
+    }
+
+    public <T> T withDemotionLock(IoSupplier<T> action) throws IOException {
+        demotionLock.lock();
+        try {
+            return action.get();
+        } finally {
+            demotionLock.unlock();
+        }
+    }
+
+    public void withDemotionLock(Runnable action) {
+        demotionLock.lock();
+        try {
+            action.run();
+        } finally {
+            demotionLock.unlock();
+        }
+    }
     /**
      * Wave 10D 16 分条无 ThreadLocal 悲观读写锁：
      * 读路径按 {@code Thread.threadId() & 15} 落入独立分条悲观读锁（彻底消除单 {@code ReentrantReadWriteLock}
@@ -639,6 +673,11 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
+            // Wave 11D 浸泡证伪加固：先将较早的 pending（含历史 cold.delete 墓碑）落盘为更旧 SSTable，
+            // 再写入本次新表，彻底杜绝旧 pending 墓碑或旧值反向遮蔽新写入 SSTable（时间倒流丢活键）
+            if (!pending.isEmpty()) {
+                flushPendingLocked(false);
+            }
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     Math.max(1, entries.size()), config.bloomBitsPerKey(),
                     config.blockTargetBytes(), config.formatOptions())) {
