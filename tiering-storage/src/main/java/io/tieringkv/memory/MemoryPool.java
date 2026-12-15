@@ -30,6 +30,11 @@ public final class MemoryPool implements AutoCloseable {
         return pool.tracker();
     }
 
+    /** 当前缓存在 DirectBufferPool 各桶中的堆外字节数（O(1) 非负）。 */
+    public long pooledBytes() {
+        return pool.pooledBytes();
+    }
+
     @Override
     public void close() {
         // 池内引用清空后由 GC/Cleaner 回收 native 内存

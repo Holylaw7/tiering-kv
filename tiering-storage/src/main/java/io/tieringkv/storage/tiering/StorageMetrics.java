@@ -39,11 +39,13 @@ public class StorageMetrics {
     private final AtomicLong flushInProgress = new AtomicLong();
     private final AtomicLong compactionInProgress = new AtomicLong();
 
-    // Compaction（TD-096）
+    // Compaction（TD-096 + Wave 11D 令牌桶限速观测）
     private final LongAdder compactionCount = new LongAdder();
     private final LongAdder compactionInputBytes = new LongAdder();
     private final LongAdder compactionOutputBytes = new LongAdder();
     private final LongAdder compactionLatencyNanos = new LongAdder();
+    private final LongAdder compactionThrottledNanos = new LongAdder();
+    private volatile double compactionRateLimitMbps;
 
     public void setMemoryGauges(long usedBytes, long maxBytes, long entryCount) {
         memoryUsedBytes.set(usedBytes);
@@ -108,6 +110,18 @@ public class StorageMetrics {
         compactionLatencyNanos.add(Math.max(0, latencyNanos));
     }
 
+    /** 记录 Compaction 写入限速累计休眠纳秒数（Wave 11D / ADR-0402）。 */
+    public void recordCompactionThrottled(long throttledNanos) {
+        if (throttledNanos > 0L) {
+            compactionThrottledNanos.add(throttledNanos);
+        }
+    }
+
+    /** 发布生效的 Compaction 写入限速上限（MB/s，0 表示不限速）。 */
+    public void setCompactionRateLimitMbps(double mbps) {
+        this.compactionRateLimitMbps = Math.max(0.0, Double.isFinite(mbps) ? mbps : 0.0);
+    }
+
     public void setFlushInProgress(boolean inProgress) {
         ColdSnapshot old = coldGauges;
         coldGauges = new ColdSnapshot(old.sstableCount(), old.diskUsageBytes(), old.entryCount(),
@@ -137,7 +151,8 @@ public class StorageMetrics {
                 compactionCount.sum(), compactionInputBytes.sum(),
                 compactionOutputBytes.sum(), compactionLatencyNanos.sum(),
                 cold.flushInProgress(), cold.compactionInProgress(),
-                cold.pendingEntries(), cold.pendingBytes());
+                cold.pendingEntries(), cold.pendingBytes(),
+                compactionThrottledNanos.sum(), compactionRateLimitMbps);
     }
 
     public record Snapshot(
@@ -161,6 +176,39 @@ public class StorageMetrics {
             long flushInProgress,
             long compactionInProgress,
             long coldPendingEntries,
-            long coldPendingBytes) {
+            long coldPendingBytes,
+            long compactionThrottledNanos,
+            double compactionRateLimitMbps) {
+
+        public Snapshot(
+                long memoryUsedBytes,
+                long memoryMaxBytes,
+                long memoryEntryCount,
+                long migrationPending,
+                long migrationSuccess,
+                long migrationFailed,
+                long migrationLatencyNanos,
+                long flushCount,
+                long flushBytes,
+                long flushLatencyNanos,
+                long coldSstableCount,
+                long coldDiskUsage,
+                long coldEntryCount,
+                long compactionCount,
+                long compactionInputBytes,
+                long compactionOutputBytes,
+                long compactionLatencyNanos,
+                long flushInProgress,
+                long compactionInProgress,
+                long coldPendingEntries,
+                long coldPendingBytes) {
+            this(memoryUsedBytes, memoryMaxBytes, memoryEntryCount,
+                    migrationPending, migrationSuccess, migrationFailed, migrationLatencyNanos,
+                    flushCount, flushBytes, flushLatencyNanos,
+                    coldSstableCount, coldDiskUsage, coldEntryCount,
+                    compactionCount, compactionInputBytes, compactionOutputBytes, compactionLatencyNanos,
+                    flushInProgress, compactionInProgress, coldPendingEntries, coldPendingBytes,
+                    0L, 0.0);
+        }
     }
 }

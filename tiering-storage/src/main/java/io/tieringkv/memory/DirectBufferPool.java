@@ -71,6 +71,15 @@ public final class DirectBufferPool {
         return tracker;
     }
 
+    /** 当前缓存在 5 个大小类桶内的堆外直接内存字节数（O(1) 非负精确值，供 /metrics 观测）。 */
+    public long pooledBytes() {
+        long total = 0L;
+        for (int i = 0; i < SIZE_CLASSES.length; i++) {
+            total += (long) Math.max(0, bucketSizes[i].get()) * SIZE_CLASSES[i];
+        }
+        return total;
+    }
+
     private boolean tryReserveSlot(int idx) {
         AtomicInteger counter = bucketSizes[idx];
         while (true) {
