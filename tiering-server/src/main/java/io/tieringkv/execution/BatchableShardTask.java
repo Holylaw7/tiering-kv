@@ -13,6 +13,14 @@ public interface BatchableShardTask extends Runnable {
     /** 批次归属标识（同一执行引擎共享同一对象引用），避免混批不同处理器。 */
     Object batchKey();
 
+    /** 可选提交时间戳槽位（Wave 11C Round 2：由任务自身承载时间戳，免除 KeyShardExecutor 额外分配 TrackedBatchTask 包装对象）。 */
+    default void setSubmittedNanos(long submittedNanos) {
+    }
+
+    default long submittedNanos() {
+        return 0L;
+    }
+
     /**
      * 在当前分片线程上执行整段连续可批任务；调用方保证 {@code tasks.size() >= 1} 且 {@code tasks.get(0) == this}。
      */

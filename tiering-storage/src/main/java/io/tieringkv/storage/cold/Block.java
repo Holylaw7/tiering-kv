@@ -1,5 +1,6 @@
 package io.tieringkv.storage.cold;
 
+import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.wal.ChecksumValidator;
 
@@ -427,6 +428,370 @@ public final class Block {
     }
 
     // ==================== 统一块内点查（自动分派 v1 线性 / v2 Restart 二分 + LCP 跳过） ====================
+
+    /**
+     * 供 {@code ColdStorageEngine.readLiveValue} 区分“键命中但已删除/已过期（立即终止不查旧表）”与
+     * “键不在本块（返回 null 继续查旧表）”的内部哨兵（Wave 11C / ADR-0401）。
+     */
+    static final Object ENTRY_NOT_LIVE = new Object();
+
+    /**
+     * 供 {@code BlockCache} 已验签只读视图调用的冷读零拷贝直出快捷入口（Wave 11C / ADR-0401）：
+     * <ul>
+     *   <li>彻底消除 {@code targetKey.clone()}、{@code KeyValueEntry} 与无用 {@code createTs}/{@code updateTs}/{@code version} ZigZag 解码；</li>
+     *   <li>在分片悲观 {@code StampedLock.readLock()} 内校验墓碑与 TTL 过期后直接回调 {@code copier} 拷出至独立响应缓冲，
+     *       绝不修改只读视图 {@code position}/{@code limit} 或逃逸堆外内存（严守 {@code P0-10}）。</li>
+     * </ul>
+     */
+    public static Object findLiveValueCached(
+            ByteBuffer data, byte[] targetKey, ColdValueCopier<?> copier, long nowMillis) {
+        return findLiveValue(data, targetKey, copier, nowMillis, false);
+    }
+
+    /**
+     * 块内存活值零拷贝定位拷出（v1/v2 统一入口）：
+     * 命中存活条目返回 {@code copier} 产出对象；命中墓碑或已过期条目返回 {@link #ENTRY_NOT_LIVE}；未命中返回 {@code null}。
+     */
+    public static Object findLiveValue(
+            ByteBuffer data,
+            byte[] targetKey,
+            ColdValueCopier<?> copier,
+            long nowMillis,
+            boolean verifyChecksum) {
+        if (data == null) {
+            throw new ColdCorruptionException("null block buffer");
+        }
+        ByteBuffer buffer = data.order() == ByteOrder.BIG_ENDIAN
+                ? data : data.duplicate().order(ByteOrder.BIG_ENDIAN);
+        int basePos = buffer.position();
+        int remaining = buffer.remaining();
+        if (remaining < HEADER_SIZE) {
+            throw new ColdCorruptionException("block too short");
+        }
+        if (buffer.getInt(basePos) != MAGIC) {
+            throw new ColdCorruptionException("bad block magic");
+        }
+        byte version = buffer.get(basePos + 4);
+        if (version == VERSION) {
+            return findLiveValueV1(buffer, basePos, remaining, targetKey, copier, nowMillis, verifyChecksum);
+        }
+        if (version == VERSION_V2) {
+            return findLiveValueV2(buffer, basePos, remaining, targetKey, copier, nowMillis, verifyChecksum);
+        }
+        throw new ColdCorruptionException("bad block version: " + version);
+    }
+
+    private static Object findLiveValueV1(
+            ByteBuffer buffer,
+            int basePos,
+            int remaining,
+            byte[] targetKey,
+            ColdValueCopier<?> copier,
+            long nowMillis,
+            boolean verifyChecksum) {
+        int count = buffer.getInt(basePos + 5);
+        if (count < 0) {
+            throw new ColdCorruptionException("negative block entry count");
+        }
+        if (verifyChecksum) {
+            long expected = buffer.getLong(basePos + 9);
+            if (ChecksumValidator.crc32c(buffer, basePos + HEADER_SIZE, remaining - HEADER_SIZE) != expected) {
+                throw new ColdCorruptionException("block checksum mismatch");
+            }
+        }
+        int end = basePos + remaining;
+        int pos = basePos + HEADER_SIZE;
+        int targetLen = targetKey.length;
+        for (int i = 0; i < count; i++) {
+            if (end - pos < 1 + 4 + 4 + ENTRY_FIXED_META_BYTES) {
+                throw new ColdCorruptionException("truncated v1 entry header");
+            }
+            byte type = buffer.get(pos);
+            if (type != 1 && type != 2) {
+                throw new ColdCorruptionException("bad entry type");
+            }
+            int keyLength = buffer.getInt(pos + 1);
+            int valueLength = buffer.getInt(pos + 5);
+            if (keyLength < 0 || valueLength < 0) {
+                throw new ColdCorruptionException("negative length");
+            }
+            int metaPos = pos + 9;
+            int keyPos = metaPos + ENTRY_FIXED_META_BYTES;
+            if ((long) keyLength + (long) valueLength > end - keyPos) {
+                throw new ColdCorruptionException("truncated v1 entry payload");
+            }
+            if (keyLength == targetLen && regionEquals(buffer, keyPos, targetKey)) {
+                if (type == 2) {
+                    return ENTRY_NOT_LIVE;
+                }
+                long expire = buffer.getLong(metaPos + 16);
+                if (expire >= 0L && nowMillis >= expire) {
+                    return ENTRY_NOT_LIVE;
+                }
+                return copier.copyLiveValue(buffer, keyPos + keyLength, valueLength);
+            }
+            pos = keyPos + keyLength + valueLength;
+        }
+        return null;
+    }
+
+    private static Object findLiveValueV2(
+            ByteBuffer buffer,
+            int basePos,
+            int remaining,
+            byte[] targetKey,
+            ColdValueCopier<?> copier,
+            long nowMillis,
+            boolean verifyChecksum) {
+        if (remaining < HEADER_SIZE_V2) {
+            throw new ColdCorruptionException("block v2 too short");
+        }
+        int entryCount = buffer.getInt(basePos + 5);
+        if (entryCount < 0) {
+            throw new ColdCorruptionException("negative block v2 entry count");
+        }
+        if (verifyChecksum) {
+            long expectedCrc = buffer.getLong(basePos + V2_CRC_OFFSET);
+            long actualCrc = ChecksumValidator.crc32c(
+                    buffer, basePos + V2_CRC_PAYLOAD_OFFSET, remaining - V2_CRC_PAYLOAD_OFFSET);
+            if (actualCrc != expectedCrc) {
+                throw new ColdCorruptionException("block v2 checksum mismatch");
+            }
+        }
+        byte compression = buffer.get(basePos + 17);
+        if (compression != SstableFormatOptions.COMPRESSION_NONE
+                && compression != SstableFormatOptions.COMPRESSION_LZ4) {
+            throw new ColdCorruptionException("unsupported block v2 compression: " + compression);
+        }
+        int restartInterval = Byte.toUnsignedInt(buffer.get(basePos + 18));
+        if (restartInterval < SstableFormatOptions.MIN_RESTART_INTERVAL) {
+            throw new ColdCorruptionException("invalid block v2 restartInterval: 0");
+        }
+        int uncompressedLen = buffer.getInt(basePos + 19);
+        if (uncompressedLen < Integer.BYTES || uncompressedLen > MAX_UNCOMPRESSED_BLOCK_BYTES) {
+            throw new ColdCorruptionException("invalid block v2 uncompressed length: " + uncompressedLen);
+        }
+        int payloadLen = remaining - HEADER_SIZE_V2;
+        if (compression == SstableFormatOptions.COMPRESSION_NONE && payloadLen != uncompressedLen) {
+            throw new ColdCorruptionException("block v2 uncompressed payload length mismatch: expected="
+                    + uncompressedLen + " actual=" + payloadLen);
+        }
+
+        ByteBuffer bodyBuf;
+        int bodyStart;
+        if (compression == SstableFormatOptions.COMPRESSION_LZ4) {
+            byte[] body = new byte[uncompressedLen];
+            Lz4BlockCodec.decompress(buffer, basePos + HEADER_SIZE_V2, payloadLen, body, 0, uncompressedLen);
+            bodyBuf = ByteBuffer.wrap(body).order(ByteOrder.BIG_ENDIAN);
+            bodyStart = 0;
+        } else {
+            bodyBuf = buffer;
+            bodyStart = basePos + HEADER_SIZE_V2;
+        }
+        int numRestarts = verifyChecksum
+                ? verifyRestartArray(bodyBuf, bodyStart, uncompressedLen, entryCount, restartInterval)
+                : quickCheckRestartHeader(bodyBuf, bodyStart, uncompressedLen, entryCount, restartInterval);
+        if (entryCount == 0) {
+            return null;
+        }
+
+        int restartArrayStart = bodyStart + uncompressedLen - Integer.BYTES - numRestarts * Integer.BYTES;
+        int entriesLen = restartArrayStart - bodyStart;
+
+        int targetLen = targetKey.length;
+        int low = 0;
+        int high = numRestarts - 1;
+        int bestRestart = -1;
+        int bestKeyPos = 0;
+        int bestKeyLen = 0;
+        int bestValLen = 0;
+        int bestMatchedPrefix = 0;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            int relOff = bodyBuf.getInt(restartArrayStart + mid * Integer.BYTES);
+            if (relOff < 0 || relOff >= entriesLen) {
+                throw new ColdCorruptionException("block v2 restart offset out of bounds: " + relOff);
+            }
+            int pos = bodyStart + relOff;
+            long rShared = readVarInt32(bodyBuf, pos, restartArrayStart);
+            int sharedLen = unpackVal(rShared);
+            if (sharedLen != 0) {
+                throw new ColdCorruptionException("block v2 non-zero sharedLen at restart point");
+            }
+            pos = unpackPos(rShared);
+            long rUnshared = readVarInt32(bodyBuf, pos, restartArrayStart);
+            int unsharedLen = unpackVal(rUnshared);
+            pos = unpackPos(rUnshared);
+            long rValueLen = readVarInt32(bodyBuf, pos, restartArrayStart);
+            int valueLen = unpackVal(rValueLen);
+            int keyPos = unpackPos(rValueLen);
+            if (unsharedLen > restartArrayStart - keyPos) {
+                throw new ColdCorruptionException("block v2 restart key out of bounds");
+            }
+            int min = Math.min(unsharedLen, targetLen);
+            int i = 0;
+            int limit8 = min & ~7;
+            int cmp = 0;
+            while (i < limit8) {
+                long a = bodyBuf.getLong(keyPos + i);
+                long b = (long) LONG_BE.get(targetKey, i);
+                if (a != b) {
+                    i += Long.numberOfLeadingZeros(a ^ b) >>> 3;
+                    cmp = Long.compareUnsigned(a, b);
+                    break;
+                }
+                i += 8;
+            }
+            if (cmp == 0) {
+                while (i < min) {
+                    int a = Byte.toUnsignedInt(bodyBuf.get(keyPos + i));
+                    int b = Byte.toUnsignedInt(targetKey[i]);
+                    if (a != b) {
+                        cmp = a - b;
+                        break;
+                    }
+                    i++;
+                }
+                if (cmp == 0) {
+                    cmp = Integer.compare(unsharedLen, targetLen);
+                }
+            }
+            if (cmp == 0) {
+                return decodeLiveValueTailForFind(
+                        bodyBuf, keyPos + unsharedLen, restartArrayStart, valueLen, nowMillis, copier);
+            }
+            if (cmp < 0) {
+                bestRestart = mid;
+                bestKeyPos = keyPos;
+                bestKeyLen = unsharedLen;
+                bestValLen = valueLen;
+                bestMatchedPrefix = i;
+                low = mid + 1;
+            } else {
+                high = mid - 1;
+            }
+        }
+        if (bestRestart < 0) {
+            return null;
+        }
+
+        int bucketStartRel = bodyBuf.getInt(restartArrayStart + bestRestart * Integer.BYTES);
+        int bucketEnd;
+        if (bestRestart + 1 < numRestarts) {
+            int nextRel = bodyBuf.getInt(restartArrayStart + (bestRestart + 1) * Integer.BYTES);
+            if (nextRel <= bucketStartRel || nextRel > entriesLen) {
+                throw new ColdCorruptionException("block v2 non-monotonic restart offset");
+            }
+            bucketEnd = bodyStart + nextRel;
+        } else {
+            bucketEnd = restartArrayStart;
+        }
+
+        int prevKeyLen = bestKeyLen;
+        int matchedPrefix = bestMatchedPrefix;
+        int pos = skipEntryTail(bodyBuf, bestKeyPos + bestKeyLen, bucketEnd, bestValLen);
+
+        while (pos < bucketEnd) {
+            long rShared = readVarInt32(bodyBuf, pos, bucketEnd);
+            int sharedLen = unpackVal(rShared);
+            pos = unpackPos(rShared);
+            if (sharedLen > prevKeyLen) {
+                throw new ColdCorruptionException("block v2 sharedLen exceeds previous key length");
+            }
+            long rUnshared = readVarInt32(bodyBuf, pos, bucketEnd);
+            int unsharedLen = unpackVal(rUnshared);
+            pos = unpackPos(rUnshared);
+            long rValueLen = readVarInt32(bodyBuf, pos, bucketEnd);
+            int valueLen = unpackVal(rValueLen);
+            int keyPos = unpackPos(rValueLen);
+            if ((long) sharedLen + (long) unsharedLen > Integer.MAX_VALUE
+                    || unsharedLen > bucketEnd - keyPos) {
+                throw new ColdCorruptionException("block v2 key out of bounds");
+            }
+            int fullKeyLen = sharedLen + unsharedLen;
+
+            if (sharedLen < matchedPrefix) {
+                return null;
+            }
+            if (sharedLen == matchedPrefix) {
+                int targetRem = targetKey.length - sharedLen;
+                int minRem = Math.min(unsharedLen, targetRem);
+                int k = 0;
+                while (k < minRem) {
+                    int a = Byte.toUnsignedInt(bodyBuf.get(keyPos + k));
+                    int b = Byte.toUnsignedInt(targetKey[sharedLen + k]);
+                    if (a != b) {
+                        if (a > b) {
+                            return null;
+                        }
+                        matchedPrefix = sharedLen + k;
+                        break;
+                    }
+                    k++;
+                }
+                if (k == minRem) {
+                    if (unsharedLen == targetRem) {
+                        return decodeLiveValueTailForFind(
+                                bodyBuf, keyPos + unsharedLen, bucketEnd, valueLen, nowMillis, copier);
+                    }
+                    if (unsharedLen > targetRem) {
+                        return null;
+                    }
+                    matchedPrefix = sharedLen + unsharedLen;
+                }
+            }
+            prevKeyLen = fullKeyLen;
+            pos = skipEntryTail(bodyBuf, keyPos + unsharedLen, bucketEnd, valueLen);
+        }
+        return null;
+    }
+
+    /**
+     * 零 {@code KeyValueEntry} / 零 {@code key.clone()} / 跳过无用时间戳解码的冷读直出尾部解析：
+     * 严格保持全部畸形帧 Fail-Closed 校验、墓碑判定与 TTL 过期判定。
+     */
+    private static Object decodeLiveValueTailForFind(
+            ByteBuffer buf,
+            int pos,
+            int end,
+            int valueLen,
+            long nowMillis,
+            ColdValueCopier<?> copier) {
+        if (pos >= end) {
+            throw new ColdCorruptionException("truncated block v2 entry flags");
+        }
+        int flags = Byte.toUnsignedInt(buf.get(pos++));
+        if ((flags & ~FLAGS_VALID_MASK) != 0) {
+            throw new ColdCorruptionException("unknown block v2 entry flags: " + flags);
+        }
+        boolean deleted = (flags & FLAG_DELETED) != 0;
+        if (deleted && valueLen != 0) {
+            throw new ColdCorruptionException("block v2 tombstone with non-zero valueLen");
+        }
+        boolean hasExpire = (flags & FLAG_HAS_EXPIRE) != 0;
+        boolean sameCreateUpdate = (flags & FLAG_SAME_CREATE_UPDATE) != 0;
+
+        // 跳过 createTs 与 updateDelta（执行完整 VarInt64 越界/超长校验，省去 ZigZag 解码）
+        pos = skipVarInt64(buf, pos, end);
+        if (!sameCreateUpdate) {
+            pos = skipVarInt64(buf, pos, end);
+        }
+        long expireTs = -1L;
+        if (hasExpire) {
+            int nextPos = skipVarInt64(buf, pos, end);
+            expireTs = zigZagDecode(readVarInt64Exact(buf, pos, nextPos));
+            pos = nextPos;
+        }
+        // 跳过 version
+        pos = skipVarInt64(buf, pos, end);
+        if (valueLen > end - pos) {
+            throw new ColdCorruptionException("truncated block v2 entry value");
+        }
+        if (deleted || (expireTs >= 0L && nowMillis >= expireTs)) {
+            return ENTRY_NOT_LIVE;
+        }
+        return copier.copyLiveValue(buf, pos, valueLen);
+    }
 
     /**
      * 供 {@code BlockCache} 已验签只读视图调用的零分配快捷入口（ADR-0397 Wave 10D）：

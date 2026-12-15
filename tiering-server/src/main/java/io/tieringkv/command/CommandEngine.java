@@ -4,7 +4,9 @@ import io.tieringkv.execution.BatchableShardTask;
 import io.tieringkv.execution.CommandExecutor;
 import io.tieringkv.execution.KeyShardExecutor;
 import io.tieringkv.observability.SlowLog;
+import io.tieringkv.protocol.FastRespCommand;
 import io.tieringkv.protocol.RespBulkString;
+import io.tieringkv.protocol.RespEncodedBuf;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespNull;
@@ -12,8 +14,13 @@ import io.tieringkv.protocol.RespValue;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.security.AclPolicy;
 import io.tieringkv.session.ConnectionContext;
+import io.tieringkv.storage.ColdReadOptions;
+import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.WriteOp;
+import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.memory.BatchWriteRequest;
+import io.tieringkv.storage.memory.Mutation;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
 
@@ -45,6 +52,83 @@ public final class CommandEngine {
     private static final RespSimpleString OK = new RespSimpleString("OK");
     private static final RespInteger INT_ONE = new RespInteger(1);
     private static final RespInteger INT_ZERO = new RespInteger(0);
+    private static final RespError OOM_RESP = new RespError(OOM_ERROR);
+    private static final RespError SERVER_BUSY = new RespError("ERR server busy or shutting down");
+    /** 预建 WRONGTYPE 响应单例，免除复合类型误读时重复分配。 */
+    public static final RespError WRONGTYPE_RESP = TypeSupport.wrongType();
+    /**
+     * 冷读零拷贝直写响应缓冲单例回调（Wave 11C / ADR-0401）：
+     * 严格在 {@code BlockCache} 分片悲观 {@code StampedLock.readLock()} 内完成原地 3 字节
+     * {@code TypedValueCodec} 类型校验与 Netty 池化 {@code ByteBuf} 直写，零堆值数组分配、零堆外视图逃逸。
+     */
+    private static final ColdValueCopier<RespValue> COLD_RESP_COPIER = (src, offset, length) -> {
+        if (length == 0) {
+            return RespBulkString.EMPTY;
+        }
+        if (TypedValueCodec.isTyped(src, offset, length)) {
+            return TypeSupport.wrongType();
+        }
+        return RespEncodedBuf.encodeBulkStringFromNio(src, offset, length);
+    };
+    private static final ColdValueCopier<RespValue> COLD_HEAP_RESP_COPIER = (src, offset, length) -> {
+        if (length == 0) {
+            return RespBulkString.EMPTY;
+        }
+        if (TypedValueCodec.isTyped(src, offset, length)) {
+            return TypeSupport.wrongType();
+        }
+        byte[] copy = new byte[length];
+        src.get(offset, copy, 0, length);
+        return new RespBulkString(copy);
+    };
+
+    /**
+     * 事件循环内联直写响应缓冲回调抽象（严守 {@code PackageBoundaryTest}：{@code command} 层不依赖 {@code network}）。
+     */
+    public interface InlineGetSink {
+        void writeStringBytes(byte[] value);
+        void writeStringFromNio(java.nio.ByteBuffer src, int offset, int length);
+        void writeEmptyString();
+        void writeNullBulk();
+        void writeWrongType();
+        void writeError(String message);
+    }
+
+    /** 每连接复用 1 个的内联直写桥接器：零 Lambda / 零 {@code RespBulkString} / 零 {@code RespEncodedBuf} 分配。 */
+    public static final class InlineGetBridge
+            implements java.util.function.Function<byte[], Object>, ColdValueCopier<Object> {
+        private static final Object WRITTEN = new Object();
+        private static final Object NOT_FOUND = new Object();
+        private final InlineGetSink sink;
+
+        public InlineGetBridge(InlineGetSink sink) {
+            this.sink = sink;
+        }
+
+        @Override
+        public Object apply(byte[] hotValue) {
+            if (hotValue.length == 0) {
+                sink.writeEmptyString();
+            } else if (TypedValueCodec.typeOf(hotValue) != ValueType.STRING) {
+                sink.writeWrongType();
+            } else {
+                sink.writeStringBytes(hotValue);
+            }
+            return WRITTEN;
+        }
+
+        @Override
+        public Object copyLiveValue(java.nio.ByteBuffer src, int offset, int length) {
+            if (length == 0) {
+                sink.writeEmptyString();
+            } else if (TypedValueCodec.isTyped(src, offset, length)) {
+                sink.writeWrongType();
+            } else {
+                sink.writeStringFromNio(src, offset, length);
+            }
+            return WRITTEN;
+        }
+    }
 
     private final CommandRegistry registry;
     private final StorageEngine storage;
@@ -55,6 +139,8 @@ public final class CommandEngine {
     private final boolean standardGet;
     private final boolean standardSet;
     private final boolean standardDel;
+    private final boolean standardMset;
+    private final boolean coldZeroCopyEnabled;
 
     public CommandEngine(CommandRegistry registry, StorageEngine storage) {
         this(registry, storage, null, null, null, null);
@@ -97,6 +183,16 @@ public final class CommandEngine {
                          java.util.function.BooleanSupplier memoryPressure,
                          AclPolicy aclPolicy,
                          SlowLog slowLog) {
+        this(registry, storage, executor, memoryPressure, aclPolicy, slowLog,
+                ColdReadOptions.resolveColdZeroCopyEnabled());
+    }
+
+    public CommandEngine(CommandRegistry registry, StorageEngine storage,
+                         CommandExecutor executor,
+                         java.util.function.BooleanSupplier memoryPressure,
+                         AclPolicy aclPolicy,
+                         SlowLog slowLog,
+                         boolean coldZeroCopyEnabled) {
         this.registry = registry;
         this.storage = storage;
         this.executor = executor;
@@ -106,6 +202,12 @@ public final class CommandEngine {
         this.standardGet = registry.find("get") instanceof GetCommand;
         this.standardSet = registry.find("set") instanceof SetCommand;
         this.standardDel = registry.find("del") instanceof DelCommand;
+        this.standardMset = registry.find("mset") instanceof MsetCommand;
+        this.coldZeroCopyEnabled = coldZeroCopyEnabled;
+    }
+
+    public boolean isColdZeroCopyEnabled() {
+        return coldZeroCopyEnabled;
     }
 
     public RespValue execute(RespCommand command) {
@@ -241,7 +343,7 @@ public final class CommandEngine {
                 : null;
         boolean submitted;
         if (batchOp != null) {
-            submitted = executor.submit(key, new BatchWriteCommandTask(batchOp, command, captured, callback));
+            submitted = executor.submit(key, new BatchWriteCommandTask(batchOp, command, null, captured, callback));
         } else {
             submitted = executor.submit(key, () -> {
                 ConnectionContext previous = ConnectionContext.current();
@@ -260,8 +362,433 @@ public final class CommandEngine {
             });
         }
         if (!submitted) {
-            callback.accept(new RespError("ERR server busy or shutting down"), null);
+            callback.accept(SERVER_BUSY, null);
         }
+    }
+
+    /**
+     * 事件循环零跳无阻塞内联 GET 直写响应缓冲（Wave 11C Round 2 JFR 调优）：
+     * <ul>
+     *   <li>仅在目标分片无任何排队/在途任务（{@link CommandExecutor#supportsInlineRead(byte[])} == true）时触发，
+     *       100% 保证同键读己之所写线性一致性；</li>
+     *   <li>命中热层、冷层 {@code pending} 或已驻留 {@code BlockCache} 时在悲观读锁保护期内直写目标响应缓冲，
+     *       零任务/零队列/零跨线程唤醒/零 {@code RespBulkString}/零 {@code RespEncodedBuf} 分配；</li>
+     *   <li>一旦冷层需执行磁盘 I/O（{@link ColdStorageEngine#NEEDS_ASYNC_IO}）立即返回 {@code false}，
+     *       绝不阻塞事件循环，由调用方无缝转交分片工作线程异步加载。</li>
+     * </ul>
+     */
+    public boolean tryExecuteFastGetInline(byte[] key,
+                                           ConnectionContext context,
+                                           InlineGetBridge bridge) {
+        if (!standardGet || storage.supportsAsyncGet()) {
+            return false;
+        }
+        if (executor != null && !executor.supportsInlineRead(key)) {
+            return false;
+        }
+        if (aclPolicy != null) {
+            String user = context == null ? null : context.authenticatedUser();
+            String denied = aclPolicy.authorizeSingleKey(user, "get", key);
+            if (denied != null) {
+                bridge.sink.writeError(denied);
+                return true;
+            }
+        }
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        Object result = storage.tryReadCachedDirectOrHot(key, bridge, bridge, InlineGetBridge.NOT_FOUND);
+        if (result == ColdStorageEngine.NEEDS_ASYNC_IO) {
+            return false;
+        }
+        if (result == InlineGetBridge.NOT_FOUND) {
+            bridge.sink.writeNullBulk();
+        }
+        if (slowLog != null) {
+            slowLog.recordSingleKey("get", key, System.nanoTime() - startNanos);
+        }
+        return true;
+    }
+
+    /**
+     * 流水线存在前序在途命令时的事件循环无阻塞内联 GET（Wave 11C Round 2）：
+     * 产出 {@link RespValue} 交由 {@code ResponseSequencer} 保序，避免跨线程跳转与队列分配；
+     * 若目标分片忙碌或冷层需磁盘 I/O 返回 {@code null}，由调用方回落异步分片执行。
+     */
+    public RespValue tryExecuteFastGetInlineValue(byte[] key,
+                                                  ConnectionContext context,
+                                                  boolean allowDirectResponseBuf) {
+        if (!standardGet || storage.supportsAsyncGet()) {
+            return null;
+        }
+        if (executor != null && !executor.supportsInlineRead(key)) {
+            return null;
+        }
+        if (aclPolicy != null) {
+            String user = context == null ? null : context.authenticatedUser();
+            String denied = aclPolicy.authorizeSingleKey(user, "get", key);
+            if (denied != null) {
+                return new RespError(denied);
+            }
+        }
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        ColdValueCopier<RespValue> copier = (allowDirectResponseBuf && coldZeroCopyEnabled)
+                ? COLD_RESP_COPIER
+                : COLD_HEAP_RESP_COPIER;
+        Object result = storage.tryReadCachedDirectOrHot(
+                key, CommandEngine::toGetRespValue, copier, RespNull.BULK_STRING);
+        if (result == ColdStorageEngine.NEEDS_ASYNC_IO) {
+            return null;
+        }
+        if (slowLog != null) {
+            slowLog.recordSingleKey("get", key, System.nanoTime() - startNanos);
+        }
+        return (RespValue) result;
+    }
+
+    /**
+     * RESP2 扁平热命令零包装异步执行入口（Wave 11C / ADR-0401）：
+     * <ul>
+     *   <li>处于 {@code MULTI} 事务上下文或标准命令被注册表自定义覆写时，自动物化为标准 {@link RespCommand} 回落；</li>
+     *   <li>正常热路径彻底跳过 {@code RespCommand}、{@code List<byte[]>} 与注册表查表，使用零集合分配的
+     *       {@link AclPolicy#authorizeSingleKey}/{@link AclPolicy#authorizeKeyPairs} 与
+     *       {@link SlowLog#recordSingleKey}/{@link SlowLog#recordKeyValue}/{@link SlowLog#recordArgs}；</li>
+     *   <li>{@code MSET} 仍严格经 {@link StorageEngine#applyBatch(BatchWriteRequest)} 执行，
+     *       100% 保持单机装饰器链与集群 Gateway 跨 Region 2PC 原子性。</li>
+     * </ul>
+     */
+    public void executeFastAsync(FastRespCommand fast,
+                                 boolean allowDirectResponseBuf,
+                                 BiConsumer<RespValue, Throwable> callback) {
+        ConnectionContext captured = ConnectionContext.current();
+        if (captured != null && captured.inMulti()) {
+            executeAsync(toRespCommand(fast), callback);
+            return;
+        }
+        if (executor == null) {
+            RespValue response = null;
+            try {
+                response = executeFastSync(fast, captured, allowDirectResponseBuf);
+            } catch (Throwable t) {
+                callback.accept(null, t);
+                return;
+            }
+            deliverResponseSafely(callback, response);
+            return;
+        }
+        switch (fast.opcode()) {
+            case GET -> {
+                if (!standardGet) {
+                    executeAsync(toRespCommand(fast), callback);
+                    return;
+                }
+                if (storage.supportsAsyncGet()
+                        && tryExecuteFastAsyncGet(fast.key(), captured, callback)) {
+                    return;
+                }
+                boolean submitted = executor.submit(
+                        fast.key(),
+                        new FastGetTask(fast.key(), captured, allowDirectResponseBuf, callback));
+                if (!submitted) {
+                    callback.accept(SERVER_BUSY, null);
+                }
+            }
+            case SET -> {
+                if (!standardSet) {
+                    executeAsync(toRespCommand(fast), callback);
+                    return;
+                }
+                boolean submitted;
+                if (executor.supportsWriteBatching()) {
+                    submitted = executor.submit(
+                            fast.key(),
+                            new BatchWriteCommandTask(
+                                    WriteOp.putOwned(fast.key(), fast.value()),
+                                    null, fast, captured, callback));
+                } else {
+                    submitted = executor.submit(
+                            fast.key(),
+                            new FastWriteTask(fast, captured, callback));
+                }
+                if (!submitted) {
+                    callback.accept(SERVER_BUSY, null);
+                }
+            }
+            case DEL -> {
+                if (!standardDel) {
+                    executeAsync(toRespCommand(fast), callback);
+                    return;
+                }
+                boolean submitted;
+                if (executor.supportsWriteBatching()) {
+                    submitted = executor.submit(
+                            fast.key(),
+                            new BatchWriteCommandTask(
+                                    WriteOp.delete(fast.key()),
+                                    null, fast, captured, callback));
+                } else {
+                    submitted = executor.submit(
+                            fast.key(),
+                            new FastWriteTask(fast, captured, callback));
+                }
+                if (!submitted) {
+                    callback.accept(SERVER_BUSY, null);
+                }
+            }
+            case MSET -> {
+                if (!standardMset) {
+                    executeAsync(toRespCommand(fast), callback);
+                    return;
+                }
+                boolean submitted = executor.submit(
+                        fast.key(),
+                        new FastMsetTask(fast.kvPairs(), captured, callback));
+                if (!submitted) {
+                    callback.accept(SERVER_BUSY, null);
+                }
+            }
+        }
+    }
+
+    /** 仅在事务入队或非标准命令覆写时物化标准 {@link RespCommand}。 */
+    public static RespCommand toRespCommand(FastRespCommand fast) {
+        return switch (fast.opcode()) {
+            case GET -> new RespCommand("get", List.of(fast.key()));
+            case SET -> new RespCommand("set", List.of(fast.key(), fast.value()));
+            case DEL -> new RespCommand("del", List.of(fast.key()));
+            case MSET -> new RespCommand("mset", java.util.Arrays.asList(fast.kvPairs()));
+        };
+    }
+
+    private RespValue executeFastSync(FastRespCommand fast,
+                                      ConnectionContext captured,
+                                      boolean allowDirectResponseBuf) {
+        return switch (fast.opcode()) {
+            case GET -> standardGet
+                    ? runFastGet(fast.key(), captured, allowDirectResponseBuf)
+                    : execute(toRespCommand(fast));
+            case SET -> standardSet
+                    ? runFastWriteSingle(fast, captured)
+                    : execute(toRespCommand(fast));
+            case DEL -> standardDel
+                    ? runFastWriteSingle(fast, captured)
+                    : execute(toRespCommand(fast));
+            case MSET -> standardMset
+                    ? runFastMset(fast.kvPairs(), captured)
+                    : execute(toRespCommand(fast));
+        };
+    }
+
+    private RespValue runFastGet(byte[] key,
+                                 ConnectionContext captured,
+                                 boolean allowDirectResponseBuf) {
+        if (aclPolicy != null) {
+            String user = captured == null ? null : captured.authenticatedUser();
+            String denied = aclPolicy.authorizeSingleKey(user, "get", key);
+            if (denied != null) {
+                return new RespError(denied);
+            }
+        }
+        if (slowLog == null) {
+            return executeFastGetValue(key, allowDirectResponseBuf);
+        }
+        long startNanos = System.nanoTime();
+        try {
+            return executeFastGetValue(key, allowDirectResponseBuf);
+        } finally {
+            slowLog.recordSingleKey("get", key, System.nanoTime() - startNanos);
+        }
+    }
+
+    private RespValue executeFastGetValue(byte[] key, boolean allowDirectResponseBuf) {
+        if (allowDirectResponseBuf && coldZeroCopyEnabled) {
+            return storage.readColdDirectOrHot(
+                    key,
+                    CommandEngine::toGetRespValue,
+                    COLD_RESP_COPIER,
+                    RespNull.BULK_STRING);
+        }
+        return toGetRespValue(storage.get(key));
+    }
+
+    static RespValue toGetRespValue(byte[] value) {
+        if (value == null) {
+            return RespNull.BULK_STRING;
+        }
+        if (value.length == 0) {
+            return RespBulkString.EMPTY;
+        }
+        if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
+            return TypeSupport.wrongType();
+        }
+        return new RespBulkString(value);
+    }
+
+    private RespValue runFastWriteSingle(FastRespCommand fast, ConnectionContext captured) {
+        String cmdName = fast.commandName();
+        byte[] key = fast.key();
+        if (aclPolicy != null) {
+            String user = captured == null ? null : captured.authenticatedUser();
+            String denied = aclPolicy.authorizeSingleKey(user, cmdName, key);
+            if (denied != null) {
+                return new RespError(denied);
+            }
+        }
+        boolean isDel = fast.opcode() == FastRespCommand.Opcode.DEL;
+        if (!isDel && memoryPressure != null && memoryPressure.getAsBoolean()) {
+            return OOM_RESP;
+        }
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        try {
+            if (isDel) {
+                return storage.delete(key) ? INT_ONE : INT_ZERO;
+            }
+            storage.putOwned(key, fast.value(), StorageEngine.NO_TTL);
+            return OK;
+        } finally {
+            if (slowLog != null) {
+                long elapsed = System.nanoTime() - startNanos;
+                if (isDel) {
+                    slowLog.recordSingleKey("del", key, elapsed);
+                } else {
+                    slowLog.recordKeyValue("set", key, fast.value(), elapsed);
+                }
+            }
+        }
+    }
+
+    private RespValue runFastMset(byte[][] kvPairs, ConnectionContext captured) {
+        if (aclPolicy != null) {
+            String user = captured == null ? null : captured.authenticatedUser();
+            String denied = aclPolicy.authorizeKeyPairs(user, "mset", kvPairs);
+            if (denied != null) {
+                return new RespError(denied);
+            }
+        }
+        if (memoryPressure != null && memoryPressure.getAsBoolean()) {
+            return OOM_RESP;
+        }
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        try {
+            List<Mutation> mutations = new ArrayList<>(kvPairs.length >>> 1);
+            for (int i = 0; i < kvPairs.length; i += 2) {
+                mutations.add(Mutation.put(kvPairs[i], kvPairs[i + 1], StorageEngine.NO_TTL));
+            }
+            storage.applyBatch(new BatchWriteRequest(mutations));
+            return OK;
+        } finally {
+            if (slowLog != null) {
+                slowLog.recordArgs("mset", kvPairs, System.nanoTime() - startNanos);
+            }
+        }
+    }
+
+    private static void deliverResponseSafely(BiConsumer<RespValue, Throwable> callback,
+                                              RespValue response) {
+        try {
+            callback.accept(response, null);
+        } catch (Throwable t) {
+            RespEncodedBuf.releaseIfEncoded(response);
+            throw t;
+        }
+    }
+
+    private final class FastGetTask implements Runnable {
+        private final byte[] key;
+        private final ConnectionContext captured;
+        private final boolean allowDirectResponseBuf;
+        private final BiConsumer<RespValue, Throwable> callback;
+
+        FastGetTask(byte[] key,
+                    ConnectionContext captured,
+                    boolean allowDirectResponseBuf,
+                    BiConsumer<RespValue, Throwable> callback) {
+            this.key = key;
+            this.captured = captured;
+            this.allowDirectResponseBuf = allowDirectResponseBuf;
+            this.callback = callback;
+        }
+
+        @Override
+        public void run() {
+            RespValue response;
+            try {
+                response = runFastGet(key, captured, allowDirectResponseBuf);
+            } catch (Throwable t) {
+                callback.accept(null, t);
+                return;
+            }
+            deliverResponseSafely(callback, response);
+        }
+    }
+
+    private final class FastWriteTask implements Runnable {
+        private final FastRespCommand fast;
+        private final ConnectionContext captured;
+        private final BiConsumer<RespValue, Throwable> callback;
+
+        FastWriteTask(FastRespCommand fast,
+                      ConnectionContext captured,
+                      BiConsumer<RespValue, Throwable> callback) {
+            this.fast = fast;
+            this.captured = captured;
+            this.callback = callback;
+        }
+
+        @Override
+        public void run() {
+            try {
+                callback.accept(runFastWriteSingle(fast, captured), null);
+            } catch (Throwable t) {
+                callback.accept(null, t);
+            }
+        }
+    }
+
+    private final class FastMsetTask implements Runnable {
+        private final byte[][] kvPairs;
+        private final ConnectionContext captured;
+        private final BiConsumer<RespValue, Throwable> callback;
+
+        FastMsetTask(byte[][] kvPairs,
+                     ConnectionContext captured,
+                     BiConsumer<RespValue, Throwable> callback) {
+            this.kvPairs = kvPairs;
+            this.captured = captured;
+            this.callback = callback;
+        }
+
+        @Override
+        public void run() {
+            try {
+                callback.accept(runFastMset(kvPairs, captured), null);
+            } catch (Throwable t) {
+                callback.accept(null, t);
+            }
+        }
+    }
+
+    private boolean tryExecuteFastAsyncGet(byte[] key,
+                                           ConnectionContext captured,
+                                           BiConsumer<RespValue, Throwable> callback) {
+        if (aclPolicy != null) {
+            String user = captured == null ? null : captured.authenticatedUser();
+            String denied = aclPolicy.authorizeSingleKey(user, "get", key);
+            if (denied != null) {
+                callback.accept(new RespError(denied), null);
+                return true;
+            }
+        }
+        int stripe = executor.tryAcquireAsyncRead(key);
+        if (stripe < 0) {
+            return false;
+        }
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        AsyncGetCallback completion = new AsyncGetCallback(stripe, startNanos, null, key, callback);
+        try {
+            storage.getAsync(key, completion);
+        } catch (Throwable syncError) {
+            completion.onFailureOnce(syncError);
+        }
+        return true;
     }
 
     private static boolean isAsyncGetCandidate(RespCommand command) {
@@ -299,7 +826,7 @@ public final class CommandEngine {
             return false;
         }
         long startNanos = slowLog != null ? System.nanoTime() : 0L;
-        AsyncGetCallback completion = new AsyncGetCallback(stripe, startNanos, command, callback);
+        AsyncGetCallback completion = new AsyncGetCallback(stripe, startNanos, command, null, callback);
         try {
             storage.getAsync(key, completion);
         } catch (Throwable syncError) {
@@ -315,16 +842,19 @@ public final class CommandEngine {
         private final int stripe;
         private final long startNanos;
         private final RespCommand command;
+        private final byte[] fastKey;
         private final BiConsumer<RespValue, Throwable> downstream;
         volatile int released;
 
         AsyncGetCallback(int stripe,
                          long startNanos,
                          RespCommand command,
+                         byte[] fastKey,
                          BiConsumer<RespValue, Throwable> downstream) {
             this.stripe = stripe;
             this.startNanos = startNanos;
             this.command = command;
+            this.fastKey = fastKey;
             this.downstream = downstream;
         }
 
@@ -348,21 +878,18 @@ public final class CommandEngine {
                 return;
             }
             if (slowLog != null) {
-                slowLog.record("get", command.args(), System.nanoTime() - startNanos);
+                long elapsed = System.nanoTime() - startNanos;
+                if (command != null) {
+                    slowLog.record("get", command.args(), elapsed);
+                } else {
+                    slowLog.recordSingleKey("get", fastKey, elapsed);
+                }
             }
             if (error != null) {
                 downstream.accept(null, error);
                 return;
             }
-            if (value == null) {
-                downstream.accept(RespNull.BULK_STRING, null);
-                return;
-            }
-            if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
-                downstream.accept(TypeSupport.wrongType(), null);
-                return;
-            }
-            downstream.accept(new RespBulkString(value), null);
+            downstream.accept(toGetRespValue(value), null);
         }
     }
 
@@ -426,14 +953,16 @@ public final class CommandEngine {
                 BatchWriteCommandTask task = (BatchWriteCommandTask) rawTasks.get(i);
                 if (aclPolicy != null) {
                     String user = task.captured == null ? null : task.captured.authenticatedUser();
-                    String denied = aclPolicy.authorize(user, task.command.name(), task.command.args());
+                    String denied = task.fast != null
+                            ? aclPolicy.authorizeSingleKey(user, task.fast.commandName(), task.fast.key())
+                            : aclPolicy.authorize(user, task.command.name(), task.command.args());
                     if (denied != null) {
                         task.callback.accept(new RespError(denied), null);
                         continue;
                     }
                 }
                 if (oom && !task.op.delete()) {
-                    task.callback.accept(new RespError(OOM_ERROR), null);
+                    task.callback.accept(OOM_RESP, null);
                     continue;
                 }
                 validTasks.add(task);
@@ -455,9 +984,19 @@ public final class CommandEngine {
             if (slowLog != null) {
                 long elapsed = System.nanoTime() - startNanos;
                 long perOp = elapsed / validTasks.size();
-                for (int i = 0; i < validTasks.size(); i++) {
-                    BatchWriteCommandTask task = validTasks.get(i);
-                    slowLog.record(task.command.name(), task.command.args(), perOp);
+                if (slowLog.shouldRecord(perOp)) {
+                    for (int i = 0; i < validTasks.size(); i++) {
+                        BatchWriteCommandTask task = validTasks.get(i);
+                        if (task.fast != null) {
+                            if (task.op.delete()) {
+                                slowLog.recordSingleKey("del", task.fast.key(), perOp);
+                            } else {
+                                slowLog.recordKeyValue("set", task.fast.key(), task.fast.value(), perOp);
+                            }
+                        } else {
+                            slowLog.record(task.command.name(), task.command.args(), perOp);
+                        }
+                    }
                 }
             }
             for (int i = 0; i < validTasks.size(); i++) {
@@ -479,15 +1018,19 @@ public final class CommandEngine {
     private final class BatchWriteCommandTask implements BatchableShardTask {
         final WriteOp op;
         final RespCommand command;
+        final FastRespCommand fast;
         final ConnectionContext captured;
         final BiConsumer<RespValue, Throwable> callback;
+        private long submittedNanos;
 
         BatchWriteCommandTask(WriteOp op,
                               RespCommand command,
+                              FastRespCommand fast,
                               ConnectionContext captured,
                               BiConsumer<RespValue, Throwable> callback) {
             this.op = op;
             this.command = command;
+            this.fast = fast;
             this.captured = captured;
             this.callback = callback;
         }
@@ -498,7 +1041,25 @@ public final class CommandEngine {
         }
 
         @Override
+        public void setSubmittedNanos(long submittedNanos) {
+            this.submittedNanos = submittedNanos;
+        }
+
+        @Override
+        public long submittedNanos() {
+            return submittedNanos;
+        }
+
+        @Override
         public void run() {
+            if (fast != null) {
+                try {
+                    callback.accept(runFastWriteSingle(fast, captured), null);
+                } catch (Throwable t) {
+                    callback.accept(null, t);
+                }
+                return;
+            }
             ConnectionContext previous = ConnectionContext.current();
             try {
                 if (captured != null) {

@@ -26,7 +26,9 @@ import io.tieringkv.observability.SstableInfoRenderer;
 import io.tieringkv.observability.ReplicationMetricsRegistry;
 import io.tieringkv.observability.VectorMetricsRegistry;
 import io.tieringkv.network.tcp.TieringKvServer;
+import io.tieringkv.protocol.RespDecoder;
 import io.tieringkv.security.AclPolicy;
+import io.tieringkv.storage.ColdReadOptions;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.VectorIndexSyncStorageEngine;
 import io.tieringkv.storage.cache.ARCPolicy;
@@ -103,8 +105,11 @@ public final class Main {
                         srv.tls().caPath() == null ? null : Path.of(srv.tls().caPath()),
                         srv.tls().requireClientAuth())
                 : ServerConfig.TlsConfig.disabled();
+        boolean respFastCommand = RespDecoder.resolveFastCommandEnabled(
+                cli.get("resp-fast-command"), srv.respFastCommand(), System::getProperty, System::getenv);
         ServerConfig serverConfig = new ServerConfig(
-                srv.host(), srv.port(), srv.maxClients(), srv.timeoutSeconds(), srv.password(), tlsConfig);
+                srv.host(), srv.port(), srv.maxClients(), srv.timeoutSeconds(), srv.password(),
+                tlsConfig, respFastCommand);
         MemoryManager memoryManager = new MemoryManager(config.memory().maxBytes());
         MemTable memTable = MemTable.create(memoryManager);
         WALConfig walConfig = new WALConfig(
@@ -199,7 +204,10 @@ public final class Main {
                 new ReplicationMetricsRegistry(),
                 new MultiModelMetricsRegistry(),
                 new BackupMetricsRegistry());
-        StorageEngine tieredStorage = new TieringReadStorageEngine(storage, cold);
+        boolean coldZeroCopy = ColdReadOptions.resolveColdZeroCopyEnabled(
+                cli.get("cold-zero-copy"), config.storage().coldZeroCopy(),
+                System::getProperty, System::getenv);
+        StorageEngine tieredStorage = new TieringReadStorageEngine(storage, cold, coldZeroCopy);
         VectorIndexSyncStorageEngine syncStorage = new VectorIndexSyncStorageEngine(
                 tieredStorage, vectorStore, observability.vector());
         int rehydrated = syncStorage.rehydrateFromStorage();
@@ -286,7 +294,7 @@ public final class Main {
                         vectorRegistry,
                         observability.multimodel(), observability.vector(),
                         aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, archiveStore),
-                commandStorage, executor, memoryManager::isOverLimit, aclPolicy, slowLog);
+                commandStorage, executor, memoryManager::isOverLimit, aclPolicy, slowLog, coldZeroCopy);
         // 必须复用同一个 MetricsRegistry：否则 INFO 读取的实例与服务端
         // 实际埋点的实例不是同一个，qps/连接数会恒为 0（TD-082）
         TieringKvServer server = new TieringKvServer(

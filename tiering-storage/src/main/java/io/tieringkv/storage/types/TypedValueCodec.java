@@ -1,5 +1,7 @@
 package io.tieringkv.storage.types;
 
+import java.nio.ByteBuffer;
+
 /**
  * 类型化值编码（ADR-0276）：字符串保持裸字节；复合类型前缀
  * TK 魔数 + 类型字节 + payload。WAL/RPC 冻结格式不变。
@@ -33,6 +35,17 @@ public final class TypedValueCodec {
         return value != null && value.length >= 3
                 && value[0] == MAGIC_0 && value[1] == MAGIC_1
                 && typeOfByte(value[2]) != null;
+    }
+
+    /**
+     * 在只读 {@link ByteBuffer} 上按绝对偏移原地校验是否携带复合类型前缀（Wave 11C / ADR-0401）：
+     * 绝不修改 {@code buf} 的 {@code position}/{@code limit} 且零堆分配。
+     */
+    public static boolean isTyped(ByteBuffer buf, int offset, int length) {
+        return buf != null && length >= 3
+                && buf.get(offset) == MAGIC_0
+                && buf.get(offset + 1) == MAGIC_1
+                && typeOfByte(buf.get(offset + 2)) != null;
     }
 
     public static ValueType typeOf(byte[] value) {

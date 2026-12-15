@@ -47,6 +47,36 @@ public final class SlowLog {
         }
     }
 
+    /** 快速判断当前耗时是否达到慢日志阈值（用于热路径零 List 分配前置过滤）。 */
+    public boolean shouldRecord(long durationNanos) {
+        long threshold = this.slowerThanMicros;
+        return threshold >= 0 && (durationNanos / 1_000L) >= threshold;
+    }
+
+    /** 单键热命令零分配慢日志入口：仅超阈值时才组装参数预览。 */
+    public void recordSingleKey(String lowerCmd, byte[] key, long durationNanos) {
+        if (!shouldRecord(durationNanos)) {
+            return;
+        }
+        record(lowerCmd, List.of(key), durationNanos);
+    }
+
+    /** 键值热命令零分配慢日志入口：仅超阈值时才组装参数预览。 */
+    public void recordKeyValue(String lowerCmd, byte[] key, byte[] value, long durationNanos) {
+        if (!shouldRecord(durationNanos)) {
+            return;
+        }
+        record(lowerCmd, List.of(key, value), durationNanos);
+    }
+
+    /** 多参热命令（如 MSET）零分配慢日志入口：仅超阈值时才组装参数预览。 */
+    public void recordArgs(String lowerCmd, byte[][] args, long durationNanos) {
+        if (!shouldRecord(durationNanos)) {
+            return;
+        }
+        record(lowerCmd, java.util.Arrays.asList(args), durationNanos);
+    }
+
     /** 仅当启用（threshold >= 0）且耗时达到阈值时入队；忽略 SLOWLOG 自身查询以免污染记录。 */
     public void record(String commandName, List<byte[]> args, long durationNanos) {
         if ("slowlog".equalsIgnoreCase(commandName)) {

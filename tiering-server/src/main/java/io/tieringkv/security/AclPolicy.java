@@ -146,6 +146,73 @@ public final class AclPolicy {
         return checkUserPermissions(user, cmd, args);
     }
 
+    /**
+     * 单键热命令零集合分配鉴权（Wave 11C / ADR-0401）：
+     * 与 {@link #authorize(String, String, List)} 语义 100% 逐字节等价，免除 {@code List.of(key)}
+     * 与 {@code toLowerCase} 分配；要求 {@code lowerCmd} 已为小写 ASCII 命令名（如 "get"/"set"/"del"）。
+     */
+    public String authorizeSingleKey(String authenticatedUser, String lowerCmd, byte[] key) {
+        UserRule user;
+        if (authenticatedUser == null || authenticatedUser.isBlank()) {
+            UserRule def = users.get(DEFAULT_USER);
+            if (def == null || !def.enabled() || !def.nopass()) {
+                return PUBLIC_PRE_AUTH.contains(lowerCmd) ? null : "NOAUTH Authentication required.";
+            }
+            if (def.allCommands() && def.deniedCategories().isEmpty()
+                    && def.deniedCommands().isEmpty() && def.allKeys()) {
+                return null;
+            }
+            user = def;
+        } else {
+            user = users.get(authenticatedUser);
+            if (user == null || !user.enabled()) {
+                return "NOAUTH Authentication required.";
+            }
+        }
+        if (!PUBLIC_PRE_AUTH.contains(lowerCmd) && !user.allowsCommand(lowerCmd)) {
+            return "NOPERM this user has no permissions to run the '" + lowerCmd + "' command";
+        }
+        if (!user.allKeys() && !KEYLESS_COMMANDS.contains(lowerCmd) && key != null && !user.allowsKey(key)) {
+            return "NOPERM this user has no permissions to access one of the keys used as arguments";
+        }
+        return null;
+    }
+
+    /**
+     * 键值对批量命令（如 MSET）零集合分配鉴权（Wave 11C / ADR-0401）：
+     * 与 {@link #authorize(String, String, List)} 对偶位置键校验语义 100% 逐字节等价。
+     */
+    public String authorizeKeyPairs(String authenticatedUser, String lowerCmd, byte[][] kvPairs) {
+        UserRule user;
+        if (authenticatedUser == null || authenticatedUser.isBlank()) {
+            UserRule def = users.get(DEFAULT_USER);
+            if (def == null || !def.enabled() || !def.nopass()) {
+                return PUBLIC_PRE_AUTH.contains(lowerCmd) ? null : "NOAUTH Authentication required.";
+            }
+            if (def.allCommands() && def.deniedCategories().isEmpty()
+                    && def.deniedCommands().isEmpty() && def.allKeys()) {
+                return null;
+            }
+            user = def;
+        } else {
+            user = users.get(authenticatedUser);
+            if (user == null || !user.enabled()) {
+                return "NOAUTH Authentication required.";
+            }
+        }
+        if (!PUBLIC_PRE_AUTH.contains(lowerCmd) && !user.allowsCommand(lowerCmd)) {
+            return "NOPERM this user has no permissions to run the '" + lowerCmd + "' command";
+        }
+        if (!user.allKeys() && !KEYLESS_COMMANDS.contains(lowerCmd) && kvPairs != null) {
+            for (int i = 0; i < kvPairs.length; i += 2) {
+                if (!user.allowsKey(kvPairs[i])) {
+                    return "NOPERM this user has no permissions to access one of the keys used as arguments";
+                }
+            }
+        }
+        return null;
+    }
+
     private String checkUserPermissions(UserRule user, String cmd, List<byte[]> args) {
         if (user == null || !user.enabled()) {
             return "NOPERM user is disabled or missing";
