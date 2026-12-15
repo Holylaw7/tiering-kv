@@ -283,6 +283,12 @@ public final class ServerInfoProvider {
                 + String.format(Locale.ROOT, "%.3f", effective.compactionCount() == 0 ? 0
                         : effective.compactionLatencyNanos() / (double) effective.compactionCount() / 1_000_000.0)
                 + "\r\n"
+                + "tiering_compaction_throttled_ms_total:"
+                + String.format(Locale.ROOT, "%.3f", effective.compactionThrottledNanos() / 1_000_000.0)
+                + "\r\n"
+                + "tiering_compaction_rate_limit_mbps:"
+                + String.format(Locale.ROOT, "%.2f", effective.compactionRateLimitMbps())
+                + "\r\n"
                 + "tiering_flush_in_progress:" + effective.flushInProgress() + "\r\n"
                 + "tiering_compaction_in_progress:" + effective.compactionInProgress() + "\r\n"
                 + "tiering_block_cache_hit_rate:"
