@@ -3,12 +3,16 @@ package io.tieringkv.observability;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.tieringkv.cache.block.CacheStatistics;
+import io.tieringkv.memory.AllocationTracker;
+import io.tieringkv.memory.MemoryPool;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.storage.tiering.StorageMetrics;
 import io.tieringkv.storage.wal.WALManager;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -30,6 +34,7 @@ public final class ManagementHttpServer implements AutoCloseable {
     private final ObservabilityRegistry observability;
     private final SlowLog slowLog;
     private final WALManager walManager;
+    private final MemoryPool memoryPool;
 
     public ManagementHttpServer(String host,
                                 int port,
@@ -38,7 +43,7 @@ public final class ManagementHttpServer implements AutoCloseable {
                                 Supplier<CacheStatistics.Snapshot> cacheStats,
                                 ObservabilityRegistry observability,
                                 SlowLog slowLog) throws IOException {
-        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog, null);
+        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog, null, null);
     }
 
     public ManagementHttpServer(String host,
@@ -49,12 +54,25 @@ public final class ManagementHttpServer implements AutoCloseable {
                                 ObservabilityRegistry observability,
                                 SlowLog slowLog,
                                 WALManager walManager) throws IOException {
+        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog, walManager, null);
+    }
+
+    public ManagementHttpServer(String host,
+                                int port,
+                                MetricsRegistry metrics,
+                                StorageMetrics storageMetrics,
+                                Supplier<CacheStatistics.Snapshot> cacheStats,
+                                ObservabilityRegistry observability,
+                                SlowLog slowLog,
+                                WALManager walManager,
+                                MemoryPool memoryPool) throws IOException {
         this.metrics = metrics;
         this.storageMetrics = storageMetrics;
         this.cacheStats = cacheStats;
         this.observability = observability;
         this.slowLog = slowLog;
         this.walManager = walManager;
+        this.memoryPool = memoryPool;
         this.server = HttpServer.create(new InetSocketAddress(host, port), 32);
         this.executor = Executors.newFixedThreadPool(2, r -> {
             Thread t = new Thread(r, "tiering-mgmt-http");
@@ -117,7 +135,28 @@ public final class ManagementHttpServer implements AutoCloseable {
             counter(sb, "tieringkv_migration_success_total", "Total successful cold migrations", st.migrationSuccess());
             counter(sb, "tieringkv_migration_failed_total", "Total failed cold migrations", st.migrationFailed());
             counter(sb, "tieringkv_compaction_total", "Total SSTable compactions", st.compactionCount());
+            counter(sb, "tieringkv_compaction_throttled_ms_total",
+                    "Total compaction rate-limiter throttled milliseconds",
+                    st.compactionThrottledNanos() / 1_000_000.0);
+            gauge(sb, "tieringkv_compaction_rate_limit_mbps",
+                    "Configured compaction write rate limit in MB/s (0 = unlimited)",
+                    st.compactionRateLimitMbps());
         }
+        if (memoryPool != null) {
+            AllocationTracker.Snapshot alloc = memoryPool.tracker().snapshot();
+            counter(sb, "tieringkv_direct_pool_allocated_bytes_total",
+                    "Cumulative DirectBufferPool fresh direct bytes allocated",
+                    alloc.allocatedBytes());
+            gauge(sb, "tieringkv_direct_pool_pooled_bytes",
+                    "Current DirectBufferPool cached bytes in size-class buckets",
+                    memoryPool.pooledBytes());
+            counter(sb, "tieringkv_direct_pool_reuses_total",
+                    "Cumulative DirectBufferPool buffer reuse hits",
+                    alloc.reuseCount());
+        }
+        gauge(sb, "tieringkv_jvm_direct_buffer_used_bytes",
+                "JVM direct BufferPoolMXBean memory used in bytes",
+                jvmDirectBufferUsedBytes());
         if (cacheStats != null) {
             CacheStatistics.Snapshot c = cacheStats.get();
             counter(sb, "tieringkv_block_cache_hits_total", "BlockCache hits", c.hits());
@@ -182,6 +221,25 @@ public final class ManagementHttpServer implements AutoCloseable {
         sb.append("# HELP ").append(name).append(' ').append(help).append('\n');
         sb.append("# TYPE ").append(name).append(" counter\n");
         sb.append(name).append(' ').append(val).append('\n');
+    }
+
+    private static void counter(StringBuilder sb, String name, String help, double val) {
+        sb.append("# HELP ").append(name).append(' ').append(help).append('\n');
+        sb.append("# TYPE ").append(name).append(" counter\n");
+        sb.append(name).append(' ').append(String.format(Locale.ROOT, "%.3f", val)).append('\n');
+    }
+
+    private static long jvmDirectBufferUsedBytes() {
+        long total = 0L;
+        for (BufferPoolMXBean pool : ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class)) {
+            if ("direct".equals(pool.getName())) {
+                long used = pool.getMemoryUsed();
+                if (used > 0L) {
+                    total += used;
+                }
+            }
+        }
+        return total;
     }
 
     private static void respond(HttpExchange ex, int status, String contentType, String body) throws IOException {

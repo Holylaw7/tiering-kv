@@ -1,9 +1,11 @@
 package io.tieringkv.config;
 
+import io.tieringkv.protocol.RespDecoder;
+
 import java.nio.file.Path;
 
 /**
- * 服务端启动配置：网络监听地址、最大连接数、空闲读超时、默认密码与可选 TLS。
+ * 服务端启动配置：网络监听地址、最大连接数、空闲读超时、默认密码、可选 TLS 与 RESP2 FastCommand 开关。
  */
 public record ServerConfig(
         String host,
@@ -11,7 +13,8 @@ public record ServerConfig(
         int maxClients,
         int idleTimeoutSeconds,
         String password,
-        TlsConfig tls) {
+        TlsConfig tls,
+        boolean respFastCommandEnabled) {
 
     public record TlsConfig(
             boolean enabled,
@@ -26,7 +29,17 @@ public record ServerConfig(
     }
 
     public ServerConfig(String host, int port) {
-        this(host, port, 10_000, 0, null, TlsConfig.disabled());
+        this(host, port, 10_000, 0, null, TlsConfig.disabled(), RespDecoder.resolveFastCommandEnabled());
+    }
+
+    public ServerConfig(String host,
+                        int port,
+                        int maxClients,
+                        int idleTimeoutSeconds,
+                        String password,
+                        TlsConfig tls) {
+        this(host, port, maxClients, idleTimeoutSeconds, password, tls,
+                RespDecoder.resolveFastCommandEnabled());
     }
 
     public ServerConfig {

@@ -1,13 +1,20 @@
 package io.tieringkv.execution;
 
-import java.util.List;
+import io.netty.util.concurrent.FastThreadLocalThread;
+
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Key 分片执行器（ADR-0023 / B1 优化 + v6.5.0 Phase 2 写批聚合透传）：
- * {@code hash(key) % N} 路由，每分片单 worker——同键 FIFO 有序、异键并行；
- * 每分片独立 {@link LongAdder} 提交计数 + 单写者完成计数，零全局原子争用且保证 {@link #awaitIdle} 无竞态窗口。
+ * Key 分片执行器（ADR-0023 / B1 优化 + v6.5.0 Phase 2 写批聚合透传 + Wave 11C Round 2 JFR 调优）：
+ * <ul>
+ *   <li>{@code hash(key) % N} 路由，每分片单 {@link FastThreadLocalThread} worker——同键 FIFO 有序、异键并行，
+ *       且异步冷读借用 Netty {@code PooledByteBufAllocator} 时全额命中线程本地 {@code PoolThreadCache} 与 {@code Recycler}；</li>
+ *   <li>每分片 64B 隔离 {@link PaddedAtomicInt} 跟踪在途任务数，当分片空闲（{@code inFlight == 0}）时开放
+ *       {@link #supportsInlineRead(byte[])}，消除热/冷缓存命中读的双向跨线程跳转；</li>
+ *   <li>{@link BatchableShardTask} 直接承载提交时间戳，免除每笔批量写任务额外分配 {@code TrackedBatchTask} 包装对象。</li>
+ * </ul>
  */
 public final class KeyShardExecutor implements CommandExecutor {
 
@@ -17,6 +24,7 @@ public final class KeyShardExecutor implements CommandExecutor {
     private final ShardQueue[] queues;
     private final ShardWorker[] workers;
     private final LongAdder[] submittedPerShard;
+    private final PaddedAtomicInt[] inFlightPerShard;
     private final Thread[] threads;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ConcurrencyMetrics metrics = new ConcurrencyMetrics();
@@ -30,12 +38,15 @@ public final class KeyShardExecutor implements CommandExecutor {
         this.queues = new ShardQueue[this.shardCount];
         this.workers = new ShardWorker[this.shardCount];
         this.submittedPerShard = new LongAdder[this.shardCount];
+        this.inFlightPerShard = new PaddedAtomicInt[this.shardCount];
         this.threads = new Thread[this.shardCount];
         for (int i = 0; i < this.shardCount; i++) {
             queues[i] = new ShardQueue();
-            workers[i] = new ShardWorker(i, queues[i], closed, maxWriteBatchEntries);
+            inFlightPerShard[i] = new PaddedAtomicInt();
+            workers[i] = new ShardWorker(i, queues[i], closed, maxWriteBatchEntries,
+                    inFlightPerShard[i].value, metrics);
             submittedPerShard[i] = new LongAdder();
-            Thread thread = new Thread(workers[i], name + "-" + i);
+            Thread thread = new FastThreadLocalThread(workers[i], name + "-" + i);
             thread.setDaemon(true);
             threads[i] = thread;
             thread.start();
@@ -48,19 +59,33 @@ public final class KeyShardExecutor implements CommandExecutor {
     }
 
     @Override
+    public boolean supportsInlineRead(byte[] key) {
+        if (closed.get()) {
+            return false;
+        }
+        return inFlightPerShard[ShardRouter.route(key, shardCount)].value.get() == 0;
+    }
+
+    @Override
     public boolean submit(byte[] key, Runnable task) {
         if (closed.get()) {
             return false;
         }
         int shard = ShardRouter.route(key, shardCount);
         long submitted = System.nanoTime();
+        inFlightPerShard[shard].value.incrementAndGet();
         submittedPerShard[shard].increment();
-        Runnable wrapped = (task instanceof BatchableShardTask batchable)
-                ? new TrackedBatchTask(batchable, submitted, metrics)
-                : new TrackedTask(task, submitted, metrics);
-        boolean offered = queues[shard].offer(wrapped);
+        Runnable toEnqueue;
+        if (task instanceof BatchableShardTask batchable) {
+            batchable.setSubmittedNanos(submitted);
+            toEnqueue = batchable;
+        } else {
+            toEnqueue = new TrackedTask(task, submitted, metrics);
+        }
+        boolean offered = queues[shard].offer(toEnqueue);
         if (!offered) {
             submittedPerShard[shard].decrement();
+            inFlightPerShard[shard].value.decrementAndGet();
             return false;
         }
         metrics.taskSubmitted(queues[shard].size());
@@ -73,7 +98,9 @@ public final class KeyShardExecutor implements CommandExecutor {
             boolean idle = true;
             for (int i = 0; i < shardCount; i++) {
                 long submitted = submittedPerShard[i].sum();
-                if (workers[i].completedCount() < submitted || queues[i].size() > 0) {
+                if (workers[i].completedCount() < submitted
+                        || inFlightPerShard[i].value.get() > 0
+                        || queues[i].size() > 0) {
                     idle = false;
                     break;
                 }
@@ -102,6 +129,15 @@ public final class KeyShardExecutor implements CommandExecutor {
         }
     }
 
+    /** 64B 缓存行隔离的分片在途计数器，消除跨核读/写伪共享。 */
+    private static final class PaddedAtomicInt {
+        @SuppressWarnings("unused")
+        long p0, p1, p2, p3, p4, p5, p6;
+        final AtomicInteger value = new AtomicInteger();
+        @SuppressWarnings("unused")
+        long q0, q1, q2, q3, q4, q5, q6;
+    }
+
     /** 轻量单层任务对象，替代双层捕获 Lambda。 */
     private static final class TrackedTask implements Runnable {
         private final Runnable delegate;
@@ -124,62 +160,5 @@ public final class KeyShardExecutor implements CommandExecutor {
                 metrics.taskCompleted(System.nanoTime() - submittedNanos);
             }
         }
-    }
-
-    /** 支持连续写批聚合的指标跟踪包装器：完整保留每条任务的排队与完成指标。 */
-    private static final class TrackedBatchTask implements BatchableShardTask {
-        private final BatchableShardTask delegate;
-        private final long submittedNanos;
-        private final ConcurrencyMetrics metrics;
-
-        TrackedBatchTask(BatchableShardTask delegate, long submittedNanos, ConcurrencyMetrics metrics) {
-            this.delegate = delegate;
-            this.submittedNanos = submittedNanos;
-            this.metrics = metrics;
-        }
-
-        @Override
-        public Object batchKey() {
-            return delegate.batchKey();
-        }
-
-        @Override
-        public void run() {
-            long started = System.nanoTime();
-            metrics.taskStarted(started - submittedNanos);
-            try {
-                delegate.run();
-            } finally {
-                metrics.taskCompleted(System.nanoTime() - submittedNanos);
-            }
-        }
-
-        @Override
-        public void runBatch(int shardId, List<BatchableShardTask> tasks) {
-            long started = System.nanoTime();
-            int n = tasks.size();
-            long[] submittedTimes = TL_SUBMIT_TIMES.get();
-            if (submittedTimes.length < n) {
-                submittedTimes = new long[n];
-                TL_SUBMIT_TIMES.set(submittedTimes);
-            }
-            for (int i = 0; i < n; i++) {
-                TrackedBatchTask t = (TrackedBatchTask) tasks.get(i);
-                submittedTimes[i] = t.submittedNanos;
-                metrics.taskStarted(started - t.submittedNanos);
-                tasks.set(i, t.delegate);
-            }
-            try {
-                delegate.runBatch(shardId, tasks);
-            } finally {
-                long finished = System.nanoTime();
-                for (int i = 0; i < n; i++) {
-                    metrics.taskCompleted(finished - submittedTimes[i]);
-                }
-            }
-        }
-
-        private static final ThreadLocal<long[]> TL_SUBMIT_TIMES =
-                ThreadLocal.withInitial(() -> new long[64]);
     }
 }

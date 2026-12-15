@@ -1,8 +1,11 @@
 package io.tieringkv.runtime;
 
+import io.tieringkv.cluster.wal.ClusterWalPreallocator;
 import io.tieringkv.mvcc.MvccStorageEngine;
 import io.tieringkv.mvcc.WriteType;
 import io.tieringkv.transaction.rpc.TxnMessages;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
@@ -10,6 +13,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -27,17 +31,24 @@ import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.zip.CRC32;
 
 /**
- * Per-Region 不可变已提交事务日志（Wave 7B / ADR-0387）：
+ * Per-Region 不可变已提交事务日志（Wave 7B ADR-0387 + Wave 10A ADR-0394 + Wave 11B ADR-0400）：
  * <ul>
- *   <li>段文件 {@code seg-<20d>.clog}，格式 {@code TKCL v1}（头 + CRC32 帧校验记录），落盘即 {@code fsync}；</li>
- *   <li>本地重启时支持从快照 {@code safeTs} 之后按序重放至 {@link MvccStorageEngine}，消除两次快照间崩溃丢数；</li>
- *   <li>支持 {@link #rotateAndSeal()} 原子封口当前活跃段，供 {@link RegionCommitLogArchiver} 上传至不可变对象存储。</li>
+ *   <li>段文件 {@code seg-<20d>.clog}，100% 维持 {@code TKCL v1}（头 + CRC32 帧校验记录）；</li>
+ *   <li>Wave 11B：支持渐进物理清零预分配（{@link ClusterWalPreallocator}），稳态 {@code fdatasync}
+ *       零 {@code i_size} 变更；封口、正常关闭与崩溃重开均精确截断至 {@code logicalEnd}，确保 S3 PITR
+ *       归档段 100% 紧凑零尾零；全链路迁移至 {@link ReentrantLock} + {@link Condition} 零虚拟线程钉死；</li>
+ *   <li>本地重启时支持从快照 {@code safeTs} 之后按序重放至 {@link MvccStorageEngine}，消除两次快照间崩溃丢数。</li>
  * </ul>
  */
 public final class RegionCommitLog implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(RegionCommitLog.class);
 
     static final int MAGIC = 0x544B434C; // "TKCL"
     static final int VERSION = 1;
@@ -45,6 +56,7 @@ public final class RegionCommitLog implements AutoCloseable {
     private static final long HLC_LOGICAL_MODULO = 1_000_000L;
     private static final int INITIAL_BATCH_BUFFER_BYTES = 32 * 1024;
     private static final int MAX_RETAINED_BATCH_BUFFER_BYTES = 256 * 1024;
+    private static final int INITIAL_ENCODE_BUFFER_BYTES = 1024;
 
     public record CommitRecord(
             long seq,
@@ -75,24 +87,85 @@ public final class RegionCommitLog implements AutoCloseable {
             String sha256) {
     }
 
+    private record SegmentScanResult(List<CommitRecord> records, long logicalEnd) {
+    }
+
+    /** 暴露底层字节数组的可复用编码缓冲（仅在 ioLock 内使用，零 toByteArray 拷贝）。 */
+    private static final class ReusableByteArrayOutputStream extends ByteArrayOutputStream {
+        ReusableByteArrayOutputStream(int size) {
+            super(size);
+        }
+
+        byte[] rawBuffer() {
+            return buf;
+        }
+
+        int rawLength() {
+            return count;
+        }
+
+        int rawCapacity() {
+            return buf.length;
+        }
+    }
+
+    /** 精确字节计数输入流（用于记录合法逻辑尾偏移，识别预分配尾零）。 */
+    private static final class CountingInputStream extends FilterInputStream {
+        private long bytesRead;
+
+        CountingInputStream(InputStream in) {
+            super(in);
+        }
+
+        long bytesRead() {
+            return bytesRead;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = in.read();
+            if (b != -1) {
+                bytesRead++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = in.read(b, off, len);
+            if (n > 0) {
+                bytesRead += n;
+            }
+            return n;
+        }
+    }
+
     private final Path dir;
     private final String regionId;
+    private final ClusterWalPreallocator.PreallocConfig preallocConfig;
+    private final ReentrantLock ioLock = new ReentrantLock();
+    private final ReentrantLock commitQueueLock = new ReentrantLock();
+    private final Condition commitDoneCondition = commitQueueLock.newCondition();
+    private final ArrayDeque<CommitTicket> pendingCommits = new ArrayDeque<>();
+    private final CRC32 reusableCrc = new CRC32();
+    private ReusableByteArrayOutputStream reusableEncodeOut =
+            new ReusableByteArrayOutputStream(INITIAL_ENCODE_BUFFER_BYTES);
+    private ByteBuffer batchBuffer = ByteBuffer.allocateDirect(INITIAL_BATCH_BUFFER_BYTES);
     private long lastSeq;
     private long nextSegmentSeq;
-    private long activeSegmentSeq;
+    private long activeSegmentSeq = -1L;
     private Path activePath;
     private FileChannel activeChannel;
-    private ByteBuffer batchBuffer = ByteBuffer.allocateDirect(INITIAL_BATCH_BUFFER_BYTES);
+    private long activeLogicalPos;
+    private long activeAllocatedSize;
     private int activeRecordCount;
     private long activeMinCommitTs;
     private long activeMaxCommitTs;
     private long activeMinWallMs;
     private long activeMaxWallMs;
     private long activeLastSeq;
-    private volatile boolean closed;
-    private final Object commitQueueLock = new Object();
-    private final ArrayDeque<CommitTicket> pendingCommits = new ArrayDeque<>();
     private boolean flushing;
+    private volatile boolean closed;
 
     private static final class CommitTicket {
         final String txnId;
@@ -117,17 +190,27 @@ public final class RegionCommitLog implements AutoCloseable {
         }
     }
 
-    private RegionCommitLog(Path dir, String regionId, long lastSeq, long nextSegmentSeq) {
+    private RegionCommitLog(Path dir, String regionId, long lastSeq, long nextSegmentSeq,
+                            ClusterWalPreallocator.PreallocConfig preallocConfig) {
         this.dir = dir;
         this.regionId = regionId;
         this.lastSeq = lastSeq;
         this.nextSegmentSeq = nextSegmentSeq;
+        this.preallocConfig = preallocConfig;
     }
 
-    /** 打开或初始化 Region Commit Log 目录，扫描既有段推进单调 {@code lastSeq} 与 {@code segmentSeq}。 */
+    /** 打开或初始化 Region Commit Log 目录（采用默认/环境变量预分配配置）。 */
     public static RegionCommitLog open(Path dir, String regionId) throws IOException {
+        return open(dir, regionId, ClusterWalPreallocator.PreallocConfig.defaults());
+    }
+
+    /** 打开或初始化 Region Commit Log 目录，并对崩溃残留预分配尾零自动紧凑截断至 {@code logicalEnd}。 */
+    public static RegionCommitLog open(Path dir, String regionId,
+                                       ClusterWalPreallocator.PreallocConfig preallocConfig)
+            throws IOException {
         Objects.requireNonNull(dir, "dir");
         Objects.requireNonNull(regionId, "regionId");
+        Objects.requireNonNull(preallocConfig, "preallocConfig");
         Files.createDirectories(dir);
         List<Path> existing = listSegmentFiles(dir);
         long maxSegSeq = 0L;
@@ -137,14 +220,32 @@ public final class RegionCommitLog implements AutoCloseable {
             if (parsedSeq > maxSegSeq) {
                 maxSegSeq = parsedSeq;
             }
-            List<CommitRecord> records = readSegment(seg);
-            for (CommitRecord r : records) {
+            SegmentScanResult scan = readSegmentWithEnd(seg);
+            long physicalSize = Files.size(seg);
+            if (physicalSize > scan.logicalEnd()) {
+                // 崩溃未封口预分配段已通过全零尾校验，立即紧凑截断防 RegionCommitLogArchiver 误传尾零至 S3
+                compactCrashedSegmentBestEffort(seg, scan.logicalEnd(), physicalSize);
+            }
+            for (CommitRecord r : scan.records()) {
                 if (r.seq() > maxRecordSeq) {
                     maxRecordSeq = r.seq();
                 }
             }
         }
-        return new RegionCommitLog(dir, regionId, maxRecordSeq, maxSegSeq + 1L);
+        return new RegionCommitLog(dir, regionId, maxRecordSeq, maxSegSeq + 1L, preallocConfig);
+    }
+
+    private static void compactCrashedSegmentBestEffort(Path seg, long logicalEnd, long physicalSize) {
+        try (FileChannel ch = FileChannel.open(seg, StandardOpenOption.WRITE)) {
+            ch.truncate(logicalEnd);
+            ch.force(true);
+            log.info("Compacted unsealed preallocated commit log segment {} from {} to {} bytes",
+                    seg.getFileName(), physicalSize, logicalEnd);
+        } catch (IOException ex) {
+            // 只读挂载（如 block-device-chaos ro 演练）允许跳过截断，后续写路径仍严格 Fail-Closed
+            log.warn("Skipped zero-tail compaction for {} (physical={}, logical={}): {}",
+                    seg.getFileName(), physicalSize, logicalEnd, ex.getMessage());
+        }
     }
 
     public Path directory() {
@@ -155,16 +256,30 @@ public final class RegionCommitLog implements AutoCloseable {
         return regionId;
     }
 
-    public synchronized long lastSeq() {
-        return lastSeq;
+    public ClusterWalPreallocator.PreallocConfig preallocConfig() {
+        return preallocConfig;
+    }
+
+    public long lastSeq() {
+        ioLock.lock();
+        try {
+            return lastSeq;
+        } finally {
+            ioLock.unlock();
+        }
     }
 
     /** 当前正在写入的活跃段号（无活跃段时返回 -1）。 */
-    public synchronized long activeSegmentSeq() {
-        return activeChannel == null ? -1L : activeSegmentSeq;
+    public long activeSegmentSeq() {
+        ioLock.lock();
+        try {
+            return activeChannel == null ? -1L : activeSegmentSeq;
+        } finally {
+            ioLock.unlock();
+        }
     }
 
-    /** 追加一条已提交事务记录并经 Leader-Follower Group Commit 批量 {@code fsync} 落盘（v7.0.1）。 */
+    /** 追加一条已提交事务记录并经 Leader-Follower Group Commit 批量 {@code fdatasync} 落盘。 */
     public CommitRecord appendCommitted(String txnId,
                                         long startTS,
                                         long commitTS,
@@ -176,14 +291,15 @@ public final class RegionCommitLog implements AutoCloseable {
         List<TxnMessages.Mutation> effectiveMutations = mutations == null ? List.of() : List.copyOf(mutations);
         CommitTicket ticket = new CommitTicket(txnId, startTS, commitTS, effectiveRegions, effectiveMutations);
         List<CommitTicket> batch;
-        synchronized (commitQueueLock) {
+        commitQueueLock.lock();
+        try {
             if (closed) {
                 throw new IOException("commit log is closed for region=" + regionId);
             }
             pendingCommits.addLast(ticket);
             while (!ticket.done && flushing) {
                 try {
-                    commitQueueLock.wait();
+                    commitDoneCondition.await();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new IOException("commit log append interrupted for region=" + regionId, e);
@@ -197,14 +313,17 @@ public final class RegionCommitLog implements AutoCloseable {
             while (!pendingCommits.isEmpty()) {
                 batch.add(pendingCommits.pollFirst());
             }
+        } finally {
+            commitQueueLock.unlock();
         }
         Throwable failure = null;
         try {
-            flushCommitBatchLocked(batch);
+            flushCommitBatch(batch);
         } catch (Throwable t) {
             failure = t;
         } finally {
-            synchronized (commitQueueLock) {
+            commitQueueLock.lock();
+            try {
                 for (int i = 0; i < batch.size(); i++) {
                     CommitTicket t = batch.get(i);
                     if (failure != null) {
@@ -213,103 +332,135 @@ public final class RegionCommitLog implements AutoCloseable {
                     t.done = true;
                 }
                 flushing = false;
-                commitQueueLock.notifyAll();
+                commitDoneCondition.signalAll();
+            } finally {
+                commitQueueLock.unlock();
             }
         }
         return unwrapTicket(ticket);
     }
 
-    private synchronized void flushCommitBatchLocked(List<CommitTicket> batch) throws IOException {
-        if (closed) {
-            throw new IOException("commit log is closed for region=" + regionId);
-        }
-        if (activeChannel == null) {
-            openNewActiveSegment();
-        }
-        int n = batch.size();
-        byte[][] payloads = new byte[n][];
-        int[] crcs = new int[n];
-        long prevLastSeq = lastSeq;
-        int totalBytes = 0;
-        for (int i = 0; i < n; i++) {
-            CommitTicket t = batch.get(i);
-            long seq = prevLastSeq + i + 1L;
-            long wallMs = t.commitTS >= HLC_LOGICAL_MODULO
-                    ? t.commitTS / HLC_LOGICAL_MODULO : System.currentTimeMillis();
-            CommitRecord record = new CommitRecord(
-                    seq, regionId, t.txnId, t.startTS, t.commitTS, wallMs,
-                    t.involvedRegions, t.mutations);
-            byte[] payload = encodeRecordPayload(record);
-            payloads[i] = payload;
-            crcs[i] = crc32(payload);
-            totalBytes += 8 + payload.length;
-            t.result = record;
-        }
-        ByteBuffer buf = ensureBatchBuffer(totalBytes);
-        buf.clear();
-        for (int i = 0; i < n; i++) {
-            byte[] payload = payloads[i];
-            buf.putInt(payload.length);
-            buf.putInt(crcs[i]);
-            buf.put(payload);
-        }
-        buf.flip();
-        long prevPos = activeChannel.position();
+    private void flushCommitBatch(List<CommitTicket> batch) throws IOException {
+        ioLock.lock();
         try {
-            while (buf.hasRemaining()) {
-                activeChannel.write(buf);
+            if (closed) {
+                throw new IOException("commit log is closed for region=" + regionId);
             }
-            // ADR-0394：单次批量 write + fdatasync，严格保 TKCL v1 格式与 ENOSPC Fail-Closed
-            activeChannel.force(false);
-        } catch (IOException io) {
-            try {
-                activeChannel.truncate(prevPos);
-                activeChannel.position(prevPos);
-            } catch (IOException ignored) {
-                // 磁盘故障路径尽力截断，不掩盖原始 I/O 异常
+            if (activeChannel == null) {
+                openNewActiveSegment();
             }
-            throw io;
-        } finally {
-            if (batchBuffer.capacity() > MAX_RETAINED_BATCH_BUFFER_BYTES) {
-                batchBuffer = ByteBuffer.allocateDirect(INITIAL_BATCH_BUFFER_BYTES);
-            }
-        }
-        lastSeq = prevLastSeq + n;
+            int n = batch.size();
+            long prevLastSeq = lastSeq;
+            batchBuffer.clear();
+            int totalBytes = 0;
+            for (int i = 0; i < n; i++) {
+                CommitTicket t = batch.get(i);
+                long seq = prevLastSeq + i + 1L;
+                long wallMs = t.commitTS >= HLC_LOGICAL_MODULO
+                        ? t.commitTS / HLC_LOGICAL_MODULO : System.currentTimeMillis();
+                CommitRecord record = new CommitRecord(
+                        seq, regionId, t.txnId, t.startTS, t.commitTS, wallMs,
+                        t.involvedRegions, t.mutations);
+                t.result = record;
 
-        for (int i = 0; i < n; i++) {
-            CommitRecord record = batch.get(i).result;
-            long commitTS = record.commitTS();
-            long wallMs = record.wallMillis();
-            if (activeRecordCount == 0) {
-                activeMinCommitTs = commitTS;
-                activeMaxCommitTs = commitTS;
-                activeMinWallMs = wallMs;
-                activeMaxWallMs = wallMs;
-            } else {
-                if (commitTS < activeMinCommitTs) {
-                    activeMinCommitTs = commitTS;
+                encodeRecordPayloadIntoReusable(record);
+                byte[] raw = reusableEncodeOut.rawBuffer();
+                int payloadLen = reusableEncodeOut.rawLength();
+                reusableCrc.reset();
+                reusableCrc.update(raw, 0, payloadLen);
+                int crc = (int) reusableCrc.getValue();
+
+                int frameBytes = 8 + payloadLen;
+                ensureBatchBufferCapacity(totalBytes + frameBytes);
+                batchBuffer.putInt(payloadLen);
+                batchBuffer.putInt(crc);
+                batchBuffer.put(raw, 0, payloadLen);
+                totalBytes += frameBytes;
+            }
+            batchBuffer.flip();
+
+            long prevPos = activeLogicalPos;
+            boolean preallocatedThisWrite = false;
+            try {
+                if (preallocConfig.enabled()) {
+                    activeAllocatedSize = ClusterWalPreallocator.ensureCapacity(
+                            activeChannel, activeAllocatedSize,
+                            prevPos + totalBytes, preallocConfig.maxStepBytes());
+                    preallocatedThisWrite = true;
                 }
-                if (commitTS > activeMaxCommitTs) {
-                    activeMaxCommitTs = commitTS;
+                ClusterWalPreallocator.writeFullyAt(activeChannel, batchBuffer, prevPos);
+                // ADR-0394 + ADR-0400：单次批量定位写 + fdatasync（预分配区间内零 i_size 变更）
+                activeChannel.force(false);
+            } catch (IOException io) {
+                if (preallocConfig.enabled()) {
+                    if (preallocatedThisWrite) {
+                        ClusterWalPreallocator.zeroRangeBestEffort(activeChannel, prevPos, totalBytes);
+                    }
+                    // 若 ensureCapacity 自身抛 ENOSPC，其内部已截断回退至原 activeAllocatedSize，
+                    // 保持 activeAllocatedSize 与物理文件严格一致
+                } else {
+                    try {
+                        activeChannel.truncate(prevPos);
+                        activeChannel.position(prevPos);
+                    } catch (IOException ignored) {
+                        // 磁盘故障路径尽力截断，不掩盖原始 I/O 异常
+                    }
                 }
-                if (wallMs < activeMinWallMs) {
-                    activeMinWallMs = wallMs;
+                throw io;
+            } finally {
+                if (batchBuffer.capacity() > MAX_RETAINED_BATCH_BUFFER_BYTES) {
+                    batchBuffer = ByteBuffer.allocateDirect(INITIAL_BATCH_BUFFER_BYTES);
                 }
-                if (wallMs > activeMaxWallMs) {
-                    activeMaxWallMs = wallMs;
+                if (reusableEncodeOut.rawCapacity() > MAX_RETAINED_BATCH_BUFFER_BYTES) {
+                    reusableEncodeOut = new ReusableByteArrayOutputStream(INITIAL_ENCODE_BUFFER_BYTES);
                 }
             }
-            activeRecordCount++;
-            activeLastSeq = record.seq();
+            activeLogicalPos = prevPos + totalBytes;
+            if (activeLogicalPos > activeAllocatedSize) {
+                activeAllocatedSize = activeLogicalPos;
+            }
+            lastSeq = prevLastSeq + n;
+
+            for (int i = 0; i < n; i++) {
+                CommitRecord record = batch.get(i).result;
+                long commitTS = record.commitTS();
+                long wallMs = record.wallMillis();
+                if (activeRecordCount == 0) {
+                    activeMinCommitTs = commitTS;
+                    activeMaxCommitTs = commitTS;
+                    activeMinWallMs = wallMs;
+                    activeMaxWallMs = wallMs;
+                } else {
+                    if (commitTS < activeMinCommitTs) {
+                        activeMinCommitTs = commitTS;
+                    }
+                    if (commitTS > activeMaxCommitTs) {
+                        activeMaxCommitTs = commitTS;
+                    }
+                    if (wallMs < activeMinWallMs) {
+                        activeMinWallMs = wallMs;
+                    }
+                    if (wallMs > activeMaxWallMs) {
+                        activeMaxWallMs = wallMs;
+                    }
+                }
+                activeRecordCount++;
+                activeLastSeq = record.seq();
+            }
+        } finally {
+            ioLock.unlock();
         }
     }
 
-    private ByteBuffer ensureBatchBuffer(int requiredBytes) {
-        if (batchBuffer.capacity() < requiredBytes) {
-            int nextCap = Math.max(requiredBytes, batchBuffer.capacity() * 2);
-            batchBuffer = ByteBuffer.allocateDirect(nextCap);
+    private void ensureBatchBufferCapacity(int requiredBytes) {
+        if (batchBuffer.capacity() >= requiredBytes) {
+            return;
         }
-        return batchBuffer;
+        int nextCap = Math.max(requiredBytes, batchBuffer.capacity() * 2);
+        ByteBuffer grown = ByteBuffer.allocateDirect(nextCap);
+        batchBuffer.flip();
+        grown.put(batchBuffer);
+        batchBuffer = grown;
     }
 
     private static CommitRecord unwrapTicket(CommitTicket ticket) throws IOException {
@@ -328,72 +479,89 @@ public final class RegionCommitLog implements AutoCloseable {
         return ticket.result;
     }
 
-    /** 封口当前活跃段并返回不可变元数据（若无未封口记录返回 {@code null}）。 */
-    public synchronized SealedSegment rotateAndSeal() throws IOException {
-        if (activeChannel == null || activeRecordCount == 0) {
-            return null;
+    /** 封口当前活跃段（精确截断预分配零尾并 {@code force(true)}）并返回不可变元数据。 */
+    public SealedSegment rotateAndSeal() throws IOException {
+        ioLock.lock();
+        try {
+            if (activeChannel == null || activeRecordCount == 0) {
+                return null;
+            }
+            ClusterWalPreallocator.compactAndForce(activeChannel, activeLogicalPos, activeAllocatedSize);
+            activeChannel.close();
+            Path sealedPath = activePath;
+            long segSeq = activeSegmentSeq;
+            int count = activeRecordCount;
+            long minTs = activeMinCommitTs;
+            long maxTs = activeMaxCommitTs;
+            long minWall = activeMinWallMs;
+            long maxWall = activeMaxWallMs;
+            long segLastSeq = activeLastSeq;
+
+            activeChannel = null;
+            activePath = null;
+            activeSegmentSeq = -1L;
+            activeLogicalPos = 0L;
+            activeAllocatedSize = 0L;
+            activeRecordCount = 0;
+            activeMinCommitTs = 0L;
+            activeMaxCommitTs = 0L;
+            activeMinWallMs = 0L;
+            activeMaxWallMs = 0L;
+            activeLastSeq = 0L;
+
+            long sizeBytes = Files.size(sealedPath);
+            String sha256 = sha256FileHex(sealedPath);
+            return new SealedSegment(regionId, segSeq, sealedPath, count,
+                    minTs, maxTs, minWall, maxWall, segLastSeq, sizeBytes, sha256);
+        } finally {
+            ioLock.unlock();
         }
-        activeChannel.force(true);
-        activeChannel.close();
-        Path sealedPath = activePath;
-        long segSeq = activeSegmentSeq;
-        int count = activeRecordCount;
-        long minTs = activeMinCommitTs;
-        long maxTs = activeMaxCommitTs;
-        long minWall = activeMinWallMs;
-        long maxWall = activeMaxWallMs;
-        long segLastSeq = activeLastSeq;
-
-        activeChannel = null;
-        activePath = null;
-        activeSegmentSeq = -1L;
-        activeRecordCount = 0;
-        activeMinCommitTs = 0L;
-        activeMaxCommitTs = 0L;
-        activeMinWallMs = 0L;
-        activeMaxWallMs = 0L;
-        activeLastSeq = 0L;
-
-        long sizeBytes = Files.size(sealedPath);
-        String sha256 = sha256FileHex(sealedPath);
-        return new SealedSegment(regionId, segSeq, sealedPath, count,
-                minTs, maxTs, minWall, maxWall, segLastSeq, sizeBytes, sha256);
     }
 
     /**
      * 启动崩溃恢复：扫描本目录全部 {@code seg-*.clog}，重放所有 {@code commitTS > minCommitTsExclusive} 的已提交记录。
      */
-    public synchronized int replayAfter(long minCommitTsExclusive, MvccStorageEngine engine) throws IOException {
+    public int replayAfter(long minCommitTsExclusive, MvccStorageEngine engine) throws IOException {
         Objects.requireNonNull(engine, "engine");
-        int appliedTxns = 0;
-        for (Path seg : listSegmentFiles(dir)) {
-            List<CommitRecord> records = readSegment(seg);
-            for (CommitRecord record : records) {
-                if (record.commitTS() <= minCommitTsExclusive) {
-                    continue;
+        ioLock.lock();
+        try {
+            int appliedTxns = 0;
+            for (Path seg : listSegmentFiles(dir)) {
+                List<CommitRecord> records = readSegment(seg);
+                for (CommitRecord record : records) {
+                    if (record.commitTS() <= minCommitTsExclusive) {
+                        continue;
+                    }
+                    for (TxnMessages.Mutation m : record.mutations()) {
+                        WriteType wt = m.deleted() ? WriteType.DELETE : WriteType.PUT;
+                        byte[] val = m.deleted() ? new byte[0] : (m.value() == null ? new byte[0] : m.value());
+                        engine.putVersion(m.key(), val, record.startTS(), record.commitTS(), wt);
+                    }
+                    appliedTxns++;
                 }
-                for (TxnMessages.Mutation m : record.mutations()) {
-                    WriteType wt = m.deleted() ? WriteType.DELETE : WriteType.PUT;
-                    byte[] val = m.deleted() ? new byte[0] : (m.value() == null ? new byte[0] : m.value());
-                    engine.putVersion(m.key(), val, record.startTS(), record.commitTS(), wt);
-                }
-                appliedTxns++;
             }
+            return appliedTxns;
+        } finally {
+            ioLock.unlock();
         }
-        return appliedTxns;
     }
 
     /** 列出目录下所有已落盘（非当前活跃写中）的段文件。 */
-    public synchronized List<Path> listSealedFiles() throws IOException {
-        List<Path> all = listSegmentFiles(dir);
-        List<Path> sealed = new ArrayList<>(all.size());
-        for (Path p : all) {
-            if (activePath != null && activePath.equals(p)) {
-                continue;
+    public List<Path> listSealedFiles() throws IOException {
+        ioLock.lock();
+        try {
+            List<Path> all = listSegmentFiles(dir);
+            List<Path> sealed = new ArrayList<>(all.size());
+            for (Path p : all) {
+                if (activePath != null && activePath.equals(p)) {
+                    continue;
+                }
+                sealed.add(p);
             }
-            sealed.add(p);
+            return sealed;
+        } finally {
+            ioLock.unlock();
         }
-        return sealed;
     }
 
     /** 校验并读取单个已封口段文件，生成 {@link SealedSegment} 摘要（用于重启后补传）。 */
@@ -431,16 +599,25 @@ public final class RegionCommitLog implements AutoCloseable {
                 Files.size(file), sha256FileHex(file));
     }
 
-    /** 读取并逐帧 CRC32 校验段文件（单字节篡改或截断均 Fail-Closed 抛 {@link IOException}）。 */
+    /** 读取并逐帧 CRC32 校验段文件（单字节篡改、截断或零尾后非零字节均 Fail-Closed 抛 {@link IOException}）。 */
     public static List<CommitRecord> readSegment(Path file) throws IOException {
+        return readSegmentWithEnd(file).records();
+    }
+
+    private static SegmentScanResult readSegmentWithEnd(Path file) throws IOException {
         try (InputStream in = Files.newInputStream(file)) {
-            return readSegment(in);
+            return readSegmentWithEnd(in);
         }
     }
 
-    /** 从任意输入流读取并逐帧 CRC32 校验 {@code TKCL v1} 提交日志段。 */
+    /** 从任意输入流读取并逐帧 CRC32 校验 {@code TKCL v1} 提交日志段（兼容合法全零预分配尾区）。 */
     public static List<CommitRecord> readSegment(InputStream raw) throws IOException {
-        try (DataInputStream in = new DataInputStream(new BufferedInputStream(raw))) {
+        return readSegmentWithEnd(raw).records();
+    }
+
+    private static SegmentScanResult readSegmentWithEnd(InputStream raw) throws IOException {
+        CountingInputStream counter = new CountingInputStream(new BufferedInputStream(raw));
+        try (DataInputStream in = new DataInputStream(counter)) {
             int magic = in.readInt();
             int version = in.readInt();
             if (magic != MAGIC || version != VERSION) {
@@ -450,14 +627,28 @@ public final class RegionCommitLog implements AutoCloseable {
             in.readLong(); // segmentSeq
             String headerRegionId = in.readUTF();
             List<CommitRecord> records = new ArrayList<>();
+            long logicalEnd = counter.bytesRead();
             while (true) {
+                long frameStart = counter.bytesRead();
                 int payloadLen;
                 try {
                     payloadLen = in.readInt();
                 } catch (EOFException eof) {
+                    if (counter.bytesRead() > frameStart) {
+                        throw new IOException("truncated commit log frame length in region=" + headerRegionId, eof);
+                    }
+                    logicalEnd = frameStart;
                     break;
                 }
-                if (payloadLen <= 0 || payloadLen > MAX_FRAME_BYTES) {
+                if (payloadLen == 0) {
+                    if (ClusterWalPreallocator.isRemainingAllZero(in)) {
+                        logicalEnd = frameStart;
+                        break;
+                    }
+                    throw new IOException("corrupted commit log zero-length frame followed by non-zero bytes in region="
+                            + headerRegionId);
+                }
+                if (payloadLen < 0 || payloadLen > MAX_FRAME_BYTES) {
                     throw new IOException("corrupted commit log frame length: " + payloadLen);
                 }
                 int expectedCrc;
@@ -475,8 +666,9 @@ public final class RegionCommitLog implements AutoCloseable {
                             + " actual=" + Integer.toHexString(actualCrc));
                 }
                 records.add(decodeRecordPayload(headerRegionId, payload));
+                logicalEnd = counter.bytesRead();
             }
-            return records;
+            return new SegmentScanResult(records, logicalEnd);
         }
     }
 
@@ -519,16 +711,16 @@ public final class RegionCommitLog implements AutoCloseable {
             out.writeUTF(regionId);
             out.flush();
         }
+        byte[] header = headerBytes.toByteArray();
         FileChannel ch = FileChannel.open(path,
                 StandardOpenOption.CREATE,
                 StandardOpenOption.WRITE,
                 StandardOpenOption.TRUNCATE_EXISTING);
         try {
-            ByteBuffer buf = ByteBuffer.wrap(headerBytes.toByteArray());
-            while (buf.hasRemaining()) {
-                ch.write(buf);
+            ClusterWalPreallocator.writeFullyAt(ch, ByteBuffer.wrap(header), 0L);
+            if (!preallocConfig.enabled()) {
+                ch.force(true);
             }
-            ch.force(true);
         } catch (IOException ex) {
             try {
                 ch.close();
@@ -540,12 +732,14 @@ public final class RegionCommitLog implements AutoCloseable {
         this.activeSegmentSeq = segSeq;
         this.activePath = path;
         this.activeChannel = ch;
+        this.activeLogicalPos = header.length;
+        this.activeAllocatedSize = header.length;
         this.activeRecordCount = 0;
     }
 
-    private static byte[] encodeRecordPayload(CommitRecord r) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
-        try (DataOutputStream out = new DataOutputStream(baos)) {
+    private void encodeRecordPayloadIntoReusable(CommitRecord r) throws IOException {
+        reusableEncodeOut.reset();
+        try (DataOutputStream out = new DataOutputStream(reusableEncodeOut)) {
             out.writeLong(r.seq());
             out.writeUTF(r.txnId());
             out.writeLong(r.startTS());
@@ -569,7 +763,6 @@ public final class RegionCommitLog implements AutoCloseable {
             }
             out.flush();
         }
-        return baos.toByteArray();
     }
 
     private static CommitRecord decodeRecordPayload(String regionId, byte[] payload) throws IOException {
@@ -640,31 +833,41 @@ public final class RegionCommitLog implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        synchronized (commitQueueLock) {
+        commitQueueLock.lock();
+        try {
             closed = true;
             while (flushing || !pendingCommits.isEmpty()) {
                 try {
-                    commitQueueLock.wait(50L);
+                    commitDoneCondition.await(50L, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
                 }
             }
-            commitQueueLock.notifyAll();
+            commitDoneCondition.signalAll();
+        } finally {
+            commitQueueLock.unlock();
         }
-        synchronized (this) {
+        ioLock.lock();
+        try {
             closed = true;
             if (activeChannel != null) {
                 try {
                     if (activeChannel.isOpen()) {
-                        activeChannel.force(true);
+                        ClusterWalPreallocator.compactAndForce(
+                                activeChannel, activeLogicalPos, activeAllocatedSize);
                     }
                 } finally {
                     activeChannel.close();
                     activeChannel = null;
                     activePath = null;
+                    activeSegmentSeq = -1L;
+                    activeLogicalPos = 0L;
+                    activeAllocatedSize = 0L;
                 }
             }
+        } finally {
+            ioLock.unlock();
         }
     }
 }

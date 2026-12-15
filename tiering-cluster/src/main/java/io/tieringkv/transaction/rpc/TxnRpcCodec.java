@@ -1,5 +1,8 @@
 package io.tieringkv.transaction.rpc;
 
+import io.tieringkv.cluster.rpc.RpcFrame;
+import io.tieringkv.cluster.rpc.RpcMessageType;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -13,6 +16,8 @@ public final class TxnRpcCodec {
 
     private static final TxnMessages.Status[] STATUS_VALUES =
             TxnMessages.Status.values();
+    private static final byte[] RAW_GET_NOT_FOUND =
+            new byte[]{(byte) TxnMessages.Status.ALREADY.ordinal()};
 
     private TxnRpcCodec() {
     }
@@ -245,6 +250,76 @@ public final class TxnRpcCodec {
         String message = new String(payload, 1, payload.length - 1,
                 java.nio.charset.StandardCharsets.UTF_8);
         return new TxnMessages.Response(STATUS_VALUES[ordinal], message);
+    }
+
+    /**
+     * 零克隆解码事务响应帧（Wave 11A / ADR-0399）：先拦截 {@link RpcMessageType#ERROR} 帧再解码状态字节。
+     */
+    public static TxnMessages.Response decodeResponseFrame(RpcFrame frame) {
+        if (frame == null) {
+            return TxnMessages.Response.error("empty response frame");
+        }
+        if (frame.type() == RpcMessageType.ERROR) {
+            return TxnMessages.Response.error(frame.payloadUtf8(0, frame.payloadLength()));
+        }
+        int len = frame.payloadLength();
+        if (len < 1) {
+            return TxnMessages.Response.error("empty response");
+        }
+        int ordinal = frame.payloadByte(0) & 0xFF;
+        if (ordinal >= STATUS_VALUES.length) {
+            return TxnMessages.Response.error("invalid status");
+        }
+        String message = len == 1 ? "" : frame.payloadUtf8(1, len - 1);
+        return new TxnMessages.Response(STATUS_VALUES[ordinal], message);
+    }
+
+    /**
+     * 编码二进制安全 {@code TXN_GET_RESPONSE(27)}（Wave 11A / ADR-0399）：
+     * {@code [0=OK][raw bytes]}（含 {@code new byte[0]} 空串）或 {@code [1=ALREADY]}（键不存在），
+     * 与 v7.1.0 线格式 100% 向前兼容且彻底免除 UTF-8 转码损坏。
+     */
+    public static byte[] encodeRawGetResponse(byte[] value) {
+        if (value == null) {
+            return RAW_GET_NOT_FOUND;
+        }
+        byte[] out = new byte[1 + value.length];
+        out[0] = (byte) TxnMessages.Status.OK.ordinal();
+        if (value.length > 0) {
+            System.arraycopy(value, 0, out, 1, value.length);
+        }
+        return out;
+    }
+
+    /**
+     * 解码二进制安全 {@code TXN_GET_RESPONSE(27)}：拦截 {@link RpcMessageType#ERROR} 帧，
+     * {@code OK} 返回原始字节（含空串 {@code byte[0]}），{@code ALREADY} 返回 {@code null}。
+     */
+    public static byte[] decodeRawGetFrame(RpcFrame frame) {
+        if (frame == null) {
+            throw new IllegalStateException("null TXN_GET response frame");
+        }
+        if (frame.type() == RpcMessageType.ERROR) {
+            throw new IllegalStateException("TXN_GET RPC error: "
+                    + frame.payloadUtf8(0, frame.payloadLength()));
+        }
+        int len = frame.payloadLength();
+        if (len < 1) {
+            throw new IllegalStateException("empty TXN_GET response payload");
+        }
+        int ordinal = frame.payloadByte(0) & 0xFF;
+        if (ordinal >= STATUS_VALUES.length) {
+            throw new IllegalStateException("invalid TXN_GET response status: " + ordinal);
+        }
+        TxnMessages.Status status = STATUS_VALUES[ordinal];
+        if (status == TxnMessages.Status.OK) {
+            return frame.copyPayloadRange(1, len);
+        }
+        if (status == TxnMessages.Status.ALREADY) {
+            return null;
+        }
+        throw new IllegalStateException("TXN_GET failed (" + status + "): "
+                + frame.payloadUtf8(1, len - 1));
     }
 
     public static byte[] encodeScanResponse(List<TxnMessages.ScanEntry> entries) {

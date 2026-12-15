@@ -15,6 +15,7 @@ import io.tieringkv.observability.ServerInfoProvider;
 import io.tieringkv.observability.SlowLog;
 import io.tieringkv.observability.tracing.Tracer;
 import io.tieringkv.protocol.RespBulkString;
+import io.tieringkv.protocol.RespDecoder;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.runtime.CoordinatorRuntime.RegionEndpoint;
@@ -47,6 +48,13 @@ public final class GatewayRuntime {
 
     private static final Logger log = LoggerFactory.getLogger(GatewayRuntime.class);
 
+    /** Gateway 默认最大在途并发许可（Wave 11A / ADR-0399：适配 c=64 P=8 512 流水线并发，仍受 MAX_INFLIGHT_LIMIT=4096 封顶）。 */
+    public static final int DEFAULT_GATEWAY_MAX_INFLIGHT = 1024;
+    public static final String SYSPROP_GATEWAY_MAX_INFLIGHT = "tieringkv.gateway.max-inflight";
+    public static final String SYSPROP_GATEWAY_ASYNC_GET = "tieringkv.gateway.async-get";
+    public static final String ENV_GATEWAY_MAX_INFLIGHT = "TIERING_GATEWAY_MAX_INFLIGHT";
+    public static final String ENV_GATEWAY_ASYNC_GET = "TIERING_GATEWAY_ASYNC_GET";
+
     private GatewayRuntime() {
     }
 
@@ -59,13 +67,17 @@ public final class GatewayRuntime {
                              Tracer tracer) throws Exception {
         String password = resolvePassword(options, System::getenv);
         ServerConfig.TlsConfig tlsConfig = resolveTlsConfig(options, System::getenv);
-        int maxInFlight = resolveMaxInFlight(options, System::getenv);
+        int maxInFlight = resolveMaxInFlight(options, System::getProperty, System::getenv);
+        boolean asyncGetEnabled = resolveAsyncGetEnabled(options, System::getProperty, System::getenv);
+        boolean fastCommandEnabled = resolveFastCommandEnabled(options, System::getProperty, System::getenv);
         RuntimeCoordinator coordinator = RuntimeCoordinator.start(options);
         int port = TxnRuntimeMain.port(options, "gateway-port", 6379);
-        RunningGateway gateway = startServer(coordinator, port, password, tlsConfig, maxInFlight);
-        log.info("GatewayRuntime {} ready on {} (tls={}, auth={}, maxInFlight={})",
+        RunningGateway gateway = startServer(
+                coordinator, port, password, tlsConfig, maxInFlight, asyncGetEnabled, fastCommandEnabled);
+        log.info("GatewayRuntime {} ready on {} (tls={}, auth={}, maxInFlight={}, asyncGet={}, fastCmd={})",
                 coordinator.nodeId(), gateway.port(),
-                tlsConfig.enabled(), password != null && !password.isBlank(), maxInFlight);
+                tlsConfig.enabled(), password != null && !password.isBlank(),
+                maxInFlight, asyncGetEnabled, fastCommandEnabled);
         Runtime.getRuntime().addShutdownHook(new Thread(gateway::close));
         gateway.awaitTermination();
     }
@@ -125,18 +137,63 @@ public final class GatewayRuntime {
         return p;
     }
 
-    /** 解析网关最大在途并发许可（ADR-0394）：优先 --gateway-max-inflight，缺省回退 TIERING_GATEWAY_MAX_INFLIGHT。 */
+    /** 解析网关最大在途并发许可（兼容旧 2 参签名）：CLI > JVM -D > ENV > 默认 1024。 */
     static int resolveMaxInFlight(Map<String, String> options, Function<String, String> envLookup) {
-        String raw = firstNonBlank(options, "gateway-max-inflight", envLookup, "TIERING_GATEWAY_MAX_INFLIGHT");
+        return resolveMaxInFlight(options, System::getProperty, envLookup);
+    }
+
+    /** 解析网关最大在途并发许可（ADR-0394 + Wave 11A / ADR-0399）：CLI > JVM -D > ENV > 默认 1024。 */
+    static int resolveMaxInFlight(Map<String, String> options,
+                                  Function<String, String> propLookup,
+                                  Function<String, String> envLookup) {
+        String raw = firstNonBlank(options, "gateway-max-inflight",
+                propLookup, SYSPROP_GATEWAY_MAX_INFLIGHT,
+                envLookup, ENV_GATEWAY_MAX_INFLIGHT);
         if (raw == null) {
-            return BoundedVirtualKeyExecutor.DEFAULT_MAX_INFLIGHT;
+            return DEFAULT_GATEWAY_MAX_INFLIGHT;
         }
         try {
             int parsed = Integer.parseInt(raw);
             return Math.max(16, Math.min(BoundedVirtualKeyExecutor.MAX_INFLIGHT_LIMIT, parsed));
         } catch (NumberFormatException ignored) {
-            return BoundedVirtualKeyExecutor.DEFAULT_MAX_INFLIGHT;
+            return DEFAULT_GATEWAY_MAX_INFLIGHT;
         }
+    }
+
+    /** 解析 Gateway 无冲突异步直通 GET 开关（Wave 11A / ADR-0399）：CLI > JVM -D > ENV > 默认 true。 */
+    static boolean resolveAsyncGetEnabled(Map<String, String> options,
+                                          Function<String, String> propLookup,
+                                          Function<String, String> envLookup) {
+        String raw = firstNonBlank(options, "gateway-async-get",
+                propLookup, SYSPROP_GATEWAY_ASYNC_GET,
+                envLookup, ENV_GATEWAY_ASYNC_GET);
+        if (raw == null) {
+            return true;
+        }
+        return !"false".equalsIgnoreCase(raw) && !"0".equals(raw);
+    }
+
+    private static String firstNonBlank(Map<String, String> options, String optKey,
+                                        Function<String, String> propLookup, String propKey,
+                                        Function<String, String> envLookup, String envKey) {
+        String v = options == null ? null : options.get(optKey);
+        if (v != null && !v.isBlank()) {
+            return v.trim();
+        }
+        String p = propLookup == null ? null : propLookup.apply(propKey);
+        if (p != null && !p.isBlank()) {
+            return p.trim();
+        }
+        String e = envLookup == null ? null : envLookup.apply(envKey);
+        return (e == null || e.isBlank()) ? null : e.trim();
+    }
+
+    /** 解析 RESP2 FastCommand 直解开关（Wave 11C / ADR-0401）：CLI > JVM -D > ENV > 默认 true。 */
+    static boolean resolveFastCommandEnabled(Map<String, String> options,
+                                             Function<String, String> propLookup,
+                                             Function<String, String> envLookup) {
+        String cli = options == null ? null : options.get("resp-fast-command");
+        return RespDecoder.resolveFastCommandEnabled(cli, null, propLookup, envLookup);
     }
 
     /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator（默认关闭 TLS）。 */
@@ -144,7 +201,8 @@ public final class GatewayRuntime {
                                              int port,
                                              String password) throws InterruptedException {
         return startServer(coordinator, port, password, ServerConfig.TlsConfig.disabled(),
-                BoundedVirtualKeyExecutor.DEFAULT_MAX_INFLIGHT);
+                DEFAULT_GATEWAY_MAX_INFLIGHT,
+                resolveAsyncGetEnabled(null, System::getProperty, System::getenv));
     }
 
     /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator 并支持 TLS/mTLS（ADR-0383）。 */
@@ -153,7 +211,8 @@ public final class GatewayRuntime {
                                              String password,
                                              ServerConfig.TlsConfig tlsConfig) throws InterruptedException {
         return startServer(coordinator, port, password, tlsConfig,
-                BoundedVirtualKeyExecutor.DEFAULT_MAX_INFLIGHT);
+                DEFAULT_GATEWAY_MAX_INFLIGHT,
+                resolveAsyncGetEnabled(null, System::getProperty, System::getenv));
     }
 
     /** 可测试启停句柄：直接绑定已启动的 RuntimeCoordinator，支持 TLS/mTLS 与有界并发上限（ADR-0394）。 */
@@ -162,14 +221,38 @@ public final class GatewayRuntime {
                                              String password,
                                              ServerConfig.TlsConfig tlsConfig,
                                              int maxInFlight) throws InterruptedException {
-        CoordinatorStorageEngine storage = new CoordinatorStorageEngine(coordinator);
+        return startServer(coordinator, port, password, tlsConfig, maxInFlight,
+                resolveAsyncGetEnabled(null, System::getProperty, System::getenv));
+    }
+
+    /** 可测试启停句柄：完整控制 TLS/mTLS、有界并发上限与无冲突异步直通 GET 开关（Wave 11A / ADR-0399）。 */
+    public static RunningGateway startServer(RuntimeCoordinator coordinator,
+                                             int port,
+                                             String password,
+                                             ServerConfig.TlsConfig tlsConfig,
+                                             int maxInFlight,
+                                             boolean asyncGetEnabled) throws InterruptedException {
+        return startServer(coordinator, port, password, tlsConfig, maxInFlight, asyncGetEnabled,
+                RespDecoder.resolveFastCommandEnabled());
+    }
+
+    /** 可测试启停句柄：完整控制 TLS/mTLS、有界并发上限、异步直通 GET 与 FastCommand 开关（Wave 11C / ADR-0401）。 */
+    public static RunningGateway startServer(RuntimeCoordinator coordinator,
+                                             int port,
+                                             String password,
+                                             ServerConfig.TlsConfig tlsConfig,
+                                             int maxInFlight,
+                                             boolean asyncGetEnabled,
+                                             boolean fastCommandEnabled) throws InterruptedException {
+        CoordinatorStorageEngine storage = new CoordinatorStorageEngine(coordinator, asyncGetEnabled);
         AclPolicy aclPolicy = new AclPolicy();
         if (password != null && !password.isBlank()) {
             aclPolicy.configureRequirePass(password);
         }
         MetricsRegistry metrics = new MetricsRegistry();
         ServerConfig.TlsConfig effectiveTls = tlsConfig == null ? ServerConfig.TlsConfig.disabled() : tlsConfig;
-        ServerConfig config = new ServerConfig("0.0.0.0", port, 10_000, 0, password, effectiveTls);
+        ServerConfig config = new ServerConfig(
+                "0.0.0.0", port, 10_000, 0, password, effectiveTls, fastCommandEnabled);
         TieringKvServer.RuntimeOptions options =
                 new TieringKvServer.RuntimeOptions(config.maxClients(), config.idleTimeoutSeconds());
         RuntimeConfigBridge runtimeConfig = RuntimeConfigBridge.builder()

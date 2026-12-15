@@ -12,10 +12,13 @@ import io.tieringkv.command.RespRequestParser;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.network.response.ResponseBatcher;
 import io.tieringkv.network.response.ResponseBuffer;
+import io.tieringkv.protocol.FastRespCommand;
 import io.tieringkv.protocol.RespArray;
 import io.tieringkv.protocol.RespBulkString;
+import io.tieringkv.protocol.RespEncodedBuf;
 import io.tieringkv.protocol.RespEncoder;
 import io.tieringkv.protocol.RespError;
+import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespProtocolException;
 import io.tieringkv.protocol.RespPush;
 import io.tieringkv.protocol.RespSimpleString;
@@ -35,6 +38,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 
 /**
@@ -64,16 +69,22 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     private final long[] startTimeRing = new long[START_RING_CAPACITY];
     private Map<Long, Long> startTimesOverflow;
     private final Deque<PendingCommand> deferred = new ArrayDeque<>();
+    private final Consumer<RespValue> batchOffer = this::offerToBatcher;
     private boolean barrierRunning;
     private boolean reading;
     private boolean readPaused;
     private int inflight;
     private boolean accepted;
 
-    private record PendingCommand(long sequence, RespCommand command) { }
+    private record PendingCommand(long sequence, Object command) { }
 
     private ResponseBatcher batcher;
     private ConnectionContext context;
+    private CommandEngine.InlineGetBridge inlineGetBridge;
+
+    private void offerToBatcher(RespValue ready) {
+        batcher.offer(ready, false);
+    }
 
     public CommandHandler(CommandEngine engine, MetricsRegistry metrics) {
         this(engine, metrics, null, null, resolveDefaultMaxInflight());
@@ -132,9 +143,41 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         accepted = true;
         metrics.connectionOpened();
         context = new ConnectionContext();
+        ResponseBuffer responseBuffer = new ResponseBuffer(ctx.alloc());
         batcher = new ResponseBatcher(
-                new ResponseBuffer(ctx.alloc()), 64,
-                ctx::writeAndFlush);
+                responseBuffer, 64,
+                buf -> ctx.writeAndFlush(buf, ctx.voidPromise()));
+        inlineGetBridge = new CommandEngine.InlineGetBridge(new CommandEngine.InlineGetSink() {
+            @Override
+            public void writeStringBytes(byte[] value) {
+                responseBuffer.appendBulkStringBytes(value);
+            }
+
+            @Override
+            public void writeStringFromNio(java.nio.ByteBuffer src, int offset, int length) {
+                responseBuffer.appendBulkFromNio(src, offset, length);
+            }
+
+            @Override
+            public void writeEmptyString() {
+                responseBuffer.append(RespBulkString.EMPTY, RespVersion.RESP2);
+            }
+
+            @Override
+            public void writeNullBulk() {
+                responseBuffer.append(RespNull.BULK_STRING, context.version());
+            }
+
+            @Override
+            public void writeWrongType() {
+                responseBuffer.append(CommandEngine.WRONGTYPE_RESP, RespVersion.RESP2);
+            }
+
+            @Override
+            public void writeError(String message) {
+                responseBuffer.append(new RespError(message), RespVersion.RESP2);
+            }
+        });
     }
 
     @Override
@@ -148,6 +191,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             activeConnections.decrementAndGet();
         }
         deferred.clear();
+        sequencer.releaseAll();
         if (startTimesOverflow != null) {
             startTimesOverflow.clear();
         }
@@ -174,6 +218,41 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         if (!accepted) {
             return;
         }
+        if (msg instanceof FastRespCommand fast) {
+            reading = true;
+            try {
+                long sequence = nextSequence++;
+                if (!metrics.accepting()) {
+                    rejectShuttingDown(sequence);
+                    return;
+                }
+                boolean barrier = needsSerialBarrier(fast);
+                if (!deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
+                    deferred.addLast(new PendingCommand(sequence, fast));
+                    maybePauseAutoRead(ctx);
+                    return;
+                }
+                if (!barrier && fast.opcode() == FastRespCommand.Opcode.GET
+                        && tryHandleInlineGet(ctx, sequence, fast.key())) {
+                    return;
+                }
+                dispatchFastCommand(ctx, sequence, fast, barrier);
+                maybePauseAutoRead(ctx);
+            } catch (RespProtocolException e) {
+                reading = false;
+                writeProtocolErrorAndClose(ctx, e.getMessage());
+            } catch (WalWriteException e) {
+                writeError(ctx, "ERR " + e.getMessage());
+            } catch (BackpressureException e) {
+                writeError(ctx, "ERR " + e.getMessage());
+            } catch (StorageRedirectException e) {
+                writeError(ctx, e.respMessage());
+            } catch (OutOfMemoryError oom) {
+                reading = false;
+                handleOutOfMemory(ctx, oom);
+            }
+            return;
+        }
         if (msg instanceof RespValue value) {
             reading = true;
             try {
@@ -187,22 +266,16 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 }
                 long sequence = nextSequence++;
                 if (!metrics.accepting()) {
-                    metrics.error();
-                    metrics.requestStarted();
-                    metrics.requestCompleted(0);
-                    sequencer.complete(sequence, new RespError("ERR server shutting down"),
-                            ready -> batcher.offer(ready, false));
-                    if (!reading && inflight == 0) {
-                        batcher.flush();
-                    }
+                    rejectShuttingDown(sequence);
                     return;
                 }
-                if (!deferred.isEmpty() || barrierRunning || (needsSerialBarrier(command) && inflight > 0)) {
+                boolean barrier = needsSerialBarrier(command);
+                if (!deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
                     deferred.addLast(new PendingCommand(sequence, command));
                     maybePauseAutoRead(ctx);
                     return;
                 }
-                dispatchCommand(ctx, sequence, command);
+                dispatchCommand(ctx, sequence, command, barrier);
                 maybePauseAutoRead(ctx);
             } catch (RespProtocolException e) {
                 reading = false;
@@ -224,6 +297,16 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         }
     }
 
+    private void rejectShuttingDown(long sequence) {
+        metrics.error();
+        metrics.requestStarted();
+        metrics.requestCompleted(0);
+        sequencer.complete(sequence, new RespError("ERR server shutting down"), batchOffer);
+        if (!reading && inflight == 0) {
+            batcher.flush();
+        }
+    }
+
     @Override
     public void channelReadComplete(ChannelHandlerContext ctx) {
         reading = false;
@@ -231,6 +314,79 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             batcher.flush();
         }
         ctx.fireChannelReadComplete();
+    }
+
+    /**
+     * 事件循环内联执行无冲突热/冷缓存 GET（Wave 11C Round 2 JFR 调优）：
+     * <ul>
+     *   <li>当 {@code inflight == 0} 时直写连接 {@link ResponseBuffer}，零任务/零队列/零跨线程唤醒/零响应包装；</li>
+     *   <li>当 {@code inflight > 0} 时产出响应交由 {@link ResponseSequencer} 严格保序，仍免除跨线程跳转；</li>
+     *   <li>目标分片忙碌或冷层需磁盘 I/O 时返回 {@code false}，无缝回落异步分片执行。</li>
+     * </ul>
+     */
+    private boolean tryHandleInlineGet(ChannelHandlerContext ctx, long sequence, byte[] key) {
+        long t0 = System.nanoTime();
+        if (inflight == 0 && sequencer.canDirectFlush(sequence)) {
+            batcher.setVersion(context.version());
+            drainPubSub(batcher);
+            boolean handled;
+            try {
+                handled = engine.tryExecuteFastGetInline(key, context, inlineGetBridge);
+            } catch (Throwable error) {
+                metrics.requestStarted();
+                metrics.requestCompleted(System.nanoTime() - t0);
+                handleInlineFailure(ctx, sequence, error);
+                return true;
+            }
+            if (!handled) {
+                return false;
+            }
+            sequencer.advanceSingle(sequence);
+            batcher.onAppended();
+            metrics.requestStarted();
+            metrics.requestCompleted(System.nanoTime() - t0);
+            return true;
+        }
+        RespValue value;
+        try {
+            value = engine.tryExecuteFastGetInlineValue(key, context, true);
+        } catch (Throwable error) {
+            metrics.requestStarted();
+            metrics.requestCompleted(System.nanoTime() - t0);
+            handleInlineFailure(ctx, sequence, error);
+            return true;
+        }
+        if (value == null) {
+            return false;
+        }
+        metrics.requestStarted();
+        metrics.requestCompleted(System.nanoTime() - t0);
+        batcher.setVersion(context.version());
+        drainPubSub(batcher);
+        sequencer.complete(sequence, value, batchOffer);
+        return true;
+    }
+
+    private void handleInlineFailure(ChannelHandlerContext ctx, long sequence, Throwable error) {
+        Outcome outcome = mapFailure(error);
+        if (outcome.close()) {
+            metrics.error();
+        }
+        batcher.setVersion(context.version());
+        drainPubSub(batcher);
+        sequencer.complete(sequence, outcome.value(), batchOffer);
+        if (outcome.close()) {
+            batcher.flush();
+            sequencer.releaseAll();
+            ctx.close();
+        }
+    }
+
+    private boolean needsSerialBarrier(FastRespCommand fast) {
+        if (context != null && context.inMulti()) {
+            return true;
+        }
+        return fast.opcode() == FastRespCommand.Opcode.MSET;
     }
 
     private boolean needsSerialBarrier(RespCommand command) {
@@ -248,8 +404,11 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         };
     }
 
-    private void dispatchCommand(ChannelHandlerContext ctx, long sequence, RespCommand command) {
-        if (needsSerialBarrier(command)) {
+    private void dispatchFastCommand(ChannelHandlerContext ctx,
+                                     long sequence,
+                                     FastRespCommand fast,
+                                     boolean barrier) {
+        if (barrier) {
             barrierRunning = true;
         }
         recordStartTime(sequence, System.nanoTime());
@@ -258,13 +417,26 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         ConnectionContext previous = ConnectionContext.current();
         ConnectionContext.attach(context);
         try {
-            engine.executeAsync(command, (response, error) -> {
-                if (ctx.executor().inEventLoop()) {
-                    complete(ctx, sequence, response, error);
-                } else {
-                    ctx.executor().execute(() -> complete(ctx, sequence, response, error));
-                }
-            });
+            engine.executeFastAsync(fast, true, new FastCompletion(ctx, sequence));
+        } finally {
+            ConnectionContext.restore(previous);
+        }
+    }
+
+    private void dispatchCommand(ChannelHandlerContext ctx,
+                                 long sequence,
+                                 RespCommand command,
+                                 boolean barrier) {
+        if (barrier) {
+            barrierRunning = true;
+        }
+        recordStartTime(sequence, System.nanoTime());
+        metrics.requestStarted();
+        inflight++;
+        ConnectionContext previous = ConnectionContext.current();
+        ConnectionContext.attach(context);
+        try {
+            engine.executeAsync(command, new FastCompletion(ctx, sequence));
         } finally {
             ConnectionContext.restore(previous);
         }
@@ -273,19 +445,26 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     private void drainDeferred(ChannelHandlerContext ctx) {
         while (!deferred.isEmpty() && !barrierRunning) {
             PendingCommand next = deferred.peekFirst();
-            boolean barrier = needsSerialBarrier(next.command());
+            Object cmd = next.command();
+            boolean barrier = cmd instanceof FastRespCommand fast
+                    ? needsSerialBarrier(fast)
+                    : needsSerialBarrier((RespCommand) cmd);
             if (barrier && inflight > 0) {
                 return;
             }
             deferred.pollFirst();
-            dispatchCommand(ctx, next.sequence(), next.command());
+            if (cmd instanceof FastRespCommand fast) {
+                dispatchFastCommand(ctx, next.sequence(), fast, barrier);
+            } else {
+                dispatchCommand(ctx, next.sequence(), (RespCommand) cmd, barrier);
+            }
             if (barrierRunning) {
                 return;
             }
         }
     }
 
-    /** 事件循环内完成：更新指标 → 环形保序 → 批处理写出。 */
+    /** 事件循环内完成：更新指标 → 环形保序 → 批处理写出（零 Outcome/零 Lambda + 全路径释放 RespEncodedBuf）。 */
     private void complete(ChannelHandlerContext ctx, long sequence, RespValue response, Throwable error) {
         long startedAt = takeStartTime(sequence);
         long latencyNanos = startedAt == 0L ? 0L : System.nanoTime() - startedAt;
@@ -293,18 +472,38 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         barrierRunning = false;
         boolean flushNow = --inflight == 0 && !reading;
         if (!ctx.channel().isActive()) {
+            RespEncodedBuf.releaseIfEncoded(response);
             deferred.clear();
+            sequencer.releaseAll();
             return;
-        }
-        Outcome outcome = error == null ? new Outcome(response, false) : mapFailure(error);
-        if (outcome.close()) {
-            metrics.error();
         }
         batcher.setVersion(context.version());
         drainPubSub(batcher);
-        sequencer.complete(sequence, outcome.value(), ready -> batcher.offer(ready, false));
+        if (error == null) {
+            if (flushNow && response instanceof RespEncodedBuf encoded
+                    && batcher.isBufferEmpty()
+                    && sequencer.canDirectFlush(sequence)) {
+                sequencer.advanceSingle(sequence);
+                batcher.directFlushEncoded(encoded);
+            } else {
+                sequencer.complete(sequence, response, batchOffer);
+                if (flushNow) {
+                    batcher.flush();
+                }
+            }
+            drainDeferred(ctx);
+            maybeResumeAutoRead(ctx);
+            return;
+        }
+        RespEncodedBuf.releaseIfEncoded(response);
+        Outcome outcome = mapFailure(error);
+        if (outcome.close()) {
+            metrics.error();
+        }
+        sequencer.complete(sequence, outcome.value(), batchOffer);
         if (outcome.close()) {
             batcher.flush();
+            sequencer.releaseAll();
             ctx.close();
             return;
         }
@@ -313,6 +512,45 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         }
         drainDeferred(ctx);
         maybeResumeAutoRead(ctx);
+    }
+
+    /** 单对象合并异步完成回调与 EventLoop 投递任务，消除每请求 2 个捕获 Lambda 并在停机拒绝时释放池化缓冲。 */
+    private final class FastCompletion implements BiConsumer<RespValue, Throwable>, Runnable {
+        private final ChannelHandlerContext ctx;
+        private final long sequence;
+        private RespValue response;
+        private Throwable error;
+
+        FastCompletion(ChannelHandlerContext ctx, long sequence) {
+            this.ctx = ctx;
+            this.sequence = sequence;
+        }
+
+        @Override
+        public void accept(RespValue response, Throwable error) {
+            if (ctx.executor().inEventLoop()) {
+                complete(ctx, sequence, response, error);
+                return;
+            }
+            this.response = response;
+            this.error = error;
+            try {
+                ctx.executor().execute(this);
+            } catch (RuntimeException rejected) {
+                RespEncodedBuf.releaseIfEncoded(response);
+                this.response = null;
+                throw rejected;
+            }
+        }
+
+        @Override
+        public void run() {
+            RespValue r = this.response;
+            Throwable e = this.error;
+            this.response = null;
+            this.error = null;
+            complete(ctx, sequence, r, e);
+        }
     }
 
     private void maybePauseAutoRead(ChannelHandlerContext ctx) {

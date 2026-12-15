@@ -5,17 +5,22 @@ import io.tieringkv.storage.memory.KeyValueEntry;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
-/** 合并任务（ADR-0019 / v6.5.1 P1-04）：latest-wins；仅在底层全量/底级合并时丢弃 tombstone 与过期键。 */
+/** 合并任务（ADR-0019 / v6.5.1 P1-04 / Wave 11D）：latest-wins；支持 64 KiB 令牌桶限速与毫秒级取消退出。 */
 public final class CompactionTask {
+
+    private static final int CANCEL_CHECK_INTERVAL = 256;
 
     private final ColdStorageEngine.Config config;
     private final List<SSTableMeta> inputs;
     private final long outputId;
     private final boolean dropTombstones;
+    private final CompactionRateLimiter rateLimiter;
+    private final BooleanSupplier cancelSignal;
 
     public CompactionTask(ColdStorageEngine.Config config, List<SSTableMeta> inputs, long outputId) {
-        this(config, inputs, outputId, true);
+        this(config, inputs, outputId, true, null, null);
     }
 
     public CompactionTask(
@@ -23,10 +28,22 @@ public final class CompactionTask {
             List<SSTableMeta> inputs,
             long outputId,
             boolean dropTombstones) {
+        this(config, inputs, outputId, dropTombstones, null, null);
+    }
+
+    public CompactionTask(
+            ColdStorageEngine.Config config,
+            List<SSTableMeta> inputs,
+            long outputId,
+            boolean dropTombstones,
+            CompactionRateLimiter rateLimiter,
+            BooleanSupplier cancelSignal) {
         this.config = config;
         this.inputs = inputs;
         this.outputId = outputId;
         this.dropTombstones = dropTombstones;
+        this.rateLimiter = rateLimiter;
+        this.cancelSignal = cancelSignal;
     }
 
     public SSTableMeta run() throws IOException {
@@ -42,10 +59,16 @@ public final class CompactionTask {
             }
             MergingIterator merged = new MergingIterator(sources);
             long now = System.currentTimeMillis();
+            checkNotCancelled();
             try (SSTableWriter writer = new SSTableWriter(config.directory(), outputId,
                     bloomInsertions,
-                    config.bloomBitsPerKey(), config.blockTargetBytes(), config.formatOptions())) {
+                    config.bloomBitsPerKey(), config.blockTargetBytes(),
+                    config.formatOptions(), rateLimiter)) {
+                long scanned = 0L;
                 while (merged.hasNext()) {
+                    if ((++scanned & (CANCEL_CHECK_INTERVAL - 1)) == 0L) {
+                        checkNotCancelled();
+                    }
                     KeyValueEntry entry = merged.next();
                     if (entry.deleted()) {
                         if (dropTombstones) {
@@ -64,6 +87,7 @@ public final class CompactionTask {
                     }
                     writer.writeEntry(entry);
                 }
+                checkNotCancelled();
                 return writer.finish();
             }
         } finally {
@@ -82,6 +106,14 @@ public final class CompactionTask {
             if (firstErr != null) {
                 throw firstErr;
             }
+        }
+    }
+
+    private void checkNotCancelled() throws CompactionCancelledException {
+        if ((cancelSignal != null && cancelSignal.getAsBoolean())
+                || (rateLimiter != null && rateLimiter.isCancelled())
+                || Thread.currentThread().isInterrupted()) {
+            throw new CompactionCancelledException("compaction task cancelled");
         }
     }
 }

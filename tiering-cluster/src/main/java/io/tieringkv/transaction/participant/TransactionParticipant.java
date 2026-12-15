@@ -462,7 +462,17 @@ public final class TransactionParticipant {
         return commit(commit);
     }
 
-    /** TXN_GET：读最新已提交值（运行时网关读取路径）。 */
+    /** TXN_GET（Wave 11A / ADR-0399）：读最新已提交原始字节值（二进制无损、区分空串与 null）。 */
+    public byte[] getRaw(byte[] key) {
+        return engine.latestValue(key);
+    }
+
+    /** TXN_GET 只读零拷贝内部路径（Wave 11B Round 2）：仅供 RPC 编码器立即序列化，禁止修改返回数组。 */
+    public byte[] getRawReadOnly(byte[] key) {
+        return engine.latestValueReadOnly(key);
+    }
+
+    /** TXN_GET（兼容旧 UTF-8 响应签名）：读最新已提交值。 */
     public TxnMessages.Response get(byte[] key) {
         byte[] value = engine.latestValue(key);
         return value == null

@@ -62,10 +62,25 @@ public final class SSTableWriter implements AutoCloseable {
             double bitsPerKey,
             int blockTargetBytes,
             SstableFormatOptions formatOptions) throws IOException {
+        this(directory, id, expectedInsertions, bitsPerKey, blockTargetBytes, formatOptions, null);
+    }
+
+    public SSTableWriter(
+            Path directory,
+            long id,
+            int expectedInsertions,
+            double bitsPerKey,
+            int blockTargetBytes,
+            SstableFormatOptions formatOptions,
+            CompactionRateLimiter rateLimiter) throws IOException {
         this.id = id;
         this.path = directory.resolve(String.format("%08d.sst", id));
         this.rawOut = new FileOutputStream(path.toFile());
-        this.out = new BufferedOutputStream(rawOut, 64 * 1024);
+        // 默认 rateLimiter == null（0 MB/s）时不引入任何流包装、零额外分配、零 nanoTime 调用（ADR-0402）
+        OutputStream sink = rateLimiter == null
+                ? rawOut
+                : new ThrottledOutputStream(rawOut, rateLimiter, CompactionRateLimiter.DEFAULT_CHUNK_BYTES);
+        this.out = new BufferedOutputStream(sink, 64 * 1024);
         this.blockTargetBytes = blockTargetBytes;
         this.formatOptions = formatOptions == null ? SstableFormatOptions.resolveDefault() : formatOptions;
         this.bloom = this.formatOptions.bloomFormat() == KeyFilter.FORMAT_BLOCKED_BLOOM_V2
@@ -325,6 +340,52 @@ public final class SSTableWriter implements AutoCloseable {
             this(FOOTER_VERSION_V1, indexOffset, indexSize, bloomOffset, bloomSize,
                     KeyFilter.FORMAT_BLOOM_V1, SstableFormatOptions.BLOCK_FORMAT_V1,
                     SstableFormatOptions.COMPRESSION_NONE, (byte) 0);
+        }
+    }
+
+    /**
+     * 64 KiB 步长限速输出流（Wave 11D / ADR-0402）：置于 {@link BufferedOutputStream} 下层，
+     * 对超大直写（如大 Index/Bloom）亦按 {@code chunkBytes} 切片平滑限流并即时响应取消。
+     */
+    private static final class ThrottledOutputStream extends OutputStream {
+
+        private final OutputStream delegate;
+        private final CompactionRateLimiter limiter;
+        private final int chunkBytes;
+
+        private ThrottledOutputStream(OutputStream delegate, CompactionRateLimiter limiter, int chunkBytes) {
+            this.delegate = delegate;
+            this.limiter = limiter;
+            this.chunkBytes = Math.max(4096, chunkBytes);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            limiter.acquire(1);
+            delegate.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            int pos = off;
+            int rem = len;
+            while (rem > 0) {
+                int step = Math.min(rem, chunkBytes);
+                limiter.acquire(step);
+                delegate.write(b, pos, step);
+                pos += step;
+                rem -= step;
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            delegate.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
         }
     }
 }

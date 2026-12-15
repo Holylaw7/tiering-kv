@@ -5,11 +5,15 @@ import io.netty.channel.ServerChannel;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollEventLoopGroup;
 import io.netty.channel.epoll.EpollServerSocketChannel;
+import io.netty.channel.epoll.EpollSocketChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.incubator.channel.uring.IOUring;
 import io.netty.incubator.channel.uring.IOUringEventLoopGroup;
 import io.netty.incubator.channel.uring.IOUringServerSocketChannel;
+import io.netty.incubator.channel.uring.IOUringSocketChannel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -87,9 +91,24 @@ public final class NettyTransportFactory {
             Class<? extends ServerChannel> serverChannelClass) {
     }
 
+    /** Netty 客户端一次性绑定的传输组件集合（Wave 11A / ADR-0399：复用统一 Epoll/NIO 探测与降级）。 */
+    public record ClientTransport(
+            TransportResolution resolution,
+            EventLoopGroup workerGroup,
+            Class<? extends SocketChannel> channelClass) {
+    }
+
     /** 解析当前生效传输层配置（含运行期初始化降级回写，且对同一降级仅打单次结构化 WARN）。 */
     public static TransportResolution resolve() {
-        String requested = normalizeRequestedMode(System.getProperty(TRANSPORT_PROPERTY));
+        return resolve(null);
+    }
+
+    /** 解析指定覆盖模式（空则继承 {@code -Dtieringkv.transport}）对应的生效传输层配置。 */
+    public static TransportResolution resolve(String modeOverride) {
+        String raw = (modeOverride != null && !modeOverride.isBlank())
+                ? modeOverride
+                : System.getProperty(TRANSPORT_PROPERTY);
+        String requested = normalizeRequestedMode(raw);
         RuntimeFallback override = RUNTIME_FALLBACK.get();
         if (override != null && override.requestedMode().equals(requested)) {
             return override.resolution();
@@ -179,9 +198,26 @@ public final class NettyTransportFactory {
      * 自动释放半初始化资源并逐级安全降级至 {@code epoll -> nio}。
      */
     public static ServerTransport openServerTransport(int bossThreads, int workerThreads) {
+        return openServerTransport(bossThreads, workerThreads, null);
+    }
+
+    /** 支持独立模式覆盖（如集群内部 RPC 独立回退 {@code nio}）的服务端传输初始化入口。 */
+    public static ServerTransport openServerTransport(int bossThreads, int workerThreads, String modeOverride) {
         TransportSupport support = activeSupport;
-        TransportResolution initial = resolve();
+        TransportResolution initial = resolve(modeOverride);
         return openServerTransportWithFallback(support, initial, bossThreads, workerThreads);
+    }
+
+    /** 为客户端（如集群内部 {@code RpcClient}）一次性创建 Worker EventLoopGroup 与 SocketChannel 类型。 */
+    public static ClientTransport openClientTransport(int workerThreads) {
+        return openClientTransport(workerThreads, null);
+    }
+
+    /** 支持独立模式覆盖的客户端传输初始化入口（含运行期两级安全降级）。 */
+    public static ClientTransport openClientTransport(int workerThreads, String modeOverride) {
+        TransportSupport support = activeSupport;
+        TransportResolution initial = resolve(modeOverride);
+        return openClientTransportWithFallback(support, initial, workerThreads);
     }
 
     public static EventLoopGroup newBossGroup(int threads) {
@@ -194,6 +230,10 @@ public final class NettyTransportFactory {
 
     public static Class<? extends ServerChannel> serverChannelClass() {
         return channelClassFor(activeSupport, resolve().active());
+    }
+
+    public static Class<? extends SocketChannel> clientChannelClass() {
+        return clientChannelClassFor(activeSupport, resolve().active());
     }
 
     private static ServerTransport openServerTransportWithFallback(
@@ -219,6 +259,33 @@ public final class NettyTransportFactory {
                         throw re;
                     }
                     throw new IllegalStateException("Failed to initialize NIO EventLoopGroup", ex);
+                }
+                RUNTIME_FALLBACK.set(new RuntimeFallback(next.requestedMode(), next));
+                logFallbackWarnOnce(next);
+                current = next;
+            }
+        }
+    }
+
+    private static ClientTransport openClientTransportWithFallback(
+            TransportSupport support,
+            TransportResolution resolution,
+            int workerThreads) {
+        TransportResolution current = resolution;
+        while (true) {
+            try {
+                EventLoopGroup worker = createGroup(support, current.active(), workerThreads);
+                return new ClientTransport(current, worker, clientChannelClassFor(support, current.active()));
+            } catch (Throwable ex) {
+                TransportResolution next = buildRuntimeFallback(support, current, ex);
+                if (next == null) {
+                    if (ex instanceof Error err) {
+                        throw err;
+                    }
+                    if (ex instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    throw new IllegalStateException("Failed to initialize NIO client EventLoopGroup", ex);
                 }
                 RUNTIME_FALLBACK.set(new RuntimeFallback(next.requestedMode(), next));
                 logFallbackWarnOnce(next);
@@ -291,6 +358,14 @@ public final class NettyTransportFactory {
             case IO_URING -> support.ioUringServerChannelClass();
             case EPOLL -> support.epollServerChannelClass();
             case NIO -> support.nioServerChannelClass();
+        };
+    }
+
+    private static Class<? extends SocketChannel> clientChannelClassFor(TransportSupport support, TransportKind kind) {
+        return switch (kind) {
+            case IO_URING -> support.ioUringClientChannelClass();
+            case EPOLL -> support.epollClientChannelClass();
+            case NIO -> support.nioClientChannelClass();
         };
     }
 
@@ -390,6 +465,10 @@ public final class NettyTransportFactory {
 
         Class<? extends ServerChannel> ioUringServerChannelClass();
 
+        default Class<? extends SocketChannel> ioUringClientChannelClass() {
+            return IOUringSocketChannel.class;
+        }
+
         boolean isEpollAvailable();
 
         Throwable epollUnavailabilityCause();
@@ -398,9 +477,17 @@ public final class NettyTransportFactory {
 
         Class<? extends ServerChannel> epollServerChannelClass();
 
+        default Class<? extends SocketChannel> epollClientChannelClass() {
+            return EpollSocketChannel.class;
+        }
+
         EventLoopGroup newNioGroup(int threads);
 
         Class<? extends ServerChannel> nioServerChannelClass();
+
+        default Class<? extends SocketChannel> nioClientChannelClass() {
+            return NioSocketChannel.class;
+        }
     }
 
     private static final class DefaultTransportSupport implements TransportSupport {

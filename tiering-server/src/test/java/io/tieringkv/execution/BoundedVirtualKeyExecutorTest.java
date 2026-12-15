@@ -3,8 +3,12 @@ package io.tieringkv.execution;
 import io.tieringkv.command.CommandEngine;
 import io.tieringkv.command.CommandRegistry;
 import io.tieringkv.command.RespCommand;
+import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
+import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespValue;
+import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.memory.MemTable;
 import org.junit.jupiter.api.Test;
 
@@ -15,6 +19,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -158,6 +163,160 @@ class BoundedVirtualKeyExecutorTest {
             })).isTrue();
             assertThat(executor.submit(key, secondRan::countDown)).isTrue();
             assertThat(secondRan.await(3, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void rwFifoAllowsConcurrentReadsHoldsWritesAndPreventsWriteStarvation() throws Exception {
+        byte[] hotKey = "rw-fifo-hot-key".getBytes(StandardCharsets.UTF_8);
+        CountDownLatch writeRan = new CountDownLatch(1);
+        CountDownLatch trailingReadRan = new CountDownLatch(1);
+        List<String> events = Collections.synchronizedList(new ArrayList<>());
+
+        try (BoundedVirtualKeyExecutor executor =
+                     new BoundedVirtualKeyExecutor(64, 32, 256, "rw-fifo")) {
+            // 1. 同键双异步读并发直通（均非 -1）
+            int s1 = executor.tryAcquireAsyncRead(hotKey);
+            int s2 = executor.tryAcquireAsyncRead(hotKey);
+            assertThat(s1).isGreaterThanOrEqualTo(0);
+            assertThat(s2).isEqualTo(s1);
+            assertThat(executor.activeCount()).isEqualTo(2);
+
+            // 2. 写任务在异步读在途时入队，绝不提前执行
+            assertThat(executor.submit(hotKey, () -> {
+                events.add("WRITE");
+                writeRan.countDown();
+            })).isTrue();
+            assertThat(writeRan.await(40, TimeUnit.MILLISECONDS)).isFalse();
+
+            // 3. 写已排队后新异步读不得插队（防写饥饿），必须返回 -1 回落队列尾部
+            assertThat(executor.tryAcquireAsyncRead(hotKey)).isEqualTo(-1);
+            assertThat(executor.submit(hotKey, () -> {
+                events.add("READ_AFTER_WRITE");
+                trailingReadRan.countDown();
+            })).isTrue();
+
+            // 4. 释放第一个异步读后仍有第二个在途，写任务仍需等待
+            executor.releaseAsyncRead(s1);
+            assertThat(writeRan.await(40, TimeUnit.MILLISECONDS)).isFalse();
+
+            // 5. 释放最后一个异步读，立即唤醒写任务并严格按 WRITE -> READ_AFTER_WRITE 执行
+            executor.releaseAsyncRead(s2);
+            assertThat(writeRan.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(trailingReadRan.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(events).containsExactly("WRITE", "READ_AFTER_WRITE");
+            assertThat(executor.activeCount()).isZero();
+            assertThat(executor.queuedCount()).isZero();
+        }
+    }
+
+    @Test
+    void asyncGetSyncThrowAndFailedFutureNeverLeakPermitsOrStallStripeWrites() throws Exception {
+        byte[] key = "fault-async-key".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger callSeq = new AtomicInteger();
+        AtomicBoolean writeAllowed = new AtomicBoolean();
+        CompletableFuture<byte[]> heldRead = new CompletableFuture<>();
+
+        StorageEngine faultyAsyncStorage = new StorageEngine() {
+            @Override
+            public void put(byte[] k, byte[] v) {
+                writeAllowed.set(true);
+            }
+
+            @Override
+            public void put(byte[] k, byte[] v, long ttlMillis) {
+                writeAllowed.set(true);
+            }
+
+            @Override
+            public byte[] get(byte[] k) {
+                return null;
+            }
+
+            @Override
+            public boolean delete(byte[] k) {
+                return false;
+            }
+
+            @Override
+            public boolean exists(byte[] k) {
+                return false;
+            }
+
+            @Override
+            public StorageIterator iterator() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public long size() {
+                return 0;
+            }
+
+            @Override
+            public boolean supportsAsyncGet() {
+                return true;
+            }
+
+            @Override
+            public CompletableFuture<byte[]> getAsync(byte[] k) {
+                int n = callSeq.incrementAndGet();
+                if (n <= 100) {
+                    throw new IllegalStateException("sync-get-boom-" + n);
+                }
+                if (n <= 200) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("async-get-boom-" + n));
+                }
+                if (n == 201) {
+                    return null;
+                }
+                if (n == 202) {
+                    return heldRead;
+                }
+                return CompletableFuture.completedFuture("ok".getBytes(StandardCharsets.UTF_8));
+            }
+        };
+
+        try (BoundedVirtualKeyExecutor executor =
+                     new BoundedVirtualKeyExecutor(16, 4, 32, "fault-async")) {
+            CommandEngine engine = new CommandEngine(
+                    CommandRegistry.createDefault(), faultyAsyncStorage, executor, null, null, null);
+            RespCommand getCmd = new RespCommand("get", List.of(key));
+
+            // 100 次同步抛异常 + 100 次异步失败 Future：严格恰好释放一次，绝不耗尽 4 个许可
+            for (int i = 0; i < 200; i++) {
+                CompletableFuture<Throwable> errFuture = new CompletableFuture<>();
+                engine.executeAsync(getCmd, (val, err) -> errFuture.complete(err));
+                assertThat(errFuture.get(2, TimeUnit.SECONDS)).isNotNull();
+            }
+            assertThat(executor.activeCount()).isZero();
+            assertThat(executor.queuedCount()).isZero();
+
+            // 第 201 次返回 null Future 同样安全释放并回调 RespNull
+            CompletableFuture<RespValue> nullFuture = new CompletableFuture<>();
+            engine.executeAsync(getCmd, (val, err) -> nullFuture.complete(val));
+            assertThat(nullFuture.get(2, TimeUnit.SECONDS)).isSameAs(RespNull.BULK_STRING);
+
+            // 第 202 次受控失败 Future 在阻塞后续 SET 后异常完成，必须立即唤醒 SET
+            CompletableFuture<Throwable> heldErr = new CompletableFuture<>();
+            engine.executeAsync(getCmd, (val, err) -> heldErr.complete(err));
+            CompletableFuture<RespValue> setReply = new CompletableFuture<>();
+            engine.executeAsync(new RespCommand("set",
+                    List.of(key, "v".getBytes(StandardCharsets.UTF_8))), (val, err) -> setReply.complete(val));
+            assertThat(setReply.isDone()).isFalse();
+
+            heldRead.completeExceptionally(new RuntimeException("peer-killed"));
+            assertThat(heldErr.get(2, TimeUnit.SECONDS)).hasMessage("peer-killed");
+            assertThat(setReply.get(2, TimeUnit.SECONDS)).isNotNull();
+            assertThat(writeAllowed.get()).isTrue();
+
+            // 第 203 次正常返回
+            CompletableFuture<RespValue> okReply = new CompletableFuture<>();
+            engine.executeAsync(getCmd, (val, err) -> okReply.complete(val));
+            assertThat(((RespBulkString) okReply.get(2, TimeUnit.SECONDS)).bytes())
+                    .isEqualTo("ok".getBytes(StandardCharsets.UTF_8));
+            assertThat(executor.activeCount()).isZero();
+            assertThat(executor.queuedCount()).isZero();
         }
     }
 }
