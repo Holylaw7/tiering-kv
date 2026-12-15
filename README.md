@@ -4,7 +4,7 @@
 > 内存/磁盘分层 + 分布式事务 + 多模型值 + 向量检索 + SQL + 云原生运行时，
 > 配套 **Vue 3 + Spring Boot 的 Web 运维管理平台**（前后端分离）。
 
-**版本：v7.1.0（2026-12-14）** · **约 10,800+ 项全栈非基准测试（`tiering-protocol/storage/server/cluster` + 95+ Operator + 343 控制面 JaCoCo ≥ 72% + 94 Vitest + 9 组 Playwright E2E）+ Wave 10A–10E 全栈内核与分布式事务性能大跃迁（同机对比 `v7.0.2`：集群单 Region 1PC 写 `37.94×` / 跨 Region 2PC Presumed Abort 写 `16.52×` / 分布式读 `2.06×` / 128 KiB HeavyKeeper `-99.2%` 堆 + 无锁热缓存 64T `32.62M ops/s` / 64B Blocked Bloom + 纯 Java LZ4 Block v2 冷盘 `-87.4%` + 16 分条 `StampedLock` BlockCache 64T 同热块 `24.26M ops/s` / 单机热读 `1.18M ops/s` + ZGC 老年代 OOM 防误报 / 单连接流水线反压 / 有界停机）+ `console-web` Warm Studio Enterprise（Stitch 方案 B）现代企业级 UI 体系 + 纯 Java 25 FFM 跨分片集中式 `O_DIRECT` `io_uring` WAL（`3.85×`）+ 真实 CNCF Dex `v2.45.1` OIDC PKCE & API Key E2E + RustFS 真实 S3 单机 & 分布式跨 Region PITR 灾难恢复 E2E + 双盘 `block-device-chaos` + 双架构 `amd64/arm64` Buildx & OCI Helm Chart / CycloneDX SBOM 门禁 / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
+**版本：v7.2.0（2026-12-15）** · **约 10,850+ 项全栈非基准测试（`tiering-protocol/storage/server/cluster` + 95+ Operator + 343 控制面 JaCoCo ≥ 72% + 94 Vitest + 9 组 Playwright E2E）+ Wave 11A–11D 全链路性能突破与工业化长稳态闭环（单机热读 `6.35M ops/s` / `P=1` `14 µs`、单机冷读零拷贝直写 `3.44M ops/s` 冷层分配 `-99.8%`/op、集群分布式读 `344.7K ~ 462.8K ops/s` + 二进制安全 `TXN_GET`、MVCC O(1) 版本链 + 预分配集群 WAL 跨 Region 2PC `4.51K~11.9K ops/s` / 单 Region 写 `25.3K ops/s`、3 阶段无锁限速 Compaction 合并期前台冷读 P99 `0.006 ms` `-99.99%` + 便携纯 JDK 25 含崩浸泡套件与跨层 P0 缺陷根治）+ `console-web` Warm Studio Enterprise（Stitch 方案 B）现代企业级 UI 体系 + 纯 Java 25 FFM 跨分片集中式 `O_DIRECT` `io_uring` WAL（`3.85×`）+ 真实 CNCF Dex `v2.45.1` OIDC PKCE & API Key E2E + RustFS 真实 S3 单机 & 分布式跨 Region PITR 灾难恢复 E2E + 双盘 `block-device-chaos` + 双架构 `amd64/arm64` Buildx & OCI Helm Chart / CycloneDX SBOM 门禁 / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
 docs/testing/measurement-conventions.md)） ·
 技术债 **全量清零**（含 `TD-085` 关闭、`TD-094 v2` Precision Light 重构、`.trivyignore` `0` 例外） ·
 JDK 25 LTS（JDK 21 维护分支：`release/6.9`） · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 26/26 门禁全绿
@@ -184,7 +184,7 @@ kubectl apply -f deploy/operator/kind-cluster-sample.yaml
 src/main/java/io/tieringkv/   协议/存储/集群/事务/多模型/云原生实现
 src/test/java/io/tieringkv/   约 6,738 个测试方法 / 14,957 次测试执行（口径见
                               docs/testing/measurement-conventions.md）
-docs/adr/                     ADR-0001 ~ ADR-0380（架构决策记录）
+docs/adr/                     ADR-0001 ~ ADR-0402（架构决策记录）
 docs/requirements/             需求与验收
 docs/architecture/            总体/存储/网络/并发架构
 docs/design/                  详细设计

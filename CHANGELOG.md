@@ -5,6 +5,31 @@
 
 ## [Unreleased]
 
+## [7.2.0] - 2026-12-15
+
+### Added & Performance
+
+- **Wave 11A — 集群内部 RPC 栈现代化、二进制安全 `TXN_GET` 与异步无冲突读（[ADR-0399](docs/adr/ADR-0399-cluster-rpc-epoll-binary-get-and-async-gateway-read.md)，[v7.2.0-wave11a-report.md](docs/benchmark/v7.2.0-wave11a-report.md)）**：
+  - 新增 `NettyTransportFactory.openClientTransport()` 使集群内部 RPC 在 Linux 默认切至原生 `Epoll`（支持 `-Dtieringkv.cluster.rpc.transport=nio` 回退），自研零分配 `CoalescingFlushHandler`，`RpcClient` 精简为单 Future `PendingCall` + 25 ms 超时清扫 + `channelInactive` 快败 + `voidPromise()` + 包内零克隆 `RpcFrame`，`GatewayRuntime` 默认 `maxInFlight` 提至 `1024`（上限 `4096`）；
+  - `BoundedVirtualKeyExecutor` 引入 RW-FIFO 条带协议与 `StorageEngine.getAsync()` SPI 实现 Gateway 无冲突 `GET` 异步直通（`--gateway-async-get=false` 可回退）；`CL_GET (c=64, P=8)` 达 **`344.7K ops/s`（`3.98×`、P99 `-75.7%`）**，Gateway 单操作分配 **`-73.6%`**，`VirtualThreadPinned = 0`。
+- **Wave 11B — `MvccStorageEngine` O(1) 不可变版本链与集群物理清零预分配 WAL（[ADR-0400](docs/adr/ADR-0400-mvcc-o1-version-chain-and-preallocated-cluster-wal.md)，[v7.2.0-wave11b-report.md](docs/benchmark/v7.2.0-wave11b-report.md)）**：
+  - `MvccStorageEngine` 升级不可变头插降序 `VersionNode` 单链（100% 无锁读、纯 `while` 迭代、O(1) `ConflictDetector` 与 `deleteVersion` 头弹短路、零克隆 `ByteKey.lookup`，写分配暴降 **`-97.1%`**，支持 `copy-on-write` 回退）；
+  - `RegionCommitLog`（保持 `TKCL v1` 兼容 S3 PITR，封口/关闭/重开紧凑截断，迁至 `ReentrantLock` 实现三节点 `VirtualThreadPinned = 0.000 ms`）与 `txn-meta.log`（升级自描述硬件 `CRC32C` `TKML v2`，100% 兼容 v1，未封口全零尾半写帧精准自愈、其余严格 Fail-Closed）默认启用 `256 KiB → 1 MiB → 4 MiB` 64 KiB Direct 零块实写预分配，三节点 `ext4 fdatasync` 齐降 **`-59.5% ~ -69.1%`**，`CL_MSET_2PC (c=16)` 达 **`4,513.9 ops/s`（`2.56×`、P50 `3.469 ms` `-62.3%`）**，`c=64` 达 **`11.9K ops/s`**，`CL_SET_1R (c=16/64)` 达 **`10.9K / 25.3K ops/s`**。
+- **Wave 11C — 单机 RESP2 零分配 `FastCommand` 管线与冷读零拷贝直写（[ADR-0401](docs/adr/ADR-0401-resp2-fast-command-pipeline-and-cold-read-zero-copy.md)，[v7.2.0-wave11c-report.md](docs/benchmark/v7.2.0-wave11c-report.md)）**：
+  - `tiering-protocol` 新增 `FastRespCommand` 与 `new RespDecoder(true)` 顶层无损回卷直解（高频 `GET`/`SET`/`DEL`/`MSET` + 等价防 OOM 校验）；`CommandHandler` 落地零 Lambda `FastCompletion`、`AclPolicy`/`SlowLog` 零 `List` 重载、`KeyShardExecutor` 切为 `FastThreadLocalThread` 消除 `DirectByteBuffer.duplicate` 风暴，并在 `inFlightPerShard == 0` 且无在途写/事务时由 EventLoop 内联直写 `ResponseBuffer`；
+  - `Block.findLiveValueCached` + `ColdValueCopier` 在 `BlockCache` 悲观 `StampedLock.readLock()` 内零拷贝直写独立池化 `RespEncodedBuf`/`ResponseBuffer`（严守 `P0-10` 零堆外 UAF 与 `PARANOID` 零泄漏，100% 等价墓碑/TTL/`WRONGTYPE`）；`SA_HOT_GET (c=64, P=16)` 达 **`6,352.7K ops/s`（`4.80×`、P50 `0.111 ms`）**、`P=1` 延迟 **`14 µs`**，`SA_COLD_GET_ZIPF (c=64, P=8)` 达 **`3,443.7K ops/s`（`3.84×`、冷层分配 `-99.8%`/op）**，`SA_HOT_MIX50` 达 **`1,083.4K`（相对 `v7.1.0` `+28.5%`）**，单操作分配降 **`-82.2% ~ -86.0%`**，同步压降集群网关 RESP 分配 **`-57.5%`**。
+- **Wave 11D — 后台 Compaction I/O 限速、3 阶段无锁合并与便携纯 JDK 25 长稳态浸泡套件（[ADR-0402](docs/adr/ADR-0402-compaction-rate-limiter-and-vps-soak-suite.md)，[v7.2.0-wave11d-report.md](docs/benchmark/v7.2.0-wave11d-report.md)）**：
+  - 新增纯 JDK 64 KiB 令牌桶 `CompactionRateLimiter`（`storage.compaction-rate-limit-mbps` 默认 `0` 零开销，`20.0 MB/s` 实测 `19.37 MB/s` 误差 `-3.1%`），`ColdStorageEngine` 全量合并升级 3 阶段无锁合并（Pin → 锁外限速 I/O → 重加锁原子安装 + 并发 `clear` 孤儿 `.sst` 即时清理），`TieringController` 接入独立 `compactionPool`（`< 200 ms` 优雅停机唤醒），合并期前台虚拟线程冷读 P99 由 `66.000 ms` 压降至 **`0.006 ms`（`-99.99%`）**；
+  - `/metrics` 与 `INFO tiering` 新增 `tieringkv_compaction_throttled_ms_total`、`tieringkv_compaction_rate_limit_mbps`、`tieringkv_direct_pool_*` 与 `tieringkv_jvm_direct_buffer_used_bytes`；
+  - 新增零外部依赖便携长稳态浸泡脚本 `scripts/vps-soak-test.sh`（内置 `SOAKV1` CRC32C 逐键指纹校验、CSV 指标采样与可选 `kill -9` 崩溃恢复全量回读验证）。
+
+### Fixed
+
+- **Wave 11A 集群数据正确性与并发修复**：原地复用 `TXN_GET_RESPONSE(27)` `[1B status][raw bytes]` 彻底消除非 UTF-8 原始字节静默损坏与空串 `""` 退化为 `nil` 缺陷；精准拦截 `RpcMessageType.ERROR` 响应并消除 `TxnParticipantClient` 在 EventLoop 线程上的 `Thread.sleep(10)` 阻塞；修复 `BoundedVirtualKeyExecutor.drainStripe` 遗留 ABA 竞态。
+- **Wave 11D 浸泡实盘揪出并根治 2 项潜伏跨层 P0 丢活键缺陷（`fbcccc83`）**：
+  - `ColdStorageEngine.writeTable()` 在 `L4` 写锁内写新 SSTable 前先调用 `flushPendingLocked(false)`，彻底杜绝更早 `cold.pending` 删除墓碑时间倒流覆盖新落盘活键；
+  - `ColdStorageEngine` 新增严格无环 `L1.5(demotionLock)` 串行化 `FlushManager` 与 `MigrationScheduler` 并发降级写，并为 `FlushManager` 逐键清理补齐 `L3(keyLock)`，根治并发降级误写冷层墓碑。
+
 ## [7.1.0] - 2026-12-14
 
 ### Added & Performance
