@@ -1,3 +1,9 @@
+> **Archived / Deprecated (migrated from Codex to Antigravity)**  
+> 本文档为 Phase 0 建立的早期 Codex 主控提示词历史归档，已停止双轨维护。  
+> - 实时项目动态状态请统一查阅：[PROJECT_STATE.md](../PROJECT_STATE.md)  
+> - 当前协作流程与三层审查边界请查阅：[CONTRIBUTING.md](../CONTRIBUTING.md)  
+> - 当前 AI 执行契约与性能验收规程已迁移至：`.agents/skills/`（`wave-adr-kickoff`、`wsl-ab-jfr-bench`）
+
 <!--
   本文档为 Tiering-KV 的 Codex 主控提示词（Phase 0 建立，原文收录）。
   注：第 4 节目录规范已按后续指令更新，实际布局以仓库为准（见 AGENT_CONTEXT.md）。

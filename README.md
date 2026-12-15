@@ -63,10 +63,11 @@ redis-cli -p 6379 INFO vector        # 可观测性 sections：vector/replicatio
 | 审计 | 操作留痕（动作/对象/来源 IP/`Request ID` 全链路追踪/成败），支持 W3C `traceparent` / `X-Request-Id` 串联、按条件检索与 CSV 导出 |
 | 可观测 | Micrometer `/actuator/prometheus` 暴露被纳管实例水位/QPS/P99/冷层 SSTable、RESP 连接池治理与告警/备份/审计计数；Spring Boot 4 `liveness`/`readiness` 探针 + 开箱即用 Grafana 看板与 Prometheus 告警包（`deploy/observability/`） |
 
-本地一键启动（Windows，PowerShell）：
+本地一键启动（Windows，PowerShell；主干 `v7.x` 需 **JDK 25 LTS**，`scripts/env.ps1` 仅适用于 JDK 21 维护分支 `release/6.9`）：
 
 ```powershell
-. .\scripts\env.ps1          # 固定 JDK 21
+# 主干（v7.x）：确保 JAVA_HOME 指向 JDK 25 LTS 后直接启动
+# 仅 release/6.9（JDK 21 维护分支）需先执行：. .\scripts\env.ps1
 . .\scripts\dev-up.ps1       # MySQL(3307) + 内核(6379) + 控制面(8080) + 前端(5173)
 ```
 
@@ -135,7 +136,7 @@ kubectl apply -f deploy/operator/kind-cluster-sample.yaml
 | 可观测性 | INFO sections（server/cluster/txn/mvcc/vector/replication/multimodel/backup/tracing）、Prometheus 文本端点（/metrics/prometheus）、W3C traceparent 透传、JFR 管线 |
 | 安全 | RBAC/ACL、mTLS + HMAC 签名 RPC、密钥轮换、证书生命周期、审计/合规证明 |
 | 云原生 | Kubernetes Operator（fabric8 reconcile + CRD 状态）、备份/恢复（含向量索引与复制水位）、滚动升级、优雅停机、容量模型 |
-| 工程 | JDK 21、命令表驱动（CommandCatalog）、包边界固化（PackageBoundaryTest）、三分片 CI + JFR、Conventional Commits、ADR 全记录 |
+| 工程 | JDK 25 LTS（JDK 21 维护分支 `release/6.9`）、命令表驱动（CommandCatalog）、包边界固化（PackageBoundaryTest）、26/26 全栈 CI + JFR + 便携浸泡套件、Conventional Commits、ADR 全记录（动态状态见 [PROJECT_STATE.md](PROJECT_STATE.md)） |
 
 ## 性能基线（摘要，详见 docs/benchmark/）
 
@@ -197,7 +198,7 @@ scripts/                      build/benchmark/stress/混沌/发布脚本
 docs/project-history.md       Phase 0–54 逐阶段演进历史（旧 README 归档）
 ```
 
-更多：需求见 [docs/requirements/requirements.md](docs/requirements/requirements.md)，
+更多：动态状态见 [PROJECT_STATE.md](PROJECT_STATE.md)，需求见 [docs/requirements/requirements.md](docs/requirements/requirements.md)，
 架构见 [docs/architecture/overview.md](docs/architecture/overview.md)，
 路线图见 [ROADMAP.md](ROADMAP.md)，变更见 [CHANGELOG.md](CHANGELOG.md)，
 历史演进见 [docs/project-history.md](docs/project-history.md)，

@@ -24,11 +24,12 @@ Inspect the actual repository before proposing any design:
    `tiering-operator`, `console-server`, `console-web`, `deploy/*`,
    `.github/workflows/*`) for exact class names, method signatures, and hot
    paths.
-2. **Audit existing ADRs & formats**: check `docs/adr/` (latest sequential
-   number, e.g. `ADR-0396` as of Wave 10C) and `docs/benchmark/` so the new
-   design aligns with locked decisions (`ADR-0350` durability/`ENOSPC`,
-   `ADR-0386` Safe-TS external consistency, `ADR-0387` `TKCL v1` & S3 PITR,
-   `ADR-0394`/`ADR-0395`/`ADR-0396`).
+2. **Audit project state, existing ADRs & formats**: read `PROJECT_STATE.md`
+   first for live version/baseline/latest ADR number (e.g. `ADR-0402` as of
+   `v7.2.1`), then inspect `docs/adr/` and `docs/benchmark/` so the new design
+   aligns with locked decisions (`ADR-0350` durability/`ENOSPC`, `ADR-0386`
+   Safe-TS external consistency, `ADR-0387` `TKCL v1` & S3 PITR,
+   `ADR-0394`–`ADR-0402`).
 3. **Surface hidden constraints**: document lock ordering, `DirectByteBuffer`
    ownership boundaries, virtual thread pinning risks, legacy format readers,
    and pre-existing test contracts that constrain the design.
@@ -59,17 +60,31 @@ existing file in `docs/adr/`) with these mandatory sections:
 1. **Context & Verified Baseline**: exact bottleneck backed by source paths and
    measured baseline metrics (from `docs/benchmark/` or fresh measurement—no
    guesswork).
-2. **Design Options & Trade-offs**: compare 2–3 concrete options in a compact
+2. **Non-goals**: explicitly enumerate adjacent modules, subsystems, or
+   cleanup/refactors that are strictly out of scope for this Wave/patch—no
+   unapproved drive-by edits or scope creep.
+3. **Invariants**: explicitly enumerate system invariants that MUST NEVER be
+   broken—such as WAL durability & WAL-before-Apply semantics, MVCC snapshot
+   visibility, acyclic lock ordering (`L1 -> L1.5 -> L2 -> L3 -> L4 -> L5a ->
+   L5b`), `P0-10` off-heap `DirectByteBuffer` zero-UAF safety, format
+   compatibility, and **strictly forbidding weakening or deleting existing test
+   assertions to force green builds**.
+4. **Design Options & Trade-offs**: compare 2–3 concrete options in a compact
    table (complexity, risk, expected gain, compatibility) and justify the
    recommended option.
-3. **Detailed Design & Data/Wire Format**: exact classes, byte layouts (if any),
+5. **Detailed Design & Data/Wire Format**: exact classes, byte layouts (if any),
    lock/memory ordering model, and failure/recovery paths.
-4. **Kill Switch & Rollback Plan**: feature flag / config toggle (CLI, ENV,
+6. **Kill Switch & Rollback Plan**: feature flag / config toggle (CLI, ENV,
    system property, default value, and safe fallback behavior).
-5. **Falsification Test Plan**: concrete tests designed to *break* the
+7. **Falsification Test Plan**: concrete tests designed to *break* the
    implementation—concurrency races, crash/`ENOSPC`/`EROFS` injection,
    corrupted/incompressible payloads, and legacy v1 golden-file compatibility.
-6. **Quantified Go/No-Go Gate & Validation Commands**:
+   - **Differential / Property-Based Testing Requirement**: whenever a change
+     touches storage state machines, hot/cold tiering demotion, WAL/snapshot
+     recovery, transaction routing, or RESP/RPC protocol parsing, the plan MUST
+     evaluate and prioritize adding randomized operation-sequence tests
+     cross-checked against an in-memory reference model or real Redis.
+8. **Quantified Go/No-Go Gate & Validation Commands**:
    - Explicit target metrics (throughput, P50/P99, allocation/memory, `err=0`)
      verified via the `wsl-ab-jfr-bench` skill before merging into `develop`;
    - Local WSL2 verification:
