@@ -1,4 +1,10 @@
-# AGENT_CONTEXT — 项目长期上下文
+> **Archived / Deprecated (migrated from Codex to Antigravity)**  
+> 本文档为早期 Codex 时期（截至 `v4.1.0`）的历史上下文快照，已停止维护，**请勿再作为当前状态依据**。  
+> - 实时版本、分支、最新 ADR、CI 与浸泡状态请统一查阅单一动态状态源：[PROJECT_STATE.md](../PROJECT_STATE.md)  
+> - 开发流程、三层审查防线与权限边界请查阅：[CONTRIBUTING.md](../CONTRIBUTING.md)  
+> - AI 执行规程与验收技能请查阅：`.agents/skills/`（如 `wave-adr-kickoff`、`wsl-ab-jfr-bench`）
+
+# AGENT_CONTEXT — 项目长期上下文（已归档）
 
 > 每次会话开始时阅读本文档与仓库状态，快速恢复上下文。
 

@@ -23,6 +23,7 @@ if [[ ! -f "${LEGACY_GA_NOTES}" ]]; then
 fi
 
 VERSIONED_FILES=(
+  "PROJECT_STATE.md"
   "CHANGELOG.md"
   "README.md"
   "ROADMAP.md"

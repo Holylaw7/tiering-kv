@@ -1,25 +1,33 @@
 # Contributing
 
-## 环境
+## 1. 环境与动态状态入口
 
-- JDK 17+，Maven 3.9+；
-- 构建验证：`mvn -B clean verify`。
+- **工具链**：**JDK 25 LTS** + Maven 3.9+（JDK 21 存量环境请切换维护分支 `release/6.9`）；
+- **单一动态状态源**：每次会话或开发前先阅读 [PROJECT_STATE.md](PROJECT_STATE.md)（当前版本、活跃分支、最新 ADR 编号、CI 与浸泡状态，受 `scripts/version-check.sh` 自动校验），历史脉络查阅 [ROADMAP.md](ROADMAP.md)；
+- **AI 执行技能**：位于 `.agents/skills/`（`wave-adr-kickoff` 负责只读实勘与 ADR 起草，`wsl-ab-jfr-bench` 负责 3 轮交替 A/B 与 JFR 性能归因；`.codex/` 下的旧上下文文件已归档停用）；
+- **本地验证**：`mvn -B -Dsurefire.excludedGroups=benchmark test spotbugs:check`（PowerShell 需对 `-D` 参数加引号）。
 
-## 工作流
+## 2. 三层独立审查防线
 
-1. 阅读 .codex/AGENT_CONTEXT.md 与 ROADMAP.md，确认当前阶段；
-2. 从 develop 拉取 `feature/<module>` 分支；
-3. 按 TDD 顺序：接口 → 测试 → 实现；
-4. 架构级变更先创建 ADR；
-5. 提交使用 Conventional Commit；
-6. 对照 .codex/CODE_REVIEW_RULES.md 自审并请求审查；
-7. 合并回 develop，阶段完成同步文档并提交。
+所有非琐碎变更（尤其是存储引擎、并发锁、分布式事务与网络协议）遵循三层职责分离防线，**严禁实现者自审验收**：
 
-## 测试要求
+1. **执行层（Execution Agent / 开发者）**：严格按 `.agents/skills/wave-adr-kickoff/SKILL.md` 先做只读代码实勘，起草含 `Non-goals` / `Invariants` / 证伪计划的 ADR，获批后切分支按原子提交落地实现、证伪/差分测试与 JFR 采样；
+2. **独立架构审查层（Tech Lead）**：独立审阅 ADR 与权衡项，追加架构红线并做 **Go / No-Go** 拍板；实现完成后独立核验测试、JFR 数据与回归证据，决定是否放行合入或发版；
+3. **客观自动化门禁层（Automated Gates）**：以不可篡改的实跑证据兜底——远端 Linux CI **26/26 全绿**（含 `jepsen-e2e`、`block-device-chaos`、`helm-cluster-pitr-kind-e2e`、`spotbugs-high`、`kernel-coverage-gate`、Trivy 零例外 0-CVE）+ 3 轮交替 A/B & JFR + 低配慢盘 Linux VPS 长稳态浸泡（`scripts/vps-soak-test.sh`）。
 
-- 核心模块：单元 + 集成 + 压力测试；
-- 提交前 `mvn test` 必须通过。
+## 3. 建议权 vs 决策权边界
 
-## 文档同步
+| 活动 | AI（执行 Agent）权限 | 人工（Tech Lead / Maintainer）权限 |
+| :--- | :--- | :--- |
+| 需求分析、只读代码实勘、热点定位 | **建议权 + 执行权** | 审阅、补充上下文与约束 |
+| ADR 方案设计与权衡对比 | **起草权 + 推荐权** | **最终决策权（Go / No-Go 与红线拍板）** |
+| 分支编码、单测/证伪测试/差分测试、A/B 与 JFR 实验 | **执行权**（需先获 ADR Go） | 抽检实现与测试严谨性 |
+| 性能提升有效性与回归豁免认定 | **数据汇报权**（严禁自判放行） | **最终认定权** |
+| 核心并发/存储/事务代码合入 `develop` | 仅在人工批准后执行 `--no-ff` | **合入批准权** |
+| 两步正式发版（`main` 合入、打 `vX.Y.Z` tag、`release.yml`） | 仅在 `develop` 26/26 全绿且获人工确认后执行 | **正式发版放行权** |
 
-代码变更必须同步 README / Architecture / ADR / CHANGELOG，禁止代码与文档不一致。
+## 4. 分支、提交与文档同步
+
+1. 从 `develop` 拉取特性或修复分支（`feat/*`、`fix/*`、`docs/*`），提交遵循 Conventional Commits；
+2. 禁止通过删除或弱化既有测试断言换取绿灯；核心模块改动须同步更新受控文档与 ADR；
+3. 任何发版前必须保证 `bash scripts/version-check.sh` 一次通过（含 `PROJECT_STATE.md` 在内的全仓受控文件版本精确一致）。
