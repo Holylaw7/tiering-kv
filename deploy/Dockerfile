@@ -22,9 +22,9 @@ RUN set -e; \
     test -n "$jar"; \
     cp "$jar" /tmp/tiering-kv.jar
 
-FROM eclipse-temurin:25-jre
+FROM eclipse-temurin:25-jre-noble
 WORKDIR /app
-# tc netem 混沌注入（ADR-0343）：真实网络故障演练需要 iproute2；eclipse-temurin:25-jre 不再预装 curl，显式安装供容器健康检查与运维探测；默认以非 root（10001:10001）运行。
+# tc netem 混沌注入（ADR-0343）：真实网络故障演练需要 iproute2；eclipse-temurin:25-jre-noble 锁定 Ubuntu 24.04 LTS（避免浮动 tag 漂移至含 pebble Go 二进制的 26.04 基础层），显式安装 curl 供健康检查与运维探测；默认以非 root（10001:10001）运行。
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends iproute2 curl \

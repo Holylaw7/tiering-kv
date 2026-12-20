@@ -20,7 +20,7 @@ RUN set -e; \
     test -n "$jar"; \
     cp "$jar" /tmp/tiering-operator.jar
 
-FROM eclipse-temurin:25-jre
+FROM eclipse-temurin:25-jre-noble
 WORKDIR /app
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
