@@ -13,7 +13,13 @@
 
 1. **执行层（Execution Agent / 开发者）**：严格按 `.agents/skills/wave-adr-kickoff/SKILL.md` 先做只读代码实勘，起草含 `Non-goals` / `Invariants` / 证伪计划的 ADR，获批后切分支按原子提交落地实现、证伪/差分测试与 JFR 采样；
 2. **独立架构审查层（Tech Lead）**：独立审阅 ADR 与权衡项，追加架构红线并做 **Go / No-Go** 拍板；实现完成后独立核验测试、JFR 数据与回归证据，决定是否放行合入或发版；
-3. **客观自动化门禁层（Automated Gates）**：以不可篡改的实跑证据兜底——远端 Linux CI **26/26 全绿**（含 `jepsen-e2e`、`block-device-chaos`、`helm-cluster-pitr-kind-e2e`、`spotbugs-high`、`kernel-coverage-gate`、Trivy 零例外 0-CVE）+ 3 轮交替 A/B & JFR + 低配慢盘 Linux VPS 长稳态浸泡（`scripts/vps-soak-test.sh`）。
+3. **客观自动化门禁层（Automated Gates）**：以不可篡改的实跑证据兜底——远端 Linux CI **26/26 全绿**（含 `jepsen-e2e`、`block-device-chaos`、`helm-cluster-pitr-kind-e2e`、`spotbugs-high`、`kernel-coverage-gate`、Trivy 零例外 0-CVE）+ 3 轮交替 A/B & JFR + 低配慢盘 Linux VPS 长稳态浸泡（`scripts/vps-soak-test.sh`）。**CI 全绿是合入的必要非充分条件**，不能替代独立架构审查与不变量核验。
+
+### 风险分级（避免轻量改动被重流程反噬）
+
+- **L1（文档 / 注释 / 小脚本）**：轻量提交 + `bash scripts/version-check.sh` 校验（不强制写 ADR）。
+- **L2（常规命令 / 兼容修复）**：轻 ADR + 针对性单测 + 静态检查。
+- **L3（WAL / 并发锁 / 恢复 / 协议 / 存储格式）**：完整三层防线、ADR（含 `Non-goals`/`Invariants`/差分测试计划）、WSL2 门禁与远端/云门禁。
 
 ## 3. 建议权 vs 决策权边界
 

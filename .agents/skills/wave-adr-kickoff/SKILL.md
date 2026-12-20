@@ -89,6 +89,14 @@ existing file in `docs/adr/`) with these mandatory sections:
      verified via the `wsl-ab-jfr-bench` skill before merging into `develop`;
    - Local WSL2 verification:
      `mvn -B -pl <module> -Dsurefire.excludedGroups=benchmark test spotbugs:check`;
+   - Dual-cloud automated gate: routine unit tests run locally in WSL2; before
+     declaring any Batch/Wave ready to merge into `develop`, if
+     `.env.cloud-test.local` is present locally,
+     `./scripts/cloud-gate.sh --quick` must pass all green (gracefully skipped
+     with exit 0 when `.env.cloud-test.local` is absent so OSS contributors and
+     GitHub CI are unaffected); before releases or performance waves, also run
+     `./scripts/cloud-gate.sh --bench` (~10 min dual-cloud benchmark suite with
+     automatic delta comparison against the `v7.2.1` baseline);
    - Remote Linux CI: **26/26 green** on `develop` (specifically verifying
      `jepsen-e2e`, `block-device-chaos`, `helm-cluster-pitr-kind-e2e`,
      `spotbugs-high`, `kernel-coverage-gate`).
