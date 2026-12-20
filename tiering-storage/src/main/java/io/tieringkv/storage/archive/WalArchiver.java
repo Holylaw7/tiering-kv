@@ -6,8 +6,10 @@ import io.tieringkv.storage.wal.WALReader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -38,6 +40,8 @@ public final class WalArchiver implements AutoCloseable {
     public static final long DEFAULT_POLL_INTERVAL_MILLIS = 5_000L;
     public static final long DEFAULT_ARCHIVE_TIMEOUT_SECONDS = 60L;
     private static final int STREAM_BUFFER_BYTES = 64 * 1024;
+    /** 存量库首次归档起步锚点（不以 .meta.json 结尾，避免干扰 PITR 段清单扫描，ADR-0403 B1-P1-5）。 */
+    private static final String BASELINE_ANCHOR_FILE = "baseline.json";
 
     public record ArchiveRunStats(
             int segmentsArchived,
@@ -291,10 +295,15 @@ public final class WalArchiver implements AutoCloseable {
         long[] watermarks = new long[shards];
         for (int shardId = 0; shardId < shards; shardId++) {
             String prefix = WalArchiveSegmentMeta.shardPrefix(shardId);
+            String baselineKey = prefix + BASELINE_ANCHOR_FILE;
             List<String> keys = store.listKeys(prefix);
-            long maxContiguous = 0L;
             List<Long> seqs = new ArrayList<>();
+            boolean hasBaselineKey = false;
             for (String key : keys) {
+                if (key.equals(baselineKey)) {
+                    hasBaselineKey = true;
+                    continue;
+                }
                 if (key.endsWith(WalArchiveSegmentMeta.META_SUFFIX)) {
                     String fileName = key.substring(prefix.length());
                     String num = fileName.substring(0, fileName.length() - WalArchiveSegmentMeta.META_SUFFIX.length());
@@ -304,9 +313,29 @@ public final class WalArchiver implements AutoCloseable {
                     }
                 }
             }
+            long anchorSeq = 1L;
+            if (hasBaselineKey) {
+                long parsed = readBaselineSequence(baselineKey);
+                if (parsed > 1L) {
+                    anchorSeq = parsed;
+                }
+            } else if (seqs.isEmpty()) {
+                // ADR-0403 B1-P1-5：存量库首次开启连续归档且远端为空时，以本地现存最小段号作为锚点起步，
+                // 避免旧段已被 checkpoint 裁剪导致 expectedSeq=1 误判缺口永久停摆；
+                // 远端非空且无锚点时严格保持 anchorSeq=1 兼容 v6.5.1 P1-06 缺口守卫契约。
+                long minLocal = wal.minLocalSegmentSequence(shardId);
+                if (minLocal > 1L) {
+                    anchorSeq = minLocal;
+                    writeBaselineSequence(baselineKey, anchorSeq);
+                }
+            }
             seqs.sort(Long::compareTo);
+            long maxContiguous = anchorSeq - 1L;
             for (Long seq : seqs) {
-                // v6.5.1 P1-06：严格从序列 1 起连续推进水位，缺失前序段时绝不跳跃推进
+                if (seq < anchorSeq) {
+                    continue;
+                }
+                // 严格从 anchorSeq 起连续推进水位，缺失前序段时绝不跳跃推进（P1-06）
                 if (seq == maxContiguous + 1L) {
                     maxContiguous = seq;
                 } else if (seq > maxContiguous + 1L) {
@@ -316,6 +345,51 @@ public final class WalArchiver implements AutoCloseable {
             watermarks[shardId] = maxContiguous;
         }
         return watermarks;
+    }
+
+    private long readBaselineSequence(String baselineKey) {
+        try (InputStream in = store.openObject(baselineKey)) {
+            byte[] raw = in.readAllBytes();
+            if (raw.length == 0) {
+                return 0L;
+            }
+            String text = new String(raw, StandardCharsets.UTF_8);
+            int idx = text.indexOf("\"baselineSequence\"");
+            if (idx < 0) {
+                return 0L;
+            }
+            int colon = text.indexOf(':', idx);
+            if (colon < 0) {
+                return 0L;
+            }
+            int start = colon + 1;
+            while (start < text.length() && !Character.isDigit(text.charAt(start))) {
+                start++;
+            }
+            int end = start;
+            while (end < text.length() && Character.isDigit(text.charAt(end))) {
+                end++;
+            }
+            return end > start ? Long.parseLong(text.substring(start, end)) : 0L;
+        } catch (Exception ex) {
+            log.warn("Failed to parse WAL archive baseline anchor {}: {}", baselineKey, ex.getMessage());
+            return 0L;
+        }
+    }
+
+    private void writeBaselineSequence(String baselineKey, long baselineSequence) throws IOException {
+        byte[] payload = ("{\"baselineSequence\":" + baselineSequence + "}\n").getBytes(StandardCharsets.UTF_8);
+        String sha256;
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            sha256 = HexFormat.of().formatHex(digest.digest(payload));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("JDK missing SHA-256", ex);
+        }
+        try (InputStream in = new ByteArrayInputStream(payload)) {
+            store.putObject(baselineKey, in, payload.length, sha256);
+        }
+        log.info("Initialized WAL archive baseline anchor {} at segment seq={}", baselineKey, baselineSequence);
     }
 
     /** 校验封闭 WAL 段全部记录 CRC32C 并计算精确有效长度（剥离预分配全零尾区）。 */

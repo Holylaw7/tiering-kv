@@ -5,13 +5,18 @@ import io.tieringkv.network.tcp.TieringKvServer;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.wal.WALManager;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.IOException;
 
 /**
- * 优雅停机（ADR-0034）：停 accept → 排空活跃请求 → WAL force + checkpoint →
- * 关闭服务。幂等。
+ * 优雅停机（ADR-0034 + ADR-0403 B1-P1-8）：停 accept → 排空活跃请求 → WAL force + checkpoint →
+ * 关闭服务与全部扩展资源。捕获 unchecked {@code WalWriteException} 且确保 {@code finally} 必释放全部资源。
  */
 public final class ShutdownManager implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(ShutdownManager.class);
 
     private final TieringKvServer server;
     private final MetricsRegistry metrics;
@@ -41,30 +46,43 @@ public final class ShutdownManager implements AutoCloseable {
         if (!shutdown.compareAndSet(false, true)) {
             return;
         }
-        metrics.stopAccepting();
-        server.stopAccepting();
-        long deadline = System.currentTimeMillis() + drainTimeoutMillis;
-        while (metrics.snapshot().activeRequests() > 0 && System.currentTimeMillis() < deadline) {
-            try {
-                Thread.sleep(10);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        server.shutdown();
         try {
-            wal.flushAndForce();
-            wal.checkpoint(memTable);
-        } catch (IOException e) {
-            // 停机路径不抛：尽力持久化
-        }
-        for (AutoCloseable resource : extraCloseables) {
-            if (resource != null) {
+            metrics.stopAccepting();
+            server.stopAccepting();
+            long deadline = System.currentTimeMillis() + drainTimeoutMillis;
+            while (metrics.snapshot().activeRequests() > 0 && System.currentTimeMillis() < deadline) {
                 try {
-                    resource.close();
-                } catch (Exception ignored) {
-                    // 停机路径逐个关闭后台组件（TieringController/ColdStorageEngine/Executor 等）
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            try {
+                server.shutdown();
+            } catch (RuntimeException e) {
+                log.warn("Server shutdown encountered error during graceful stop: {}", e.getMessage());
+            }
+            try {
+                wal.flushAndForce();
+                wal.checkpoint(memTable);
+            } catch (IOException | RuntimeException e) {
+                // ADR-0403 B1-P1-8：必须同时捕获 unchecked WalWriteException，绝不跳过后续资源关闭
+                log.warn("WAL flush/checkpoint failed during shutdown (continuing resource cleanup): {}",
+                        e.getMessage());
+            }
+        } finally {
+            for (AutoCloseable resource : extraCloseables) {
+                if (resource != null) {
+                    try {
+                        resource.close();
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError vme) {
+                            throw vme;
+                        }
+                        log.warn("Resource {} failed to close cleanly during shutdown: {}",
+                                resource.getClass().getSimpleName(), t.getMessage());
+                    }
                 }
             }
         }

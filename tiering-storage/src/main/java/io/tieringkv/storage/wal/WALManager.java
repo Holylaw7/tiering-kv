@@ -61,8 +61,8 @@ public final class WALManager implements AutoCloseable {
     /** 可选冷层持久化钩子（v7.2.1）：在采集安全低水位之后、写 checkpoint.bin 之前刷盘冷层 pending。 */
     private volatile IoAction beforeCheckpointHook;
     private final long[] archivedSequences;
-    /** 仅在 L2(checkpointLock) 内维护的各分片已落盘 checkpoint 段号下界，防并发旧快照回退覆盖新 checkpoint。 */
-    private final long[] committedCheckpointSequences;
+    /** 仅在 L2(checkpointLock) 内维护的各分片已落盘 checkpoint (sequence, offset) 二元组下界（ADR-0403 B1-P1-6）。 */
+    private final WALPosition[] committedCheckpointPositions;
     /** EVERY_SEC 的后台落盘器（TD-103）：逐分片独立刷盘，互不阻塞。 */
     private ScheduledExecutorService flusher;
 
@@ -70,7 +70,10 @@ public final class WALManager implements AutoCloseable {
         this.config = config;
         this.shardCount = config.shardCount();
         this.archivedSequences = new long[this.shardCount];
-        this.committedCheckpointSequences = new long[this.shardCount];
+        this.committedCheckpointPositions = new WALPosition[this.shardCount];
+        for (int i = 0; i < this.shardCount; i++) {
+            this.committedCheckpointPositions[i] = new WALPosition(0L, 0L);
+        }
         this.activeFsyncPolicy = config.fsyncPolicy();
         Files.createDirectories(config.directory());
         if (config.ioMode() == WALConfig.IoMode.IO_URING_DIRECT) {
@@ -535,6 +538,12 @@ public final class WALManager implements AutoCloseable {
         }
     }
 
+    /** 返回指定分片当前磁盘上现存最小段号（含已封口段与活跃段，ADR-0403 B1-P1-5）。 */
+    public long minLocalSegmentSequence(int shardId) throws IOException {
+        validateShardId(shardId);
+        return ensureShardsOpen()[shardId].minSegmentSequence();
+    }
+
     /** 返回指定分片当前严格早于活跃段号的全部已封口不可变段序号（升序）。 */
     public List<Long> listSealedSegments(int shardId) throws IOException {
         validateShardId(shardId);
@@ -751,9 +760,18 @@ public final class WALManager implements AutoCloseable {
         }
     }
 
+    private static boolean isStrictlyNewer(WALPosition a, WALPosition b) {
+        return a.sequence() > b.sequence()
+                || (a.sequence() == b.sequence() && a.offset() > b.offset());
+    }
+
+    private static WALPosition maxPosition(WALPosition a, WALPosition b) {
+        return isStrictlyNewer(a, b) ? a : b;
+    }
+
     /**
-     * 仅在未发生新 {@code CLEAR_ALL} 且磁盘上尚未落盘更新的 {@code checkpoint.bin} 时执行兼容同步，
-     * 防止并发物理快照收尾把 {@code walDir/checkpoint.bin} 回退覆盖到早于 {@code FlushManager} 的旧位点（v7.2.1）。
+     * 仅在未发生新 {@code CLEAR_ALL} 且磁盘上尚未落盘更新的 {@code (sequence, offset)} {@code checkpoint.bin}
+     * 时执行兼容同步，防止并发物理快照收尾把 {@code walDir/checkpoint.bin} 回退覆盖到较旧位点（v7.2.1 + ADR-0403 B1-P1-6）。
      */
     public boolean syncCompatCheckpointIfNotOlder(
             long expectedClearEpoch,
@@ -765,7 +783,7 @@ public final class WALManager implements AutoCloseable {
             }
             if (snapshotPositions != null && snapshotPositions.size() == shardCount) {
                 for (int i = 0; i < shardCount; i++) {
-                    if (committedCheckpointSequences[i] > snapshotPositions.get(i).sequence()) {
+                    if (isStrictlyNewer(committedCheckpointPositions[i], snapshotPositions.get(i))) {
                         return false;
                     }
                 }
@@ -773,8 +791,8 @@ public final class WALManager implements AutoCloseable {
             syncAction.run();
             if (snapshotPositions != null && snapshotPositions.size() == shardCount) {
                 for (int i = 0; i < shardCount; i++) {
-                    committedCheckpointSequences[i] = Math.max(
-                            committedCheckpointSequences[i], snapshotPositions.get(i).sequence());
+                    committedCheckpointPositions[i] = maxPosition(
+                            committedCheckpointPositions[i], snapshotPositions.get(i));
                 }
             }
             return true;
@@ -801,9 +819,9 @@ public final class WALManager implements AutoCloseable {
             }
             int deleted = 0;
             for (int i = 0; i < current.length; i++) {
-                long seq = committedPositions.get(i).sequence();
-                if (committedCheckpointSequences[i] >= seq) {
-                    deleted += current[i].pruneSegmentsBefore(seq);
+                WALPosition pos = committedPositions.get(i);
+                if (!isStrictlyNewer(pos, committedCheckpointPositions[i])) {
+                    deleted += current[i].pruneSegmentsBefore(pos.sequence());
                 }
             }
             return deleted;
@@ -942,8 +960,8 @@ public final class WALManager implements AutoCloseable {
             List<WALPosition> postPos = commit.postPositions();
             for (int i = 0; i < current.length && i < clearSeqs.length; i++) {
                 if (i < postPos.size()) {
-                    committedCheckpointSequences[i] = Math.max(
-                            committedCheckpointSequences[i], postPos.get(i).sequence());
+                    committedCheckpointPositions[i] = maxPosition(
+                            committedCheckpointPositions[i], postPos.get(i));
                 }
                 current[i].pruneSegmentsBefore(clearSeqs[i]);
             }
@@ -1007,21 +1025,25 @@ public final class WALManager implements AutoCloseable {
     /**
      * 从 v1 或 v2 Checkpoint 位点向量并行恢复全部 WAL 分片：
      * 恢复前安全关闭活跃句柄以支持无冲突截断/迁移/重分片，恢复后重开分片句柄；
-     * 若发生了旧版升级或重分片，自动执行一次新布局全量 Checkpoint 固化状态。
+     * 若发生了旧版升级或重分片（ADR-0403 B1-P1-3），严格采用两阶段 Checkpoint-Before-Archive：
+     * 先原子落盘新布局 {@code checkpoint.bin}，确认成功后再搬迁旧日志/旧分片目录并写新 {@code META}。
      */
     public RecoveryManager.RecoveryStats recoverFrom(
             MemTable memTable, CheckpointManager.Checkpoint checkpoint) throws IOException {
-        boolean migratedOrResharded;
         RecoveryManager.RecoveryStats stats;
         synchronized (shardsLifecycleLock) {
-            migratedOrResharded = hasPendingMigrationOrReshard();
+            boolean migratedOrResharded = hasPendingMigrationOrReshard();
             closeShardsLocked();
+            ShardedRecoveryManager.PendingMigrationArchive pendingArchive = null;
             if (shardCount == 1 && ShardedRecoveryManager.listShardDirectories(config.directory()).isEmpty()) {
                 long seq = checkpoint == null ? 0L : checkpoint.segmentSequence();
                 long off = checkpoint == null ? 0L : checkpoint.offset();
                 stats = new RecoveryManager(config).recoverFrom(memTable, seq, off);
             } else {
-                stats = new ShardedRecoveryManager(config).recoverFrom(memTable, checkpoint);
+                ShardedRecoveryManager.DeferredRecoveryResult deferred =
+                        new ShardedRecoveryManager(config).recoverFromDeferred(memTable, checkpoint);
+                stats = deferred.stats();
+                pendingArchive = deferred.pendingArchive();
             }
             long recoveredCommitted = stats.committedClearEpoch();
             long recoveredMaxObserved = stats.maxObservedClearEpoch();
@@ -1040,12 +1062,54 @@ public final class WALManager implements AutoCloseable {
                     // 只读文件系统恢复演练下容忍元文件跳过
                 }
             }
+            if (migratedOrResharded && pendingArchive != null) {
+                // Phase 1 提交点：在移动旧 WAL 或覆写 META 之前，先原子持久化新布局 checkpoint.bin
+                if (!pendingArchive.checkpointAlreadyCommitted() && memTable != null) {
+                    writeMigrationCommitCheckpoint(memTable);
+                }
+                // Phase 2 收尾：checkpoint.bin 已安全落盘，现在归档旧日志/旧目录并写入新 META
+                pendingArchive.commitArchiveAndMeta();
+            } else if (checkpoint != null && checkpoint.shardPositions() != null
+                    && checkpoint.shardPositions().size() == shardCount) {
+                synchronized (checkpointLock) {
+                    for (int i = 0; i < shardCount; i++) {
+                        committedCheckpointPositions[i] = maxPosition(
+                                committedCheckpointPositions[i], checkpoint.shardPositions().get(i));
+                    }
+                }
+            }
             openShardsLocked();
         }
-        if (migratedOrResharded && memTable != null) {
-            checkpoint(memTable);
-        }
         return stats;
+    }
+
+    /** 两阶段升级/重分片提交点：执行前置钩子并将完整 MemTable 写入新 shardCount 的初始位点 checkpoint.bin。 */
+    private void writeMigrationCommitCheckpoint(MemTable memTable) throws IOException {
+        synchronized (checkpointLock) {
+            IoAction hook = this.beforeCheckpointHook;
+            if (hook != null) {
+                hook.run();
+            }
+            List<KeyValueEntry> entries = new ArrayList<>();
+            try (var iterator = memTable.iterator()) {
+                while (iterator.hasNext()) {
+                    entries.add(iterator.next());
+                }
+            }
+            List<WALPosition> initialPositions = new ArrayList<>(shardCount);
+            for (int i = 0; i < shardCount; i++) {
+                initialPositions.add(new WALPosition(1L, 0L));
+            }
+            if (shardCount == 1) {
+                CheckpointManager.write(config.directory(), initialPositions.get(0), entries);
+            } else {
+                CheckpointManager.writeSharded(config.directory(), initialPositions, entries);
+            }
+            for (int i = 0; i < shardCount; i++) {
+                committedCheckpointPositions[i] = maxPosition(
+                        committedCheckpointPositions[i], initialPositions.get(i));
+            }
+        }
     }
 
     /**
@@ -1084,9 +1148,9 @@ public final class WALManager implements AutoCloseable {
                 ShardedRecoveryManager.writeMeta(config.directory(), shardCount);
             }
             for (int i = 0; i < current.length; i++) {
-                long keepFromSeq = safePositions.get(i).sequence();
-                committedCheckpointSequences[i] = Math.max(committedCheckpointSequences[i], keepFromSeq);
-                current[i].pruneSegmentsBefore(keepFromSeq);
+                WALPosition safePos = safePositions.get(i);
+                committedCheckpointPositions[i] = maxPosition(committedCheckpointPositions[i], safePos);
+                current[i].pruneSegmentsBefore(safePos.sequence());
             }
         }
     }

@@ -1077,6 +1077,35 @@ final class WALShard implements AutoCloseable {
         return segments.segmentPath(sequence);
     }
 
+    /** 返回当前分片磁盘上现存最小段号（含已封口段与活跃段；供 WalArchiver 存量起步锚点使用，ADR-0403 B1-P1-5）。 */
+    long minSegmentSequence() throws IOException {
+        ioLock.lock();
+        try {
+            shardLock.lock();
+            try {
+                if (closed) {
+                    return 1L;
+                }
+                long activeSeq = writer.currentSequence();
+                List<Long> all = segments.listSegments();
+                if (all.isEmpty()) {
+                    return Math.max(1L, activeSeq);
+                }
+                long min = activeSeq;
+                for (Long seq : all) {
+                    if (seq < min) {
+                        min = seq;
+                    }
+                }
+                return Math.max(1L, min);
+            } finally {
+                shardLock.unlock();
+            }
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
     /** 列举当前严格早于物理活跃段序号的全部已封口不可变段序号（升序，持 L5a 防与 rotate 竞态）。 */
     List<Long> listSealedSegmentSequences() throws IOException {
         ioLock.lock();
@@ -1166,8 +1195,13 @@ final class WALShard implements AutoCloseable {
     }
 
     /**
-     * 在线 Checkpoint 安全低水位（非写屏障路径，持 {@code L2}）：
-     * 先按 FIFO 将所有暂存记录落入磁盘文件（保证位点不超过文件真实长度），再返回在途未 apply 写的最小起始位点。
+     * 在线 Checkpoint 安全低水位（非写屏障路径，持 {@code L2}，ADR-0403 B1-P1-2）：
+     * <ol>
+     *   <li>短持 {@code L5b} 摘离 {@code stageBuffer} 到 FIFO 队列后立即释放 {@code L5b}（不阻塞切面后热写）；</li>
+     *   <li>仅持 {@code L5a(ioLock)} 排空全部待落盘缓冲并强制 {@code writer.force()}，保证 {@code checkpoint.bin}
+     *       记录的偏移 100% 已 {@code fdatasync} 落盘；</li>
+     *   <li>短持 {@code L5b} 返回在途未 apply 写的最小起始位点（严格 {@code <= (flushedSeq, flushedOff)}）。</li>
+     * </ol>
      */
     WALManager.WALPosition safeCheckpointPosition() {
         ioLock.lock();
@@ -1175,12 +1209,21 @@ final class WALShard implements AutoCloseable {
             shardLock.lock();
             try {
                 if (!closed) {
-                    try {
-                        drainAllPendingAndStageHoldingBothLocks(true);
-                    } catch (IOException e) {
-                        throw new WalWriteException("WAL checkpoint stage flush failed", e);
-                    }
+                    detachStageBufferLocked(false);
                 }
+            } finally {
+                shardLock.unlock();
+            }
+            if (!closed) {
+                try {
+                    drainPendingFlushesUnderIoLock();
+                    writer.force();
+                } catch (IOException e) {
+                    throw new WalWriteException("WAL checkpoint force failed", e);
+                }
+            }
+            shardLock.lock();
+            try {
                 long curSeq = writer.currentSequence();
                 long curOff = writer.currentSize();
                 return inFlight.lowWatermark(curSeq, curOff);
