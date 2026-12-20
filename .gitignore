@@ -67,3 +67,6 @@ docs/thesis/**
 *开题报告*.pdf
 *任务书*.pdf
 *毕业论文*.pdf
+
+# Local cloud test targets (never commit)
+.env.cloud-test.local

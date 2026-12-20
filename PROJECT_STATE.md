@@ -3,24 +3,24 @@
 > 本文档为全仓唯一的动态状态事实表（工具无关，受 `scripts/version-check.sh` 自动校验）。
 > 变更流程与权限边界见 [CONTRIBUTING.md](CONTRIBUTING.md)；AI 执行规程见 `.agents/skills/`。
 
-## 1. 版本与分支基线
+## 1. 版本、分支与定位基线
 
 | 项 | 当前状态 |
 | :--- | :--- |
 | **当前正式版本** | **`v7.2.1`**（`7.2.1`，发布于 2026-12-15；详见 [v7.2.1-release-notes.md](docs/release/v7.2.1-release-notes.md)） |
+| **产品定位** | 轻量级低内存冷热分层 KV（`1C1G / 1C2G / 2C4G / 512Mi–1Gi Pod` 稳扛 `5–10×` 冷数据） |
 | **活跃分支** | `main`（生产发布）、`develop`（日常集成）、`release/6.9`（JDK 21 长期维护分支） |
 | **运行时与核心底座** | **JDK 25 LTS**（`maven.compiler.release=25`）· **Spring Boot 4.2.0**（Spring Framework 7.1.0 / Jackson 3.1.8）· **Netty 4.1.137.Final**（`io_uring 0.0.26.Final`）· **fabric8 6.13.4** |
 | **最新 ADR 编号** | **`ADR-0402`**（下一顺延编号：`ADR-0403`，目录 [docs/adr/](docs/adr/)） |
 | **兼容与依赖红线** | `tiering-storage` 零新增重型第三方依赖；100% 向前兼容 v1/v2 SSTable、`TKCL v1`、`txn-meta.log` v1/v2、`TKVS v2` 与 S3 PITR |
 
-## 2. 最近验证与门禁状态
+## 2. 最近验证与云端长稳基线
 
 - **远端 Linux CI（`develop`）**：**26/26 全绿**（`build` 1/1、`test` 16/16 含 `kernel-coverage-gate` / `spotbugs-high` / `security-scan` Trivy 0-CVE 零例外 / `multiarch-build-check`、`transaction-e2e` 9/9 含 `jepsen-e2e` / `block-device-chaos` / `helm-cluster-pitr-kind-e2e`）。
 - **正式发布门禁（`v7.2.1` `release.yml`）**：**5/5 全绿**（Benchmark + Trivy 零例外 + 4 套 `linux/amd64, linux/arm64` GHCR 镜像 + `oci://ghcr.io/holylaw7/charts/tiering-kv:7.2.1` + CycloneDX 1.5 SBOM）。
 - **本地内核回归**：4 核心模块（`protocol/storage/server/cluster`）**`10,859` 项非基准单测 0 失败**、`SpotBugs High = 0`、`JaCoCo 4/4` 达标。
-- **低配慢盘 Linux VPS 长稳态浸泡（`scripts/vps-soak-test.sh`）**：
-  - `v7.2.0` 38 分钟实盘巡检暴露单机 `WALManager.checkpoint()` 未裁剪旧封闭段隐患，已由 **`v7.2.1`** 根治（含 `cold.flushPending()` 持久边界、`ADR-0377` 归档守卫与并发快照 `WalSegmentPin`）；
-  - `v7.2.1` 新一轮 **24h 浸泡进行中**：运行 `15.5m` 抽检达 `14.15M ops`、`0` 错误、`0` 损坏、`P99 = 1.45–3.13 ms`、`jvm_direct_bytes` 稳定 `26.7 MiB`，滚至 `000091.log` 后分片仅留 2 段、总 WAL 收敛至 `~106 MiB`（`df` 稳态 8%）。
+- **4 轮云端长稳压测全部 `SOAK_TEST_PASSED`**（合计 74h、54.58 亿 ops、46 次 `kill -9`，0 errors / 0 corruptions / 0 堆外泄漏；归档于 [docs/benchmark/v7.2.1/](docs/benchmark/v7.2.1/) 报告 `01`–`14`）：2C4G 云 HDD 24h (`1.28B ops`, `14.8K/s`, `direct 26 MiB`) & 24h `kill -9` (`1.15B ops`, `46/46 CRASH_VERIFY OK`)；4C8G ESSD 2h (`325M`, `45.1K/s`, `P99 0.34–0.68ms`) & 24h 500k (`2.70B`, `31.3K/s`, 静态 20 MB/s 限速阻塞 `51.18%` 触发 `300ms` stall 与 `3,802 MiB` 尖刺)。
+- **核心诊断、对标与故障/安全 POC 基线（`03`–`14`）**：ZGC 默认底噪 `~690 MiB` 致 `1C1G` 在 `cold=363 MiB` 撞页缓存悬崖（`-94%` / P99 `150×`），`MALLOC_ARENA_MAX=2 + G1GC` 降至 `326 MiB`（空载 `103 MiB`）；`817 MiB` 冷启动 `9.36s / 1,738 MiB`；`fsync=ALWAYS` ESSD `14.5K/s`；`2C2G` 300MiB 90/10+扫描反超 Kvrocks（`4,007 vs 3,817 ops/s`，P99 `10.02 vs 11.17ms`，`Pss_Anon 255 vs 256.1 MiB`），JSON LZ4 `4.62×` 省盘 `74.9%`，冷层红队 `21/21 PASS`；`WAF 4.22×`、90% 删滞留 `50.7 MiB`、SST 位翻转 Fail-Stop、WAL 尾截断无损、`VirtualThreadPinned=0`、`MULTI/EXEC` 零死锁、`SIGTERM 100.2ms` 零丢数、二进制安全 `27/27`；已复现 16 慢消费者 3s RSS `+753 MiB`、`HELLO 3`/`SUBSCRIBE` 协议 Bug、`ACL`/`BLPOP`/`MGET`/`SETRANGE` 安全 POC、`SET NX PX`/`SELECT 0`/`ZSCAN` 缺口与 `ENOSPC` 缺日志。
 
 ## 3. 核心性能水位（`v7.2.x` 同机 WSL2 `ext4` 3 轮中位）
 
@@ -30,10 +30,17 @@
 | 单机冷读 `SA_COLD_GET_ZIPF (c=64, P=8)` | **`3.44M ops/s`** | P50 `0.090 ms`，冷层分配 `-99.8%`/op，冷盘 `-87.4%` | [wave11c](docs/benchmark/v7.2.0-wave11c-report.md) |
 | 集群读 `CL_GET (c=64, P=8)` | **`344.7K–462.8K ops/s`** | P99 `-75.7%`，网关分配 `-73.6%`，二进制安全 `TXN_GET` | [wave11a](docs/benchmark/v7.2.0-wave11a-report.md) |
 | 集群写 `CL_MSET_2PC` / `CL_SET_1R` | **`4.51K` (`c=16`) / `25.3K` (`c=64`)** | 物理清零预分配 WAL，三节点 `fdatasync` `-59.5%~-69.1%` | [wave11b](docs/benchmark/v7.2.0-wave11b-report.md) |
-| 后台限速 Compaction 期前台冷读 P99 | **`0.006 ms`**（`20 MB/s` 误差 `-3.1%`） | 3 阶段无锁合并，较旧持锁 `66.0 ms` 降 **`-99.99%`** | [wave11d](docs/benchmark/v7.2.0-wave11d-report.md) |
+| 后台限速 Compaction 期前台冷读 P99 | **`0.006 ms`**（`20 MB/s` 误差 `-3.1%`） | 3 阶段无锁合并，较旧持锁 `66.0 ms` 降 `-99.99%` | [wave11d](docs/benchmark/v7.2.0-wave11d-report.md) |
 
-## 4. 未闭环风险与下一阶段聚焦
+## 4. 七阶段 + 创新路线排期与双云门禁
 
-- **待收口验证**：收集 `v7.2.1` 低配慢盘 Linux VPS 完整 **24h 浸泡终验报告**（确认长周期 RSS、堆外内存、WAL 与冷盘稳态零漂移，以及重启一致性复核）。
-- **持续工程质量**：按 `wave-adr-kickoff` 对存储状态机、冷热降级、WAL/快照恢复、事务路由与协议解析优先补充「随机操作序列 vs 内存参考模型 / 真 Redis」差分属性测试（Differential / Property-Based Testing）。
-- **下阶段演进边界（待 ADR 评审拍板）**：单机与当前集群架构性能已接近物理下限，下一代大演进方向（如 `v8.0` Multi-Raft 自动 Split/Merge/PD 调度）在人工审批新 ADR 前保持冻结，不做无依据预先重构。
+- **`Stage 1 (v7.2.2 / ADR-0403)`**：Batch 1 单机持久化与冷热并发不变量
+- **`Stage 2 (v7.2.3)`**：Batch 2 抗 OOM 背压、协议/框架兼容与安全边界
+- **`Stage 3 (v7.3.0 公开发布线)`**：`pread` + 有界 BlockCache + 早期/墓碑占比 L0 Compaction + 自适应限速 + `--profile=compact`（`MALLOC_ARENA_MAX=2 + G1GC`）
+- **`Innovation A`**：Route 3（零配置 cgroup Autopilot）+ Route 2（S3-FIFO 驱逐）
+- **`Innovation B`**：Route 4（AI Agent / LLM 记忆 drop-in 适配）
+- **`Stage 4 (v7.4.0)`**：Batch 3 Multi-Raft / 2PC / RPC 加固
+- **`Stage 5 (v7.5.0)`**：分布式混沌线性一致性与 1PC / Async Commit / LeaseRead / Pipeline
+- **`Stage 6 (v8.0)`**：深度 Leveled Compaction + Blob/KV 分离 + S3 归档 + Route 1
+- **`Stage 7 (v9.0)`**：动态拓扑生产接线
+- **双云自动化门禁**：常规单测在本地 WSL2 运行；每个 Batch / Wave 完成本地 CI 准备合入 `develop` 前，若存在 `.env.cloud-test.local`，必须跑通 `./scripts/cloud-gate.sh --quick` 全绿才允许宣告完成（缺失该文件时安全跳过 `exit 0`，零影响开源用户与 GitHub CI）；发版 / 性能波次加跑 `./scripts/cloud-gate.sh --bench`（约 10 分钟云端跑分套件，自动对照 `v7.2.1` 基线标涨跌）。
