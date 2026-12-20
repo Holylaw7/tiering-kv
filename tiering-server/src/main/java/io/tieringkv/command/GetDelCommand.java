@@ -6,6 +6,7 @@ import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.AtomicStringOps;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.types.TypedValueCodec;
 
 import java.util.List;
 
@@ -31,6 +32,6 @@ public final class GetDelCommand implements Command {
             storage.delete(args.get(0));
         }
         return old == null ? RespNull.BULK_STRING
-                : new RespBulkString(old);
+                : new RespBulkString(TypedValueCodec.decodeString(old));
     }
 }

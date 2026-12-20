@@ -23,7 +23,6 @@ import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.io.IOStatistics;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.memory.MemoryManager;
-import io.tieringkv.storage.types.MultiModelCodec;
 import io.tieringkv.storage.tiering.TieringController;
 import io.tieringkv.storage.tiering.TieringStorageEngine;
 import io.tieringkv.storage.tiering.WatermarkManager;
@@ -173,9 +172,10 @@ class ProductionChainAtomicOpsTest {
     @Test
     void vectorSyncStillWorksThroughAtomicChain() throws Exception {
         try (Fixture fixture = newFixture()) {
-            byte[] vector = vectorValue(1.0f, 2.0f, 3.0f);
+            // ADR-0403 B1-P0-4：用户 SET 严格隔离为 String 命名空间，合法向量写入走 VECTOR.SET 经生产链同步索引
             assertOk(fixture.engine().execute(
-                    new RespCommand("set", List.of(bytes("vec"), vector))));
+                    new RespCommand("vector.set", List.of(
+                            bytes("vec"), bytes("3"), bytes("1.0"), bytes("2.0"), bytes("3.0")))));
             assertThat(fixture.vectorStore().size()).isEqualTo(1);
             fixture.engine().execute(
                     new RespCommand("del", List.of(bytes("vec"))));
@@ -226,12 +226,10 @@ class ProductionChainAtomicOpsTest {
         StorageEngine syncStorage = new VectorIndexSyncStorageEngine(
                 storage, vectorStore);
         CommandEngine engine = new CommandEngine(
-                CommandRegistry.createDefault(), syncStorage);
+                CommandRegistry.createDefaultWithVector(
+                        () -> "# Server\r\nno metrics\r\n", java.util.Map.of(), vectorStore),
+                syncStorage);
         return new Fixture(engine, vectorStore, wal, cold, tiering);
-    }
-
-    private static byte[] vectorValue(float... components) {
-        return MultiModelCodec.encodeVector(components);
     }
 
     private static void assertOk(RespValue value) {

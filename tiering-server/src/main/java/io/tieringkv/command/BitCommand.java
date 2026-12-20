@@ -81,10 +81,13 @@ public final class BitCommand implements Command {
                         != ValueType.STRING) {
                     throw TypeSupport.wrongTypeException();
                 }
+                byte[] decoded = current == null
+                        ? null
+                        : TypedValueCodec.decodeString(current);
                 int needed = (int) byteIndex + 1;
-                byte[] result = current == null ? new byte[needed]
-                        : Arrays.copyOf(current, Math.max(
-                        current.length, needed));
+                byte[] result = decoded == null ? new byte[needed]
+                        : Arrays.copyOf(decoded, Math.max(
+                        decoded.length, needed));
                 int mask = 1 << bitPos;
                 oldBitHolder[0] = (byte) ((result[(int) byteIndex]
                         >> bitPos) & 1);
@@ -93,7 +96,7 @@ public final class BitCommand implements Command {
                 } else {
                     result[(int) byteIndex] &= ~mask;
                 }
-                return result;
+                return TypedValueCodec.encodeString(result);
             });
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
@@ -309,7 +312,7 @@ public final class BitCommand implements Command {
                 }
                 result[i] = (byte) acc;
             }
-            storage.put(args.get(1), result);
+            storage.put(args.get(1), TypedValueCodec.encodeString(result));
             return new RespInteger(length);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
@@ -319,11 +322,13 @@ public final class BitCommand implements Command {
     private static byte[] stringValue(StorageEngine storage,
                                       byte[] key) {
         byte[] value = storage.get(key);
-        if (value != null && TypedValueCodec.typeOf(value)
-                != ValueType.STRING) {
+        if (value == null) {
+            return null;
+        }
+        if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
             throw TypeSupport.wrongTypeException();
         }
-        return value;
+        return TypedValueCodec.decodeString(value);
     }
 
     private static long normalizeIndex(long index, long length) {

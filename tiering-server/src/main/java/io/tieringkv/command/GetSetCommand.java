@@ -32,13 +32,14 @@ public final class GetSetCommand implements Command {
             return TypeSupport.wrongType();
         }
         byte[] old;
+        byte[] encoded = TypedValueCodec.encodeString(args.get(1));
         if (storage instanceof AtomicStringOps atomic) {
-            old = atomic.getSet(args.get(0), args.get(1));
+            old = atomic.getSet(args.get(0), encoded);
         } else {
             old = storage.get(args.get(0));
-            storage.put(args.get(0), args.get(1));
+            storage.put(args.get(0), encoded);
         }
         return old == null ? RespNull.BULK_STRING
-                : new RespBulkString(old);
+                : new RespBulkString(TypedValueCodec.decodeString(old));
     }
 }

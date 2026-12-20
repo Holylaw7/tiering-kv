@@ -7,6 +7,8 @@ import io.tieringkv.storage.types.ValueType;
 import io.tieringkv.storage.wal.WALStorageEngine;
 import io.tieringkv.vector.Embedding;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.util.function.UnaryOperator;
@@ -22,6 +24,8 @@ import java.util.function.UnaryOperator;
  * 保证与真一致快照切面的原子对齐。
  */
 public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator {
+
+    private static final Logger log = LoggerFactory.getLogger(VectorIndexSyncStorageEngine.class);
 
     private final VectorIndexStore vectorStore;
     private final VectorWriteMetrics metrics;
@@ -310,9 +314,17 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
 
     private void indexIfVector(byte[] key, byte[] value) {
         if (isVector(value)) {
+            float[] decoded;
+            try {
+                decoded = MultiModelCodec.decodeVector(value);
+            } catch (IllegalArgumentException e) {
+                log.warn("Skipping invalid VECTOR payload during index sync: key={} reason={}",
+                        new String(key, StandardCharsets.UTF_8), e.getMessage());
+                return;
+            }
             vectorStore.put(new Embedding(
                     new String(key, StandardCharsets.UTF_8),
-                    MultiModelCodec.decodeVector(value)));
+                    decoded));
             if (metrics != null) {
                 metrics.recordVectorWrite();
             }
@@ -343,10 +355,15 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
             while (iterator.hasNext()) {
                 io.tieringkv.storage.memory.KeyValueEntry entry = iterator.next();
                 if (isVector(entry.value())) {
-                    vectorStore.put(new Embedding(
-                            new String(entry.key(), StandardCharsets.UTF_8),
-                            MultiModelCodec.decodeVector(entry.value())));
-                    count++;
+                    try {
+                        vectorStore.put(new Embedding(
+                                new String(entry.key(), StandardCharsets.UTF_8),
+                                MultiModelCodec.decodeVector(entry.value())));
+                        count++;
+                    } catch (IllegalArgumentException e) {
+                        log.warn("Skipping invalid VECTOR payload during rehydrate: key={} reason={}",
+                                new String(entry.key(), StandardCharsets.UTF_8), e.getMessage());
+                    }
                 }
             }
         }

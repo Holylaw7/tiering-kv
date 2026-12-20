@@ -25,17 +25,18 @@ public final class GetRangeCommand implements Command {
             return RespError.wrongArity(name());
         }
         try {
-            byte[] value = storage.get(args.get(0));
-            if (value != null
-                    && TypedValueCodec.typeOf(value)
+            byte[] raw = storage.get(args.get(0));
+            if (raw != null
+                    && TypedValueCodec.typeOf(raw)
                     != ValueType.STRING) {
                 return TypeSupport.wrongType();
             }
             long start = CommandUtil.parseLong(args.get(1));
             long end = CommandUtil.parseLong(args.get(2));
-            if (value == null) {
+            if (raw == null) {
                 return new RespBulkString(new byte[0]);
             }
+            byte[] value = TypedValueCodec.decodeString(raw);
             int len = value.length;
             long from = start < 0 ? len + start : start;
             long to = end < 0 ? len + end : end;

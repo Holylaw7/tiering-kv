@@ -6,6 +6,7 @@ import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.memory.BatchWriteRequest;
 import io.tieringkv.storage.memory.Mutation;
+import io.tieringkv.storage.types.TypedValueCodec;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -27,7 +28,7 @@ public final class MsetCommand implements Command {
         List<Mutation> mutations = new ArrayList<>(args.size() / 2);
         for (int i = 0; i < args.size(); i += 2) {
             mutations.add(Mutation.put(args.get(i),
-                    args.get(i + 1), StorageEngine.NO_TTL));
+                    TypedValueCodec.encodeString(args.get(i + 1)), StorageEngine.NO_TTL));
         }
         storage.applyBatch(new BatchWriteRequest(mutations));
         return new RespSimpleString("OK");

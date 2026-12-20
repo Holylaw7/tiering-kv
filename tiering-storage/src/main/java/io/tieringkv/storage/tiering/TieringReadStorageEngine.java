@@ -11,6 +11,11 @@ import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.wal.WALStorageEngine;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
+
 /**
  * 分层读路径装饰器（TD-086）：补齐"迁移后可读"。
  *
@@ -343,38 +348,17 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         return new UnionStorageIterator(delegate.iterator(), cold.iterator(), delegate::hasTombstone);
     }
 
-    // ---------- 原子写：冷层键先 copy-up 再执行（TD-086 S3） ----------
+    // ---------- 原子写：冷层键单 L3 锁内直接计算并单 WAL 落盘（ADR-0403 B1-P1-7） ----------
 
-    /** 保留冷层原 TTL 的哨兵值。 */
-    private static final long KEEP_TTL = Long.MIN_VALUE;
-
-    /**
-     * 把冷层条目的当前状态搬回热层，然后清掉冷层副本（Wave 3C K1 加固）：
-     *
-     * <p>有底层 WAL 时在 {@code wal.withKeyLock(key)}（L3）内执行，与 {@code clear()} 严格互斥，
-     * 同时双重校验 {@code cold.clearEpoch()}，彻底杜绝并发 {@code clear()} 导致的旧冷键幽灵回写；
-     * 先写热层（可能触发背压异常），成功后再删冷层，避免中途失败导致数据丢失。
-     *
-     * @return 是否发生了回填
-     */
-    private boolean copyUp(byte[] key, long ttlOverride) {
+    private <R> R withKeyLockIfWal(byte[] key, Supplier<R> action) {
         if (walStorage != null) {
             ensureWritableBeforeLock(key);
-            return walStorage.walManager().withKeyLock(key, () -> copyUpGuarded(key, ttlOverride));
+            return walStorage.walManager().withKeyLock(key, action);
         }
-        return copyUpGuarded(key, ttlOverride);
+        return action.get();
     }
 
-    private boolean copyUpGuarded(byte[] key, long ttlOverride) {
-        if (delegate.get(key) != null || delegate.hasTombstone(key)) {
-            return false;
-        }
-        long epochBefore = cold.clearEpoch();
-        KeyValueEntry entry = cold.entry(key);
-        if (entry == null || cold.clearEpoch() != epochBefore) {
-            return false;
-        }
-        long ttl = ttlOverride == KEEP_TTL ? remainingTtl(entry) : ttlOverride;
+    private void putWithColdDelete(byte[] key, byte[] value, long ttl, long epochBefore) {
         if (walStorage != null) {
             walStorage.runWithPostApplyHook(
                     () -> {
@@ -382,14 +366,47 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
                             cold.delete(key);
                         }
                     },
-                    () -> delegate.put(key, entry.value(), ttl));
+                    () -> delegate.put(key, value, ttl));
         } else {
-            delegate.put(key, entry.value(), ttl);
+            delegate.put(key, value, ttl);
             if (cold.clearEpoch() == epochBefore) {
                 cold.delete(key);
             }
         }
-        return true;
+    }
+
+    private void deleteWithColdDelete(byte[] key, long epochBefore) {
+        if (walStorage != null) {
+            walStorage.deleteWithPostApplyHook(
+                    () -> {
+                        if (cold.clearEpoch() == epochBefore) {
+                            cold.delete(key);
+                        }
+                    },
+                    () -> delegate.delete(key));
+        } else {
+            delegate.delete(key);
+            if (cold.clearEpoch() == epochBefore) {
+                cold.delete(key);
+            }
+        }
+    }
+
+    private <R> R runHotAtomicWithColdDelete(byte[] key, Supplier<R> action) {
+        if (!cold.hasColdData()) {
+            return action.get();
+        }
+        Runnable coldDel = () -> {
+            if (cold.hasColdData() && cold.entry(key) != null) {
+                cold.delete(key);
+            }
+        };
+        if (walStorage != null) {
+            return walStorage.runWithPostApplyHook(coldDel, action);
+        }
+        R res = action.get();
+        coldDel.run();
+        return res;
     }
 
     private static long remainingTtl(KeyValueEntry entry) {
@@ -402,87 +419,150 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public long increment(byte[] key, long delta) {
-        copyUp(key, KEEP_TTL);
-        return atomic().increment(key, delta);
+        return withKeyLockIfWal(key, () -> {
+            if (delegate.get(key) != null) {
+                return runHotAtomicWithColdDelete(key, () -> atomic().increment(key, delta));
+            }
+            if (delegate.hasTombstone(key)) {
+                return atomic().increment(key, delta);
+            }
+            long epochBefore = cold.clearEpoch();
+            KeyValueEntry entry = cold.entry(key);
+            if (entry == null || cold.clearEpoch() != epochBefore) {
+                return atomic().increment(key, delta);
+            }
+            long base = Long.parseLong(new String(entry.value(), StandardCharsets.UTF_8));
+            long next = Math.addExact(base, delta);
+            byte[] nextBytes = Long.toString(next).getBytes(StandardCharsets.UTF_8);
+            putWithColdDelete(key, nextBytes, remainingTtl(entry), epochBefore);
+            return next;
+        });
     }
 
     @Override
     public int append(byte[] key, byte[] value) {
-        copyUp(key, KEEP_TTL);
-        return atomic().append(key, value);
+        if (value == null) {
+            throw new IllegalArgumentException("null value");
+        }
+        return withKeyLockIfWal(key, () -> {
+            if (delegate.get(key) != null) {
+                return runHotAtomicWithColdDelete(key, () -> atomic().append(key, value));
+            }
+            if (delegate.hasTombstone(key)) {
+                return atomic().append(key, value);
+            }
+            long epochBefore = cold.clearEpoch();
+            KeyValueEntry entry = cold.entry(key);
+            if (entry == null || cold.clearEpoch() != epochBefore) {
+                return atomic().append(key, value);
+            }
+            byte[] base = entry.value();
+            byte[] merged = Arrays.copyOf(base, base.length + value.length);
+            System.arraycopy(value, 0, merged, base.length, value.length);
+            putWithColdDelete(key, merged, remainingTtl(entry), epochBefore);
+            return merged.length;
+        });
     }
 
     @Override
     public byte[] getSet(byte[] key, byte[] value) {
-        byte[] old = (delegate.get(key) == null && !delegate.hasTombstone(key))
-                ? cold.get(key) : null;
-        copyUp(key, KEEP_TTL);
-        byte[] hotOld = atomic().getSet(key, value);
-        return hotOld != null ? hotOld : old;
+        return withKeyLockIfWal(key, () -> {
+            if (delegate.get(key) != null) {
+                return runHotAtomicWithColdDelete(key, () -> atomic().getSet(key, value));
+            }
+            if (delegate.hasTombstone(key)) {
+                return atomic().getSet(key, value);
+            }
+            long epochBefore = cold.clearEpoch();
+            KeyValueEntry entry = cold.entry(key);
+            if (entry == null || cold.clearEpoch() != epochBefore) {
+                return atomic().getSet(key, value);
+            }
+            putWithColdDelete(key, value, NO_TTL, epochBefore);
+            return entry.value();
+        });
     }
 
     @Override
     public byte[] getAndSetPreservingTtl(byte[] key, byte[] value) {
-        byte[] old = (delegate.get(key) == null && !delegate.hasTombstone(key))
-                ? cold.get(key) : null;
-        copyUp(key, KEEP_TTL);
-        byte[] hotOld = atomic().getAndSetPreservingTtl(key, value);
-        return hotOld != null ? hotOld : old;
+        return withKeyLockIfWal(key, () -> {
+            if (delegate.get(key) != null) {
+                return runHotAtomicWithColdDelete(key, () -> atomic().getAndSetPreservingTtl(key, value));
+            }
+            if (delegate.hasTombstone(key)) {
+                return atomic().getAndSetPreservingTtl(key, value);
+            }
+            long epochBefore = cold.clearEpoch();
+            KeyValueEntry entry = cold.entry(key);
+            if (entry == null || cold.clearEpoch() != epochBefore) {
+                return atomic().getAndSetPreservingTtl(key, value);
+            }
+            putWithColdDelete(key, value, remainingTtl(entry), epochBefore);
+            return entry.value();
+        });
     }
 
     @Override
     public byte[] getDelete(byte[] key) {
-        if (walStorage != null) {
-            ensureWritableBeforeLock(key);
-            return walStorage.walManager().withKeyLock(key, () -> getDeleteInternal(key));
-        }
-        return getDeleteInternal(key);
+        return withKeyLockIfWal(key, () -> getDeleteInternal(key));
     }
 
     private byte[] getDeleteInternal(byte[] key) {
-        Runnable coldDel = () -> {
-            if (cold.hasColdData() && cold.entry(key) != null) {
-                cold.delete(key);
-            }
-        };
         if (delegate.get(key) != null) {
-            if (walStorage != null) {
-                return walStorage.runWithPostApplyHook(coldDel, () -> atomic().getDelete(key));
-            }
-            byte[] hotOld = atomic().getDelete(key);
-            coldDel.run();
-            return hotOld;
+            return runHotAtomicWithColdDelete(key, () -> atomic().getDelete(key));
         }
         if (delegate.hasTombstone(key)) {
             return null;
         }
+        long epochBefore = cold.clearEpoch();
         KeyValueEntry coldEntry = cold.entry(key);
-        if (coldEntry == null) {
+        if (coldEntry == null || cold.clearEpoch() != epochBefore) {
             return null;
         }
         // v6.5.1 P0-07 + ADR-0403 B1-P1-1：仅在冷层的键被 GETDEL 时须在 WAL 低水位令牌内同步写冷层墓碑
-        if (walStorage != null) {
-            walStorage.deleteWithPostApplyHook(() -> cold.delete(key), () -> delegate.delete(key));
-        } else {
-            delegate.delete(key);
-            cold.delete(key);
-        }
+        deleteWithColdDelete(key, epochBefore);
         return coldEntry.value();
     }
 
     @Override
     public boolean putIfAbsent(byte[] key, byte[] value) {
-        // SETNX 语义：冷层已存在即视为存在，不得覆盖
-        if (!delegate.hasTombstone(key) && cold.entry(key) != null) {
-            return false;
-        }
-        return atomic().putIfAbsent(key, value);
+        return withKeyLockIfWal(key, () -> {
+            if (delegate.exists(key)) {
+                return false;
+            }
+            // SETNX 语义：冷层已存在即视为存在，不得覆盖（在 L3 锁内保证与并发删/降级线性一致）
+            if (!delegate.hasTombstone(key) && cold.entry(key) != null) {
+                return false;
+            }
+            return atomic().putIfAbsent(key, value);
+        });
     }
 
     @Override
-    public byte[] update(byte[] key, java.util.function.UnaryOperator<byte[]> transform) {
-        copyUp(key, KEEP_TTL);
-        return atomic().update(key, transform);
+    public byte[] update(byte[] key, UnaryOperator<byte[]> transform) {
+        if (transform == null) {
+            throw new IllegalArgumentException("transform required");
+        }
+        return withKeyLockIfWal(key, () -> {
+            if (delegate.get(key) != null) {
+                return runHotAtomicWithColdDelete(key, () -> atomic().update(key, transform));
+            }
+            if (delegate.hasTombstone(key)) {
+                return atomic().update(key, transform);
+            }
+            long epochBefore = cold.clearEpoch();
+            KeyValueEntry entry = cold.entry(key);
+            if (entry == null || cold.clearEpoch() != epochBefore) {
+                return atomic().update(key, transform);
+            }
+            byte[] next = transform.apply(entry.value());
+            if (next == null) {
+                deleteWithColdDelete(key, epochBefore);
+                return null;
+            }
+            putWithColdDelete(key, next, remainingTtl(entry), epochBefore);
+            return next;
+        });
     }
 
     @Override
@@ -500,67 +580,47 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
 
     @Override
     public boolean persist(byte[] key) {
-        if (delegate.get(key) == null) {
+        return withKeyLockIfWal(key, () -> {
+            if (delegate.get(key) != null) {
+                return runHotAtomicWithColdDelete(key, () -> atomic().persist(key));
+            }
             if (delegate.hasTombstone(key)) {
                 return false;
             }
+            long epochBefore = cold.clearEpoch();
             KeyValueEntry entry = cold.entry(key);
-            if (entry == null) {
+            if (entry == null || cold.clearEpoch() != epochBefore || entry.expireTimestamp() < 0) {
                 return false;
             }
-            if (entry.expireTimestamp() < 0) {
-                return false;
-            }
-            copyUp(key, NO_TTL);
+            putWithColdDelete(key, entry.value(), NO_TTL, epochBefore);
             return true;
-        }
-        return atomic().persist(key);
+        });
     }
 
     @Override
     public boolean expireAt(byte[] key, long expireAtMillis) {
-        if (walStorage != null) {
-            ensureWritableBeforeLock(key);
-            return walStorage.walManager().withKeyLock(key, () -> expireAtInternal(key, expireAtMillis));
-        }
-        return expireAtInternal(key, expireAtMillis);
+        return withKeyLockIfWal(key, () -> expireAtInternal(key, expireAtMillis));
     }
 
     private boolean expireAtInternal(byte[] key, long expireAtMillis) {
-        if (delegate.get(key) == null) {
-            if (delegate.hasTombstone(key)) {
-                return false;
-            }
-            KeyValueEntry entry = cold.entry(key);
-            if (entry == null) {
-                return false;
-            }
-            long ttl = expireAtMillis - System.currentTimeMillis();
-            if (ttl <= 0) {
-                // v6.5.1 P0-07 + ADR-0403 B1-P1-1：仅冷键 EXPIRE<=0 须在 WAL 在途令牌内同步写冷层墓碑
-                if (walStorage != null) {
-                    walStorage.deleteWithPostApplyHook(() -> cold.delete(key), () -> delegate.delete(key));
-                } else {
-                    delegate.delete(key);
-                    cold.delete(key);
-                }
-                return true;
-            }
-            copyUp(key, ttl);
+        if (delegate.get(key) != null) {
+            return runHotAtomicWithColdDelete(key, () -> atomic().expireAt(key, expireAtMillis));
+        }
+        if (delegate.hasTombstone(key)) {
+            return false;
+        }
+        long epochBefore = cold.clearEpoch();
+        KeyValueEntry entry = cold.entry(key);
+        if (entry == null || cold.clearEpoch() != epochBefore) {
+            return false;
+        }
+        long ttl = expireAtMillis - System.currentTimeMillis();
+        if (ttl <= 0L) {
+            // v6.5.1 P0-07 + ADR-0403 B1-P1-1：仅冷键 EXPIRE<=0 须在 WAL 在途令牌内同步写冷层墓碑
+            deleteWithColdDelete(key, epochBefore);
             return true;
         }
-        if (walStorage != null) {
-            Runnable coldDel = () -> {
-                if (cold.hasColdData() && cold.entry(key) != null) {
-                    cold.delete(key);
-                }
-            };
-            return walStorage.runWithPostApplyHook(coldDel, () -> atomic().expireAt(key, expireAtMillis));
-        }
-        boolean updated = atomic().expireAt(key, expireAtMillis);
-        if (updated && cold.entry(key) != null) {
-            cold.delete(key);
-        }
-        return updated;
+        putWithColdDelete(key, entry.value(), ttl, epochBefore);
+        return true;
     }
 }

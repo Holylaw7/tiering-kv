@@ -4,6 +4,7 @@ import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.types.TypedValueCodec;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -20,7 +21,7 @@ public final class SetCommand implements Command {
     @Override
     public RespValue execute(List<byte[]> args, StorageEngine storage) {
         if (args.size() == 2) {
-            storage.putOwned(args.get(0), args.get(1), StorageEngine.NO_TTL);
+            storage.putOwned(args.get(0), TypedValueCodec.encodeString(args.get(1)), StorageEngine.NO_TTL);
             return new RespSimpleString("OK");
         }
         if (args.size() == 4) {
@@ -34,7 +35,7 @@ public final class SetCommand implements Command {
                 } else {
                     return new RespError("ERR syntax error");
                 }
-                storage.putOwned(args.get(0), args.get(1), ttlMillis);
+                storage.putOwned(args.get(0), TypedValueCodec.encodeString(args.get(1)), ttlMillis);
                 return new RespSimpleString("OK");
             } catch (InvalidExpireTimeException e) {
                 return new RespError("ERR invalid expire time in 'set' command");
