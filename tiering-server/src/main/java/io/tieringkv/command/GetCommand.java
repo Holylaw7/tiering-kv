@@ -30,6 +30,6 @@ public final class GetCommand implements Command {
         if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
             return TypeSupport.wrongType();
         }
-        return new RespBulkString(value);
+        return new RespBulkString(TypedValueCodec.decodeString(value));
     }
 }

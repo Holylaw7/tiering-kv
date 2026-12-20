@@ -6,6 +6,7 @@ import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.types.TypedValueCodec;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -28,7 +29,7 @@ public final class MgetCommand implements Command {
         for (byte[] key : args) {
             byte[] value = storage.get(key);
             values.add(value == null ? RespNull.BULK_STRING
-                    : new RespBulkString(value));
+                    : new RespBulkString(TypedValueCodec.decodeString(value)));
         }
         return new RespArray(values);
     }

@@ -61,7 +61,7 @@ public final class ObjectCommand implements Command {
             return RespNull.BULK_STRING;
         }
         String encoding = switch (TypedValueCodec.typeOf(value)) {
-            case STRING -> value.length <= EMBSTR_MAX_BYTES
+            case STRING -> TypedValueCodec.decodedStringLength(value) <= EMBSTR_MAX_BYTES
                     ? "embstr" : "raw";
             case HASH -> "hashtable";
             case LIST -> "quicklist";

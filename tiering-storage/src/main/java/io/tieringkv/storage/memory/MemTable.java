@@ -41,6 +41,19 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         expiryHook = hook == null ? key -> {} : hook;
     }
 
+    /**
+     * 冷层存在时 TTL 主动/立即到期对账器（ADR-0403 B1-P0-3）：
+     * <ul>
+     *   <li>{@link #hasColdData()} 为零 I/O 无锁检查，仅在冷层非空时于段锁内写入版本号墓碑；</li>
+     *   <li>{@link #onExpired(byte[], long)} 严格在释放 {@code segment.lock} 后触发，绝不在段锁内执行磁盘 I/O。</li>
+     * </ul>
+     */
+    public interface ColdExpiryReconciler {
+        boolean hasColdData();
+
+        void onExpired(byte[] key, long tombstoneVersion);
+    }
+
     private final Segment[] segments = new Segment[SEGMENT_COUNT];
     private final MemoryManager memoryManager;
     private final Version version = new Version();
@@ -49,7 +62,12 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     private final TTLManager ttlManager;
     private final ScheduledExecutorService scheduler;
     private final AtomicReference<SnapshotSession> activeSnapshot = new AtomicReference<>();
+    private volatile ColdExpiryReconciler coldExpiryReconciler;
     private volatile long lfuDecayIntervalMillis = 60_000L;
+
+    public void setColdExpiryReconciler(ColdExpiryReconciler reconciler) {
+        this.coldExpiryReconciler = reconciler;
+    }
 
     private MemTable(MemoryManager memoryManager, TimeSource timeSource, boolean startTtlScheduler) {
         this.memoryManager = memoryManager;
@@ -528,6 +546,85 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         }
     }
 
+    /**
+     * 版本守卫式墓碑回收（ADR-0403 B1-P0-3）：仅当当前条目仍为指定版本的墓碑时物理移除，
+     * 防止在冷层墓碑落盘后长期滞留热层内存。
+     */
+    public boolean removeTombstoneIfVersion(byte[] key, long expectedVersion) {
+        Segment segment = segments[segmentIndex(key)];
+        segment.lock.writeLock().lock();
+        try {
+            KeyValueEntry current = segment.list.get(key);
+            if (current == null || !current.deleted() || current.version() != expectedVersion) {
+                return false;
+            }
+            recordPreImageLocked(current);
+            segment.list.remove(key);
+            removeMemory(segment, current.size());
+            segment.bumpWriteEpoch();
+            return true;
+        } finally {
+            segment.lock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * 锁外遍历全部墓碑与已过期键（ADR-0403 B1-P0-1）：先逐段持读锁收集，释放段锁后再回调消费，
+     * 严禁在 {@code segment.lock} 内执行任何冷层 I/O。
+     */
+    public void forEachTombstoneOrExpiredKey(java.util.function.Consumer<byte[]> consumer) {
+        long now = timeSource.nowMillis();
+        for (Segment segment : segments) {
+            List<byte[]> matched = null;
+            segment.lock.readLock().lock();
+            try {
+                for (KeyValueEntry entry : segment.list.entriesInOrder()) {
+                    if (entry.deleted() || entry.isExpired(now)) {
+                        if (matched == null) {
+                            matched = new ArrayList<>();
+                        }
+                        matched.add(entry.key());
+                    }
+                }
+            } finally {
+                segment.lock.readLock().unlock();
+            }
+            if (matched != null) {
+                for (byte[] key : matched) {
+                    consumer.accept(key);
+                }
+            }
+        }
+    }
+
+    /**
+     * 锁外遍历全部带 TTL 存活键（ADR-0403 B1-P0-3 启动恢复对账专用）：绝不在段锁内执行冷层 I/O。
+     */
+    public void forEachLiveTtlKey(java.util.function.Consumer<byte[]> consumer) {
+        long now = timeSource.nowMillis();
+        for (Segment segment : segments) {
+            List<byte[]> matched = null;
+            segment.lock.readLock().lock();
+            try {
+                for (KeyValueEntry entry : segment.list.entriesInOrder()) {
+                    if (entry.expireTimestamp() >= 0L && entry.isLive(now)) {
+                        if (matched == null) {
+                            matched = new ArrayList<>();
+                        }
+                        matched.add(entry.key());
+                    }
+                }
+            } finally {
+                segment.lock.readLock().unlock();
+            }
+            if (matched != null) {
+                for (byte[] key : matched) {
+                    consumer.accept(key);
+                }
+            }
+        }
+    }
+
     @Override
     public boolean exists(byte[] key) {
         long now = timeSource.nowMillis();
@@ -863,10 +960,12 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     }
 
     /**
-     * 供 TTLManager 调用：仅当版本与过期时间均匹配且确实到期时物理移除，
-     * 防止误删"已重新设置 TTL"的新数据（ADR-0009 版本守卫）。
+     * 供 TTLManager 调用：仅当版本与过期时间均匹配且确实到期时移除，
+     * 防止误删"已重新设置 TTL"的新数据（ADR-0009 版本守卫 + ADR-0403 B1-P0-3 冷层防复活）。
      */
     boolean expireIfMatches(int segmentIndex, byte[] key, long versionId, long expireMillis) {
+        ColdExpiryReconciler reconciler = this.coldExpiryReconciler;
+        long tombstoneVersion = 0L;
         Segment segment = segments[segmentIndex];
         segment.lock.writeLock().lock();
         try {
@@ -879,15 +978,26 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                 return false;
             }
             recordPreImageLocked(current);
-            segment.list.remove(key);
             removeMemory(segment, current.size());
+            if (reconciler != null && reconciler.hasColdData()) {
+                long nextVer = version.next();
+                KeyValueEntry tombstone = KeyValueEntry.tombstone(key, now, nextVer);
+                segment.list.put(tombstone);
+                addMemory(segment, tombstone.size());
+                tombstoneVersion = nextVer;
+            } else {
+                segment.list.remove(key);
+            }
             liveSize.decrementAndGet();
             segment.bumpWriteEpoch();
             expiryHook.publishExpired(key);
-            return true;
         } finally {
             segment.lock.writeLock().unlock();
         }
+        if (tombstoneVersion != 0L) {
+            reconciler.onExpired(key, tombstoneVersion);
+        }
+        return true;
     }
 
     /** 主动过期入口：后台线程周期调用；测试可直接调用。 */
@@ -986,6 +1096,8 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     }
 
     private void expireImmediately(byte[] key) {
+        ColdExpiryReconciler reconciler = this.coldExpiryReconciler;
+        long tombstoneVersion = 0L;
         long now = timeSource.nowMillis();
         Segment segment = segments[segmentIndex(key)];
         segment.lock.writeLock().lock();
@@ -993,14 +1105,25 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             KeyValueEntry old = segment.list.get(key);
             if (old != null && old.isLive(now)) {
                 recordPreImageLocked(old);
-                segment.list.remove(key);
                 removeMemory(segment, old.size());
+                if (reconciler != null && reconciler.hasColdData()) {
+                    long nextVer = version.next();
+                    KeyValueEntry tombstone = KeyValueEntry.tombstone(key, now, nextVer);
+                    segment.list.put(tombstone);
+                    addMemory(segment, tombstone.size());
+                    tombstoneVersion = nextVer;
+                } else {
+                    segment.list.remove(key);
+                }
                 liveSize.decrementAndGet();
                 segment.bumpWriteEpoch();
                 expiryHook.publishExpired(key);
             }
         } finally {
             segment.lock.writeLock().unlock();
+        }
+        if (tombstoneVersion != 0L) {
+            reconciler.onExpired(key, tombstoneVersion);
         }
         notifyMemoryPressureIfNeeded();
     }

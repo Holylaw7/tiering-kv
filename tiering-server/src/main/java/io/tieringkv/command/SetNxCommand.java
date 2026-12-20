@@ -5,6 +5,7 @@ import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.AtomicStringOps;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.types.TypedValueCodec;
 
 import java.util.List;
 
@@ -23,13 +24,14 @@ public final class SetNxCommand implements Command {
             return RespError.wrongArity(name());
         }
         boolean set;
+        byte[] encoded = TypedValueCodec.encodeString(args.get(1));
         if (storage instanceof AtomicStringOps atomic) {
-            set = atomic.putIfAbsent(args.get(0), args.get(1));
+            set = atomic.putIfAbsent(args.get(0), encoded);
         } else {
             if (storage.exists(args.get(0))) {
                 set = false;
             } else {
-                storage.put(args.get(0), args.get(1));
+                storage.put(args.get(0), encoded);
                 set = true;
             }
         }

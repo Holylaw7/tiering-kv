@@ -3,7 +3,6 @@ package io.tieringkv.command;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespValue;
-import io.tieringkv.storage.AtomicStringOps;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
@@ -11,7 +10,7 @@ import io.tieringkv.storage.types.ValueType;
 import java.util.Arrays;
 import java.util.List;
 
-/** APPEND key value：原子追加，返回新长度（ADR-0269）。 */
+/** APPEND key value：原子追加，返回逻辑新长度并守卫 TK 命名空间（ADR-0269 + ADR-0403）。 */
 public final class AppendCommand implements Command {
 
     @Override
@@ -25,24 +24,28 @@ public final class AppendCommand implements Command {
         if (args.size() != 2) {
             return RespError.wrongArity(name());
         }
-        int length;
-        byte[] current = storage.get(args.get(0));
-        if (current != null
-                && TypedValueCodec.typeOf(current)
-                != ValueType.STRING) {
+        byte[] suffix = args.get(1);
+        int[] logicalLen = new int[1];
+        try {
+            TypeSupport.update(storage, args.get(0), current -> {
+                if (current != null
+                        && TypedValueCodec.typeOf(current)
+                        != ValueType.STRING) {
+                    throw TypeSupport.wrongTypeException();
+                }
+                byte[] base = current == null
+                        ? new byte[0]
+                        : TypedValueCodec.decodeString(current);
+                byte[] merged = Arrays.copyOf(base,
+                        base.length + suffix.length);
+                System.arraycopy(suffix, 0, merged,
+                        base.length, suffix.length);
+                logicalLen[0] = merged.length;
+                return TypedValueCodec.encodeString(merged);
+            });
+        } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
-        if (storage instanceof AtomicStringOps atomic) {
-            length = atomic.append(args.get(0), args.get(1));
-        } else {
-            byte[] base = current == null ? new byte[0] : current;
-            byte[] merged = Arrays.copyOf(base,
-                    base.length + args.get(1).length);
-            System.arraycopy(args.get(1), 0, merged,
-                    base.length, args.get(1).length);
-            storage.put(args.get(0), merged);
-            length = merged.length;
-        }
-        return new RespInteger(length);
+        return new RespInteger(logicalLen[0]);
     }
 }

@@ -58,11 +58,11 @@ public final class FlushManager {
                 removed++;
             }
         }
-        // 采集 WAL 安全低水位后先刷冷层 pending，再原子落盘 checkpoint.bin 并裁剪已覆盖旧 WAL 段（v7.2.1）
+        // 采集 WAL 安全低水位后先同步热层墓碑并刷冷层 pending，再原子落盘 checkpoint.bin 并裁剪已覆盖旧 WAL 段（v7.2.1 + ADR-0403）
         if (wal != null) {
-            wal.checkpoint(memTable, cold::flushPending);
+            wal.checkpoint(memTable, () -> ColdTombstoneReconciler.reconcileTombstonesAndFlush(memTable, cold));
         } else {
-            cold.flushPending();
+            ColdTombstoneReconciler.reconcileTombstonesAndFlush(memTable, cold);
         }
         return new FlushStats(snapshot.size(), bytesFlushed, memTable.size());
     }

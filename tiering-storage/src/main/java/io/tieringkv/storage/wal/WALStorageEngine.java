@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /**
@@ -22,8 +23,8 @@ public final class WALStorageEngine
     private final WALManager wal;
     private final StorageEngine delegate;
     private final ThreadLocal<LongConsumer> pendingColdClear = new ThreadLocal<>();
-    /** 仅在冷层非空删除时挂载：确保 cold.delete() 在 wal.completeApply() 之前完成（v7.2.1）。 */
-    private final ThreadLocal<Runnable> pendingPostDelete = new ThreadLocal<>();
+    /** 仅在冷层需要与 WAL 在途令牌原子对齐时挂载：确保 cold.delete() 在 WAL+MemTable 成功后、wal.completeApply() 前完成（v7.2.1 + ADR-0403 B1-P1-1）。 */
+    private final ThreadLocal<Runnable> pendingPostApply = new ThreadLocal<>();
 
     public WALStorageEngine(WALManager wal, StorageEngine delegate) {
         this.wal = wal;
@@ -33,6 +34,11 @@ public final class WALStorageEngine
     /** 供外层分层装饰器（如 TieringReadStorageEngine）共享同一 WAL 键锁与清空屏障。 */
     public WALManager walManager() {
         return wal;
+    }
+
+    /** 供外层装饰器穿透定位底层 MemTable，不改变写入委托语义。 */
+    public StorageEngine unwrapDelegate() {
+        return delegate;
     }
 
     @Override
@@ -66,6 +72,7 @@ public final class WALStorageEngine
                 } else {
                     delegate.put(key, value, ttlMillis);
                 }
+                runPendingPostApplyOnce();
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -82,11 +89,39 @@ public final class WALStorageEngine
      * 保证并发 {@code checkpoint()} 在 {@code cold.delete()} 完成前绝不推进安全低水位（v7.2.1）。
      */
     public boolean deleteWithPostApplyHook(Runnable postDeleteAction, BooleanSupplier fullDecoratorDelete) {
-        pendingPostDelete.set(postDeleteAction);
+        return runWithPostApplyHook(postDeleteAction, fullDecoratorDelete::getAsBoolean);
+    }
+
+    /**
+     * 通用 WAL 在途令牌后置钩子（ADR-0403 B1-P1-1）：确保 {@code postApplyAction} 仅在 WAL 追加与热层应用
+     * 全部成功后执行，且严格早于 {@code wal.completeApply(shardId, token)}，同时严守 ENOSPC Fail-Closed。
+     */
+    public <T> T runWithPostApplyHook(Runnable postApplyAction, Supplier<T> action) {
+        Runnable previous = pendingPostApply.get();
+        pendingPostApply.set(postApplyAction);
         try {
-            return fullDecoratorDelete.getAsBoolean();
+            return action.get();
         } finally {
-            pendingPostDelete.remove();
+            if (previous == null) {
+                pendingPostApply.remove();
+            } else {
+                pendingPostApply.set(previous);
+            }
+        }
+    }
+
+    public void runWithPostApplyHook(Runnable postApplyAction, Runnable action) {
+        runWithPostApplyHook(postApplyAction, () -> {
+            action.run();
+            return null;
+        });
+    }
+
+    private void runPendingPostApplyOnce() {
+        Runnable hook = pendingPostApply.get();
+        if (hook != null) {
+            pendingPostApply.remove();
+            hook.run();
         }
     }
 
@@ -98,10 +133,7 @@ public final class WALStorageEngine
                     shardId, WALEntry.Operation.DELETE, System.currentTimeMillis(), key, null, NO_TTL);
             try {
                 boolean removed = delegate.delete(key);
-                Runnable postDelete = pendingPostDelete.get();
-                if (postDelete != null) {
-                    postDelete.run();
-                }
+                runPendingPostApplyOnce();
                 return removed;
             } finally {
                 wal.completeApply(shardId, token);
@@ -264,6 +296,7 @@ public final class WALStorageEngine
                     shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, nextBytes, ttl);
             try {
                 applyPreservingTtl(key, nextBytes);
+                runPendingPostApplyOnce();
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -289,6 +322,7 @@ public final class WALStorageEngine
                     shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, merged, ttl);
             try {
                 applyPreservingTtl(key, merged);
+                runPendingPostApplyOnce();
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -304,11 +338,15 @@ public final class WALStorageEngine
             long token = wal.appendSingleAndTrack(
                     shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, value, NO_TTL);
             try {
+                byte[] res;
                 if (delegate instanceof AtomicStringOps atomic) {
-                    return atomic.getSet(key, value);
+                    res = atomic.getSet(key, value);
+                } else {
+                    delegate.put(key, value);
+                    res = old;
                 }
-                delegate.put(key, value);
-                return old;
+                runPendingPostApplyOnce();
+                return res;
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -326,6 +364,7 @@ public final class WALStorageEngine
                     shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, value, ttl);
             try {
                 applyPreservingTtl(key, value);
+                runPendingPostApplyOnce();
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -341,11 +380,15 @@ public final class WALStorageEngine
             long token = wal.appendSingleAndTrack(
                     shardId, WALEntry.Operation.DELETE, System.currentTimeMillis(), key, null, NO_TTL);
             try {
+                byte[] res;
                 if (delegate instanceof AtomicStringOps atomic) {
-                    return atomic.getDelete(key);
+                    res = atomic.getDelete(key);
+                } else {
+                    delegate.delete(key);
+                    res = old;
                 }
-                delegate.delete(key);
-                return old;
+                runPendingPostApplyOnce();
+                return res;
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -395,11 +438,15 @@ public final class WALStorageEngine
             long token = wal.appendSingleAndTrack(
                     shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, value, NO_TTL);
             try {
+                boolean res;
                 if (delegate instanceof AtomicStringOps atomic) {
-                    return atomic.persist(key);
+                    res = atomic.persist(key);
+                } else {
+                    delegate.put(key, value);
+                    res = true;
                 }
-                delegate.put(key, value);
-                return true;
+                runPendingPostApplyOnce();
+                return res;
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -422,10 +469,14 @@ public final class WALStorageEngine
                 long token = wal.appendSingleAndTrack(
                         shardId, WALEntry.Operation.DELETE, now, key, null, NO_TTL);
                 try {
+                    boolean res;
                     if (delegate instanceof AtomicStringOps atomic) {
-                        return atomic.expireAt(key, expireAtMillis);
+                        res = atomic.expireAt(key, expireAtMillis);
+                    } else {
+                        res = delegate.delete(key);
                     }
-                    return delegate.delete(key);
+                    runPendingPostApplyOnce();
+                    return res;
                 } finally {
                     wal.completeApply(shardId, token);
                 }
@@ -433,11 +484,15 @@ public final class WALStorageEngine
             long token = wal.appendSingleAndTrack(
                     shardId, WALEntry.Operation.PUT, now, key, value, ttl);
             try {
+                boolean res;
                 if (delegate instanceof AtomicStringOps atomic) {
-                    return atomic.expireAt(key, expireAtMillis);
+                    res = atomic.expireAt(key, expireAtMillis);
+                } else {
+                    delegate.put(key, value, ttl);
+                    res = true;
                 }
-                delegate.put(key, value, ttl);
-                return true;
+                runPendingPostApplyOnce();
+                return res;
             } finally {
                 wal.completeApply(shardId, token);
             }
@@ -460,6 +515,7 @@ public final class WALStorageEngine
                         shardId, WALEntry.Operation.DELETE, System.currentTimeMillis(), key, null, NO_TTL);
                 try {
                     delegate.delete(key);
+                    runPendingPostApplyOnce();
                 } finally {
                     wal.completeApply(shardId, token);
                 }
@@ -470,6 +526,7 @@ public final class WALStorageEngine
                     shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, next, ttl);
             try {
                 applyPreservingTtl(key, next);
+                runPendingPostApplyOnce();
             } finally {
                 wal.completeApply(shardId, token);
             }

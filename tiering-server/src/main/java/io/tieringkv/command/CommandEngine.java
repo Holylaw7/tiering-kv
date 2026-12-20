@@ -68,6 +68,13 @@ public final class CommandEngine {
         if (TypedValueCodec.isTyped(src, offset, length)) {
             return TypeSupport.wrongType();
         }
+        if (TypedValueCodec.isEscapedString(src, offset, length)) {
+            offset += 3;
+            length -= 3;
+            if (length == 0) {
+                return RespBulkString.EMPTY;
+            }
+        }
         return RespEncodedBuf.encodeBulkStringFromNio(src, offset, length);
     };
     private static final ColdValueCopier<RespValue> COLD_HEAP_RESP_COPIER = (src, offset, length) -> {
@@ -76,6 +83,13 @@ public final class CommandEngine {
         }
         if (TypedValueCodec.isTyped(src, offset, length)) {
             return TypeSupport.wrongType();
+        }
+        if (TypedValueCodec.isEscapedString(src, offset, length)) {
+            offset += 3;
+            length -= 3;
+            if (length == 0) {
+                return RespBulkString.EMPTY;
+            }
         }
         byte[] copy = new byte[length];
         src.get(offset, copy, 0, length);
@@ -112,7 +126,12 @@ public final class CommandEngine {
             } else if (TypedValueCodec.typeOf(hotValue) != ValueType.STRING) {
                 sink.writeWrongType();
             } else {
-                sink.writeStringBytes(hotValue);
+                byte[] decoded = TypedValueCodec.decodeString(hotValue);
+                if (decoded.length == 0) {
+                    sink.writeEmptyString();
+                } else {
+                    sink.writeStringBytes(decoded);
+                }
             }
             return WRITTEN;
         }
@@ -124,7 +143,15 @@ public final class CommandEngine {
             } else if (TypedValueCodec.isTyped(src, offset, length)) {
                 sink.writeWrongType();
             } else {
-                sink.writeStringFromNio(src, offset, length);
+                if (TypedValueCodec.isEscapedString(src, offset, length)) {
+                    offset += 3;
+                    length -= 3;
+                }
+                if (length == 0) {
+                    sink.writeEmptyString();
+                } else {
+                    sink.writeStringFromNio(src, offset, length);
+                }
             }
             return WRITTEN;
         }
@@ -501,7 +528,7 @@ public final class CommandEngine {
                     submitted = executor.submit(
                             fast.key(),
                             new BatchWriteCommandTask(
-                                    WriteOp.putOwned(fast.key(), fast.value()),
+                                    WriteOp.putOwned(fast.key(), TypedValueCodec.encodeString(fast.value())),
                                     null, fast, captured, callback));
                 } else {
                     submitted = executor.submit(
@@ -619,7 +646,8 @@ public final class CommandEngine {
         if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
             return TypeSupport.wrongType();
         }
-        return new RespBulkString(value);
+        byte[] decoded = TypedValueCodec.decodeString(value);
+        return decoded.length == 0 ? RespBulkString.EMPTY : new RespBulkString(decoded);
     }
 
     private RespValue runFastWriteSingle(FastRespCommand fast, ConnectionContext captured) {
@@ -641,7 +669,7 @@ public final class CommandEngine {
             if (isDel) {
                 return storage.delete(key) ? INT_ONE : INT_ZERO;
             }
-            storage.putOwned(key, fast.value(), StorageEngine.NO_TTL);
+            storage.putOwned(key, TypedValueCodec.encodeString(fast.value()), StorageEngine.NO_TTL);
             return OK;
         } finally {
             if (slowLog != null) {
@@ -670,7 +698,8 @@ public final class CommandEngine {
         try {
             List<Mutation> mutations = new ArrayList<>(kvPairs.length >>> 1);
             for (int i = 0; i < kvPairs.length; i += 2) {
-                mutations.add(Mutation.put(kvPairs[i], kvPairs[i + 1], StorageEngine.NO_TTL));
+                mutations.add(Mutation.put(kvPairs[i], TypedValueCodec.encodeString(kvPairs[i + 1]),
+                        StorageEngine.NO_TTL));
             }
             storage.applyBatch(new BatchWriteRequest(mutations));
             return OK;
@@ -903,7 +932,7 @@ public final class CommandEngine {
         List<byte[]> args = command.args();
         if (standardSet && "set".equals(name)) {
             if (args.size() == 2) {
-                return WriteOp.putOwned(args.get(0), args.get(1));
+                return WriteOp.putOwned(args.get(0), TypedValueCodec.encodeString(args.get(1)));
             }
             if (args.size() == 4) {
                 String option = new String(args.get(2), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
@@ -914,10 +943,11 @@ public final class CommandEngine {
                         return null;
                     }
                     if ("ex".equals(option)) {
-                        return WriteOp.putOwned(args.get(0), args.get(1), Math.multiplyExact(parsed, 1000L));
+                        return WriteOp.putOwned(args.get(0), TypedValueCodec.encodeString(args.get(1)),
+                                Math.multiplyExact(parsed, 1000L));
                     }
                     if ("px".equals(option)) {
-                        return WriteOp.putOwned(args.get(0), args.get(1), parsed);
+                        return WriteOp.putOwned(args.get(0), TypedValueCodec.encodeString(args.get(1)), parsed);
                     }
                 } catch (NumberFormatException | ArithmeticException ignored) {
                     return null;

@@ -45,11 +45,68 @@ public final class ShardedRecoveryManager {
         return recoverFrom(memTable, null);
     }
 
+    /** 两阶段升级/重分片待提交归档句柄（ADR-0403 B1-P1-3）。 */
+    static final class PendingMigrationArchive {
+        private final Path root;
+        private final int targetShardCount;
+        private final List<Long> legacyRootLogs;
+        private final List<Path> oldShardDirs;
+        private final boolean checkpointAlreadyCommitted;
+
+        PendingMigrationArchive(
+                Path root,
+                int targetShardCount,
+                List<Long> legacyRootLogs,
+                List<Path> oldShardDirs,
+                boolean checkpointAlreadyCommitted) {
+            this.root = root;
+            this.targetShardCount = targetShardCount;
+            this.legacyRootLogs = legacyRootLogs;
+            this.oldShardDirs = oldShardDirs;
+            this.checkpointAlreadyCommitted = checkpointAlreadyCommitted;
+        }
+
+        boolean checkpointAlreadyCommitted() {
+            return checkpointAlreadyCommitted;
+        }
+
+        void commitArchiveAndMeta() throws IOException {
+            if (legacyRootLogs != null && !legacyRootLogs.isEmpty()) {
+                archiveLegacyRootLogs(root, legacyRootLogs);
+                if (targetShardCount > 1) {
+                    writeMeta(root, targetShardCount);
+                }
+            }
+            if (oldShardDirs != null && !oldShardDirs.isEmpty()) {
+                archiveOldShardDirs(root, oldShardDirs);
+                if (targetShardCount > 1) {
+                    writeMeta(root, targetShardCount);
+                } else {
+                    Files.deleteIfExists(root.resolve(META_FILE));
+                }
+            }
+        }
+    }
+
+    record DeferredRecoveryResult(
+            RecoveryManager.RecoveryStats stats,
+            PendingMigrationArchive pendingArchive) {
+    }
+
     public RecoveryManager.RecoveryStats recoverFrom(
+            MemTable memTable, CheckpointManager.Checkpoint checkpoint) throws IOException {
+        DeferredRecoveryResult result = recoverFromDeferred(memTable, checkpoint);
+        if (result.pendingArchive() != null) {
+            result.pendingArchive().commitArchiveAndMeta();
+        }
+        return result.stats();
+    }
+
+    DeferredRecoveryResult recoverFromDeferred(
             MemTable memTable, CheckpointManager.Checkpoint checkpoint) throws IOException {
         Path root = config.directory();
         if (!Files.exists(root)) {
-            return new RecoveryManager.RecoveryStats(0, 0, 0, 0, null);
+            return new DeferredRecoveryResult(new RecoveryManager.RecoveryStats(0, 0, 0, 0, null), null);
         }
 
         List<Path> shardDirs = listShardDirectories(root);
@@ -58,15 +115,31 @@ public final class ShardedRecoveryManager {
 
         // 场景 1：仅存在传统单目录日志（v6.4.0 及更早版本，或 shardCount==1）
         if (shardDirs.isEmpty()) {
+            if (config.shardCount() > 1 && !legacyRootLogs.isEmpty()) {
+                CheckpointManager.Checkpoint onDiskCp = checkpoint != null ? checkpoint : CheckpointManager.read(root);
+                if (onDiskCp != null && onDiskCp.shardPositions() != null
+                        && onDiskCp.shardPositions().size() == config.shardCount()) {
+                    // 上一次升级已完成 checkpoint.bin 原子提交，仅余旧日志搬迁未收尾：跳过旧日志重放，幂等补全归档
+                    if (checkpoint == null && memTable != null) {
+                        CheckpointManager.restore(memTable, onDiskCp);
+                    }
+                    return new DeferredRecoveryResult(
+                            new RecoveryManager.RecoveryStats(0, 0, 0, 0, null),
+                            new PendingMigrationArchive(root, config.shardCount(), legacyRootLogs, null, true));
+                }
+                long startSeq = (checkpoint != null && !checkpoint.isSharded()) ? checkpoint.segmentSequence() : 0L;
+                long startOff = (checkpoint != null && !checkpoint.isSharded()) ? checkpoint.offset() : 0L;
+                RecoveryManager.RecoveryStats stats = RecoveryManager.recoverDirectory(
+                        root, memTable, startSeq, startOff);
+                return new DeferredRecoveryResult(
+                        stats,
+                        new PendingMigrationArchive(root, config.shardCount(), legacyRootLogs, null, false));
+            }
             long startSeq = (checkpoint != null && !checkpoint.isSharded()) ? checkpoint.segmentSequence() : 0L;
             long startOff = (checkpoint != null && !checkpoint.isSharded()) ? checkpoint.offset() : 0L;
             RecoveryManager.RecoveryStats stats = RecoveryManager.recoverDirectory(
                     root, memTable, startSeq, startOff);
-            if (config.shardCount() > 1 && !legacyRootLogs.isEmpty()) {
-                archiveLegacyRootLogs(root, legacyRootLogs);
-                writeMeta(root, config.shardCount());
-            }
-            return stats;
+            return new DeferredRecoveryResult(stats, null);
         }
 
         int existingShards = metaShards > 0 ? metaShards : shardDirs.size();
@@ -74,19 +147,27 @@ public final class ShardedRecoveryManager {
         // 场景 2：分片数一致 → 按分片全并行恢复（跨分片 Key 严格不相交）
         if (existingShards == config.shardCount()) {
             List<WALManager.WALPosition> startPositions = resolveStartPositions(checkpoint, existingShards);
-            return recoverShardsParallel(root, existingShards, startPositions, memTable);
+            return new DeferredRecoveryResult(
+                    recoverShardsParallel(root, existingShards, startPositions, memTable), null);
         }
 
-        // 场景 3：运维变更了 wal.shards（例如 16→8 或 8→16）→ 跨分片安全归并重放 + 归档旧分片目录
-        List<WALManager.WALPosition> startPositions = resolveStartPositions(checkpoint, existingShards);
-        RecoveryManager.RecoveryStats stats = recoverResharded(shardDirs, startPositions, memTable);
-        archiveOldShardDirs(root, shardDirs);
-        if (config.shardCount() > 1) {
-            writeMeta(root, config.shardCount());
-        } else {
-            Files.deleteIfExists(root.resolve(META_FILE));
+        // 场景 3：运维变更了 wal.shards（例如 16→8 或 8→16）→ 先重放返回待归档句柄，由 WALManager 先写新 checkpoint.bin 再搬旧目录
+        CheckpointManager.Checkpoint onDiskCp = checkpoint != null ? checkpoint : CheckpointManager.read(root);
+        if (onDiskCp != null && onDiskCp.shardPositions() != null
+                && onDiskCp.shardPositions().size() == config.shardCount()) {
+            // 上一次重分片已完成新布局 checkpoint.bin 原子提交，仅余旧分片归档未收尾：绝不重放旧分片
+            if (checkpoint == null && memTable != null) {
+                CheckpointManager.restore(memTable, onDiskCp);
+            }
+            return new DeferredRecoveryResult(
+                    new RecoveryManager.RecoveryStats(0, 0, 0, 0, null),
+                    new PendingMigrationArchive(root, config.shardCount(), null, shardDirs, true));
         }
-        return stats;
+        List<WALManager.WALPosition> startPositions = resolveStartPositions(checkpoint, existingShards);
+        RecoveryManager.RecoveryStats stats = recoverResharded(root, shardDirs, startPositions, memTable);
+        return new DeferredRecoveryResult(
+                stats,
+                new PendingMigrationArchive(root, config.shardCount(), null, shardDirs, false));
     }
 
     private RecoveryManager.RecoveryStats recoverShardsParallel(
@@ -101,8 +182,9 @@ public final class ShardedRecoveryManager {
 
         int threads = Math.min(shardCount, Math.max(1, Runtime.getRuntime().availableProcessors()));
         List<RecoveryManager.BarrierScanResult> scans = scanShards(shardDirs, startPositions, threads);
-        long committedEpoch = computeCommittedClearEpoch(scans);
-        long maxObservedEpoch = computeMaxObservedClearEpoch(scans);
+        long persistedEpoch = WALManager.readClearEpochFile(root);
+        long committedEpoch = resolveEffectiveClearEpoch(scans, persistedEpoch);
+        long maxObservedEpoch = Math.max(computeMaxObservedClearEpoch(scans), persistedEpoch);
 
         if (committedEpoch > 0L) {
             // 先在全局单线程清空 MemTable（作废旧 Checkpoint），再按各分片屏障偏移之后并行回放
@@ -111,9 +193,10 @@ public final class ShardedRecoveryManager {
 
         List<WALManager.WALPosition> replayStarts = new ArrayList<>(shardCount);
         for (int i = 0; i < shardCount; i++) {
-            replayStarts.add(committedEpoch > 0L
+            WALManager.WALPosition endPos = committedEpoch > 0L
                     ? scans.get(i).clearEndPositions().get(committedEpoch)
-                    : startPositions.get(i));
+                    : null;
+            replayStarts.add(endPos != null ? endPos : startPositions.get(i));
         }
 
         List<RecoveryManager.ReplayResult> replays = replayShards(shardDirs, replayStarts, memTable, threads);
@@ -266,14 +349,41 @@ public final class ShardedRecoveryManager {
         return max;
     }
 
+    /**
+     * 结合磁盘持久化 {@code clear.epoch} 计算本次恢复需生效的清空屏障纪元（ADR-0403 B1-P1-4）：
+     * <ul>
+     *   <li>若全部分片交集已含高于持久化的纪元，直接采用交集；</li>
+     *   <li>否则若至少一个分片在本次扫描起点之后仍观察到已持久化的 {@code clear.epoch}（其余分片已将该屏障段裁剪），
+     *       仍生效 {@code persistedEpoch} 阻止未裁剪分片清空前数据复活；</li>
+     *   <li>若所有分片均已严格越过 {@code persistedEpoch}（正常 post-FLUSHALL 有效 checkpoint 重启），返回 0 不误清热数据。</li>
+     * </ul>
+     */
+    static long resolveEffectiveClearEpoch(
+            List<RecoveryManager.BarrierScanResult> scans, long persistedClearEpoch) {
+        long scanCommitted = computeCommittedClearEpoch(scans);
+        if (scanCommitted >= persistedClearEpoch && scanCommitted > 0L) {
+            return scanCommitted;
+        }
+        if (persistedClearEpoch > 0L) {
+            for (RecoveryManager.BarrierScanResult scan : scans) {
+                if (scan.clearEndPositions().containsKey(persistedClearEpoch)) {
+                    return persistedClearEpoch;
+                }
+            }
+        }
+        return scanCommitted;
+    }
+
     /** 重分片归并恢复：两阶段识别跨分片 CLEAR_ALL 屏障，仅归并屏障之后的记录并按 (timestamp, version) 选最新态。 */
     private RecoveryManager.RecoveryStats recoverResharded(
+            Path root,
             List<Path> shardDirs,
             List<WALManager.WALPosition> startPositions,
             MemTable memTable) throws IOException {
         List<RecoveryManager.BarrierScanResult> scans = scanShards(shardDirs, startPositions, 1);
-        long committedEpoch = computeCommittedClearEpoch(scans);
-        long maxObservedEpoch = computeMaxObservedClearEpoch(scans);
+        long persistedEpoch = WALManager.readClearEpochFile(root);
+        long committedEpoch = resolveEffectiveClearEpoch(scans, persistedEpoch);
+        long maxObservedEpoch = Math.max(computeMaxObservedClearEpoch(scans), persistedEpoch);
         if (committedEpoch > 0L) {
             memTable.clear();
         }
@@ -292,8 +402,11 @@ public final class ShardedRecoveryManager {
                 lastGood = scan.lastGoodPath();
             }
             Path dir = shardDirs.get(i);
-            WALManager.WALPosition start = committedEpoch > 0L
+            WALManager.WALPosition clearEnd = committedEpoch > 0L
                     ? scan.clearEndPositions().get(committedEpoch)
+                    : null;
+            WALManager.WALPosition start = clearEnd != null
+                    ? clearEnd
                     : (i < startPositions.size() ? startPositions.get(i) : new WALManager.WALPosition(0L, 0L));
             for (long seq : RecoveryManager.listSegments(dir)) {
                 if (seq < start.sequence()) {
