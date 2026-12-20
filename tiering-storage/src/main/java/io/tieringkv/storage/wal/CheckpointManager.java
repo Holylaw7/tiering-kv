@@ -244,13 +244,14 @@ public final class CheckpointManager {
         return entries;
     }
 
-    /** 载入快照到 MemTable（过期键跳过）；随后由调用方重放剩余 WAL。 */
+    /** 载入快照到 MemTable（已过期键写墓碑防冷层旧值复活，ADR-0403 B1-P0-1）；随后由调用方重放剩余 WAL。 */
     public static void restore(MemTable memTable, Checkpoint checkpoint) {
         long now = System.currentTimeMillis();
         for (KeyValueEntry entry : checkpoint.entries()) {
             if (entry.expireTimestamp() >= 0) {
                 long remaining = entry.expireTimestamp() - now;
                 if (remaining <= 0) {
+                    memTable.putTombstone(entry.key());
                     continue;
                 }
                 memTable.put(entry.key(), entry.value(), remaining);

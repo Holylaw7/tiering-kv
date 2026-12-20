@@ -1,6 +1,7 @@
 package io.tieringkv.storage.tiering;
 
 import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.cold.ColdTombstoneReconciler;
 import io.tieringkv.storage.cold.SSTableMeta;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.memory.MemoryManager;
@@ -89,8 +90,9 @@ public final class TieringController implements AutoCloseable {
             cold.setCompactionListener(this::onCompaction);
             cold.setCompactionThrottledListener(metrics::recordCompactionThrottled);
             cold.setCompactionTrigger(this::scheduleAsyncCompaction);
+            ColdTombstoneReconciler.installColdExpiryReconciler(memTable, wal, cold);
             if (wal != null) {
-                wal.setBeforeCheckpointHook(cold::flushPending);
+                wal.setBeforeCheckpointHook(() -> ColdTombstoneReconciler.reconcileTombstonesAndFlush(memTable, cold));
             }
             metrics.setCompactionRateLimitMbps(cold.compactionRateLimitMbps());
             createdGaugeRefresher = new StorageGaugeRefresher(
@@ -156,8 +158,9 @@ public final class TieringController implements AutoCloseable {
         }
     }
 
-    /** 启动恢复：重放未完成迁移；水位高时立即调度 Flush。 */
+    /** 启动恢复：同步冷热墓碑对账、重放未完成迁移；水位高时立即调度 Flush。 */
     public void recover() throws IOException {
+        ColdTombstoneReconciler.reconcileAfterRecovery(memTable, cold);
         migrationScheduler.recoverAndResume();
         if (watermark.isFlushNeeded(memory.usedBytes(), memory.maxBytes(), memTable.size())) {
             flushScheduler.scheduleFlush();

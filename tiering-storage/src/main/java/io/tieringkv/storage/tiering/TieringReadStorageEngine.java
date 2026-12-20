@@ -6,7 +6,9 @@ import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.cold.ColdTombstoneReconciler;
 import io.tieringkv.storage.memory.KeyValueEntry;
+import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.wal.WALStorageEngine;
 
 /**
@@ -46,6 +48,28 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         this.walStorage = locateWalStorage(delegate);
         this.tieringStorage = locateTieringStorage(delegate);
         this.coldZeroCopyEnabled = coldZeroCopyEnabled;
+        MemTable memTable = locateMemTable(delegate);
+        if (memTable != null) {
+            ColdTombstoneReconciler.installColdExpiryReconciler(
+                    memTable, this.walStorage != null ? this.walStorage.walManager() : null, cold);
+        }
+    }
+
+    private static MemTable locateMemTable(StorageEngine engine) {
+        StorageEngine cursor = engine;
+        while (cursor != null) {
+            if (cursor instanceof MemTable mem) {
+                return mem;
+            }
+            if (cursor instanceof WALStorageEngine wal) {
+                cursor = wal.unwrapDelegate();
+            } else if (cursor instanceof AbstractStorageDecorator decorator) {
+                cursor = decorator.unwrapDelegate();
+            } else {
+                return null;
+            }
+        }
+        return null;
     }
 
     public boolean isColdZeroCopyEnabled() {
@@ -101,26 +125,36 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
     }
 
     private void putInternal(byte[] key, byte[] value, long ttlMillis, boolean owned) {
-        // 带 TTL 覆盖写时若冷层存在旧版本，需同步写冷层墓碑，防止热层过期后旧值复活；
-        // 有 WAL 时在 L3(keyLock) 内原子完成热写与冷层墓碑（L3 -> L4），消除快照切面竞态（ADR-0376）
+        // 带 TTL 覆盖写时若冷层存在旧版本，需在 WAL+热写成功后、wal.completeApply 前同步写冷层墓碑，
+        // 既防热层过期后旧值复活，又守 ENOSPC Fail-Closed 与 WAL 低水位边界（ADR-0376 + ADR-0403 B1-P1-1）
         if (ttlMillis != NO_TTL) {
             if (walStorage != null) {
                 ensureWritableBeforeLock(key);
                 walStorage.walManager().withKeyLock(key, () -> {
-                    if (cold.entry(key) != null) {
-                        cold.delete(key);
-                    }
-                    if (owned) {
-                        delegate.putOwned(key, value, ttlMillis);
-                    } else {
-                        delegate.put(key, value, ttlMillis);
-                    }
+                    Runnable coldDel = () -> {
+                        if (cold.hasColdData() && cold.entry(key) != null) {
+                            cold.delete(key);
+                        }
+                    };
+                    walStorage.runWithPostApplyHook(coldDel, () -> {
+                        if (owned) {
+                            delegate.putOwned(key, value, ttlMillis);
+                        } else {
+                            delegate.put(key, value, ttlMillis);
+                        }
+                    });
                 });
                 return;
+            }
+            if (owned) {
+                delegate.putOwned(key, value, ttlMillis);
+            } else {
+                delegate.put(key, value, ttlMillis);
             }
             if (cold.entry(key) != null) {
                 cold.delete(key);
             }
+            return;
         }
         if (owned) {
             delegate.putOwned(key, value, ttlMillis);
@@ -341,9 +375,19 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
             return false;
         }
         long ttl = ttlOverride == KEEP_TTL ? remainingTtl(entry) : ttlOverride;
-        delegate.put(key, entry.value(), ttl);
-        if (cold.clearEpoch() == epochBefore) {
-            cold.delete(key);
+        if (walStorage != null) {
+            walStorage.runWithPostApplyHook(
+                    () -> {
+                        if (cold.clearEpoch() == epochBefore) {
+                            cold.delete(key);
+                        }
+                    },
+                    () -> delegate.put(key, entry.value(), ttl));
+        } else {
+            delegate.put(key, entry.value(), ttl);
+            if (cold.clearEpoch() == epochBefore) {
+                cold.delete(key);
+            }
         }
         return true;
     }
@@ -396,11 +440,17 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
     }
 
     private byte[] getDeleteInternal(byte[] key) {
-        if (delegate.get(key) != null) {
-            byte[] hotOld = atomic().getDelete(key);
-            if (cold.entry(key) != null) {
+        Runnable coldDel = () -> {
+            if (cold.hasColdData() && cold.entry(key) != null) {
                 cold.delete(key);
             }
+        };
+        if (delegate.get(key) != null) {
+            if (walStorage != null) {
+                return walStorage.runWithPostApplyHook(coldDel, () -> atomic().getDelete(key));
+            }
+            byte[] hotOld = atomic().getDelete(key);
+            coldDel.run();
             return hotOld;
         }
         if (delegate.hasTombstone(key)) {
@@ -410,9 +460,13 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         if (coldEntry == null) {
             return null;
         }
-        // v6.5.1 P0-07：仅在冷层的键被 GETDEL 时必须同步记入 WAL DELETE + 热层墓碑，防止崩溃/PITR 复活
-        delegate.delete(key);
-        cold.delete(key);
+        // v6.5.1 P0-07 + ADR-0403 B1-P1-1：仅在冷层的键被 GETDEL 时须在 WAL 低水位令牌内同步写冷层墓碑
+        if (walStorage != null) {
+            walStorage.deleteWithPostApplyHook(() -> cold.delete(key), () -> delegate.delete(key));
+        } else {
+            delegate.delete(key);
+            cold.delete(key);
+        }
         return coldEntry.value();
     }
 
@@ -483,17 +537,30 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
             }
             long ttl = expireAtMillis - System.currentTimeMillis();
             if (ttl <= 0) {
-                // v6.5.1 P0-07：仅在冷层的键被 EXPIRE 0 / 过去 EXPIREAT 时必须记入 WAL DELETE + 热层墓碑
-                delegate.delete(key);
-                cold.delete(key);
+                // v6.5.1 P0-07 + ADR-0403 B1-P1-1：仅冷键 EXPIRE<=0 须在 WAL 在途令牌内同步写冷层墓碑
+                if (walStorage != null) {
+                    walStorage.deleteWithPostApplyHook(() -> cold.delete(key), () -> delegate.delete(key));
+                } else {
+                    delegate.delete(key);
+                    cold.delete(key);
+                }
                 return true;
             }
             copyUp(key, ttl);
             return true;
         }
-        if (cold.entry(key) != null) {
+        if (walStorage != null) {
+            Runnable coldDel = () -> {
+                if (cold.hasColdData() && cold.entry(key) != null) {
+                    cold.delete(key);
+                }
+            };
+            return walStorage.runWithPostApplyHook(coldDel, () -> atomic().expireAt(key, expireAtMillis));
+        }
+        boolean updated = atomic().expireAt(key, expireAtMillis);
+        if (updated && cold.entry(key) != null) {
             cold.delete(key);
         }
-        return atomic().expireAt(key, expireAtMillis);
+        return updated;
     }
 }

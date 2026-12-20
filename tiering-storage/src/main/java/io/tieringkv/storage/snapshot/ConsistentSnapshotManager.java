@@ -1,6 +1,7 @@
 package io.tieringkv.storage.snapshot;
 
 import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.cold.ColdTombstoneReconciler;
 import io.tieringkv.storage.cold.Manifest;
 import io.tieringkv.storage.cold.SSTableMeta;
 import io.tieringkv.storage.cold.SSTableWriter;
@@ -374,6 +375,11 @@ public final class ConsistentSnapshotManager {
                         final List<WALManager.WALPosition> snapshotWalPositions =
                                 cut.walState() == null ? List.of() : cut.walState().shardPositions();
                         if (syncWalCheckpointCompat) {
+                            // ADR-0403 B1-P0-2：覆写活跃 walDir/checkpoint.bin 前必须先把活跃冷层 pending 墓碑/条目持久化，
+                            // 杜绝 checkpoint 位点超前于易失冷层 pending 导致窗口崩溃丢数或旧冷值复活
+                            if (cold != null) {
+                                ColdTombstoneReconciler.reconcileTombstonesAndFlush(memTable, cold);
+                            }
                             wal.syncCompatCheckpointIfNotOlder(
                                     snapshotClearEpoch,
                                     snapshotWalPositions,

@@ -151,6 +151,7 @@ public final class Main {
         if (coldReconciled) {
             log.info("Cold storage reconciled to WAL clearEpoch={}", cold.clearEpoch());
         }
+        io.tieringkv.storage.cold.ColdTombstoneReconciler.reconcileAfterRecovery(memTable, cold);
         WatermarkManager.Config watermarks = new WatermarkManager.Config(
                 config.tiering().lowWatermark(), config.tiering().highWatermark(),
                 config.tiering().criticalWatermark(),
