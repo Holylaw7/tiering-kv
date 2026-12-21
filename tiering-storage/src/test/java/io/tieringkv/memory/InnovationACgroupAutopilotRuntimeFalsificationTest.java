@@ -193,4 +193,44 @@ class InnovationACgroupAutopilotRuntimeFalsificationTest {
             assertThat(explicitOff.snapshot().mode()).isEqualTo(MemoryAutopilotMode.OFF);
         }
     }
+
+    @Test
+    void zgcMemfdFileAccountingDoesNotTrapElevatedOrRepeatFadviseWipes() {
+        AtomicReference<CgroupMemorySnapshot> probe = new AtomicReference<>(snapOf(0.73, 0.78, 600L << 20));
+        AtomicLong fakeNanos = new AtomicLong(1_000_000_000L);
+        AtomicInteger fadvises = new AtomicInteger();
+        long cooldown = TimeUnit.SECONDS.toNanos(2L);
+
+        try (CgroupMemoryAutopilot autopilot = new CgroupMemoryAutopilot(
+                MemoryAutopilotMode.AUTO,
+                probe.get(),
+                probe::get,
+                null,
+                null,
+                () -> 0L,
+                () -> 1L,
+                () -> { },
+                fadvises::incrementAndGet,
+                ignored -> { },
+                fakeNanos::get,
+                1000L,
+                cooldown,
+                TimeUnit.SECONDS.toNanos(5L))) {
+
+            // 1) ZGC memfd (file=600M) + 短暂页缓存尖刺 (total=0.96, ws=0.73 < 0.80) -> 进入 ELEVATED 并仅触发 1 次 fadvise
+            probe.set(snapOf(0.73, 0.96, 600L << 20));
+            assertThat(autopilot.evaluateOnce().level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.ELEVATED);
+            assertThat(fadvises.get()).isEqualTo(1);
+
+            // 2) 页缓存回落至 0.84 (< 0.88)，即使 ws=0.73 (>= 0.72) 且 file=600M，冷却期内不重复 fadvise，冷却后立即退出回 NORMAL
+            fakeNanos.addAndGet(TimeUnit.SECONDS.toNanos(1L));
+            probe.set(snapOf(0.73, 0.84, 600L << 20));
+            assertThat(autopilot.evaluateOnce().level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.ELEVATED);
+            assertThat(fadvises.get()).isEqualTo(1);
+
+            fakeNanos.addAndGet(cooldown * 3);
+            assertThat(autopilot.evaluateOnce().level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.NORMAL);
+            assertThat(fadvises.get()).isEqualTo(1);
+        }
+    }
 }

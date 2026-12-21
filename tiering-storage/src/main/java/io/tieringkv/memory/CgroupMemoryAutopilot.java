@@ -33,9 +33,9 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
     public static final long DEFAULT_FADVISE_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(5L);
 
     static final double ELEVATED_ENTER_WS = 0.80;
-    static final double ELEVATED_ENTER_TOTAL = 0.94;
+    static final double ELEVATED_ENTER_TOTAL = 0.95;
     static final double ELEVATED_EXIT_WS = 0.72;
-    static final double ELEVATED_EXIT_TOTAL = 0.86;
+    static final double ELEVATED_EXIT_TOTAL = 0.88;
 
     static final double HIGH_ENTER_WS = 0.87;
     static final double HIGH_EXIT_WS = 0.80;
@@ -108,6 +108,7 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
 
     // 仅在单线程 evaluateOnce / 构造期访问
     private PressureLevel currentLevel;
+    private boolean elevatedByWorkingSet;
     private long lastTransitionNanos;
     private long lastRecoveryStepNanos;
     private long lastHighFlushNanos;
@@ -251,6 +252,11 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
 
         PressureLevel prev = currentLevel;
         PressureLevel next = computeNextLevel(prev, wsRatio, totalRatio, now);
+        if (next == PressureLevel.NORMAL || next == PressureLevel.DISABLED) {
+            elevatedByWorkingSet = false;
+        } else if (wsRatio >= ELEVATED_ENTER_WS) {
+            elevatedByWorkingSet = true;
+        }
         if (next != prev) {
             currentLevel = next;
             lastTransitionNanos = now;
@@ -297,9 +303,12 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
         return switch (cur) {
             case CRITICAL -> ws < CRITICAL_EXIT_WS ? PressureLevel.HIGH : PressureLevel.CRITICAL;
             case HIGH -> ws < HIGH_EXIT_WS ? PressureLevel.ELEVATED : PressureLevel.HIGH;
-            case ELEVATED -> (ws < ELEVATED_EXIT_WS && total < ELEVATED_EXIT_TOTAL)
-                    ? PressureLevel.NORMAL
-                    : PressureLevel.ELEVATED;
+            case ELEVATED -> {
+                boolean wsClear = elevatedByWorkingSet ? (ws < ELEVATED_EXIT_WS) : (ws < ELEVATED_ENTER_WS);
+                yield (wsClear && total < ELEVATED_EXIT_TOTAL)
+                        ? PressureLevel.NORMAL
+                        : PressureLevel.ELEVATED;
+            }
             default -> PressureLevel.NORMAL;
         };
     }
@@ -313,6 +322,10 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
         long memUsed = Math.max(0L, memTableUsedSupplier.getAsLong());
         long memMax = Math.max(1L, memTableMaxSupplier.getAsLong());
         double memRatio = memUsed / (double) memMax;
+        // 仅用真实可回收页缓存（inactive_file / current - workingSet），避免 ZGC memfd 堆被计入 file 触发误扫
+        long reclaimableFileBytes = cg.inactiveFileBytes() > 0L
+                ? cg.inactiveFileBytes()
+                : Math.max(0L, cg.currentBytes() - cg.workingSetBytes());
 
         switch (level) {
             case NORMAL -> {
@@ -321,7 +334,8 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
             }
             case ELEVATED -> {
                 releaseBackpressureIfNeeded();
-                if (cg.fileBytes() >= FILE_CACHE_FADVISE_THRESHOLD_BYTES || totalRatio >= ELEVATED_ENTER_TOTAL) {
+                if (totalRatio >= ELEVATED_ENTER_TOTAL
+                        || (wsRatio >= ELEVATED_ENTER_WS && reclaimableFileBytes >= FILE_CACHE_FADVISE_THRESHOLD_BYTES)) {
                     maybeTriggerFadvise(now, false);
                 }
                 // ELEVATED 阶段仅做无感卸压（限频异步 fadvise + BlockCache 75% 软收缩），不打断正常 MemTable 刷盘节拍防 1C 写放大风暴
@@ -331,7 +345,9 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
             }
             case HIGH -> {
                 releaseBackpressureIfNeeded();
-                maybeTriggerFadvise(now, false);
+                if (reclaimableFileBytes >= (16L << 20) || totalRatio >= ELEVATED_EXIT_TOTAL) {
+                    maybeTriggerFadvise(now, false);
+                }
                 if (memUsed > 0L && memRatio >= 0.50
                         && (lastHighFlushNanos == 0L || (now - lastHighFlushNanos) >= DEFAULT_HIGH_FLUSH_COOLDOWN_NANOS)) {
                     lastHighFlushNanos = now;
