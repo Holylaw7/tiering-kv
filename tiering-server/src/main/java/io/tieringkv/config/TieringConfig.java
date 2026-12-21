@@ -1,5 +1,6 @@
 package io.tieringkv.config;
 
+import io.tieringkv.cache.block.CachePolicy;
 import io.tieringkv.protocol.RespDecoder;
 import io.tieringkv.storage.ColdReadOptions;
 import io.tieringkv.storage.archive.WalArchiver;
@@ -447,13 +448,14 @@ public record TieringConfig(
 
     public static TieringConfig defaults(RuntimeProfile profile) {
         RuntimeProfile effective = profile == null ? RuntimeProfile.STANDARD : profile;
+        int defaultBlockCacheCapacity = CachePolicy.ofBytes(effective.blockCacheMaxBytes()).capacity();
         return new TieringConfig(
                 new Server("0.0.0.0", 6379),
                 new Workers(effective.workerShardCount(), 1, 2),
                 new Memory(effective.memoryLimitBytes()),
                 new Wal("EVERY_SEC", effective.walMaxSegmentBytes(), effective.walShards(),
                         "auto", true, 64, Wal.Archive.disabled()),
-                new Cache(1024, 1000, 1000, 1024, 500, 60_000, 1024,
+                new Cache(defaultBlockCacheCapacity, 1000, 1000, 1024, 500, 60_000, 1024,
                         "sampled-lfu", 16, effective.blockCacheMaxBytes()),
                 new Tiering(0.70, 0.85, 0.95, 1000, 5000),
                 new Gc(4096, 4, 64L << 20),

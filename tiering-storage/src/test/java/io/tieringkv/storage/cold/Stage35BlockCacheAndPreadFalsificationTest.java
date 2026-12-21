@@ -66,12 +66,19 @@ class Stage35BlockCacheAndPreadFalsificationTest {
             }
             cold.writeTable(batch);
 
-            // 先用 800 次冷扫描故意把滑窗命中率压到 0% (< 15%)，旧版代码会立刻永久封杀 7/8 热点块！
+            // 先用 800 次一次性冷扫描把滑窗命中率压到 0% (< 15%)，验证看门器旁路一次性扫块（不洗空缓存）
             for (int i = 1000; i < 1800; i++) {
                 assertThat(cold.get(keyBytes(i))).hasSize(2048);
             }
+            long evictionsBeforeScan2 = blockCache.statistics().snapshot().evictions();
+            for (int i = 1800; i < 2000; i++) {
+                assertThat(cold.get(keyBytes(i))).hasSize(2048);
+            }
+            assertThat(blockCache.statistics().snapshot().evictions() - evictionsBeforeScan2)
+                    .as("one-hit cold scan under low hit-rate should bypass BlockCache via 2-hit doorkeeper")
+                    .isZero();
 
-            // 切回 600 个冷启动热点键（全部尚未进缓存）连读 5 轮：必须 100% 允许准入并快速收敛至 > 95% 命中率
+            // 切回 600 个冷启动热点键（全部尚未进缓存）连读 4 轮：第 2 轮起 100% 穿透看门器入缓存并收敛至 >= 95% 命中率
             for (int round = 0; round < 3; round++) {
                 for (int i = 0; i < 600; i++) {
                     assertThat(cold.get(keyBytes(i))).hasSize(2048);

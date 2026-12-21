@@ -23,8 +23,9 @@ public final class ShardQueue {
 
     private static final int ACTIVE = 0;
     private static final int PARKED = 1;
-    /** P=1 低并发微秒级乒乓吸收短自旋上限；队列真为空后立即转入 LockSupport.parkNanos 零空转。 */
-    private static final int POLL_SPIN_ITERS = 32;
+    /** P=1 低并发微秒级乒乓吸收短自旋上限；单核（1C）禁用自旋防抢占唯一核心，队列真为空后转入 LockSupport.parkNanos。 */
+    private static final int POLL_SPIN_ITERS =
+            Runtime.getRuntime().availableProcessors() <= 1 ? 0 : 32;
 
     private static final VarHandle TAIL;
     private static final VarHandle NODE_NEXT;

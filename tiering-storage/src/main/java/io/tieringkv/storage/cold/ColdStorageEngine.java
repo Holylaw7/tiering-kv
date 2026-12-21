@@ -716,6 +716,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private volatile boolean inlineColdProbeEnabled = true;
     private final java.util.concurrent.atomic.AtomicLong inlineProbeLastTotal = new java.util.concurrent.atomic.AtomicLong();
     private volatile long inlineProbeLastHits;
+    /** Stage 3.5 / ADR-0406 P0：32 KiB 无锁二次命中看门器（低命中冷扫期放行 100% 二次命中热点块、旁路 ~90%+ 一次性随机扫块）。 */
+    private final ColdReadDoorkeeper coldReadDoorkeeper = new ColdReadDoorkeeper();
 
     private void maybeUpdateInlineProbePolicy() {
         if (blockCache == null) {
@@ -1694,8 +1696,14 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         if (ioStats != null) {
             ioStats.recordRead(System.nanoTime() - t0);
         }
-        // Stage 3.5 / ADR-0406：移除静态 hashCode & 7 == 0 封杀（根治 12.5% < 15% 热点冷启动永不自愈死锁），
-        // 统一交由 S3-FIFO Small(10%)/Main(90%)/Ghost 字节有界抗扫描队列自然隔离一次性冷扫并快速回填热块。
+        // Stage 3.5 / ADR-0406：低命中（< 15%）随机/扫描期启用 32 KiB 无锁二次命中看门器（TinyLFU Doorkeeper）：
+        // - 一次性冷扫/均匀随机未命中（首次出现）直接单遍验签查值并旁路 BlockCache 写锁/8 KiB 堆外拷贝/淘汰抖动；
+        // - 任何热点块在第 2 次访问时 100% 放行进入 S3-FIFO BlockCache（彻底消除旧版 hashCode & 7 == 0 永久封杀 87.5% 死锁）。
+        if (!inlineColdProbeEnabled
+                && blockCache.usedBytes() > 0L
+                && !coldReadDoorkeeper.seenBeforeOrRecord(tableId, blockOffset)) {
+            return Block.findLiveValue(raw, key, copier, nowMillis, true);
+        }
         ByteBuffer prepared = Block.verifyAndDecompress(raw);
         // 先写入 BlockCache 再执行 copier，确保缓存写入异常时绝不泄漏外部拷贝产出（如 RespEncodedBuf）
         blockCache.put(tableId, blockOffset, prepared);
@@ -2125,6 +2133,62 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     private record RetiredReader(long id, SSTableReader reader, Path path) {
+    }
+
+    /**
+     * 32 KiB（262,144 bit）无锁二次命中布隆看门器（Stage 3.5 / ADR-0406）：
+     * 仅在滑窗命中率 < 15% 时启用；首次冷未命中写 2 bit 并旁路 BlockCache 写锁，二次访问 100% 准入；
+     * 每累计 65,536 次新插入自动滑窗清零防位图饱和，零堆分配。
+     */
+    private static final class ColdReadDoorkeeper {
+        private static final int WORDS = 4096; // 4096 * 8 = 32 KiB = 262,144 bits
+        private static final int BIT_MASK = (WORDS << 6) - 1;
+        private static final int RESET_INSERT_THRESHOLD = 65_536;
+
+        private final java.util.concurrent.atomic.AtomicLongArray bits =
+                new java.util.concurrent.atomic.AtomicLongArray(WORDS);
+        private final java.util.concurrent.atomic.AtomicInteger inserts =
+                new java.util.concurrent.atomic.AtomicInteger();
+
+        boolean seenBeforeOrRecord(long tableId, long blockOffset) {
+            int h = io.tieringkv.cache.block.CacheKey.hash(tableId, blockOffset);
+            int b1 = h & BIT_MASK;
+            int b2 = ((h >>> 14) ^ (h * 0x9e3779b1)) & BIT_MASK;
+            int w1 = b1 >>> 6;
+            int w2 = b2 >>> 6;
+            long m1 = 1L << (b1 & 63);
+            long m2 = 1L << (b2 & 63);
+            long v1 = bits.get(w1);
+            long v2 = bits.get(w2);
+            if ((v1 & m1) != 0L && (v2 & m2) != 0L) {
+                return true;
+            }
+            if ((v1 & m1) == 0L) {
+                setBit(w1, m1, v1);
+            }
+            if ((v2 & m2) == 0L) {
+                setBit(w2, m2, v2);
+            }
+            if (inserts.incrementAndGet() >= RESET_INSERT_THRESHOLD
+                    && inserts.getAndSet(0) >= RESET_INSERT_THRESHOLD) {
+                for (int i = 0; i < WORDS; i++) {
+                    if (bits.get(i) != 0L) {
+                        bits.set(i, 0L);
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void setBit(int word, long mask, long observed) {
+            long cur = observed;
+            while ((cur & mask) == 0L) {
+                if (bits.compareAndSet(word, cur, cur | mask)) {
+                    return;
+                }
+                cur = bits.get(word);
+            }
+        }
     }
 
     /** 过滤 tombstone / 过期条目的迭代包装。 */

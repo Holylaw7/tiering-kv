@@ -184,5 +184,11 @@ class Stage35P1HotPathFalsificationTest {
         assertThat((int) m.invoke(null, "6", "3", 2)).isEqualTo(6);
         assertThat((int) m.invoke(null, null, "3", 2)).isEqualTo(3);
         assertThat((int) m.invoke(null, "invalid", "-1", 2)).isEqualTo(2);
+
+        // 验证 Profile 缺省 BlockCache 条目上限随字节预算自动推导，不再被 1024 块隐式锁死在 4 MiB
+        io.tieringkv.config.TieringConfig compact =
+                io.tieringkv.config.TieringConfig.defaults(io.tieringkv.config.RuntimeProfile.COMPACT);
+        assertThat(compact.cache().blockCacheCapacity()).isGreaterThanOrEqualTo(8_192);
+        assertThat(compact.cache().blockCacheMaxBytes()).isEqualTo(32L << 20);
     }
 }
