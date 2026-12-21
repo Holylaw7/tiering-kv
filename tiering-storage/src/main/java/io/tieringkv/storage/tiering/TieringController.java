@@ -236,6 +236,18 @@ public final class TieringController implements AutoCloseable {
         return backpressure.currentState();
     }
 
+    /** 供 cgroup Autopilot 注入/解除容器级内存临界写背压（位于 L3 keyLock 外侧，零死锁）。 */
+    public void setExternalMemoryCritical(boolean critical) {
+        backpressure.setExternalCritical(critical);
+        if (critical) {
+            flushScheduler.scheduleFlush();
+        }
+    }
+
+    public boolean isExternalMemoryCritical() {
+        return backpressure.isExternalCritical();
+    }
+
     public StorageMetrics metrics() {
         return metrics;
     }

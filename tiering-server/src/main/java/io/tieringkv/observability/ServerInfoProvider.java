@@ -3,6 +3,8 @@ package io.tieringkv.observability;
 import io.tieringkv.cache.block.BlockCache;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
+import io.tieringkv.memory.CgroupMemoryAutopilot;
+import io.tieringkv.memory.CgroupMemorySnapshot;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.network.tcp.NettyTransportFactory;
 import io.tieringkv.storage.archive.SnapshotArchiver;
@@ -47,6 +49,7 @@ public final class ServerInfoProvider {
     private final WalArchiver walArchiver;
     private final BlockCache blockCache;
     private final ColdStorageEngine coldStorage;
+    private final CgroupMemoryAutopilot memoryAutopilot;
 
     public ServerInfoProvider(MetricsRegistry metrics,
                               MemoryManager memory,
@@ -130,6 +133,25 @@ public final class ServerInfoProvider {
                               WalArchiver walArchiver,
                               BlockCache blockCache,
                               ColdStorageEngine coldStorage) {
+        this(metrics, memory, keyCount, port, version, storageMetrics, cacheStats, refreshGauges,
+                snapshotCoordinator, walManager, walArchiver, blockCache, coldStorage, null);
+    }
+
+    /** Innovation A / ADR-0407 完整构造：追加 cgroup Autopilot 内存自感知与 BlockCache 有效载荷/碎片率观测。 */
+    public ServerInfoProvider(MetricsRegistry metrics,
+                              MemoryManager memory,
+                              Supplier<Long> keyCount,
+                              int port,
+                              String version,
+                              StorageMetrics storageMetrics,
+                              Supplier<CacheStatistics.Snapshot> cacheStats,
+                              Runnable refreshGauges,
+                              PhysicalSnapshotCoordinator snapshotCoordinator,
+                              WALManager walManager,
+                              WalArchiver walArchiver,
+                              BlockCache blockCache,
+                              ColdStorageEngine coldStorage,
+                              CgroupMemoryAutopilot memoryAutopilot) {
         if (metrics == null) {
             throw new IllegalArgumentException("metrics required");
         }
@@ -149,6 +171,7 @@ public final class ServerInfoProvider {
         this.walArchiver = walArchiver;
         this.blockCache = blockCache;
         this.coldStorage = coldStorage;
+        this.memoryAutopilot = memoryAutopilot;
     }
 
     /** 单个 section 的提供者（INFO &lt;section&gt; 使用）。 */
@@ -237,16 +260,47 @@ public final class ServerInfoProvider {
         long engineUsed = snapshot != null ? snapshot.memoryUsedBytes()
                 : (memory == null ? 0 : memory.usedBytes());
         long engineMax = memory == null ? 0 : memory.maxBytes();
-        return "# Memory\r\n"
-                + "used_memory:" + engineUsed + "\r\n"
-                + "used_memory_human:" + human(engineUsed) + "\r\n"
-                + "maxmemory:" + engineMax + "\r\n"
-                + "maxmemory_human:" + human(engineMax) + "\r\n"
-                + "used_memory_jvm:" + jvmUsed + "\r\n"
-                + "used_memory_jvm_human:" + human(jvmUsed) + "\r\n"
-                + "max_jvm_heap:" + jvmMax + "\r\n"
-                + "max_jvm_heap_human:" + human(jvmMax) + "\r\n"
-                + "mem_allocator:jvm-" + runtime.availableProcessors() + "cpu\r\n";
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("# Memory\r\n")
+                .append("used_memory:").append(engineUsed).append("\r\n")
+                .append("used_memory_human:").append(human(engineUsed)).append("\r\n")
+                .append("maxmemory:").append(engineMax).append("\r\n")
+                .append("maxmemory_human:").append(human(engineMax)).append("\r\n")
+                .append("used_memory_jvm:").append(jvmUsed).append("\r\n")
+                .append("used_memory_jvm_human:").append(human(jvmUsed)).append("\r\n")
+                .append("max_jvm_heap:").append(jvmMax).append("\r\n")
+                .append("max_jvm_heap_human:").append(human(jvmMax)).append("\r\n")
+                .append("mem_allocator:jvm-").append(runtime.availableProcessors()).append("cpu\r\n");
+        if (blockCache != null) {
+            sb.append("block_cache_used_bytes:").append(blockCache.usedBytes()).append("\r\n")
+                    .append("block_cache_payload_bytes:").append(blockCache.payloadBytes()).append("\r\n")
+                    .append("block_cache_effective_max_bytes:").append(blockCache.effectiveMaxBytes()).append("\r\n")
+                    .append("block_cache_fragmentation_ratio:")
+                    .append(String.format(Locale.ROOT, "%.4f", blockCache.fragmentationRatio())).append("\r\n");
+        }
+        if (memoryAutopilot != null) {
+            CgroupMemoryAutopilot.Snapshot ap = memoryAutopilot.snapshot();
+            CgroupMemorySnapshot cg = ap.cgroup();
+            sb.append("cgroup_version:").append(cg.version().label()).append("\r\n")
+                    .append("cgroup_memory_limit_bytes:").append(cg.effectiveLimitBytes()).append("\r\n")
+                    .append("cgroup_memory_high_bytes:").append(cg.highBytes()).append("\r\n")
+                    .append("cgroup_memory_current_bytes:").append(cg.currentBytes()).append("\r\n")
+                    .append("cgroup_memory_working_set_bytes:").append(cg.workingSetBytes()).append("\r\n")
+                    .append("cgroup_memory_file_bytes:").append(cg.fileBytes()).append("\r\n")
+                    .append("memory_autopilot_mode:").append(ap.mode().configName()).append("\r\n")
+                    .append("memory_autopilot_active:").append(ap.active() ? 1 : 0).append("\r\n")
+                    .append("memory_autopilot_level:").append(ap.level().label()).append("\r\n")
+                    .append("memory_autopilot_pressure_ratio:")
+                    .append(String.format(Locale.ROOT, "%.4f", ap.pressureRatio())).append("\r\n")
+                    .append("memory_autopilot_block_cache_effective_max_bytes:")
+                    .append(ap.effectiveBlockCacheMaxBytes()).append("\r\n")
+                    .append("memory_autopilot_flush_triggers:").append(ap.flushTriggers()).append("\r\n")
+                    .append("memory_autopilot_cache_shrinks:").append(ap.cacheShrinks()).append("\r\n")
+                    .append("memory_autopilot_fadvise_triggers:").append(ap.fadviseTriggers()).append("\r\n")
+                    .append("memory_autopilot_backpressure_activations:")
+                    .append(ap.backpressureActivations()).append("\r\n");
+        }
+        return sb.toString();
     }
 
     private String stats() {
@@ -325,7 +379,11 @@ public final class ServerInfoProvider {
                 .append(String.format(Locale.ROOT, "%.4f", cache.hitRate())).append("\r\n");
         if (blockCache != null) {
             sb.append("tiering_block_cache_used_bytes:").append(blockCache.usedBytes()).append("\r\n")
-                    .append("tiering_block_cache_max_bytes:").append(blockCache.maxBytes()).append("\r\n");
+                    .append("tiering_block_cache_payload_bytes:").append(blockCache.payloadBytes()).append("\r\n")
+                    .append("tiering_block_cache_max_bytes:").append(blockCache.maxBytes()).append("\r\n")
+                    .append("tiering_block_cache_effective_max_bytes:").append(blockCache.effectiveMaxBytes()).append("\r\n")
+                    .append("tiering_block_cache_fragmentation_ratio:")
+                    .append(String.format(Locale.ROOT, "%.4f", blockCache.fragmentationRatio())).append("\r\n");
         }
         if (coldStorage != null) {
             boolean fadviseActive = PosixFadviseNative.isActive()

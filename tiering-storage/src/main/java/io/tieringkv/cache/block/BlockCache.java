@@ -39,12 +39,14 @@ public final class BlockCache {
     private final CacheStatistics statistics = new CacheStatistics();
     private final S3FifoShard[] shards;
     private final int shardMask;
+    private final AtomicLong effectiveMaxBytesGauge;
 
     public BlockCache(CachePolicy policy, MemoryPool memoryPool) {
         this.policy = policy;
         this.memoryPool = memoryPool;
         int totalCapacity = Math.max(0, policy.capacity());
         long totalMaxBytes = Math.max(0L, policy.maxBytes());
+        this.effectiveMaxBytesGauge = new AtomicLong(totalMaxBytes);
         int shardCount = computeShardCount(totalCapacity, totalMaxBytes);
         this.shards = new S3FifoShard[shardCount];
         this.shardMask = shardCount - 1;
@@ -57,7 +59,7 @@ public final class BlockCache {
             long shardMaxBytes = totalMaxBytes == 0L
                     ? 0L
                     : Math.max(4096L, bytesBase + (i < bytesRem ? 1L : 0L));
-            this.shards[i] = new S3FifoShard(cap, shardMaxBytes, memoryPool, statistics);
+            this.shards[i] = new S3FifoShard(cap, shardMaxBytes, totalMaxBytes > 0L, memoryPool, statistics);
         }
     }
 
@@ -204,6 +206,28 @@ public final class BlockCache {
         return total;
     }
 
+    /** 当前已缓存块的真实有效载荷字节总数（不含 DirectBufferPool 槽位对齐余量，ADR-0407 可观测）。 */
+    public long payloadBytes() {
+        long total = 0L;
+        for (S3FifoShard shard : shards) {
+            total += shard.payloadBytes();
+        }
+        return total;
+    }
+
+    /** 当前 BlockCache 槽位内部碎片率 {@code (usedBytes - payloadBytes) / usedBytes}，空缓存返回 0.0。 */
+    public double fragmentationRatio() {
+        long used = usedBytes();
+        if (used <= 0L) {
+            return 0.0;
+        }
+        long payload = payloadBytes();
+        if (payload >= used) {
+            return 0.0;
+        }
+        return (used - payload) / (double) used;
+    }
+
     /** 当前 S3-FIFO Small 隔离队列占用的堆外字节总数（与 {@link #mainBytes()} 之和严格等于 {@link #usedBytes()}）。 */
     public long smallBytes() {
         long total = 0L;
@@ -222,9 +246,41 @@ public final class BlockCache {
         return total;
     }
 
-    /** 配置的最大字节上限（0 表示仅按条目数限容）。 */
+    /** 配置的最大字节硬上限（0 表示仅按条目数限容）。 */
     public long maxBytes() {
         return policy.maxBytes();
+    }
+
+    /** 运行期当前生效的字节软预算（ADR-0407 Autopilot 可在 {@code [0, maxBytes()]} 内动态收缩与恢复）。 */
+    public long effectiveMaxBytes() {
+        return effectiveMaxBytesGauge.get();
+    }
+
+    /**
+     * 运行期动态调整 BlockCache 有效字节软上限（ADR-0407 Redline 3）：
+     * <ul>
+     *   <li>严格夹紧在 {@code [0, policy.maxBytes()]} 内，绝不突破启动配置硬上限；</li>
+     *   <li>每分片均在全分条 {@code writeLock} 内更新预算并立即驱逐超额冷块释放 {@code node.buffer}，
+     *       100% 守住 {@code P0-10} 零堆外 UAF 与 {@code smallBytes + mainBytes == usedBytes <= effectiveMaxBytes}。</li>
+     * </ul>
+     *
+     * @return 实际生效的软上限字节数（未启用字节限容时返回 0）
+     */
+    public long setEffectiveMaxBytes(long targetBytes) {
+        long hardMax = policy.maxBytes();
+        if (hardMax <= 0L) {
+            return 0L;
+        }
+        long clamped = Math.max(0L, Math.min(hardMax, targetBytes));
+        int shardCount = shards.length;
+        long base = shardCount == 0 ? 0L : clamped / shardCount;
+        long rem = shardCount == 0 ? 0L : clamped % shardCount;
+        for (int i = 0; i < shardCount; i++) {
+            long shardTarget = clamped == 0L ? 0L : base + (i < rem ? 1L : 0L);
+            shards[i].setEffectiveMaxBytes(shardTarget);
+        }
+        effectiveMaxBytesGauge.set(clamped);
+        return clamped;
     }
 
     public CacheStatistics statistics() {
@@ -270,18 +326,21 @@ public final class BlockCache {
         private final int stripeMask;
 
         private final int capacity;
-        private final long maxBytes;
-        private final long smallMaxBytes;
-        private final long mainMaxBytes;
+        private final boolean byteBounded;
+        private volatile long maxBytes;
+        private volatile long smallMaxBytes;
+        private volatile long mainMaxBytes;
         private final int smallCapacity;
         private final int mainCapacity;
         private final int ghostCapacity;
         private final MemoryPool memoryPool;
         private final CacheStatistics statistics;
         private long usedBytes;
+        private long payloadBytes;
         private long smallBytes;
         private long mainBytes;
         private final AtomicLong usedBytesGauge = new AtomicLong();
+        private final AtomicLong payloadBytesGauge = new AtomicLong();
         private final AtomicLong smallBytesGauge = new AtomicLong();
         private final AtomicLong mainBytesGauge = new AtomicLong();
 
@@ -290,7 +349,7 @@ public final class BlockCache {
         private final ArrayDeque<Node> mainQueue;
         private final NativeGhostSet ghostSet;
 
-        S3FifoShard(int capacity, long maxBytes, MemoryPool memoryPool, CacheStatistics statistics) {
+        S3FifoShard(int capacity, long maxBytes, boolean byteBounded, MemoryPool memoryPool, CacheStatistics statistics) {
             int maxStripes = capacity >= 32 ? DEFAULT_READ_STRIPES : SMALL_READ_STRIPES;
             int cpuStripes = nextPowerOfTwo(Math.max(1, Runtime.getRuntime().availableProcessors()));
             int stripeCount = Math.min(maxStripes, cpuStripes);
@@ -300,11 +359,25 @@ public final class BlockCache {
             }
             this.stripeMask = stripeCount - 1;
             this.capacity = capacity;
-            this.maxBytes = Math.max(0L, maxBytes);
+            this.byteBounded = byteBounded;
             this.smallCapacity = capacity <= 0 ? 0 : Math.max(1, capacity / 10);
             this.mainCapacity = Math.max(0, capacity - this.smallCapacity);
             this.ghostCapacity = Math.max(1, this.mainCapacity);
-            if (this.maxBytes <= 0L) {
+            applyByteBudgetLocked(Math.max(0L, maxBytes));
+            this.memoryPool = memoryPool;
+            this.statistics = statistics;
+            int initialMapExpected = this.byteBounded && this.maxBytes > 0L
+                    ? Math.min(Math.max(16, capacity), (int) Math.min(Integer.MAX_VALUE, Math.max(16L, this.maxBytes / 2048L)))
+                    : Math.max(16, capacity);
+            this.index = new NativeNodeMap(initialMapExpected);
+            this.smallQueue = new ArrayDeque<>(Math.max(4, Math.min(this.smallCapacity, initialMapExpected) + 2));
+            this.mainQueue = new ArrayDeque<>(Math.max(8, Math.min(this.mainCapacity, initialMapExpected) + 2));
+            this.ghostSet = new NativeGhostSet(this.ghostCapacity, initialMapExpected);
+        }
+
+        private void applyByteBudgetLocked(long budget) {
+            this.maxBytes = Math.max(0L, budget);
+            if (!this.byteBounded || this.maxBytes <= 0L) {
                 this.smallMaxBytes = 0L;
                 this.mainMaxBytes = 0L;
             } else if (this.mainCapacity == 0) {
@@ -315,15 +388,27 @@ public final class BlockCache {
                 this.smallMaxBytes = Math.min(this.maxBytes, sm);
                 this.mainMaxBytes = Math.max(0L, this.maxBytes - this.smallMaxBytes);
             }
-            this.memoryPool = memoryPool;
-            this.statistics = statistics;
-            int initialMapExpected = this.maxBytes > 0L
-                    ? Math.min(Math.max(16, capacity), (int) Math.min(Integer.MAX_VALUE, Math.max(16L, this.maxBytes / 4096L)))
-                    : Math.max(16, capacity);
-            this.index = new NativeNodeMap(initialMapExpected);
-            this.smallQueue = new ArrayDeque<>(Math.max(4, Math.min(this.smallCapacity, initialMapExpected) + 2));
-            this.mainQueue = new ArrayDeque<>(Math.max(8, Math.min(this.mainCapacity, initialMapExpected) + 2));
-            this.ghostSet = new NativeGhostSet(this.ghostCapacity, initialMapExpected);
+        }
+
+        void setEffectiveMaxBytes(long targetShardBytes) {
+            if (!byteBounded) {
+                return;
+            }
+            long[] stamps = lockAllWriteStripes();
+            try {
+                applyByteBudgetLocked(targetShardBytes);
+                if (this.maxBytes == 0L) {
+                    clearLocked();
+                    return;
+                }
+                while (usedBytes > this.maxBytes) {
+                    if (!evictOne(0, false)) {
+                        break;
+                    }
+                }
+            } finally {
+                unlockAllWriteStripes(stamps);
+            }
         }
 
         private static int nextPowerOfTwo(int v) {
@@ -441,7 +526,8 @@ public final class BlockCache {
         void put(long tableId, long blockOffset, ByteBuffer data) {
             int dataLen = data.remaining();
             int entryBytes = DirectBufferPool.alignedSize(dataLen);
-            if (maxBytes > 0L && entryBytes > maxBytes) {
+            long curMax = this.maxBytes;
+            if (byteBounded && (curMax <= 0L || entryBytes > curMax)) {
                 return;
             }
             if (readStripes.length == 1) {
@@ -465,14 +551,27 @@ public final class BlockCache {
             if (capacity <= 0 || index.get(tableId, blockOffset) != null) {
                 return;
             }
+            long curMax = this.maxBytes;
+            if (byteBounded && (curMax <= 0L || entryBytes > curMax)) {
+                return;
+            }
             boolean goingToMain = mainCapacity > 0 && ghostSet.contains(tableId, blockOffset);
             while (index.size() >= capacity
-                    || (maxBytes > 0L && usedBytes + entryBytes > maxBytes)) {
+                    || (byteBounded && usedBytes + entryBytes > curMax)) {
                 if (!evictOne(entryBytes, goingToMain)) {
                     break;
                 }
             }
-            if (maxBytes > 0L && usedBytes + entryBytes > maxBytes) {
+            // S3-FIFO 扫描溢出收敛：一旦 Main 已持有热点块，非 Ghost 新块严格受 smallMaxBytes（10%）约束，
+            // 防止一次性冷扫借用剩余空间膨胀后长期霸占 >50% 堆外缓存（无锯齿抖动）
+            if (byteBounded && !goingToMain && !mainQueue.isEmpty() && smallMaxBytes > 0L) {
+                while (smallBytes + entryBytes > smallMaxBytes && !smallQueue.isEmpty()) {
+                    if (!evictFromSmall()) {
+                        break;
+                    }
+                }
+            }
+            if (byteBounded && usedBytes + entryBytes > curMax) {
                 return;
             }
             ByteBuffer copy = memoryPool.allocateRaw(dataLen);
@@ -480,7 +579,7 @@ public final class BlockCache {
             try {
                 copy.put(data.duplicate());
                 copy.flip();
-                Node node = new Node(tableId, blockOffset, copy);
+                Node node = new Node(tableId, blockOffset, copy, dataLen);
                 int allocatedBytes = copy.capacity();
                 if (mainCapacity > 0 && ghostSet.remove(tableId, blockOffset)) {
                     node.inMain = true;
@@ -493,6 +592,7 @@ public final class BlockCache {
                 }
                 index.put(tableId, blockOffset, node);
                 usedBytes = smallBytes + mainBytes;
+                payloadBytes += dataLen;
                 publishByteGauges();
                 installed = true;
             } finally {
@@ -588,6 +688,7 @@ public final class BlockCache {
                 smallBytes = Math.max(0L, smallBytes - cap);
             }
             usedBytes = smallBytes + mainBytes;
+            payloadBytes = Math.max(0L, payloadBytes - node.payloadLen);
             publishByteGauges();
             memoryPool.release(node.buffer);
             statistics.eviction();
@@ -607,6 +708,7 @@ public final class BlockCache {
                     } else {
                         smallBytes = Math.max(0L, smallBytes - cap);
                     }
+                    payloadBytes = Math.max(0L, payloadBytes - node.payloadLen);
                     memoryPool.release(node.buffer);
                 });
                 if (anyRemoved) {
@@ -624,30 +726,40 @@ public final class BlockCache {
         void clear() {
             long[] stamps = lockAllWriteStripes();
             try {
-                index.clear(node -> {
-                    node.removed = true;
-                    memoryPool.release(node.buffer);
-                });
-                smallQueue.clear();
-                mainQueue.clear();
-                ghostSet.clear();
-                smallBytes = 0L;
-                mainBytes = 0L;
-                usedBytes = 0L;
-                publishByteGauges();
+                clearLocked();
             } finally {
                 unlockAllWriteStripes(stamps);
             }
+        }
+
+        private void clearLocked() {
+            index.clear(node -> {
+                node.removed = true;
+                memoryPool.release(node.buffer);
+            });
+            smallQueue.clear();
+            mainQueue.clear();
+            ghostSet.clear();
+            smallBytes = 0L;
+            mainBytes = 0L;
+            usedBytes = 0L;
+            payloadBytes = 0L;
+            publishByteGauges();
         }
 
         private void publishByteGauges() {
             smallBytesGauge.set(smallBytes);
             mainBytesGauge.set(mainBytes);
             usedBytesGauge.set(usedBytes);
+            payloadBytesGauge.set(payloadBytes);
         }
 
         long usedBytes() {
             return usedBytesGauge.get();
+        }
+
+        long payloadBytes() {
+            return payloadBytesGauge.get();
         }
 
         long smallBytes() {
@@ -1122,15 +1234,17 @@ public final class BlockCache {
         final long blockOffset;
         final ByteBuffer buffer;
         final ByteBuffer readOnlyView;
+        final int payloadLen;
         volatile int freq;
         boolean inMain;
         boolean removed;
 
-        Node(long tableId, long blockOffset, ByteBuffer buffer) {
+        Node(long tableId, long blockOffset, ByteBuffer buffer, int payloadLen) {
             this.tableId = tableId;
             this.blockOffset = blockOffset;
             this.buffer = buffer;
             this.readOnlyView = buffer.asReadOnlyBuffer().order(ByteOrder.BIG_ENDIAN);
+            this.payloadLen = payloadLen;
         }
     }
 }

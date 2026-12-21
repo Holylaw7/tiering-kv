@@ -15,6 +15,10 @@ import io.tieringkv.config.ServerConfig;
 import io.tieringkv.execution.KeyShardExecutor;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.lifecycle.ShutdownManager;
+import io.tieringkv.memory.CgroupMemoryAutopilot;
+import io.tieringkv.memory.CgroupMemoryDetector;
+import io.tieringkv.memory.CgroupMemorySnapshot;
+import io.tieringkv.memory.MemoryAutopilotMode;
 import io.tieringkv.memory.MemoryPool;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.observability.BackupMetricsRegistry;
@@ -101,15 +105,31 @@ public final class Main {
             throw new IllegalArgumentException("unsupported --mode: " + mode
                     + " (expected standalone | cluster-node | gateway)");
         }
-        // v6.5.1 P0-12 + Stage 3 ADR-0405：先解析运行态 Profile（CLI > -D > ENV > standard），再按 YAML 显式项压过 Profile 装配
+        // v6.5.1 P0-12 + Stage 3 ADR-0405 + Innovation A ADR-0407：
+        // 7 级严格优先级：CLI > -D > ENV > YAML 显式项 > cgroup Autopilot > Profile 预设 > 内置默认值
         RuntimeProfile profile = RuntimeProfile.resolve(
                 cli.get("profile"), System::getProperty, System::getenv);
         String explicitConfig = cli.get("config");
-        TieringConfig config = explicitConfig != null
-                ? TieringConfig.load(Path.of(explicitConfig), profile)
-                : TieringConfig.loadOptional(Path.of("config/application.yaml"), profile);
+        TieringConfig.LoadedConfig loadedConfig = explicitConfig != null
+                ? TieringConfig.loadWithMetadata(Path.of(explicitConfig), profile, System::getProperty, System::getenv)
+                : TieringConfig.loadOptionalWithMetadata(
+                        Path.of("config/application.yaml"), profile, System::getProperty, System::getenv);
+        MemoryAutopilotMode autopilotMode = MemoryAutopilotMode.resolve(
+                cli.get("memory-autopilot"),
+                loadedConfig.config().memory().autopilotMode(),
+                System::getProperty,
+                System::getenv);
+        CgroupMemoryDetector cgroupDetector = new CgroupMemoryDetector();
+        CgroupMemorySnapshot startupCgroup = cgroupDetector.sample();
+        TieringConfig config = TieringConfig.applyAutopilot(
+                loadedConfig, startupCgroup, autopilotMode, Runtime.getRuntime().maxMemory(), cli);
         config.validate();
-        log.info("effective configuration (profile={}): {}", profile.configName(), config.describe());
+        log.info("effective configuration (profile={}, cgroup={} limitBytes={}, autopilot={}): {}",
+                profile.configName(),
+                startupCgroup.version().label(),
+                startupCgroup.effectiveLimitBytes(),
+                autopilotMode.configName(),
+                config.describe());
         TieringConfig.Server srv = config.server();
         ServerConfig.TlsConfig tlsConfig = srv.tls() != null && srv.tls().enabled()
                 ? new ServerConfig.TlsConfig(
@@ -334,19 +354,30 @@ public final class Main {
                     arcCfg.pollIntervalMillis(),
                     arcCfg.timeoutSeconds());
         }
+        CgroupMemoryAutopilot memoryAutopilot = new CgroupMemoryAutopilot(
+                autopilotMode,
+                startupCgroup,
+                cgroupDetector::sample,
+                blockCache,
+                memoryPool,
+                memoryManager::usedBytes,
+                memoryManager::maxBytes,
+                tiering.flushScheduler()::scheduleFlush,
+                cold::adviseAllOpenTablesDontNeedAsync,
+                tiering::setExternalMemoryCritical);
+        memoryAutopilot.start();
         PhysicalSnapshotCoordinator snapshotCoordinator = new PhysicalSnapshotCoordinator(
                 Path.of(config.storage().snapshotDir()),
                 config.storage().maxRetainedSnapshots(),
                 walManager, memTable, cold, vectorRegistry, vectorCheckpointFile,
                 observability.vector(), snapshotArchiver);
-        // 可观测性收敛（ADR-0355）：INFO 输出 Redis 兼容标准 section，
-        // 供 Web 控制台解析真实运行态
+        // 可观测性收敛（ADR-0355 + ADR-0407）：INFO 输出 Redis 兼容标准 section 与 cgroup/Autopilot 运行态
         ServerInfoProvider serverInfo = new ServerInfoProvider(
                 metrics, memoryManager, commandStorage::size,
                 config.server().port(), ServerVersion.current(),
                 tiering.metrics(), blockCache.statistics()::snapshot,
                 null, snapshotCoordinator, walManager, walArchiver,
-                blockCache, cold); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
+                blockCache, cold, memoryAutopilot); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
         Map<String, Supplier<String>> infoSections =
                 new HashMap<>(observability.infoSections());
         infoSections.putAll(serverInfo.sections());
@@ -396,7 +427,8 @@ public final class Main {
                     walManager,
                     memoryPool,
                     blockCache,
-                    cold);
+                    cold,
+                    memoryAutopilot);
             managementHttp.start();
             log.info("Tiering-KV management HTTP listening on {} (/healthz, /readyz, /metrics)",
                     managementHttp.boundPort());
@@ -423,7 +455,8 @@ public final class Main {
         };
         ShutdownManager shutdownManager = new ShutdownManager(
                 server, metrics, walManager, memTable, config.tiering().drainTimeoutMillis(),
-                managementHttp, snapshotCoordinator, walArchiver, vectorCloser, executor, tiering, cold, walManager);
+                memoryAutopilot, managementHttp, snapshotCoordinator, walArchiver, vectorCloser,
+                executor, tiering, cold, walManager);
         server.start();
         io.tieringkv.network.tcp.NettyTransportFactory.TransportResolution transport = server.transportResolution();
         if (transport.degraded()) {

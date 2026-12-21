@@ -19,6 +19,7 @@ worker:
 
 memory:
   limit: 1073741824
+  # autopilot: auto      # cgroup v2/v1 内存自感知模式：auto（默认，有限 cgroup 限额时自动配额与反压）| on | off（ADR-0407）
 
 wal:
   fsync-policy: EVERY_SEC

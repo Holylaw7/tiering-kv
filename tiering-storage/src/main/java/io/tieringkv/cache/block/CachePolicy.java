@@ -26,12 +26,15 @@ public record CachePolicy(int capacity, long maxBytes) {
         return new CachePolicy(1024, 0L);
     }
 
-    /** 按字节预算构造有界策略（自动按 4 KiB 块尺寸推导充足条目上限，使 4 KiB 热块吃满字节配额）。 */
+    /**
+     * 按字节预算构造有界策略（ADR-0407：按 2 KiB 小桶基准推导条目上限，
+     * 防止 2,304 B 等小档热块在填满字节配额前被条目上限提前截断）。
+     */
     public static CachePolicy ofBytes(long maxBytes) {
         if (maxBytes <= 0L) {
             return new CachePolicy(0, 0L);
         }
-        int derivedEntries = (int) Math.min(Integer.MAX_VALUE, Math.max(64L, maxBytes / 4096L));
+        int derivedEntries = (int) Math.min(Integer.MAX_VALUE, Math.max(64L, maxBytes / 2048L));
         return new CachePolicy(derivedEntries, maxBytes);
     }
 
@@ -40,7 +43,7 @@ public record CachePolicy(int capacity, long maxBytes) {
         if (maxBytes <= 0L) {
             return new CachePolicy(minCapacity, 0L);
         }
-        int derivedEntries = (int) Math.min(Integer.MAX_VALUE, Math.max(minCapacity, maxBytes / 4096L));
+        int derivedEntries = (int) Math.min(Integer.MAX_VALUE, Math.max(minCapacity, maxBytes / 2048L));
         return new CachePolicy(derivedEntries, maxBytes);
     }
 }

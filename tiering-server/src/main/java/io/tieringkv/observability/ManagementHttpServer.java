@@ -5,6 +5,8 @@ import com.sun.net.httpserver.HttpServer;
 import io.tieringkv.cache.block.BlockCache;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.memory.AllocationTracker;
+import io.tieringkv.memory.CgroupMemoryAutopilot;
+import io.tieringkv.memory.CgroupMemorySnapshot;
 import io.tieringkv.memory.MemoryPool;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.storage.cold.ColdIoOptions;
@@ -41,6 +43,7 @@ public final class ManagementHttpServer implements AutoCloseable {
     private final MemoryPool memoryPool;
     private final BlockCache blockCache;
     private final ColdStorageEngine coldStorage;
+    private final CgroupMemoryAutopilot memoryAutopilot;
 
     public ManagementHttpServer(String host,
                                 int port,
@@ -87,6 +90,22 @@ public final class ManagementHttpServer implements AutoCloseable {
                                 MemoryPool memoryPool,
                                 BlockCache blockCache,
                                 ColdStorageEngine coldStorage) throws IOException {
+        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog,
+                walManager, memoryPool, blockCache, coldStorage, null);
+    }
+
+    public ManagementHttpServer(String host,
+                                int port,
+                                MetricsRegistry metrics,
+                                StorageMetrics storageMetrics,
+                                Supplier<CacheStatistics.Snapshot> cacheStats,
+                                ObservabilityRegistry observability,
+                                SlowLog slowLog,
+                                WALManager walManager,
+                                MemoryPool memoryPool,
+                                BlockCache blockCache,
+                                ColdStorageEngine coldStorage,
+                                CgroupMemoryAutopilot memoryAutopilot) throws IOException {
         this.metrics = metrics;
         this.storageMetrics = storageMetrics;
         this.cacheStats = cacheStats;
@@ -96,6 +115,7 @@ public final class ManagementHttpServer implements AutoCloseable {
         this.memoryPool = memoryPool;
         this.blockCache = blockCache;
         this.coldStorage = coldStorage;
+        this.memoryAutopilot = memoryAutopilot;
         this.server = HttpServer.create(new InetSocketAddress(host, port), 32);
         this.executor = Executors.newFixedThreadPool(2, r -> {
             Thread t = new Thread(r, "tiering-mgmt-http");
@@ -220,11 +240,58 @@ public final class ManagementHttpServer implements AutoCloseable {
         }
         if (blockCache != null) {
             gauge(sb, "tieringkv_block_cache_used_bytes",
-                    "Current BlockCache direct buffer footprint in bytes",
+                    "Current BlockCache direct buffer slot-allocated footprint in bytes",
                     blockCache.usedBytes());
+            gauge(sb, "tieringkv_block_cache_payload_bytes",
+                    "Current BlockCache effective block payload bytes (excluding pool slot alignment)",
+                    blockCache.payloadBytes());
             gauge(sb, "tieringkv_block_cache_max_bytes",
-                    "Configured BlockCache max byte budget (0 = entry-count bounded only)",
+                    "Configured BlockCache hard max byte budget (0 = entry-count bounded only)",
                     blockCache.maxBytes());
+            gauge(sb, "tieringkv_block_cache_effective_max_bytes",
+                    "Current dynamic BlockCache soft byte budget adjusted by Memory Autopilot",
+                    blockCache.effectiveMaxBytes());
+            gauge(sb, "tieringkv_block_cache_fragmentation_ratio",
+                    "Internal DirectBufferPool slot fragmentation ratio in BlockCache",
+                    blockCache.fragmentationRatio());
+        }
+        if (memoryAutopilot != null) {
+            CgroupMemoryAutopilot.Snapshot ap = memoryAutopilot.snapshot();
+            CgroupMemorySnapshot cg = ap.cgroup();
+            gauge(sb, "tieringkv_cgroup_memory_limit_bytes",
+                    "Detected effective cgroup v2/v1 memory limit in bytes (-1 if unlimited/unavailable)",
+                    cg.effectiveLimitBytes());
+            gauge(sb, "tieringkv_cgroup_memory_current_bytes",
+                    "Current cgroup charged memory in bytes (-1 if unavailable)",
+                    cg.currentBytes());
+            gauge(sb, "tieringkv_cgroup_memory_working_set_bytes",
+                    "Current cgroup non-reclaimable working set (current - inactive_file) in bytes",
+                    cg.workingSetBytes());
+            gauge(sb, "tieringkv_cgroup_memory_file_bytes",
+                    "Current cgroup page-cache file bytes (-1 if unavailable)",
+                    cg.fileBytes());
+            counter(sb, "tieringkv_cgroup_oom_events_total",
+                    "Observed cgroup memory OOM / oom_kill event count",
+                    cg.oomEvents());
+            gauge(sb, "tieringkv_memory_autopilot_active",
+                    "Whether cgroup Memory Autopilot runtime control loop is active (1=active, 0=inactive)",
+                    ap.active() ? 1L : 0L);
+            gauge(sb, "tieringkv_memory_autopilot_level",
+                    "Current Memory Autopilot pressure level (-1=disabled, 0=normal, 1=elevated, 2=high, 3=critical)",
+                    ap.level().code());
+            gauge(sb, "tieringkv_memory_autopilot_pressure_ratio",
+                    "Current cgroup working-set pressure ratio (working_set / effective_limit)",
+                    ap.pressureRatio());
+            sb.append("# HELP tieringkv_memory_autopilot_actions_total Cumulative Memory Autopilot mitigation actions\n");
+            sb.append("# TYPE tieringkv_memory_autopilot_actions_total counter\n");
+            sb.append("tieringkv_memory_autopilot_actions_total{action=\"flush\"} ")
+                    .append(ap.flushTriggers()).append('\n');
+            sb.append("tieringkv_memory_autopilot_actions_total{action=\"shrink\"} ")
+                    .append(ap.cacheShrinks()).append('\n');
+            sb.append("tieringkv_memory_autopilot_actions_total{action=\"fadvise\"} ")
+                    .append(ap.fadviseTriggers()).append('\n');
+            sb.append("tieringkv_memory_autopilot_actions_total{action=\"backpressure\"} ")
+                    .append(ap.backpressureActivations()).append('\n');
         }
         if (slowLog != null) {
             gauge(sb, "tieringkv_slowlog_entries", "Current slowlog buffered entries", slowLog.len());

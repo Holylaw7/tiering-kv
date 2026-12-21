@@ -159,7 +159,13 @@ public final class SSTableWriter implements AutoCloseable {
         int nextRestarts = (curCount + 1 + restartInterval - 1) / restartInterval;
         int nextTotal = Block.HEADER_SIZE_V2 + blockBytes + entrySize
                 + nextRestarts * Integer.BYTES + Integer.BYTES;
-        if (!blockBuffer.isEmpty() && nextTotal > blockTargetBytes) {
+        // ADR-0407：当默认 4 KiB 目标块仅含 1 条 ~2 KiB 级大条目且第 2 条合装后 <= 4,608 B 时，
+        // 允许双条合装命中 DirectBufferPool 4,608 B 余量档（净装率 50% -> ~89%、冷索引减半），
+        // 同时保持小 KV（curCount > 1）100% 紧装 <= 4,096 B 命中 4K 桶契约不变。
+        int effectiveTarget = (blockTargetBytes == 4096 && curCount == 1 && nextTotal <= 4608)
+                ? 4608
+                : blockTargetBytes;
+        if (!blockBuffer.isEmpty() && nextTotal > effectiveTarget) {
             flushBlock();
             // 刷块后新块从重启点 0 开始，sharedLen=0
             entrySize = Block.exactV2EntryBytes(entry, 0);

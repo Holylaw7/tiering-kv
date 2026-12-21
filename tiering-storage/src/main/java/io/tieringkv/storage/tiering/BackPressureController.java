@@ -15,6 +15,7 @@ public final class BackPressureController {
     private final LongSupplier pendingTasks;
     private final Object monitor = new Object();
     private final AtomicInteger waiters = new AtomicInteger();
+    private volatile boolean externalCritical;
 
     public BackPressureController(
             WatermarkManager watermark,
@@ -27,7 +28,23 @@ public final class BackPressureController {
         this.pendingTasks = pendingTasks;
     }
 
+    /** 由 cgroup Autopilot 在容器逼近 OOM 红线时注入外部临界背压；解除时立即唤醒等待写线程。 */
+    public void setExternalCritical(boolean critical) {
+        boolean prev = this.externalCritical;
+        this.externalCritical = critical;
+        if (prev && !critical) {
+            notifyStateChanged();
+        }
+    }
+
+    public boolean isExternalCritical() {
+        return externalCritical;
+    }
+
     public TierState currentState() {
+        if (externalCritical) {
+            return TierState.CRITICAL;
+        }
         return watermark.evaluate(
                 memory.usedBytes(), memory.maxBytes(), entryCount.getAsLong(), pendingTasks.getAsLong());
     }
