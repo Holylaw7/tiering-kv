@@ -331,7 +331,8 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
             return hotSize;
         }
         long approx = hotSize + cold.liveCount();
-        if (approx > EXACT_SIZE_SCAN_THRESHOLD) {
+        if (approx > EXACT_SIZE_SCAN_THRESHOLD
+                || cold.totalDiskBytes() > ColdStorageEngine.EXACT_LIVE_COUNT_MAX_DISK_BYTES) {
             return approx;
         }
         // v6.5.2 P1-05：中小规模热冷并存时按去重归并视图精确计数，消除同键覆盖双算与热层墓碑遮蔽冷键

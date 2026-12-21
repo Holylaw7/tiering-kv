@@ -45,11 +45,15 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             long pendingThresholdBytes,
             int compactionThreshold,
             SstableFormatOptions formatOptions,
-            double compactionRateLimitMbps) {
+            double compactionRateLimitMbps,
+            ColdIoOptions.ColdIoMode coldIoMode,
+            ColdIoOptions.ColdFadviseMode coldFadviseMode) {
 
         public Config {
             formatOptions = formatOptions == null ? SstableFormatOptions.resolveDefault() : formatOptions;
             compactionRateLimitMbps = CompactionRateLimitOptions.validateMbps(compactionRateLimitMbps);
+            coldIoMode = coldIoMode == null ? ColdIoOptions.ColdIoMode.PREAD : coldIoMode;
+            coldFadviseMode = coldFadviseMode == null ? ColdIoOptions.ColdFadviseMode.WRITE_SCAN : coldFadviseMode;
         }
 
         public Config(
@@ -60,7 +64,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 int compactionThreshold) {
             this(directory, blockTargetBytes, bloomBitsPerKey, pendingThresholdBytes,
                     compactionThreshold, SstableFormatOptions.resolveDefault(),
-                    CompactionRateLimitOptions.resolveDefaultMbps());
+                    CompactionRateLimitOptions.resolveDefaultMbps(),
+                    ColdIoOptions.ColdIoMode.PREAD,
+                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
         }
 
         public Config(
@@ -72,23 +78,55 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 SstableFormatOptions formatOptions) {
             this(directory, blockTargetBytes, bloomBitsPerKey, pendingThresholdBytes,
                     compactionThreshold, formatOptions,
-                    CompactionRateLimitOptions.resolveDefaultMbps());
+                    CompactionRateLimitOptions.resolveDefaultMbps(),
+                    ColdIoOptions.ColdIoMode.PREAD,
+                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+        }
+
+        public Config(
+                Path directory,
+                int blockTargetBytes,
+                double bloomBitsPerKey,
+                long pendingThresholdBytes,
+                int compactionThreshold,
+                SstableFormatOptions formatOptions,
+                double compactionRateLimitMbps) {
+            this(directory, blockTargetBytes, bloomBitsPerKey, pendingThresholdBytes,
+                    compactionThreshold, formatOptions, compactionRateLimitMbps,
+                    ColdIoOptions.ColdIoMode.PREAD,
+                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
         }
 
         public Config withFormatOptions(SstableFormatOptions options) {
             return new Config(directory, blockTargetBytes, bloomBitsPerKey,
-                    pendingThresholdBytes, compactionThreshold, options, compactionRateLimitMbps);
+                    pendingThresholdBytes, compactionThreshold, options,
+                    compactionRateLimitMbps, coldIoMode, coldFadviseMode);
         }
 
         public Config withCompactionRateLimitMbps(double mbps) {
             return new Config(directory, blockTargetBytes, bloomBitsPerKey,
-                    pendingThresholdBytes, compactionThreshold, formatOptions, mbps);
+                    pendingThresholdBytes, compactionThreshold, formatOptions,
+                    mbps, coldIoMode, coldFadviseMode);
+        }
+
+        public Config withColdIoMode(ColdIoOptions.ColdIoMode mode) {
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    pendingThresholdBytes, compactionThreshold, formatOptions,
+                    compactionRateLimitMbps, mode, coldFadviseMode);
+        }
+
+        public Config withColdFadviseMode(ColdIoOptions.ColdFadviseMode mode) {
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    pendingThresholdBytes, compactionThreshold, formatOptions,
+                    compactionRateLimitMbps, coldIoMode, mode);
         }
 
         public static Config defaults(Path directory) {
             return new Config(directory, 4096, DEFAULT_BLOOM_BITS_PER_KEY, 4L << 20, 8,
                     SstableFormatOptions.resolveDefault(),
-                    CompactionRateLimitOptions.resolveDefaultMbps());
+                    CompactionRateLimitOptions.resolveDefaultMbps(),
+                    ColdIoOptions.ColdIoMode.PREAD,
+                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
         }
     }
 
@@ -196,10 +234,14 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         @SuppressWarnings("unused")
         long q0, q1, q2, q3, q4, q5, q6;
     }
+    /** 后台 1s 精确计数全扫冷盘体积上限（4 MiB）；超出后走 O(tables) 元数据估算，杜绝 1C1G 每秒全扫磁盘。 */
+    public static final long EXACT_LIVE_COUNT_MAX_DISK_BYTES = 4L << 20;
+
     private final TreeMap<ByteBuffer, KeyValueEntry> pending = new TreeMap<>(Keys::compareBuffers);
     private final List<SSTableMeta> tables = new ArrayList<>(); // 旧 → 新
     /** 与 {@code tables} 严格同步的紧凑读槽数组：读路径单次 volatile 读直取 {@code SSTableReader}，零 Map/装箱/Lambda 开销。 */
     private TableSlot[] tableSlots = new TableSlot[0];
+    private volatile long totalColdDiskBytes;
     private final Map<Long, SSTableReader> readers = new ConcurrentHashMap<>();
     private final Map<Long, Integer> readerPins = new HashMap<>();
     private final List<RetiredReader> retiredReaders = new ArrayList<>();
@@ -301,10 +343,18 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     public ColdStorageEngine(Config config) throws IOException {
-        this(config, null, null, false);
+        this(config, null, null);
     }
 
-    /** IO 优化构造：mmap 读取 + BlockCache（均为可选）。 */
+    /** IO 优化构造（Stage 3 / ADR-0405）：按 {@link Config#coldIoMode()} 自动选择 pread 或 mmap 读取 + 有界 BlockCache。 */
+    public ColdStorageEngine(
+            Config config,
+            BlockCache blockCache,
+            IOStatistics ioStats) throws IOException {
+        this(config, blockCache, ioStats, config.coldIoMode() == ColdIoOptions.ColdIoMode.MMAP);
+    }
+
+    /** IO 优化构造：显式指定 mmap / pread 读取 + BlockCache（均为可选，100% 兼容存量调用）。 */
     public ColdStorageEngine(
             Config config,
             BlockCache blockCache,
@@ -326,17 +376,37 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         this.startupOrphansCleaned = sweepOrphanFilesOnStartup(config.directory(), loaded);
         this.compactionManager = new CompactionManager(this);
         if (ioStats != null) {
-            ioStats.setMappedBytes(loaded.stream().mapToLong(SSTableMeta::fileSize).sum());
+            ioStats.setMappedBytes(useMmap ? totalColdDiskBytes : 0L);
         }
-        // 启动时算一次，之后交给后台线程；INFO 只读快照
-        try {
-            refreshLiveCount();
-        } catch (RuntimeException ex) {
-            // 计数失败不影响读写，后台线程会重试
-            liveCountCache = 0;
-            liveCountKnown = false;
+        // Stage 3 / ADR-0405 懒加载启动：严禁构造期全扫所有 .sst Data Block，仅按 O(tables) 元数据估算初始活键数
+        long approxEntries = 0L;
+        for (SSTableMeta meta : loaded) {
+            approxEntries += meta.entryCount();
         }
+        this.liveCountCache = approxEntries;
+        this.liveCountKnown = true;
+        this.liveCountDirty = !loaded.isEmpty();
         startLiveCountRefresher();
+    }
+
+    /** 当前实际生效的冷盘 I/O 模式（pread 或 mmap）。 */
+    public ColdIoOptions.ColdIoMode activeColdIoMode() {
+        return useMmap ? ColdIoOptions.ColdIoMode.MMAP : ColdIoOptions.ColdIoMode.PREAD;
+    }
+
+    /** 当前生效的 Linux {@code posix_fadvise} 页缓存提示策略。 */
+    public ColdIoOptions.ColdFadviseMode coldFadviseMode() {
+        return config.coldFadviseMode();
+    }
+
+    /** 当前活跃 SSTable 总磁盘字节数（O(1) 无锁）。 */
+    public long totalDiskBytes() {
+        return totalColdDiskBytes;
+    }
+
+    /** 当前已打开的 SSTableReader 数量（供懒加载启动与测试诊断）。 */
+    public int openReaderCount() {
+        return readers.size();
     }
 
     @Override
@@ -525,7 +595,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         return liveCountDirty;
     }
 
-    /** 后台校正：单线程、串行、失败保留上一次有效快照。 */
+    /** 后台校正：单线程、串行、失败保留上一次有效快照；冷盘 > 4 MiB 时走 O(tables) 元数据估算严禁每秒全盘扫块。 */
     private void startLiveCountRefresher() {
         Thread thread = new Thread(() -> {
             while (!closed) {
@@ -539,7 +609,11 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     continue;
                 }
                 try {
-                    refreshLiveCount();
+                    if (totalColdDiskBytes > EXACT_LIVE_COUNT_MAX_DISK_BYTES) {
+                        refreshLiveCountFromMetadata();
+                    } else {
+                        refreshLiveCount();
+                    }
                 } catch (RuntimeException ex) {
                     // 保留旧快照，下个周期重试
                 }
@@ -548,6 +622,29 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         thread.setDaemon(true);
         this.liveCountRefresher = thread;
         thread.start();
+    }
+
+    /** O(tables) 零磁盘 I/O 活键数估算：供大冷盘后台周期刷新，避免 1C1G 每秒全扫数百 MiB 数据块。 */
+    private void refreshLiveCountFromMetadata() {
+        long now = System.currentTimeMillis();
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
+        try {
+            long total = 0L;
+            for (SSTableMeta meta : tables) {
+                total += meta.entryCount();
+            }
+            for (KeyValueEntry entry : pending.values()) {
+                if (entry.isLive(now)) {
+                    total++;
+                }
+            }
+            liveCountCache = Math.max(0L, total);
+            liveCountDirty = false;
+            liveCountKnown = true;
+        } finally {
+            unlockReadStripe(stripe, stamp);
+        }
     }
 
     private void invalidateLiveCount() {
@@ -680,7 +777,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             }
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     Math.max(1, entries.size()), config.bloomBitsPerKey(),
-                    config.blockTargetBytes(), config.formatOptions())) {
+                    config.blockTargetBytes(), config.formatOptions(),
+                    null, config.coldFadviseMode())) {
                 for (KeyValueEntry entry : entries) {
                     writer.writeEntry(entry);
                 }
@@ -918,6 +1016,12 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                         plan.leveled().promoteMerged(
                                 plan.leveledFrom(), plan.leveledOlderTarget(), output);
                     }
+                    // 全量去重合并收口为单表时，output.entryCount() 即精确活键数，零额外磁盘 I/O 校准快照
+                    if (plan.dropTombstones() && tables.size() == 1 && pending.isEmpty()) {
+                        liveCountCache = output.entryCount();
+                        liveCountDirty = false;
+                        liveCountKnown = true;
+                    }
                     installed = true;
                     needRetrigger = !closing && !closed
                             && tables.size() >= config.compactionThreshold();
@@ -1084,7 +1188,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             SSTableMeta meta;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     entries.size(), config.bloomBitsPerKey(), config.blockTargetBytes(),
-                    config.formatOptions())) {
+                    config.formatOptions(), null, config.coldFadviseMode())) {
                 for (KeyValueEntry entry : entries) {
                     writer.writeEntry(entry);
                 }
@@ -1207,11 +1311,14 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private void syncTableSlotsLocked() {
         int n = tables.size();
         TableSlot[] next = new TableSlot[n];
+        long diskBytes = 0L;
         for (int i = 0; i < n; i++) {
             SSTableMeta meta = tables.get(i);
             next[i] = new TableSlot(meta, readers.get(meta.id()));
+            diskBytes += meta.fileSize();
         }
         this.tableSlots = next;
+        this.totalColdDiskBytes = diskBytes;
     }
 
     private static final class TableSlot {
@@ -1233,7 +1340,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             try {
                 return useMmap
                         ? MmapSSTableReader.open(meta, config.directory())
-                        : SSTableReader.open(meta, config.directory());
+                        : SSTableReader.open(meta, config.directory(), config.coldFadviseMode());
             } catch (IOException e) {
                 throw new ColdCorruptionException("open " + meta.fileName() + " failed: " + e.getMessage());
             }
@@ -1554,6 +1661,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
         tables.clear();
         this.tableSlots = new TableSlot[0];
+        this.totalColdDiskBytes = 0L;
         this.clearEpoch = targetEpoch;
         try {
             Manifest.write(config.directory(), this.clearEpoch, tables);

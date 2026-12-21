@@ -121,7 +121,12 @@ class ColdLiveCountTest {
             cold.delete(b("r0"));
         }
         try (ColdStorageEngine restarted = new ColdStorageEngine(config)) {
+            // ADR-0405 懒加载启动（已获 Tech Lead 显式授权）：构造零数据块读取，先返回 O(tables) 元数据估算值 6，
+            // 再经显式 refreshLiveCount() 收敛至精确去重活键数 4
             assertThat(restarted.liveCountKnown()).isTrue();
+            assertThat(restarted.liveCountStale()).isTrue();
+            assertThat(restarted.liveCount()).isEqualTo(6);
+            restarted.refreshLiveCount();
             assertThat(restarted.liveCount()).isEqualTo(4);
         }
     }

@@ -71,6 +71,15 @@ public final class DirectBufferPool {
         return tracker;
     }
 
+    /** 返回给定请求长度实际占用的堆外池桶字节数（超最大类时按原长直接分配）。 */
+    public static int alignedSize(int size) {
+        if (size <= 0) {
+            return 0;
+        }
+        int idx = bucketIndex(size);
+        return idx < 0 ? size : SIZE_CLASSES[idx];
+    }
+
     /** 当前缓存在 5 个大小类桶内的堆外直接内存字节数（O(1) 非负精确值，供 /metrics 观测）。 */
     public long pooledBytes() {
         long total = 0L;

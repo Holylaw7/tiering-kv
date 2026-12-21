@@ -1,5 +1,6 @@
 package io.tieringkv.storage.cold;
 
+import io.tieringkv.storage.io.PosixFadviseNative;
 import io.tieringkv.storage.memory.KeyValueEntry;
 
 import java.io.IOException;
@@ -53,7 +54,8 @@ public final class CompactionTask {
         try {
             List<MergingIterator.Source> sources = new ArrayList<>(inputs.size());
             for (int i = 0; i < inputs.size(); i++) {
-                SSTableReader reader = SSTableReader.open(inputs.get(i), config.directory());
+                SSTableReader reader = SSTableReader.open(
+                        inputs.get(i), config.directory(), config.coldFadviseMode());
                 readers.add(reader);
                 sources.add(new MergingIterator.Source(reader.iterator(), i));
             }
@@ -63,7 +65,7 @@ public final class CompactionTask {
             try (SSTableWriter writer = new SSTableWriter(config.directory(), outputId,
                     bloomInsertions,
                     config.bloomBitsPerKey(), config.blockTargetBytes(),
-                    config.formatOptions(), rateLimiter)) {
+                    config.formatOptions(), rateLimiter, config.coldFadviseMode())) {
                 long scanned = 0L;
                 while (merged.hasNext()) {
                     if ((++scanned & (CANCEL_CHECK_INTERVAL - 1)) == 0L) {
@@ -101,6 +103,9 @@ public final class CompactionTask {
                     } else {
                         firstErr.addSuppressed(ex);
                     }
+                }
+                if (config.coldFadviseMode() != ColdIoOptions.ColdFadviseMode.OFF) {
+                    PosixFadviseNative.adviseDontNeedFile(reader.path(), reader.meta().fileSize());
                 }
             }
             if (firstErr != null) {
