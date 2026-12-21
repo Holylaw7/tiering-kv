@@ -53,9 +53,10 @@ final class ScanCursorTable {
                     throw new IllegalArgumentException(CommandUtil.NOT_INTEGER);
                 }
                 if (parsed <= 0L) {
-                    throw new IllegalArgumentException("ERR syntax error");
+                    count = DEFAULT_COUNT;
+                } else {
+                    count = (int) Math.min(maxCount, parsed);
                 }
-                count = (int) Math.min(maxCount, parsed);
             } else {
                 throw new IllegalArgumentException("ERR syntax error");
             }
