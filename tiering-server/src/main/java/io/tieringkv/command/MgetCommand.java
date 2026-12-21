@@ -7,11 +7,12 @@ import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.types.TypedValueCodec;
+import io.tieringkv.storage.types.ValueType;
 
 import java.util.ArrayList;
 import java.util.List;
 
-/** MGET key...：批量读，缺失元素为 nil（ADR-0271）。 */
+/** MGET key...：批量读，缺失或非 String 键统一返回 nil（ADR-0271 + ADR-0404）。 */
 public final class MgetCommand implements Command {
 
     @Override
@@ -28,8 +29,11 @@ public final class MgetCommand implements Command {
         List<RespValue> values = new ArrayList<>(args.size());
         for (byte[] key : args) {
             byte[] value = storage.get(key);
-            values.add(value == null ? RespNull.BULK_STRING
-                    : new RespBulkString(TypedValueCodec.decodeString(value)));
+            if (value == null || TypedValueCodec.typeOf(value) != ValueType.STRING) {
+                values.add(RespNull.BULK_STRING);
+            } else {
+                values.add(new RespBulkString(TypedValueCodec.decodeString(value)));
+            }
         }
         return new RespArray(values);
     }

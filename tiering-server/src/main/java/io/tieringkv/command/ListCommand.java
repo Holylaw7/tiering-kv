@@ -12,6 +12,7 @@ import io.tieringkv.storage.types.ListCodec;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
 import io.tieringkv.operations.BlockingListNotifier;
+import io.tieringkv.session.ConnectionContext;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -96,6 +97,10 @@ public final class ListCommand implements Command {
         if (spec.error() != null) {
             return spec.error();
         }
+        ConnectionContext ctx = ConnectionContext.current();
+        if (ctx != null && ctx.isClosed()) {
+            return RespNull.ARRAY;
+        }
         RespValue immediate = tryBlockingPopNow(spec, storage);
         if (immediate != null) {
             return immediate;
@@ -104,12 +109,22 @@ public final class ListCommand implements Command {
                 ? Long.MAX_VALUE
                 : System.currentTimeMillis() + spec.timeoutMillis();
         while (System.currentTimeMillis() < deadline) {
+            if (ctx != null && ctx.isClosed()) {
+                return RespNull.ARRAY;
+            }
             long remaining = deadline == Long.MAX_VALUE
                     ? 50 : deadline - System.currentTimeMillis();
             if (remaining <= 0) {
                 break;
             }
-            BlockingListNotifier.awaitAnyPush(spec.keys(), Math.min(remaining, 50));
+            boolean ok = BlockingListNotifier.awaitAnyPush(
+                    spec.keys(),
+                    Math.min(remaining, 50),
+                    ctx == null ? null : ctx::isClosed,
+                    ctx == null ? null : ctx::registerDisconnectHook);
+            if (!ok || (ctx != null && ctx.isClosed())) {
+                return RespNull.ARRAY;
+            }
             RespValue popped = tryBlockingPopNow(spec, storage);
             if (popped != null) {
                 return popped;
@@ -180,15 +195,8 @@ public final class ListCommand implements Command {
                     && !"right".equals(toSide)) {
                 return new RespError("ERR syntax error");
             }
-            RespValue popped = popSingle(storage, args.get(0),
-                    "left".equals(fromSide));
-            if (popped == RespNull.BULK_STRING) {
-                return RespNull.BULK_STRING;
-            }
-            byte[] value = ((RespBulkString) popped).bytes();
-            pushSingle(storage, args.get(1), value,
-                    "left".equals(toSide));
-            return new RespBulkString(value);
+            return moveElement(storage, args.get(0), args.get(1),
+                    "left".equals(fromSide), "left".equals(toSide));
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
@@ -199,12 +207,44 @@ public final class ListCommand implements Command {
         if (args.size() != 2) {
             return RespError.wrongArity(name);
         }
-        RespValue popped = popSingle(storage, args.get(0), false);
+        try {
+            return moveElement(storage, args.get(0), args.get(1), false, true);
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
+        }
+    }
+
+    private RespValue moveElement(StorageEngine storage,
+                                  byte[] srcKey,
+                                  byte[] dstKey,
+                                  boolean fromLeft,
+                                  boolean toLeft) {
+        byte[] srcRaw = storage.get(srcKey);
+        if (srcRaw == null) {
+            return RespNull.BULK_STRING;
+        }
+        if (TypedValueCodec.typeOf(srcRaw) != ValueType.LIST) {
+            return TypeSupport.wrongType();
+        }
+        byte[] dstRaw = storage.get(dstKey);
+        if (dstRaw != null && TypedValueCodec.typeOf(dstRaw) != ValueType.LIST) {
+            return TypeSupport.wrongType();
+        }
+        RespValue popped = popSingle(storage, srcKey, fromLeft);
         if (popped == RespNull.BULK_STRING) {
             return RespNull.BULK_STRING;
         }
         byte[] value = ((RespBulkString) popped).bytes();
-        pushSingle(storage, args.get(1), value, true);
+        try {
+            pushSingle(storage, dstKey, value, toLeft);
+        } catch (TypeSupport.WrongTypeException e) {
+            try {
+                pushSingle(storage, srcKey, value, fromLeft);
+            } catch (RuntimeException ignored) {
+                // 尽力回补源列表
+            }
+            throw e;
+        }
         return new RespBulkString(value);
     }
 
@@ -238,6 +278,7 @@ public final class ListCommand implements Command {
             return TypedValueCodec.encode(ValueType.LIST,
                     ListCodec.encode(elements));
         });
+        BlockingListNotifier.notifyPush(key);
     }
 
     private static final class PivotNotFoundException
@@ -265,6 +306,7 @@ public final class ListCommand implements Command {
                                 ValueType.LIST,
                                 ListCodec.encode(elements));
                     });
+            BlockingListNotifier.notifyPush(key);
             return new RespInteger(decode(result).size());
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
@@ -277,31 +319,34 @@ public final class ListCommand implements Command {
             return RespError.wrongArity(name);
         }
         try {
-            final int count;
+            final long requestedCount;
+            final boolean multi;
             if (args.size() == 2) {
-                count = (int) CommandUtil.parseLong(args.get(1));
-                if (count < 0) {
+                requestedCount = CommandUtil.parseLong(args.get(1));
+                if (requestedCount < 0L) {
                     return new RespError(
                             "ERR value is out of range, must "
                             + "be positive");
                 }
+                multi = true;
             } else {
-                count = -1;
+                requestedCount = 1L;
+                multi = false;
             }
             byte[] key = args.get(0);
             List<byte[]> popped = new ArrayList<>();
-            byte[] result = TypeSupport.update(storage, key,
+            TypeSupport.update(storage, key,
                     current -> {
                         List<byte[]> elements = decode(current);
-                        if (count == -1) {
+                        if (!multi) {
                             if (elements.isEmpty()) {
                                 return null;
                             }
                             popped.add(elements.remove(left
                                     ? 0 : elements.size() - 1));
                         } else {
-                            int remove = Math.min(count,
-                                    elements.size());
+                            int remove = (int) Math.min(requestedCount,
+                                    (long) elements.size());
                             for (int i = 0; i < remove; i++) {
                                 popped.add(elements.remove(left
                                         ? 0
@@ -313,7 +358,7 @@ public final class ListCommand implements Command {
                                 ValueType.LIST,
                                 ListCodec.encode(elements));
                     });
-            if (count == -1) {
+            if (!multi) {
                 if (popped.isEmpty()) {
                     return RespNull.BULK_STRING;
                 }
@@ -457,7 +502,7 @@ public final class ListCommand implements Command {
                                 }
                             }
                         } else {
-                            long limit = -count;
+                            long limit = count == Long.MIN_VALUE ? Long.MAX_VALUE : -count;
                             for (int i = elements.size() - 1;
                                  i >= 0 && removed < limit; i--) {
                                 if (java.util.Arrays.equals(

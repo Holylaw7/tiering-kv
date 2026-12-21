@@ -152,6 +152,28 @@ public final class HotKeyStorageEngine extends AbstractStorageDecorator {
     }
 
     @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        cache.invalidate(key);
+        SetResult result = atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+        cache.invalidate(key);
+        return result;
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        cache.invalidate(oldKey);
+        cache.invalidate(newKey);
+        boolean renamed = atomic().rename(oldKey, newKey);
+        cache.invalidate(oldKey);
+        cache.invalidate(newKey);
+        return renamed;
+    }
+
+    @Override
     public void clear() {
         cache.clear();
         super.clear();

@@ -9,8 +9,10 @@ import io.tieringkv.protocol.RespValue;
 import io.tieringkv.protocol.RespVersion;
 import io.tieringkv.session.ConnectionContext;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.util.GlobMatcher;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,18 +44,25 @@ public final class ConfigCommand implements Command {
         String sub = CommandUtil.text(args.get(0)).toLowerCase(Locale.ROOT);
         switch (sub) {
             case "get" -> {
-                if (args.size() != 2) {
+                if (args.size() < 2) {
                     return RespError.wrongArity(name());
                 }
-                String pattern = CommandUtil.text(args.get(1)).toLowerCase(Locale.ROOT);
-                List<RespValue> entries = new ArrayList<>();
-                for (Map.Entry<String, String> entry : bridge.snapshot().entrySet()) {
-                    if ("*".equals(pattern)
-                            || entry.getKey().equals(pattern)
-                            || ScanCommand.globMatches(pattern, CommandUtil.bytes(entry.getKey()))) {
-                        entries.add(new RespBulkString(CommandUtil.bytes(entry.getKey())));
-                        entries.add(new RespBulkString(CommandUtil.bytes(entry.getValue())));
+                Map<String, String> snapshot = bridge.snapshot();
+                Map<String, String> matched = new LinkedHashMap<>();
+                for (int i = 1; i < args.size(); i++) {
+                    String pattern = CommandUtil.text(args.get(i)).toLowerCase(Locale.ROOT);
+                    for (Map.Entry<String, String> entry : snapshot.entrySet()) {
+                        if ("*".equals(pattern)
+                                || entry.getKey().equals(pattern)
+                                || GlobMatcher.matches(pattern, entry.getKey())) {
+                            matched.putIfAbsent(entry.getKey(), entry.getValue());
+                        }
                     }
+                }
+                List<RespValue> entries = new ArrayList<>(matched.size() * 2);
+                for (Map.Entry<String, String> entry : matched.entrySet()) {
+                    entries.add(new RespBulkString(CommandUtil.bytes(entry.getKey())));
+                    entries.add(new RespBulkString(CommandUtil.bytes(entry.getValue())));
                 }
                 ConnectionContext context = ConnectionContext.current();
                 if (context != null && context.version() == RespVersion.RESP3) {

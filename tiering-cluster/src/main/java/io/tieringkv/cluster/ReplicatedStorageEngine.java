@@ -109,6 +109,17 @@ public final class ReplicatedStorageEngine
                 case PERSIST -> atomic.persist(command.key());
                 case EXPIRE_AT -> atomic.expireAt(
                         command.key(), command.ttlMillis());
+                case SET_CONDITIONAL -> {
+                    int condOrdinal = (int) (command.delta() & 0xFFL);
+                    boolean requireStringPrev = (command.delta() & 0x100L) != 0L;
+                    yield atomic.setConditional(
+                            command.key(),
+                            command.value(),
+                            command.ttlMillis(),
+                            SetCondition.values()[condOrdinal],
+                            requireStringPrev);
+                }
+                case RENAME -> atomic.rename(command.key(), command.value());
             };
             atomicOutcomes.put(index, new Outcome(
                     result == null ? NULL_RESULT : result,
@@ -318,6 +329,26 @@ public final class ReplicatedStorageEngine
                 AtomicOp.EXPIRE_AT, key, null, expireAtMillis, 0)));
     }
 
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        atomic();
+        SetCondition effective = condition == null ? SetCondition.ALWAYS : condition;
+        long packedFlags = effective.ordinal() | (requireStringPrevious ? 0x100L : 0L);
+        return (SetResult) joinAtomic(proposeAtomic(Command.atomic(
+                AtomicOp.SET_CONDITIONAL, key, value, ttlMillis, packedFlags)));
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        atomic();
+        return (Boolean) joinAtomic(proposeAtomic(Command.atomic(
+                AtomicOp.RENAME, oldKey, newKey, NO_TTL, 0)));
+    }
+
     /**
      * Leader 本地 RMW + 复制结果（ADR-0352）：transform 不可序列化，
      * 在 Leader 本地状态上执行并保留 TTL，最终值经 Raft 以 PUT/DELETE
@@ -365,7 +396,9 @@ public final class ReplicatedStorageEngine
         GET_DELETE,
         PUT_IF_ABSENT,
         PERSIST,
-        EXPIRE_AT
+        EXPIRE_AT,
+        SET_CONDITIONAL,
+        RENAME
     }
 
     private record Command(CommandType type, AtomicOp op, byte[] key,

@@ -225,6 +225,7 @@ public final class CommandRegistry {
         if (aclPolicy != null) {
             map.put("auth", new AuthCommand(aclPolicy));
             map.put("hello", new HelloCommand(aclPolicy));
+            map.put("scan", new ScanCommand(aclPolicy));
             List<String> namesSnapshot = new java.util.ArrayList<>(map.keySet());
             namesSnapshot.add("exec");
             namesSnapshot.add("command");

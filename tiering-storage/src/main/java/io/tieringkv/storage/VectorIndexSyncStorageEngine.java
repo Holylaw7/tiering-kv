@@ -312,6 +312,55 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
         return updated;
     }
 
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        boolean expiresImmediately = ttlMillis != NO_TTL && ttlMillis != KEEP_TTL && ttlMillis <= 0L;
+        byte[] effectiveNew = expiresImmediately ? null : value;
+        if (walStorage != null && (vectorStore.size() > 0 || isVector(effectiveNew))) {
+            ensureWritableBeforeLock(key);
+            return walStorage.walManager().withKeyLock(key, () -> {
+                SetResult res = atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+                if (res.applied()) {
+                    syncValueChange(key, res.previousValue(), effectiveNew);
+                }
+                return res;
+            });
+        }
+        SetResult res = atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+        if (res.applied()) {
+            syncValueChange(key, res.previousValue(), effectiveNew);
+        }
+        return res;
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        if (walStorage != null && vectorStore.size() > 0) {
+            if (tieringStorage != null
+                    && !walStorage.walManager().isKeyLockHeldByCurrentThread(oldKey)
+                    && !walStorage.walManager().isKeyLockHeldByCurrentThread(newKey)) {
+                tieringStorage.ensureWritable();
+            }
+            return walStorage.walManager().withDualKeyLock(oldKey, newKey, () -> renameInternal(oldKey, newKey));
+        }
+        return renameInternal(oldKey, newKey);
+    }
+
+    private boolean renameInternal(byte[] oldKey, byte[] newKey) {
+        byte[] oldSrc = vectorStore.size() > 0 ? delegate.get(oldKey) : null;
+        byte[] oldDst = vectorStore.size() > 0 ? delegate.get(newKey) : null;
+        boolean renamed = atomic().rename(oldKey, newKey);
+        if (renamed && vectorStore.size() > 0) {
+            syncValueChange(oldKey, oldSrc, null);
+            syncValueChange(newKey, oldDst, oldSrc);
+        }
+        return renamed;
+    }
+
     private void indexIfVector(byte[] key, byte[] value) {
         if (isVector(value)) {
             float[] decoded;

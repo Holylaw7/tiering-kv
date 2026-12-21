@@ -35,7 +35,8 @@ public final class SetRangeCommand implements Command {
                 return new RespError("ERR offset is out of range");
             }
             byte[] patch = args.get(2);
-            if (offset + patch.length > Integer.MAX_VALUE) {
+            long maxStringBytes = CommandLimits.maxStringBytes();
+            if (offset > maxStringBytes || offset + patch.length > maxStringBytes) {
                 return new RespError(
                         "ERR string exceeds maximum allowed size");
             }

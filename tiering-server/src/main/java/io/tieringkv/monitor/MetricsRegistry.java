@@ -10,6 +10,9 @@ public final class MetricsRegistry {
     private final LongAdder completedCommands = new LongAdder();
     private final LongAdder latencyNanos = new LongAdder();
     private final LongAdder errors = new LongAdder();
+    private final LongAdder slowClientDisconnects = new LongAdder();
+    private final LongAdder unexpectedDisconnects = new LongAdder();
+    private final LongAdder pubsubDroppedMessages = new LongAdder();
     private final LatencyStats latencyStats = new LatencyStats();
     private final long startedAt = System.currentTimeMillis();
     private volatile boolean accepting = true;
@@ -37,6 +40,36 @@ public final class MetricsRegistry {
         errors.increment();
     }
 
+    public void slowClientDisconnected() {
+        slowClientDisconnects.increment();
+    }
+
+    public long slowClientDisconnects() {
+        return slowClientDisconnects.sum();
+    }
+
+    public void unexpectedDisconnect() {
+        unexpectedDisconnects.increment();
+    }
+
+    public long unexpectedDisconnects() {
+        return unexpectedDisconnects.sum();
+    }
+
+    public void pubsubMessageDropped() {
+        pubsubDroppedMessages.increment();
+    }
+
+    public void pubsubMessagesDropped(long count) {
+        if (count > 0L) {
+            pubsubDroppedMessages.add(count);
+        }
+    }
+
+    public long pubsubDroppedMessages() {
+        return pubsubDroppedMessages.sum();
+    }
+
     public boolean accepting() {
         return accepting;
     }
@@ -53,7 +86,8 @@ public final class MetricsRegistry {
         LatencyStats.Snapshot latency = latencyStats.snapshot();
         return new Snapshot(connections.sum(), activeRequests.sum(), qps, avgLatencyMs,
                 errors.sum(), latency.p50Millis(), latency.p95Millis(),
-                latency.p99Millis(), latency.maxMillis(), latency.samples());
+                latency.p99Millis(), latency.maxMillis(), latency.samples(),
+                slowClientDisconnects.sum(), unexpectedDisconnects.sum(), pubsubDroppedMessages.sum());
     }
 
     public String infoText() {
@@ -74,6 +108,25 @@ public final class MetricsRegistry {
             double p95Millis,
             double p99Millis,
             long maxMillis,
-            long latencySamples) {
+            long latencySamples,
+            long slowClientDisconnects,
+            long unexpectedDisconnects,
+            long pubsubDroppedMessages) {
+
+        public Snapshot(
+                long connections,
+                long activeRequests,
+                double qps,
+                double avgLatencyMs,
+                long errors,
+                double p50Millis,
+                double p95Millis,
+                double p99Millis,
+                long maxMillis,
+                long latencySamples) {
+            this(connections, activeRequests, qps, avgLatencyMs, errors,
+                    p50Millis, p95Millis, p99Millis, maxMillis, latencySamples,
+                    0L, 0L, 0L);
+        }
     }
 }

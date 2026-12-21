@@ -15,6 +15,7 @@ import io.tieringkv.network.response.ResponseBuffer;
 import io.tieringkv.protocol.FastRespCommand;
 import io.tieringkv.protocol.RespArray;
 import io.tieringkv.protocol.RespBulkString;
+import io.tieringkv.protocol.RespDecoder;
 import io.tieringkv.protocol.RespEncodedBuf;
 import io.tieringkv.protocol.RespEncoder;
 import io.tieringkv.protocol.RespError;
@@ -30,6 +31,7 @@ import io.tieringkv.storage.StorageRedirectException;
 import io.tieringkv.storage.tiering.BackpressureException;
 import io.tieringkv.storage.wal.WalWriteException;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -37,7 +39,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntSupplier;
@@ -56,12 +61,38 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     public static final int DEFAULT_MAX_INFLIGHT_PER_CONNECTION = 4096;
     private static final String SYSPROP_MAX_INFLIGHT = "tieringkv.server.max-inflight-per-connection";
 
+    /** ADR-0404 B2-P0-2：慢消费者出站缓冲硬/软熔断阈值（0 表示关闭熔断仅保留 autoRead 背压）。 */
+    public static final String SYSPROP_OUTPUT_HARD_LIMIT = "tieringkv.server.client-output-buffer-hard-limit-bytes";
+    public static final String ENV_OUTPUT_HARD_LIMIT = "TIERING_CLIENT_OUTPUT_BUFFER_HARD_LIMIT_BYTES";
+    public static final String SYSPROP_PUBSUB_OUTPUT_HARD_LIMIT =
+            "tieringkv.server.pubsub-output-buffer-hard-limit-bytes";
+    public static final String ENV_PUBSUB_OUTPUT_HARD_LIMIT = "TIERING_PUBSUB_OUTPUT_BUFFER_HARD_LIMIT_BYTES";
+    public static final String SYSPROP_OUTPUT_SOFT_LIMIT = "tieringkv.server.client-output-buffer-soft-limit-bytes";
+    public static final String ENV_OUTPUT_SOFT_LIMIT = "TIERING_CLIENT_OUTPUT_BUFFER_SOFT_LIMIT_BYTES";
+    public static final String SYSPROP_OUTPUT_SOFT_GRACE_MS = "tieringkv.server.client-output-buffer-soft-grace-ms";
+    public static final String ENV_OUTPUT_SOFT_GRACE_MS = "TIERING_CLIENT_OUTPUT_BUFFER_SOFT_GRACE_MS";
+
+    public static final long DEFAULT_CLIENT_OUTPUT_HARD_LIMIT_BYTES = 8L * 1024 * 1024;
+    public static final long DEFAULT_PUBSUB_OUTPUT_HARD_LIMIT_BYTES = 4L * 1024 * 1024;
+    public static final long DEFAULT_CLIENT_OUTPUT_SOFT_LIMIT_BYTES = 512L * 1024;
+    public static final long DEFAULT_CLIENT_OUTPUT_SOFT_GRACE_MILLIS = 5_000L;
+
+    private static final long LOG_RATE_LIMIT_NANOS = TimeUnit.SECONDS.toNanos(1L);
+    private static final AtomicLong LAST_SLOW_LOG_NANOS = new AtomicLong(0L);
+    private static final AtomicLong SUPPRESSED_SLOW_LOGS = new AtomicLong(0L);
+    private static final AtomicLong LAST_DISCONNECT_LOG_NANOS = new AtomicLong(0L);
+    private static final AtomicLong SUPPRESSED_DISCONNECT_LOGS = new AtomicLong(0L);
+
     private final CommandEngine engine;
     private final MetricsRegistry metrics;
     private final AtomicInteger activeConnections;
     private final IntSupplier maxClients;
     private final int maxInflightPerConnection;
     private final int resumeInflightWatermark;
+    private final long clientOutputHardLimitBytes;
+    private final long pubsubOutputHardLimitBytes;
+    private final long clientOutputSoftLimitBytes;
+    private final long clientOutputSoftGraceMillis;
     private final ResponseSequencer sequencer = new ResponseSequencer();
     private long nextSequence = 1;
     // 原始类型环形时间戳槽位，避免热路径每请求两次 Long 装箱
@@ -72,7 +103,12 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     private final Consumer<RespValue> batchOffer = this::offerToBatcher;
     private boolean barrierRunning;
     private boolean reading;
+    private boolean inflightPaused;
+    private boolean writePaused;
     private boolean readPaused;
+    private boolean resumeDecodeScheduled;
+    private boolean slowDisconnectTriggered;
+    private ScheduledFuture<?> softLimitTimer;
     private int inflight;
     private boolean accepted;
 
@@ -83,6 +119,10 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     private CommandEngine.InlineGetBridge inlineGetBridge;
 
     private void offerToBatcher(RespValue ready) {
+        if (slowDisconnectTriggered || batcher == null) {
+            RespEncodedBuf.releaseIfEncoded(ready);
+            return;
+        }
         batcher.offer(ready, false);
     }
 
@@ -98,12 +138,52 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     public CommandHandler(CommandEngine engine, MetricsRegistry metrics,
                           AtomicInteger activeConnections, IntSupplier maxClients,
                           int maxInflightPerConnection) {
+        this(engine, metrics, activeConnections, maxClients, maxInflightPerConnection,
+                resolveLongLimit(SYSPROP_OUTPUT_HARD_LIMIT, ENV_OUTPUT_HARD_LIMIT,
+                        DEFAULT_CLIENT_OUTPUT_HARD_LIMIT_BYTES),
+                resolveLongLimit(SYSPROP_PUBSUB_OUTPUT_HARD_LIMIT, ENV_PUBSUB_OUTPUT_HARD_LIMIT,
+                        DEFAULT_PUBSUB_OUTPUT_HARD_LIMIT_BYTES),
+                resolveLongLimit(SYSPROP_OUTPUT_SOFT_LIMIT, ENV_OUTPUT_SOFT_LIMIT,
+                        DEFAULT_CLIENT_OUTPUT_SOFT_LIMIT_BYTES),
+                resolveLongLimit(SYSPROP_OUTPUT_SOFT_GRACE_MS, ENV_OUTPUT_SOFT_GRACE_MS,
+                        DEFAULT_CLIENT_OUTPUT_SOFT_GRACE_MILLIS));
+    }
+
+    public CommandHandler(CommandEngine engine, MetricsRegistry metrics,
+                          AtomicInteger activeConnections, IntSupplier maxClients,
+                          int maxInflightPerConnection,
+                          long clientOutputHardLimitBytes,
+                          long pubsubOutputHardLimitBytes,
+                          long clientOutputSoftLimitBytes,
+                          long clientOutputSoftGraceMillis) {
         this.engine = engine;
         this.metrics = metrics;
         this.activeConnections = activeConnections;
         this.maxClients = maxClients;
         this.maxInflightPerConnection = Math.max(1, maxInflightPerConnection);
         this.resumeInflightWatermark = Math.max(1, this.maxInflightPerConnection / 2);
+        this.clientOutputHardLimitBytes = Math.max(0L, clientOutputHardLimitBytes);
+        this.pubsubOutputHardLimitBytes = Math.max(0L, pubsubOutputHardLimitBytes);
+        this.clientOutputSoftLimitBytes = Math.max(0L, clientOutputSoftLimitBytes);
+        this.clientOutputSoftGraceMillis = Math.max(0L, clientOutputSoftGraceMillis);
+    }
+
+    static long resolveLongLimit(String propKey, String envKey, long defaultValue) {
+        String raw = System.getProperty(propKey);
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv(envKey);
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                long parsed = Long.parseLong(raw.trim());
+                if (parsed >= 0L) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // 非法值安全回退默认
+            }
+        }
+        return defaultValue;
     }
 
     static int resolveDefaultMaxInflight() {
@@ -143,6 +223,20 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         accepted = true;
         metrics.connectionOpened();
         context = new ConnectionContext();
+        String remote = ctx.channel().remoteAddress() == null
+                ? "127.0.0.1:0"
+                : ctx.channel().remoteAddress().toString().replaceFirst("^/", "");
+        context.registerActive(remote);
+        context.subscriber().setDropListener(metrics::pubsubMessagesDropped);
+        context.subscriber().setPushListener(() -> {
+            if (ctx.channel().isActive()) {
+                try {
+                    ctx.executor().execute(() -> flushAsyncPubSub(ctx));
+                } catch (RuntimeException ignored) {
+                    // EventLoop 已关闭时忽略异步唤醒
+                }
+            }
+        });
         ResponseBuffer responseBuffer = new ResponseBuffer(ctx.alloc());
         batcher = new ResponseBatcher(
                 responseBuffer, 64,
@@ -186,7 +280,11 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             return;
         }
         reading = false;
+        inflightPaused = false;
+        writePaused = false;
         readPaused = false;
+        resumeDecodeScheduled = false;
+        cancelSoftLimitTimer();
         if (activeConnections != null) {
             activeConnections.decrementAndGet();
         }
@@ -196,6 +294,8 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             startTimesOverflow.clear();
         }
         if (context != null) {
+            context.subscriber().setPushListener(null);
+            context.subscriber().setDropListener(null);
             context.cleanup();
         }
         if (batcher != null) {
@@ -205,8 +305,36 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     }
 
     @Override
+    public void channelWritabilityChanged(ChannelHandlerContext ctx) {
+        if (!accepted || slowDisconnectTriggered) {
+            return;
+        }
+        if (ctx.channel().isWritable()) {
+            writePaused = false;
+            cancelSoftLimitTimer();
+            drainDeferred(ctx);
+            updateInflightPauseState();
+            updateAutoRead(ctx);
+            if (inflight == 0 && !reading && batcher != null) {
+                batcher.flush();
+            }
+        } else {
+            onChannelUnwritable(ctx);
+        }
+        ctx.fireChannelWritabilityChanged();
+    }
+
+    @Override
     public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        if (evt == RespDecoder.RESUME_DECODE_EVENT) {
+            return;
+        }
         if (evt instanceof IdleStateEvent event && event.state() == IdleState.READER_IDLE) {
+            // 报告 07 根因收口：存在在途命令、延迟队列、读背压或 Pub/Sub 订阅态时严禁误杀连接
+            if (inflight > 0 || !deferred.isEmpty() || readPaused
+                    || (context != null && context.isSubscribed())) {
+                return;
+            }
             ctx.close();
             return;
         }
@@ -215,25 +343,35 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
-        if (!accepted) {
+        if (!accepted || slowDisconnectTriggered) {
             return;
         }
         if (msg instanceof FastRespCommand fast) {
             reading = true;
             try {
+                if (!ctx.channel().isWritable()) {
+                    onChannelUnwritable(ctx);
+                    if (slowDisconnectTriggered) {
+                        return;
+                    }
+                }
                 long sequence = nextSequence++;
                 if (!metrics.accepting()) {
                     rejectShuttingDown(sequence);
                     return;
                 }
                 boolean barrier = needsSerialBarrier(fast);
-                if (!deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
+                if (writePaused || !deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
                     deferred.addLast(new PendingCommand(sequence, fast));
                     maybePauseAutoRead(ctx);
+                    checkDeferredOverflow(ctx);
                     return;
                 }
                 if (!barrier && fast.opcode() == FastRespCommand.Opcode.GET
                         && tryHandleInlineGet(ctx, sequence, fast.key())) {
+                    if (!slowDisconnectTriggered && !ctx.channel().isWritable()) {
+                        onChannelUnwritable(ctx);
+                    }
                     return;
                 }
                 dispatchFastCommand(ctx, sequence, fast, barrier);
@@ -249,6 +387,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 writeError(ctx, e.respMessage());
             } catch (OutOfMemoryError oom) {
                 reading = false;
+                metrics.unexpectedDisconnect();
                 handleOutOfMemory(ctx, oom);
             }
             return;
@@ -256,6 +395,12 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         if (msg instanceof RespValue value) {
             reading = true;
             try {
+                if (!ctx.channel().isWritable()) {
+                    onChannelUnwritable(ctx);
+                    if (slowDisconnectTriggered) {
+                        return;
+                    }
+                }
                 RespCommand command;
                 ConnectionContext previous = ConnectionContext.current();
                 ConnectionContext.attach(context);
@@ -270,9 +415,10 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                     return;
                 }
                 boolean barrier = needsSerialBarrier(command);
-                if (!deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
+                if (writePaused || !deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
                     deferred.addLast(new PendingCommand(sequence, command));
                     maybePauseAutoRead(ctx);
+                    checkDeferredOverflow(ctx);
                     return;
                 }
                 dispatchCommand(ctx, sequence, command, barrier);
@@ -290,6 +436,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 reading = false;
                 // TD-083：堆耗尽时不能让事件循环线程静默死亡（进程还在、
                 // 连接全被重置）。此处关闭连接并记录，交由上层观测/重启。
+                metrics.unexpectedDisconnect();
                 handleOutOfMemory(ctx, oom);
             }
         } else {
@@ -302,7 +449,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         metrics.requestStarted();
         metrics.requestCompleted(0);
         sequencer.complete(sequence, new RespError("ERR server shutting down"), batchOffer);
-        if (!reading && inflight == 0) {
+        if (!reading && inflight == 0 && batcher != null) {
             batcher.flush();
         }
     }
@@ -310,8 +457,21 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void channelReadComplete(ChannelHandlerContext ctx) {
         reading = false;
-        if (accepted && inflight == 0 && batcher != null) {
+        if (accepted && !slowDisconnectTriggered && inflight == 0 && batcher != null) {
             batcher.flush();
+        }
+        if (accepted && !slowDisconnectTriggered && ctx.channel().isActive()) {
+            if (!ctx.channel().isWritable()) {
+                onChannelUnwritable(ctx);
+            } else if (writePaused) {
+                writePaused = false;
+                cancelSoftLimitTimer();
+                drainDeferred(ctx);
+                updateInflightPauseState();
+                updateAutoRead(ctx);
+            } else {
+                checkSlowClientLimits(ctx);
+            }
         }
         ctx.fireChannelReadComplete();
     }
@@ -371,6 +531,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         Outcome outcome = mapFailure(error);
         if (outcome.close()) {
             metrics.error();
+            logUnhandledFailure(ctx, error);
         }
         batcher.setVersion(context.version());
         drainPubSub(batcher);
@@ -398,8 +559,9 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                  "multi", "exec", "discard", "watch", "unwatch",
                  "hello", "flushdb", "flushall", "dbsize", "scan",
                  "mget", "mset", "msetnx", "blpop", "brpop", "keys", "client",
+                 "rename",
                  "subscribe", "unsubscribe", "psubscribe", "punsubscribe" -> true;
-            case "del", "exists" -> command.args().size() > 1;
+            case "del", "unlink", "exists" -> command.args().size() > 1;
             default -> false;
         };
     }
@@ -430,6 +592,9 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         if (barrier) {
             barrierRunning = true;
         }
+        if (context != null) {
+            context.setLastCommandName(command.name());
+        }
         recordStartTime(sequence, System.nanoTime());
         metrics.requestStarted();
         inflight++;
@@ -443,7 +608,9 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void drainDeferred(ChannelHandlerContext ctx) {
-        while (!deferred.isEmpty() && !barrierRunning) {
+        while (!deferred.isEmpty() && !barrierRunning && !writePaused
+                && !slowDisconnectTriggered && ctx.channel().isWritable()
+                && inflight < maxInflightPerConnection) {
             PendingCommand next = deferred.peekFirst();
             Object cmd = next.command();
             boolean barrier = cmd instanceof FastRespCommand fast
@@ -471,7 +638,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         metrics.requestCompleted(latencyNanos);
         barrierRunning = false;
         boolean flushNow = --inflight == 0 && !reading;
-        if (!ctx.channel().isActive()) {
+        if (!ctx.channel().isActive() || slowDisconnectTriggered) {
             RespEncodedBuf.releaseIfEncoded(response);
             deferred.clear();
             sequencer.releaseAll();
@@ -487,9 +654,21 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 batcher.directFlushEncoded(encoded);
             } else {
                 sequencer.complete(sequence, response, batchOffer);
-                if (flushNow) {
+                drainExtraFrames(batcher);
+                if (!slowDisconnectTriggered && flushNow) {
                     batcher.flush();
                 }
+            }
+            if (slowDisconnectTriggered) {
+                return;
+            }
+            if (!ctx.channel().isWritable()) {
+                onChannelUnwritable(ctx);
+                if (slowDisconnectTriggered) {
+                    return;
+                }
+            } else if (checkSlowClientLimits(ctx)) {
+                return;
             }
             drainDeferred(ctx);
             maybeResumeAutoRead(ctx);
@@ -499,8 +678,12 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         Outcome outcome = mapFailure(error);
         if (outcome.close()) {
             metrics.error();
+            logUnhandledFailure(ctx, error);
         }
         sequencer.complete(sequence, outcome.value(), batchOffer);
+        if (slowDisconnectTriggered) {
+            return;
+        }
         if (outcome.close()) {
             batcher.flush();
             sequencer.releaseAll();
@@ -509,6 +692,15 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         }
         if (flushNow) {
             batcher.flush();
+        }
+        if (slowDisconnectTriggered) {
+            return;
+        }
+        if (!ctx.channel().isWritable()) {
+            onChannelUnwritable(ctx);
+            if (slowDisconnectTriggered) {
+                return;
+            }
         }
         drainDeferred(ctx);
         maybeResumeAutoRead(ctx);
@@ -554,18 +746,189 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void maybePauseAutoRead(ChannelHandlerContext ctx) {
-        if (!readPaused && (inflight + deferred.size()) >= maxInflightPerConnection) {
-            readPaused = true;
-            ctx.channel().config().setAutoRead(false);
+        if (!inflightPaused && (inflight + deferred.size()) >= maxInflightPerConnection) {
+            inflightPaused = true;
+            updateAutoRead(ctx);
         }
     }
 
     private void maybeResumeAutoRead(ChannelHandlerContext ctx) {
-        if (readPaused && (inflight + deferred.size()) <= resumeInflightWatermark
-                && ctx.channel().isActive()) {
+        updateInflightPauseState();
+        updateAutoRead(ctx);
+    }
+
+    private void updateInflightPauseState() {
+        if (inflightPaused && (inflight + deferred.size()) <= resumeInflightWatermark) {
+            inflightPaused = false;
+        }
+    }
+
+    private void updateAutoRead(ChannelHandlerContext ctx) {
+        boolean shouldPause = inflightPaused || writePaused;
+        if (shouldPause == readPaused) {
+            return;
+        }
+        if (shouldPause) {
+            readPaused = true;
+            ctx.channel().config().setAutoRead(false);
+        } else if (ctx.channel().isActive()) {
             readPaused = false;
             ctx.channel().config().setAutoRead(true);
+            scheduleDecodeResume(ctx);
         }
+    }
+
+    private void scheduleDecodeResume(ChannelHandlerContext ctx) {
+        if (resumeDecodeScheduled) {
+            return;
+        }
+        resumeDecodeScheduled = true;
+        ctx.executor().execute(() -> {
+            resumeDecodeScheduled = false;
+            if (accepted && !slowDisconnectTriggered && !readPaused
+                    && ctx.channel().isActive() && ctx.channel().config().isAutoRead()) {
+                ctx.pipeline().fireUserEventTriggered(RespDecoder.RESUME_DECODE_EVENT);
+            }
+        });
+    }
+
+    private void onChannelUnwritable(ChannelHandlerContext ctx) {
+        if (!accepted || slowDisconnectTriggered) {
+            return;
+        }
+        writePaused = true;
+        updateAutoRead(ctx);
+        checkSlowClientLimits(ctx);
+    }
+
+    private void checkDeferredOverflow(ChannelHandlerContext ctx) {
+        long hardLimit = effectiveHardLimit();
+        if (hardLimit > 0L && deferred.size() > maxInflightPerConnection * 2) {
+            disconnectSlowClient(ctx, "deferred-overflow", pendingOutboundBytes(ctx), hardLimit);
+        }
+    }
+
+    private long effectiveHardLimit() {
+        return (context != null && context.isSubscribed())
+                ? pubsubOutputHardLimitBytes
+                : clientOutputHardLimitBytes;
+    }
+
+    private long pendingOutboundBytes(ChannelHandlerContext ctx) {
+        long queued = batcher == null ? 0L : batcher.buffer().readableBytes();
+        if (!ctx.channel().isWritable()) {
+            long low = ctx.channel().config().getWriteBufferLowWaterMark();
+            return low + ctx.channel().bytesBeforeWritable() + queued;
+        }
+        return queued;
+    }
+
+    private boolean checkSlowClientLimits(ChannelHandlerContext ctx) {
+        if (!accepted || slowDisconnectTriggered) {
+            return true;
+        }
+        long hardLimit = effectiveHardLimit();
+        if (hardLimit <= 0L) {
+            return false;
+        }
+        long pending = pendingOutboundBytes(ctx);
+        if (pending >= hardLimit) {
+            disconnectSlowClient(ctx, "hard-limit", pending, hardLimit);
+            return true;
+        }
+        if (!ctx.channel().isWritable()
+                && clientOutputSoftLimitBytes > 0L
+                && clientOutputSoftGraceMillis > 0L
+                && pending >= clientOutputSoftLimitBytes) {
+            armSoftLimitTimer(ctx);
+        }
+        return false;
+    }
+
+    private void armSoftLimitTimer(ChannelHandlerContext ctx) {
+        if (softLimitTimer != null || !ctx.channel().isActive()) {
+            return;
+        }
+        softLimitTimer = ctx.executor().schedule(() -> {
+            softLimitTimer = null;
+            if (!accepted || slowDisconnectTriggered || !ctx.channel().isActive()) {
+                return;
+            }
+            if (ctx.channel().isWritable()) {
+                return;
+            }
+            long pending = pendingOutboundBytes(ctx);
+            if (pending >= clientOutputSoftLimitBytes) {
+                disconnectSlowClient(ctx, "soft-limit", pending, clientOutputSoftLimitBytes);
+            } else {
+                armSoftLimitTimer(ctx);
+            }
+        }, clientOutputSoftGraceMillis, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelSoftLimitTimer() {
+        if (softLimitTimer != null) {
+            softLimitTimer.cancel(false);
+            softLimitTimer = null;
+        }
+    }
+
+    private void disconnectSlowClient(ChannelHandlerContext ctx,
+                                      String reason,
+                                      long pendingBytes,
+                                      long limitBytes) {
+        if (slowDisconnectTriggered) {
+            return;
+        }
+        slowDisconnectTriggered = true;
+        reading = false;
+        cancelSoftLimitTimer();
+        metrics.slowClientDisconnected();
+        logRateLimited(LAST_SLOW_LOG_NANOS, SUPPRESSED_SLOW_LOGS, suppressed ->
+                LOG.warn("Disconnecting slow client ({}) channel={} connId={} pendingBytes={} "
+                                + "limitBytes={} inflight={} deferred={} (suppressed={})",
+                        reason, ctx.channel().remoteAddress(),
+                        context == null ? 0L : context.id(),
+                        pendingBytes, limitBytes, inflight, deferred.size(), suppressed));
+        deferred.clear();
+        sequencer.releaseAll();
+        if (batcher != null) {
+            batcher.close();
+        }
+        ctx.close();
+    }
+
+    private static void logRateLimited(AtomicLong lastNanos,
+                                       AtomicLong suppressedCounter,
+                                       java.util.function.LongConsumer logger) {
+        long now = System.nanoTime();
+        long prev = lastNanos.get();
+        if (prev != 0L && (now - prev) < LOG_RATE_LIMIT_NANOS) {
+            suppressedCounter.incrementAndGet();
+            return;
+        }
+        if (lastNanos.compareAndSet(prev, now)) {
+            long suppressed = suppressedCounter.getAndSet(0L);
+            logger.accept(suppressed);
+        } else {
+            suppressedCounter.incrementAndGet();
+        }
+    }
+
+    private void logUnhandledFailure(ChannelHandlerContext ctx, Throwable error) {
+        Throwable root = error instanceof CompletionException && error.getCause() != null
+                ? error.getCause()
+                : error;
+        if (root instanceof RespProtocolException) {
+            return;
+        }
+        metrics.unexpectedDisconnect();
+        logRateLimited(LAST_DISCONNECT_LOG_NANOS, SUPPRESSED_DISCONNECT_LOGS, suppressed ->
+                LOG.warn("Closing connection due to unhandled command failure channel={} connId={} "
+                                + "inflight={} deferred={} (suppressed={})",
+                        ctx.channel().remoteAddress(),
+                        context == null ? 0L : context.id(),
+                        inflight, deferred.size(), suppressed, root));
     }
 
     private void recordStartTime(long sequence, long nanoTime) {
@@ -595,11 +958,57 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         return 0L;
     }
 
-    /** 事件循环内：把连接订阅队列编码为 Push（RESP3）/数组（RESP2）。 */
+    private static final byte[] PUBSUB_MESSAGE_BYTES =
+            "message".getBytes(StandardCharsets.US_ASCII);
+
+    /** 多频道 SUBSCRIBE/UNSUBSCRIBE 附加确认帧按序输出为独立顶层帧（ADR-0404 B2-P1-12）。 */
+    private void drainExtraFrames(ResponseBatcher batcher) {
+        if (context == null || slowDisconnectTriggered) {
+            return;
+        }
+        RespValue extra;
+        while (!slowDisconnectTriggered && (extra = context.pollExtraFrame()) != null) {
+            batcher.offer(extra, false);
+        }
+    }
+
+    /** 合并后的 EventLoop 异步 Pub/Sub 推送（ADR-0404 B2-P1-8：Dekker 合并 + Pub/Sub 4 MiB 硬限熔断）。 */
+    private void flushAsyncPubSub(ChannelHandlerContext ctx) {
+        if (!accepted || slowDisconnectTriggered || !ctx.channel().isActive()
+                || context == null || batcher == null) {
+            return;
+        }
+        ConnectionSubscriber subscriber = context.subscriber();
+        subscriber.clearPushScheduled();
+        if (subscriber.isEmpty()) {
+            return;
+        }
+        batcher.setVersion(context.version());
+        drainPubSub(batcher);
+        if (!slowDisconnectTriggered && inflight == 0 && !reading) {
+            batcher.flush();
+        }
+        if (slowDisconnectTriggered) {
+            return;
+        }
+        if (!ctx.channel().isWritable()) {
+            onChannelUnwritable(ctx);
+            if (slowDisconnectTriggered) {
+                return;
+            }
+        } else if (checkSlowClientLimits(ctx)) {
+            return;
+        }
+        if (!subscriber.isEmpty() && ctx.channel().isActive()) {
+            subscriber.schedulePushIfNeeded();
+        }
+    }
+
+    /** 事件循环内：把连接订阅队列编码为 Push（RESP3）/标准 3 元素 Bulk 数组（RESP2）。 */
     private void drainPubSub(ResponseBatcher batcher) {
         ConnectionSubscriber subscriber = context.subscriber();
         ConnectionSubscriber.Message message;
-        while ((message = subscriber.poll()) != null) {
+        while (!slowDisconnectTriggered && (message = subscriber.poll()) != null) {
             RespValue push;
             if (context.version() == RespVersion.RESP3) {
                 push = new RespPush("message", List.of(
@@ -607,7 +1016,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                         new RespBulkString(message.payload())));
             } else {
                 push = new RespArray(List.of(
-                        new RespSimpleString("message"),
+                        new RespBulkString(PUBSUB_MESSAGE_BYTES),
                         new RespBulkString(message.channel().getBytes(StandardCharsets.UTF_8)),
                         new RespBulkString(message.payload())));
             }
@@ -637,34 +1046,57 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         reading = false;
-        if (cause instanceof OutOfMemoryError oom) {
+        OutOfMemoryError oom = unwrapCause(cause, OutOfMemoryError.class);
+        if (oom != null) {
+            metrics.unexpectedDisconnect();
             handleOutOfMemory(ctx, oom);
             return;
         }
-        Throwable root = unwrapProtocolError(cause);
-        if (root instanceof RespProtocolException e) {
-            writeProtocolErrorAndClose(ctx, e.getMessage());
-        } else {
-            ctx.close();
+        RespProtocolException protocol = unwrapCause(cause, RespProtocolException.class);
+        if (protocol != null) {
+            writeProtocolErrorAndClose(ctx, protocol.getMessage());
+            return;
         }
+        metrics.unexpectedDisconnect();
+        if (cause instanceof IOException) {
+            logRateLimited(LAST_DISCONNECT_LOG_NANOS, SUPPRESSED_DISCONNECT_LOGS, suppressed ->
+                    LOG.warn("Unexpected I/O disconnect channel={} connId={} inflight={} deferred={} "
+                                    + "cause={} (suppressed={})",
+                            ctx.channel().remoteAddress(),
+                            context == null ? 0L : context.id(),
+                            inflight, deferred.size(), cause.toString(), suppressed));
+        } else {
+            logRateLimited(LAST_DISCONNECT_LOG_NANOS, SUPPRESSED_DISCONNECT_LOGS, suppressed ->
+                    LOG.warn("Unexpected pipeline exception channel={} connId={} inflight={} deferred={} "
+                                    + "(suppressed={})",
+                            ctx.channel().remoteAddress(),
+                            context == null ? 0L : context.id(),
+                            inflight, deferred.size(), suppressed, cause));
+        }
+        ctx.close();
     }
 
     /** OOM 兜底：记录后关闭连接，避免异常逃逸导致事件循环线程终止。 */
     private static void handleOutOfMemory(ChannelHandlerContext ctx, OutOfMemoryError oom) {
-        LOG.error("命令执行期间堆内存耗尽，关闭连接 {}（TD-083）", ctx.channel(), oom);
+        LOG.error("命令执行期间堆/直接内存耗尽，关闭连接 {}（TD-083）", ctx.channel(), oom);
         ctx.close();
     }
 
-    /** ByteToMessageDecoder 会把解码异常包装为 DecoderException，此处解包。 */
-    private static Throwable unwrapProtocolError(Throwable cause) {
+    /** ByteToMessageDecoder 等组件会将异常多层包装（如 DecoderException），此处递归解包目标根因。 */
+    private static <T extends Throwable> T unwrapCause(Throwable cause, Class<T> type) {
         Throwable current = cause;
-        while (current != null) {
-            if (current instanceof RespProtocolException) {
-                return current;
+        int guard = 0;
+        while (current != null && guard++ < 16) {
+            if (type.isInstance(current)) {
+                return type.cast(current);
             }
-            current = current.getCause();
+            Throwable next = current.getCause();
+            if (next == current) {
+                break;
+            }
+            current = next;
         }
-        return cause;
+        return null;
     }
 
     private void writeProtocolErrorAndClose(ChannelHandlerContext ctx, String message) {

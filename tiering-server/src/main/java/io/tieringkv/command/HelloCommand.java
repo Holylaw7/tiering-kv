@@ -1,8 +1,10 @@
 package io.tieringkv.command;
 
+import io.tieringkv.ServerVersion;
 import io.tieringkv.protocol.RespArray;
 import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
+import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespMap;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.protocol.RespVersion;
@@ -15,8 +17,8 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * HELLO [protover [AUTH username password] [SETNAME clientname]]：
- * 协议版本协商并支持连接握手鉴权。
+ * HELLO [protover [AUTH username password] [SETNAME clientname]]（ADR-0404 B2-P1-9）：
+ * 协议版本协商、握手鉴权与会话命名；严格返回 {@code proto} 整数、动态版本号、连接 {@code id} 与 {@code role}。
  */
 public final class HelloCommand implements Command {
 
@@ -51,6 +53,7 @@ public final class HelloCommand implements Command {
 
         String authUser = null;
         String authPass = null;
+        String setName = null;
         int idx = 1;
         while (idx < args.size()) {
             String option = new String(args.get(idx), StandardCharsets.UTF_8).toUpperCase(Locale.ROOT);
@@ -65,10 +68,15 @@ public final class HelloCommand implements Command {
                 if (idx + 1 >= args.size()) {
                     return RespError.wrongArity(name());
                 }
+                setName = new String(args.get(idx + 1), StandardCharsets.UTF_8);
                 idx += 2;
             } else {
                 return new RespError("ERR Syntax error in HELLO option '" + option + "'");
             }
+        }
+
+        if (setName != null && !setName.isEmpty() && !ConnectionContext.isValidClientName(setName)) {
+            return new RespError("ERR Client names cannot contain spaces, newlines or special characters.");
         }
 
         ConnectionContext context = ConnectionContext.current();
@@ -88,16 +96,24 @@ public final class HelloCommand implements Command {
 
         if (context != null) {
             context.setVersion(version == 3 ? RespVersion.RESP3 : RespVersion.RESP2);
+            if (setName != null) {
+                context.setClientName(setName);
+            }
         }
+        long connId = context != null ? context.id() : 0L;
         List<RespValue> pairs = List.of(
                 new RespBulkString(CommandUtil.bytes("server")),
                 new RespBulkString(CommandUtil.bytes("tiering-kv")),
                 new RespBulkString(CommandUtil.bytes("version")),
-                new RespBulkString(CommandUtil.bytes("3.4.0")),
+                new RespBulkString(CommandUtil.bytes(ServerVersion.current())),
                 new RespBulkString(CommandUtil.bytes("proto")),
-                new RespBulkString(CommandUtil.bytes(Long.toString(version))),
+                new RespInteger(version),
+                new RespBulkString(CommandUtil.bytes("id")),
+                new RespInteger(connId),
                 new RespBulkString(CommandUtil.bytes("mode")),
-                new RespBulkString(CommandUtil.bytes("standalone")));
+                new RespBulkString(CommandUtil.bytes("standalone")),
+                new RespBulkString(CommandUtil.bytes("role")),
+                new RespBulkString(CommandUtil.bytes("master")));
         if (context != null && context.version() == RespVersion.RESP3) {
             return new RespMap(pairs);
         }

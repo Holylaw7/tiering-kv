@@ -10,14 +10,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 /**
- * 阻塞命令通知（ADR-0293 + v6.5.1 P1-08）：push 唤醒等待者；等待在命令执行线程/虚拟线程
- * （事件循环外），不阻塞事件循环，也不占用分片工作线程。
- *
- * <p>使用 {@link CountDownLatch} 状态守卫消除提前通知丢失与虚假唤醒，
- * 并通过 {@link ConcurrentHashMap#compute} / {@link ConcurrentHashMap#computeIfPresent}
- * 保证等待集合增删与空桶回收的原子性。
+ * 阻塞命令通知（ADR-0293 + v6.5.1 P1-08 + ADR-0404 B2-P1-3）：push 唤醒等待者；等待在命令执行线程/虚拟线程
+ * （事件循环外），不阻塞事件循环，也不占用分片工作线程；支持连接断开即时取消（零 50ms 延迟、零僵尸泄漏）。
  */
 public final class BlockingListNotifier {
 
@@ -48,26 +46,53 @@ public final class BlockingListNotifier {
     /** 同时等待任意给定键的推送通知；退出时自动摘除避免内存泄漏。 */
     public static boolean awaitAnyPush(List<byte[]> keys,
                                        long timeoutMillis) {
+        return awaitAnyPush(keys, timeoutMillis, null, null);
+    }
+
+    /**
+     * 可取消多键等待（ADR-0404 B2-P1-3）：连接关闭时立即触发 {@code waiter.signal()} 解除阻塞。
+     *
+     * @param cancelled          取消探针（返回 true 立即退出）
+     * @param registerCancelHook 注册取消回调并返回解绑句柄（可为 null）
+     * @return {@code true} 表示正常唤醒或超时，{@code false} 表示已被取消或中断
+     */
+    public static boolean awaitAnyPush(List<byte[]> keys,
+                                       long timeoutMillis,
+                                       BooleanSupplier cancelled,
+                                       Function<Runnable, Runnable> registerCancelHook) {
         if (keys == null || keys.isEmpty()) {
             return false;
         }
-        Waiter waiter = new Waiter();
-        List<ByteArrayKey> wrapped = new ArrayList<>(keys.size());
-        for (byte[] key : keys) {
-            ByteArrayKey bk = new ByteArrayKey(key);
-            wrapped.add(bk);
-            WAITERS.compute(bk, (ignored, existing) -> {
-                Set<Waiter> set = existing != null ? existing : new CopyOnWriteArraySet<>();
-                set.add(waiter);
-                return set;
-            });
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return false;
         }
+        Waiter waiter = new Waiter();
+        Runnable unregister = registerCancelHook == null
+                ? null
+                : registerCancelHook.apply(waiter::signal);
+        List<ByteArrayKey> wrapped = new ArrayList<>(keys.size());
         try {
-            return waiter.await(timeoutMillis);
+            for (byte[] key : keys) {
+                ByteArrayKey bk = new ByteArrayKey(key);
+                wrapped.add(bk);
+                WAITERS.compute(bk, (ignored, existing) -> {
+                    Set<Waiter> set = existing != null ? existing : new CopyOnWriteArraySet<>();
+                    set.add(waiter);
+                    return set;
+                });
+            }
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                return false;
+            }
+            waiter.await(timeoutMillis);
+            return cancelled == null || !cancelled.getAsBoolean();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
         } finally {
+            if (unregister != null) {
+                unregister.run();
+            }
             for (ByteArrayKey bk : wrapped) {
                 WAITERS.computeIfPresent(bk, (ignored, existing) -> {
                     existing.remove(waiter);
@@ -84,13 +109,12 @@ public final class BlockingListNotifier {
             latch.countDown();
         }
 
-        boolean await(long timeoutMillis) throws InterruptedException {
+        void await(long timeoutMillis) throws InterruptedException {
             if (timeoutMillis <= 0L) {
                 latch.await();
             } else {
                 latch.await(timeoutMillis, TimeUnit.MILLISECONDS);
             }
-            return true;
         }
     }
 }

@@ -8,12 +8,12 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** 命令目录（ADR-0348）：默认表 129 项、名称唯一非空。 */
+/** 命令目录（ADR-0348 + ADR-0404）：默认表 135 项、名称唯一非空。 */
 class CommandCatalogTest {
 
     @Test
-    void defaultsContains129Commands() {
-        assertThat(CommandCatalog.defaults()).hasSize(129);
+    void defaultsContains135Commands() {
+        assertThat(CommandCatalog.defaults()).hasSize(135);
     }
 
     @Test
@@ -30,8 +30,8 @@ class CommandCatalogTest {
     }
 
     @Test
-    void defaultRegistryStillFreezesAt132() {
+    void defaultRegistryStillFreezesAt138() {
         assertThat(CommandRegistry.createDefault().size())
-                .isEqualTo(132);
+                .isEqualTo(138);
     }
 }

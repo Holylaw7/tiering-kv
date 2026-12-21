@@ -1,6 +1,7 @@
 package io.tieringkv.protocol;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.util.ByteProcessor;
@@ -8,6 +9,7 @@ import io.netty.util.ByteProcessor;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * RESP2 零分配热路径解码器（ADR-0006 / B1 优化）。
@@ -21,21 +23,106 @@ public final class RespDecoder extends ByteToMessageDecoder {
 
     public static final String SYSPROP_FAST_COMMAND = "tieringkv.protocol.fast-command";
     public static final String ENV_FAST_COMMAND = "TIERING_RESP_FAST_COMMAND";
+    public static final String SYSPROP_MAX_QUERY_BUFFER_BYTES = "tieringkv.protocol.max-query-buffer-bytes";
+    public static final String ENV_MAX_QUERY_BUFFER_BYTES = "TIERING_PROTOCOL_MAX_QUERY_BUFFER_BYTES";
+    public static final String SYSPROP_MAX_BULK_LENGTH = "tieringkv.protocol.max-bulk-length";
+    public static final String ENV_MAX_BULK_LENGTH = "TIERING_PROTOCOL_MAX_BULK_LENGTH";
+    public static final String SYSPROP_MAX_ARRAY_LENGTH = "tieringkv.protocol.max-array-length";
+    public static final String ENV_MAX_ARRAY_LENGTH = "TIERING_PROTOCOL_MAX_ARRAY_LENGTH";
+    public static final String SYSPROP_MAX_DECODE_BATCH = "tieringkv.protocol.max-decode-batch";
+    public static final String ENV_MAX_DECODE_BATCH = "TIERING_PROTOCOL_MAX_DECODE_BATCH";
+
+    public static final int DEFAULT_MAX_QUERY_BUFFER_BYTES = 32 * 1024 * 1024;
+    public static final int DEFAULT_MAX_BULK_LENGTH = 16 * 1024 * 1024;
+    public static final int DEFAULT_MAX_ARRAY_LENGTH = 65_536;
+    public static final int DEFAULT_MAX_DECODE_BATCH = 64;
+
+    /**
+     * 当下游恢复 {@code autoRead=true} 时通过 pipeline 触发此用户事件，
+     * 驱动 {@link RespDecoder} 继续排空暂留在 Netty cumulation 中的未解码帧，防止半切片挂起。
+     */
+    public static final Object RESUME_DECODE_EVENT = new Object();
 
     private static final int MAX_INLINE_LENGTH = 64 * 1024;
-    private static final int MAX_BULK_LENGTH = 512 * 1024 * 1024;
-    private static final int MAX_ARRAY_LENGTH = 1024 * 1024;
     /** FastCommand 路径直解 MSET 最大数组长度（1 命令 + 1024 键值对）；更大 MSET 无损回落标准解析。 */
     private static final int MAX_FAST_MSET_ARGC = 1 + 2 * 1024;
     /** 任意合法 RESP2 元素最短线长（如 "+\r\n" = 3B），确保不误判含非 bulk 元素（如 ":1\r\n"）的完整帧为半包。 */
     private static final long MIN_ANY_RESP_ELEMENT_WIRE_BYTES = 3L;
     static final int MAX_NESTING_DEPTH = 32;
 
+    /** RESP 入站安全上限配置（ADR-0404 B2-P0-1，JVM -D > ENV > 默认值）。 */
+    public record ProtocolLimits(
+            int maxQueryBufferBytes,
+            int maxBulkLength,
+            int maxArrayLength,
+            int maxDecodeBatch) {
+
+        public ProtocolLimits {
+            if (maxQueryBufferBytes <= 0 || maxBulkLength <= 0
+                    || maxArrayLength <= 0 || maxDecodeBatch <= 0) {
+                throw new IllegalArgumentException("protocol limits must be positive");
+            }
+        }
+
+        public static ProtocolLimits defaults() {
+            return new ProtocolLimits(
+                    DEFAULT_MAX_QUERY_BUFFER_BYTES,
+                    DEFAULT_MAX_BULK_LENGTH,
+                    DEFAULT_MAX_ARRAY_LENGTH,
+                    DEFAULT_MAX_DECODE_BATCH);
+        }
+
+        public static ProtocolLimits resolve() {
+            return resolve(System::getProperty, System::getenv);
+        }
+
+        public static ProtocolLimits resolve(
+                Function<String, String> propLookup,
+                Function<String, String> envLookup) {
+            int maxQuery = resolveInt(SYSPROP_MAX_QUERY_BUFFER_BYTES, ENV_MAX_QUERY_BUFFER_BYTES,
+                    DEFAULT_MAX_QUERY_BUFFER_BYTES, 1024, Integer.MAX_VALUE, propLookup, envLookup);
+            int maxBulk = resolveInt(SYSPROP_MAX_BULK_LENGTH, ENV_MAX_BULK_LENGTH,
+                    DEFAULT_MAX_BULK_LENGTH, 1024, Integer.MAX_VALUE, propLookup, envLookup);
+            int maxArray = resolveInt(SYSPROP_MAX_ARRAY_LENGTH, ENV_MAX_ARRAY_LENGTH,
+                    DEFAULT_MAX_ARRAY_LENGTH, 16, 16 * 1024 * 1024, propLookup, envLookup);
+            int maxBatch = resolveInt(SYSPROP_MAX_DECODE_BATCH, ENV_MAX_DECODE_BATCH,
+                    DEFAULT_MAX_DECODE_BATCH, 1, 4096, propLookup, envLookup);
+            return new ProtocolLimits(maxQuery, maxBulk, maxArray, maxBatch);
+        }
+
+        private static int resolveInt(String propKey,
+                                      String envKey,
+                                      int defaultVal,
+                                      int minVal,
+                                      int maxVal,
+                                      Function<String, String> propLookup,
+                                      Function<String, String> envLookup) {
+            String raw = firstNonBlank(
+                    null,
+                    propLookup == null ? null : propLookup.apply(propKey),
+                    envLookup == null ? null : envLookup.apply(envKey));
+            if (raw != null) {
+                try {
+                    long parsed = Long.parseLong(raw);
+                    if (parsed >= minVal && parsed <= maxVal) {
+                        return (int) parsed;
+                    }
+                } catch (NumberFormatException ignored) {
+                    // 非法值安全回退默认
+                }
+            }
+            return defaultVal;
+        }
+    }
+
     private final boolean emitFastCommands;
+    private final ProtocolLimits limits;
+    private long currentFrameDeclaredBytes;
+    private boolean protocolFailed;
 
     /** 默认无参构造：始终输出标准 {@link RespValue}（100% 兼容存量单测与旧版网关管道）。 */
     public RespDecoder() {
-        this(false);
+        this(false, ProtocolLimits.resolve());
     }
 
     /**
@@ -43,11 +130,20 @@ public final class RespDecoder extends ByteToMessageDecoder {
      *                         直接产出扁平 {@link FastRespCommand}，其余任何命令或边缘形态无损回卷至标准 {@link RespValue}
      */
     public RespDecoder(boolean emitFastCommands) {
+        this(emitFastCommands, ProtocolLimits.resolve());
+    }
+
+    public RespDecoder(boolean emitFastCommands, ProtocolLimits limits) {
         this.emitFastCommands = emitFastCommands;
+        this.limits = limits == null ? ProtocolLimits.resolve() : limits;
     }
 
     public boolean isEmitFastCommands() {
         return emitFastCommands;
+    }
+
+    public ProtocolLimits limits() {
+        return limits;
     }
 
     /** 解析全局默认 FastCommand 开关：JVM -D > ENV > 默认 true。 */
@@ -98,22 +194,65 @@ public final class RespDecoder extends ByteToMessageDecoder {
     }
 
     @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        if (evt == RESUME_DECODE_EVENT) {
+            if (actualReadableBytes() > 0 && ctx.channel().config().isAutoRead()) {
+                channelRead(ctx, Unpooled.EMPTY_BUFFER);
+                channelReadComplete(ctx);
+            }
+            return;
+        }
+        super.userEventTriggered(ctx, evt);
+    }
+
+    @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
-        while (in.isReadable()) {
-            int start = in.readerIndex();
-            try {
-                if (emitFastCommands && in.getByte(start) == (byte) '*') {
-                    FastRespCommand fast = tryParseFastCommand(in);
-                    if (fast != null) {
-                        out.add(fast);
-                        continue;
-                    }
-                    in.readerIndex(start);
-                }
-                out.add(parseValue(in, 0));
-            } catch (IncompleteInputException e) {
-                in.readerIndex(start);
+        if (protocolFailed) {
+            in.skipBytes(in.readableBytes());
+            return;
+        }
+        try {
+            if (in.readableBytes() > limits.maxQueryBufferBytes()) {
+                throw new RespProtocolException("max query buffer length exceeded");
+            }
+            if (ctx != null && !ctx.channel().config().isAutoRead()) {
                 return;
+            }
+            int maxBatch = limits.maxDecodeBatch();
+            while (in.isReadable()) {
+                if (ctx != null && out.size() >= maxBatch) {
+                    return;
+                }
+                int start = in.readerIndex();
+                currentFrameDeclaredBytes = 0L;
+                try {
+                    if (emitFastCommands && in.getByte(start) == (byte) '*') {
+                        FastRespCommand fast = tryParseFastCommand(in);
+                        if (fast != null) {
+                            out.add(fast);
+                            continue;
+                        }
+                        in.readerIndex(start);
+                        currentFrameDeclaredBytes = 0L;
+                    }
+                    out.add(parseValue(in, 0));
+                } catch (IncompleteInputException e) {
+                    in.readerIndex(start);
+                    return;
+                }
+            }
+        } catch (RespProtocolException e) {
+            protocolFailed = true;
+            in.skipBytes(in.readableBytes());
+            throw e;
+        }
+    }
+
+    private void trackFrameBytes(long bytes) {
+        if (bytes > 0L) {
+            currentFrameDeclaredBytes += bytes;
+            if (currentFrameDeclaredBytes > limits.maxQueryBufferBytes()) {
+                throw new RespProtocolException("max query buffer length exceeded");
             }
         }
     }
@@ -131,7 +270,7 @@ public final class RespDecoder extends ByteToMessageDecoder {
     private FastRespCommand tryParseFastCommand(ByteBuf in) throws IncompleteInputException {
         in.skipBytes(1); // 已确认首字节为 '*'
         long argc = readAsciiLong(in, "invalid multibulk length");
-        if (argc < -1L || argc > MAX_ARRAY_LENGTH) {
+        if (argc < -1L || argc > limits.maxArrayLength()) {
             throw new RespProtocolException("invalid multibulk length");
         }
         if (argc < 2L || argc > MAX_FAST_MSET_ARGC) {
@@ -145,7 +284,7 @@ public final class RespDecoder extends ByteToMessageDecoder {
         }
         in.skipBytes(1);
         long cmdLen = readAsciiLong(in, "invalid bulk length");
-        if (cmdLen < -1L || cmdLen > MAX_BULK_LENGTH) {
+        if (cmdLen < -1L || cmdLen > limits.maxBulkLength()) {
             throw new RespProtocolException("invalid bulk length");
         }
         if (cmdLen != 3L && cmdLen != 4L) {
@@ -212,9 +351,10 @@ public final class RespDecoder extends ByteToMessageDecoder {
         if (length == -1L) {
             return null;
         }
-        if (length < -1L || length > MAX_BULK_LENGTH) {
+        if (length < -1L || length > limits.maxBulkLength()) {
             throw new RespProtocolException("invalid bulk length");
         }
+        trackFrameBytes(length + 2L);
         if (in.readableBytes() < length + 2L) {
             throw IncompleteInputException.INSTANCE;
         }
@@ -274,9 +414,10 @@ public final class RespDecoder extends ByteToMessageDecoder {
         if (length == -1) {
             return RespNull.BULK_STRING;
         }
-        if (length < -1 || length > MAX_BULK_LENGTH) {
+        if (length < -1 || length > limits.maxBulkLength()) {
             throw new RespProtocolException("invalid bulk length");
         }
+        trackFrameBytes(length + 2L);
         if (in.readableBytes() < length + 2) {
             throw IncompleteInputException.INSTANCE;
         }
@@ -294,8 +435,11 @@ public final class RespDecoder extends ByteToMessageDecoder {
         if (length == -1) {
             return RespNull.ARRAY;
         }
-        if (length < -1 || length > MAX_ARRAY_LENGTH) {
+        if (length < -1 || length > limits.maxArrayLength()) {
             throw new RespProtocolException("invalid multibulk length");
+        }
+        if (length * MIN_ANY_RESP_ELEMENT_WIRE_BYTES > limits.maxQueryBufferBytes()) {
+            throw new RespProtocolException("max query buffer length exceeded");
         }
         int capacity = (int) Math.min(length, 64);
         List<RespValue> values = new ArrayList<>(capacity);

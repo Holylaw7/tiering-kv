@@ -118,6 +118,15 @@ public final class ManagementHttpServer implements AutoCloseable {
             gauge(sb, "tieringkv_active_requests", "Current in-flight RESP commands", s.activeRequests());
             gauge(sb, "tieringkv_qps", "Average commands per second", s.qps());
             counter(sb, "tieringkv_errors_total", "Total RESP errors", s.errors());
+            counter(sb, "tieringkv_slow_client_disconnects_total",
+                    "Total slow client connections disconnected by output buffer limit",
+                    s.slowClientDisconnects());
+            counter(sb, "tieringkv_unexpected_disconnects_total",
+                    "Total unexpected client disconnects",
+                    s.unexpectedDisconnects());
+            counter(sb, "tieringkv_pubsub_dropped_messages_total",
+                    "Total Pub/Sub messages dropped due to subscriber queue budget",
+                    s.pubsubDroppedMessages());
             gauge(sb, "tieringkv_latency_p50_ms", "Command latency p50 in ms", s.p50Millis());
             gauge(sb, "tieringkv_latency_p95_ms", "Command latency p95 in ms", s.p95Millis());
             gauge(sb, "tieringkv_latency_p99_ms", "Command latency p99 in ms", s.p99Millis());
@@ -189,6 +198,7 @@ public final class ManagementHttpServer implements AutoCloseable {
             counter(sb, "tieringkv_wal_write_records_total", "Total WAL records written", records);
             gauge(sb, "tieringkv_wal_avg_batch_size", "Average WAL records per write batch", avgBatch);
             counter(sb, "tieringkv_wal_write_bytes_total", "Total WAL bytes written", walManager.totalBytesWritten());
+            counter(sb, "tieringkv_wal_write_errors_total", "Total WAL write/fsync/rotate I/O errors", walManager.totalWriteErrors());
             counter(sb, "tieringkv_wal_fsync_total", "Total WAL fdatasync/fsync invocations", walManager.totalFsyncCount());
             gauge(sb, "tieringkv_wal_fsync_max_ms", "Max WAL fsync duration in ms",
                     walManager.maxFsyncNanos() / 1_000_000.0);

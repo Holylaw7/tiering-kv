@@ -1,7 +1,6 @@
 package io.tieringkv.command;
 
 import io.tieringkv.protocol.RespArray;
-import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespSimpleString;
@@ -9,19 +8,14 @@ import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.StorageEngine;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * SCRIPT 命令族（ADR-0340）：LOAD（SHA1 注册表）/EXISTS/FLUSH。
- *
- * <p>EVAL/EVALSHA 注册但返回显式"scripting engine not available"
- * （无 Lua 运行时，诚实登记，避免伪造执行）。
+ * SCRIPT / EVAL / EVALSHA 命令族（ADR-0340 + ADR-0404 权衡 3 选项 1）：
+ * 无 Lua 运行时下对 {@code EVAL}/{@code EVALSHA}/{@code SCRIPT LOAD} 保持一致的诚实 Fail-Fast 语义，
+ * 并移除无界内存脚本缓存；{@code SCRIPT EXISTS} 返回全 0、{@code SCRIPT FLUSH} 返回 OK。
  */
 public final class ScriptCommand implements Command {
 
@@ -30,8 +24,6 @@ public final class ScriptCommand implements Command {
                     + "(no Lua runtime)";
 
     private final String name;
-    private final Map<String, byte[]> scripts =
-            new ConcurrentHashMap<>();
 
     public ScriptCommand(String name) {
         this.name = name;
@@ -66,20 +58,16 @@ public final class ScriptCommand implements Command {
         if (args.size() != 2) {
             return RespError.wrongArity(name());
         }
-        String sha = sha1(args.get(1));
-        scripts.put(sha, args.get(1));
-        return new RespBulkString(sha.getBytes(
-                StandardCharsets.UTF_8));
+        return new RespError(NOT_AVAILABLE);
     }
 
     private RespValue exists(List<byte[]> args) {
         if (args.size() < 2) {
             return RespError.wrongArity(name());
         }
-        List<RespValue> flags = new ArrayList<>();
+        List<RespValue> flags = new ArrayList<>(args.size() - 1);
         for (int i = 1; i < args.size(); i++) {
-            flags.add(new RespInteger(
-                    scripts.containsKey(text(args.get(i))) ? 1 : 0));
+            flags.add(new RespInteger(0));
         }
         return new RespArray(flags);
     }
@@ -88,22 +76,7 @@ public final class ScriptCommand implements Command {
         if (args.size() != 1) {
             return RespError.wrongArity(name());
         }
-        scripts.clear();
         return new RespSimpleString("OK");
-    }
-
-    private static String sha1(byte[] script) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-1");
-            byte[] hash = digest.digest(script);
-            StringBuilder hex = new StringBuilder(hash.length * 2);
-            for (byte b : hash) {
-                hex.append(String.format(Locale.ROOT, "%02x", b));
-            }
-            return hex.toString();
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-1 unavailable", e);
-        }
     }
 
     private static String text(byte[] value) {

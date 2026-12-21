@@ -36,8 +36,11 @@ public final class AppendCommand implements Command {
                 byte[] base = current == null
                         ? new byte[0]
                         : TypedValueCodec.decodeString(current);
-                byte[] merged = Arrays.copyOf(base,
-                        base.length + suffix.length);
+                long nextLen = (long) base.length + suffix.length;
+                if (nextLen > CommandLimits.maxStringBytes()) {
+                    throw new StringLimitExceededException();
+                }
+                byte[] merged = Arrays.copyOf(base, (int) nextLen);
                 System.arraycopy(suffix, 0, merged,
                         base.length, suffix.length);
                 logicalLen[0] = merged.length;
@@ -45,7 +48,13 @@ public final class AppendCommand implements Command {
             });
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
+        } catch (StringLimitExceededException e) {
+            return new RespError("ERR string exceeds maximum allowed size");
         }
         return new RespInteger(logicalLen[0]);
+    }
+
+    private static final class StringLimitExceededException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
     }
 }

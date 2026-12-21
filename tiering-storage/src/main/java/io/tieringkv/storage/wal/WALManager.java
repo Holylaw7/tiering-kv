@@ -342,6 +342,19 @@ public final class WALManager implements AutoCloseable {
         return sum;
     }
 
+    /** 累计 WAL 写/刷盘/滚动 I/O 失败次数（ADR-0404 B2-P1-12，供 Prometheus 监控与告警）。 */
+    public long totalWriteErrors() {
+        WALShard[] current = this.shards;
+        if (current == null) {
+            return 0L;
+        }
+        long sum = 0L;
+        for (WALShard shard : current) {
+            sum += shard.writeErrors();
+        }
+        return sum;
+    }
+
     public long totalFsyncCount() {
         WALShard[] current = this.shards;
         if (current == null) {
@@ -899,9 +912,11 @@ public final class WALManager implements AutoCloseable {
         WALShard[] current = ensureShardsOpen();
         int ioLockedCount = 0;
         int shardLockedCount = 0;
-        long epoch;
+        long epoch = 0L;
         long[] clearSeqs = new long[current.length];
         List<WALPosition> postPositions = new ArrayList<>(current.length);
+        IOException clearIoErr = null;
+        WALShard failedShard = null;
         try {
             for (int i = 0; i < current.length; i++) {
                 current[i].lockIo();
@@ -916,9 +931,15 @@ public final class WALManager implements AutoCloseable {
             }
             epoch = nextClearEpochFloor.incrementAndGet();
             for (int i = 0; i < current.length; i++) {
-                WALShard.ShardClearPosition pos = current[i].appendClearBarrierLocked(epoch, timestamp);
-                clearSeqs[i] = pos.clearSegmentSequence();
-                postPositions.add(pos.postPosition());
+                try {
+                    WALShard.ShardClearPosition pos = current[i].appendClearBarrierLocked(epoch, timestamp);
+                    clearSeqs[i] = pos.clearSegmentSequence();
+                    postPositions.add(pos.postPosition());
+                } catch (IOException e) {
+                    clearIoErr = e;
+                    failedShard = current[i];
+                    break;
+                }
             }
         } finally {
             for (int i = shardLockedCount - 1; i >= 0; i--) {
@@ -928,10 +949,17 @@ public final class WALManager implements AutoCloseable {
                 current[i].unlockIo();
             }
         }
+        if (clearIoErr != null) {
+            failedShard.recordWriteError("clear_all barrier", clearIoErr);
+            throw new WalWriteException("WAL clear_all barrier append failed on shard " + failedShard.shardId(), clearIoErr);
+        }
         committedClearEpoch.accumulateAndGet(epoch, Math::max);
         try {
             writeClearEpochFile(config.directory(), epoch);
         } catch (IOException e) {
+            if (current.length > 0) {
+                current[0].recordWriteError("clear.epoch persist", e);
+            }
             throw new WalWriteException("WAL clear.epoch persist failed", e);
         }
         return new ClearBarrierCommit(epoch, clearSeqs, List.copyOf(postPositions));
@@ -1182,6 +1210,39 @@ public final class WALManager implements AutoCloseable {
             return false;
         }
         return keyLocks[WalShardRouter.keyStripe(key)].isHeldByCurrentThread();
+    }
+
+    /**
+     * 双键按严格升序 L3 条带（0..255）加锁（ADR-0404 RENAME 跨分片无死锁红线）：
+     * 同条带仅加锁一次，异条带严格先锁低号再锁高号，与 {@link #withBatchKeyLocks} / {@link #runUnderClearBarrier} 锁序完全一致。
+     */
+    public <T> T withDualKeyLock(byte[] key1, byte[] key2, Supplier<T> action) {
+        int s1 = WalShardRouter.keyStripe(key1);
+        int s2 = WalShardRouter.keyStripe(key2);
+        if (s1 == s2) {
+            ReentrantLock lock = keyLocks[s1];
+            lock.lock();
+            try {
+                return action.get();
+            } finally {
+                lock.unlock();
+            }
+        }
+        int first = Math.min(s1, s2);
+        int second = Math.max(s1, s2);
+        ReentrantLock lock1 = keyLocks[first];
+        ReentrantLock lock2 = keyLocks[second];
+        lock1.lock();
+        try {
+            lock2.lock();
+            try {
+                return action.get();
+            } finally {
+                lock2.unlock();
+            }
+        } finally {
+            lock1.unlock();
+        }
     }
 
     /**

@@ -64,19 +64,20 @@ class Resp3FullTypeWireTest {
     @Test
     void hello3ReturnsMapAndHello2Array() {
         assertThat(wire(runner, RespVersion.RESP3,
-                "hello", "3")).startsWith("%4\r\n");
+                "hello", "3")).startsWith("%6\r\n");
         assertThat(wire(runner, RespVersion.RESP3,
-                "hello", "3")).contains("$7\r\nversion\r\n");
+                "hello", "3")).contains("$7\r\nversion\r\n")
+                .contains("$5\r\nproto\r\n:3\r\n");
         assertThat(wire(runner, RespVersion.RESP2,
-                "hello", "2")).startsWith("*8\r\n");
+                "hello", "2")).startsWith("*12\r\n");
     }
 
     @Test
     void configGetReturnsMapUnderResp3() {
         assertThat(wire(runner, RespVersion.RESP3,
-                "config", "get", "*")).startsWith("%5\r\n");
+                "config", "get", "*")).startsWith("%6\r\n");
         assertThat(wire(runner, RespVersion.RESP2,
-                "config", "get", "*")).startsWith("*10\r\n");
+                "config", "get", "*")).startsWith("*12\r\n");
     }
 
     @Test
