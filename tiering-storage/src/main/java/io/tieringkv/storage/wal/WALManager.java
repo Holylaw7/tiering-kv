@@ -14,11 +14,9 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongSupplier;
@@ -63,8 +61,10 @@ public final class WALManager implements AutoCloseable {
     private final long[] archivedSequences;
     /** 仅在 L2(checkpointLock) 内维护的各分片已落盘 checkpoint (sequence, offset) 二元组下界（ADR-0403 B1-P1-6）。 */
     private final WALPosition[] committedCheckpointPositions;
-    /** EVERY_SEC 的后台落盘器（TD-103）：逐分片独立刷盘，互不阻塞。 */
-    private ScheduledExecutorService flusher;
+    private static final long EVERY_SEC_FLUSH_INTERVAL_NANOS = 500_000_000L;
+    /** 后台可唤醒异步落盘与 EVERY_SEC 定时 fdatasync 线程（Stage 3.5 / ADR-0406）。 */
+    private volatile Thread flusherThread;
+    private final AtomicBoolean flusherWakeRequested = new AtomicBoolean();
 
     public WALManager(WALConfig config) throws IOException {
         this.config = config;
@@ -94,7 +94,8 @@ public final class WALManager implements AutoCloseable {
             if (!hasPendingMigrationOrReshard()) {
                 openShardsLocked();
             }
-            if (config.fsyncPolicy() == WALConfig.FsyncPolicy.EVERY_SEC) {
+            if (config.fsyncPolicy() == WALConfig.FsyncPolicy.EVERY_SEC
+                    || config.fsyncPolicy() == WALConfig.FsyncPolicy.NO) {
                 ensureFlusherStarted();
             }
         } catch (IOException | RuntimeException ex) {
@@ -161,7 +162,8 @@ public final class WALManager implements AutoCloseable {
                     shardCfg = new WALConfig(shardCfg.directory(), shardCfg.maxSegmentBytes(),
                             policy, 1, effectiveIoMode, shardCfg.preallocateSegments());
                 }
-                created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter, this.fsyncLatencyWindow);
+                created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter, this.fsyncLatencyWindow,
+                        this::wakeupAsyncFlusher);
                 if (archiveGuardEnabled) {
                     created[i].enableArchiveGuard(archivedSequences[i]);
                 }
@@ -213,17 +215,65 @@ public final class WALManager implements AutoCloseable {
 
     private void ensureFlusherStarted() {
         synchronized (flusherLock) {
-            if (flusher != null) {
+            if (closed || flusherThread != null) {
                 return;
             }
-            this.flusher = Executors.newSingleThreadScheduledExecutor(
-                    runnable -> {
-                        Thread thread = new Thread(runnable, "wal-fsync");
-                        thread.setDaemon(true);
-                        return thread;
-                    });
-            this.flusher.scheduleWithFixedDelay(this::flushQuietlyAllShards, 500, 500,
-                    TimeUnit.MILLISECONDS);
+            Thread thread = new Thread(this::runFlusherLoop, "wal-fsync");
+            thread.setDaemon(true);
+            this.flusherThread = thread;
+            thread.start();
+        }
+    }
+
+    private void wakeupAsyncFlusher() {
+        if (closed) {
+            return;
+        }
+        Thread t = this.flusherThread;
+        if (t == null) {
+            ensureFlusherStarted();
+            t = this.flusherThread;
+        }
+        flusherWakeRequested.set(true);
+        if (t != null) {
+            LockSupport.unpark(t);
+        }
+    }
+
+    private void runFlusherLoop() {
+        long lastSyncNanos = System.nanoTime();
+        while (!closed) {
+            flusherWakeRequested.set(false);
+            drainPendingAsyncAllShards();
+            long now = System.nanoTime();
+            if (activeFsyncPolicy == WALConfig.FsyncPolicy.EVERY_SEC
+                    && (now - lastSyncNanos) >= EVERY_SEC_FLUSH_INTERVAL_NANOS) {
+                flushQuietlyAllShards();
+                lastSyncNanos = System.nanoTime();
+            }
+            if (closed || flusherWakeRequested.get()) {
+                continue;
+            }
+            long waitNanos = activeFsyncPolicy == WALConfig.FsyncPolicy.EVERY_SEC
+                    ? Math.max(1_000_000L, EVERY_SEC_FLUSH_INTERVAL_NANOS - (System.nanoTime() - lastSyncNanos))
+                    : EVERY_SEC_FLUSH_INTERVAL_NANOS;
+            LockSupport.parkNanos(waitNanos);
+        }
+    }
+
+    private void drainPendingAsyncAllShards() {
+        if (closed || activeFsyncPolicy == WALConfig.FsyncPolicy.ALWAYS) {
+            return;
+        }
+        WALShard[] current = this.shards;
+        if (current == null) {
+            return;
+        }
+        for (WALShard shard : current) {
+            if (closed) {
+                return;
+            }
+            shard.drainPendingAsyncQuietly();
         }
     }
 
@@ -252,8 +302,9 @@ public final class WALManager implements AutoCloseable {
         for (WALShard shard : current) {
             shard.setFsyncPolicy(policy);
         }
-        if (policy == WALConfig.FsyncPolicy.EVERY_SEC) {
+        if (policy == WALConfig.FsyncPolicy.EVERY_SEC || policy == WALConfig.FsyncPolicy.NO) {
             ensureFlusherStarted();
+            wakeupAsyncFlusher();
         }
     }
 
@@ -1326,13 +1377,19 @@ public final class WALManager implements AutoCloseable {
     @Override
     public void close() throws IOException {
         closed = true;
-        ScheduledExecutorService executorToStop;
+        Thread threadToStop;
         synchronized (flusherLock) {
-            executorToStop = flusher;
-            flusher = null;
+            threadToStop = flusherThread;
+            flusherThread = null;
         }
-        if (executorToStop != null) {
-            executorToStop.shutdownNow();
+        if (threadToStop != null) {
+            LockSupport.unpark(threadToStop);
+            threadToStop.interrupt();
+            try {
+                threadToStop.join(2_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
         try {
             synchronized (shardsLifecycleLock) {

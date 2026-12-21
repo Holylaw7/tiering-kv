@@ -124,6 +124,15 @@ public final class WALWriter implements AutoCloseable {
      * {@code io_uring_direct + ALWAYS} 下合并为单 SQE {@code IORING_OP_WRITE(RWF_DSYNC)}）。
      */
     void appendBuffer(ByteBuffer encodedBatch) throws IOException {
+        appendBuffer(encodedBatch, true);
+    }
+
+    /**
+     * 支持由调用方（如 {@link WALShard} 后台异步刷盘）关闭内联 {@code EVERY_SEC} 同步 {@code fdatasync}，
+     * 仅执行快速 {@code pwrite64} 落入 OS 页缓存，把 {@code fdatasync} 统一留给后台定时节奏；
+     * {@code ALWAYS} 策略下始终同步 {@code fdatasync}，零语义退化。
+     */
+    void appendBuffer(ByteBuffer encodedBatch, boolean allowInlineEverySecForce) throws IOException {
         int bytes = encodedBatch.remaining();
         if (bytes == 0) {
             return;
@@ -136,7 +145,7 @@ public final class WALWriter implements AutoCloseable {
         }
         segment.append(encodedBatch);
         bytesWritten.add(bytes);
-        applyFsyncAfterAppend(segment);
+        applyFsyncAfterAppend(segment, allowInlineEverySecForce);
     }
 
     private void appendRecord(byte[] record) throws IOException {
@@ -164,12 +173,16 @@ public final class WALWriter implements AutoCloseable {
     }
 
     private void applyFsyncAfterAppend(LogSegment segment) throws IOException {
+        applyFsyncAfterAppend(segment, true);
+    }
+
+    private void applyFsyncAfterAppend(LogSegment segment, boolean allowInlineEverySecForce) throws IOException {
         dirty = true;
         WALConfig.FsyncPolicy policy = this.fsyncPolicy;
         if (policy == WALConfig.FsyncPolicy.ALWAYS) {
             forceSegment(segment);
             dirty = false;
-        } else if (policy == WALConfig.FsyncPolicy.EVERY_SEC) {
+        } else if (policy == WALConfig.FsyncPolicy.EVERY_SEC && allowInlineEverySecForce) {
             long now = System.currentTimeMillis();
             if (now - lastForceMillis >= 1000) {
                 forceSegment(segment);
