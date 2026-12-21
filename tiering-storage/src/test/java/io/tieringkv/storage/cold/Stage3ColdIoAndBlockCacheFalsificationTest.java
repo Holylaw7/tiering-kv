@@ -350,6 +350,104 @@ class Stage3ColdIoAndBlockCacheFalsificationTest {
         }
     }
 
+    @Test
+    void coldIoOptionsCompactionModesAndPolicyValidationCoverAllBranches() {
+        java.util.function.Function<String, String> empty = k -> null;
+        // 1) ColdIoOptions: parse & 6-level precedence + Fail-Closed
+        assertThat(ColdIoOptions.ColdIoMode.parse("pread")).isEqualTo(ColdIoOptions.ColdIoMode.PREAD);
+        assertThat(ColdIoOptions.ColdIoMode.parse("filechannel")).isEqualTo(ColdIoOptions.ColdIoMode.PREAD);
+        assertThat(ColdIoOptions.ColdIoMode.parse("mmap")).isEqualTo(ColdIoOptions.ColdIoMode.MMAP);
+        assertThat(ColdIoOptions.ColdIoMode.PREAD.configName()).isEqualTo("pread");
+        assertThat(ColdIoOptions.ColdIoMode.MMAP.configName()).isEqualTo("mmap");
+        assertThatThrownBy(() -> ColdIoOptions.ColdIoMode.parse(null)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ColdIoOptions.ColdIoMode.parse("  ")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ColdIoOptions.ColdIoMode.parse("uring")).isInstanceOf(IllegalArgumentException.class);
+
+        assertThat(ColdIoOptions.ColdFadviseMode.parse("off")).isEqualTo(ColdIoOptions.ColdFadviseMode.OFF);
+        assertThat(ColdIoOptions.ColdFadviseMode.parse("false")).isEqualTo(ColdIoOptions.ColdFadviseMode.OFF);
+        assertThat(ColdIoOptions.ColdFadviseMode.parse("0")).isEqualTo(ColdIoOptions.ColdFadviseMode.OFF);
+        assertThat(ColdIoOptions.ColdFadviseMode.parse("write_scan")).isEqualTo(ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+        assertThat(ColdIoOptions.ColdFadviseMode.parse("write-scan")).isEqualTo(ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+        assertThat(ColdIoOptions.ColdFadviseMode.parse("always")).isEqualTo(ColdIoOptions.ColdFadviseMode.ALWAYS);
+        assertThat(ColdIoOptions.ColdFadviseMode.ALWAYS.configName()).isEqualTo("always");
+        assertThatThrownBy(() -> ColdIoOptions.ColdFadviseMode.parse("")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ColdIoOptions.ColdFadviseMode.parse("bad")).isInstanceOf(IllegalArgumentException.class);
+
+        assertThat(ColdIoOptions.resolveDefaultIoMode()).isEqualTo(ColdIoOptions.ColdIoMode.PREAD);
+        assertThat(ColdIoOptions.resolveDefaultFadviseMode()).isEqualTo(ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+        assertThat(ColdIoOptions.resolveIoMode(null, null, null, empty, empty))
+                .isEqualTo(ColdIoOptions.ColdIoMode.PREAD);
+        assertThat(ColdIoOptions.resolveIoMode(null, null, ColdIoOptions.ColdIoMode.MMAP, empty, empty))
+                .isEqualTo(ColdIoOptions.ColdIoMode.MMAP);
+        assertThat(ColdIoOptions.resolveIoMode(null, "mmap", ColdIoOptions.ColdIoMode.PREAD, empty, empty))
+                .isEqualTo(ColdIoOptions.ColdIoMode.MMAP);
+        assertThat(ColdIoOptions.resolveIoMode(
+                null, "pread", ColdIoOptions.ColdIoMode.PREAD,
+                empty, k -> ColdIoOptions.ENV_COLD_IO_MODE.equals(k) ? "mmap" : null))
+                .isEqualTo(ColdIoOptions.ColdIoMode.MMAP);
+        assertThat(ColdIoOptions.resolveIoMode(
+                "pread", "mmap", ColdIoOptions.ColdIoMode.MMAP,
+                k -> ColdIoOptions.SYSPROP_COLD_IO_MODE.equals(k) ? "mmap" : null, empty))
+                .isEqualTo(ColdIoOptions.ColdIoMode.PREAD);
+
+        assertThat(ColdIoOptions.resolveFadviseMode(null, null, null, empty, empty))
+                .isEqualTo(ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+        assertThat(ColdIoOptions.resolveFadviseMode(null, null, ColdIoOptions.ColdFadviseMode.ALWAYS, empty, empty))
+                .isEqualTo(ColdIoOptions.ColdFadviseMode.ALWAYS);
+        assertThat(ColdIoOptions.resolveFadviseMode(
+                "off", "always", ColdIoOptions.ColdFadviseMode.WRITE_SCAN,
+                k -> ColdIoOptions.SYSPROP_COLD_FADVISE.equals(k) ? "always" : null,
+                k -> ColdIoOptions.ENV_COLD_FADVISE.equals(k) ? "write_scan" : null))
+                .isEqualTo(ColdIoOptions.ColdFadviseMode.OFF);
+
+        // 2) CompactionRateLimitOptions.CompactionRateMode + resolveMode
+        assertThat(CompactionRateLimitOptions.CompactionRateMode.parse("adaptive"))
+                .isEqualTo(CompactionRateLimitOptions.CompactionRateMode.ADAPTIVE);
+        assertThat(CompactionRateLimitOptions.CompactionRateMode.parse("static"))
+                .isEqualTo(CompactionRateLimitOptions.CompactionRateMode.STATIC);
+        assertThat(CompactionRateLimitOptions.CompactionRateMode.parse("off"))
+                .isEqualTo(CompactionRateLimitOptions.CompactionRateMode.OFF);
+        assertThat(CompactionRateLimitOptions.CompactionRateMode.parse("false"))
+                .isEqualTo(CompactionRateLimitOptions.CompactionRateMode.OFF);
+        assertThat(CompactionRateLimitOptions.CompactionRateMode.ADAPTIVE.configName()).isEqualTo("adaptive");
+        assertThatThrownBy(() -> CompactionRateLimitOptions.CompactionRateMode.parse(" "))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> CompactionRateLimitOptions.CompactionRateMode.parse("bogus"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(CompactionRateLimitOptions.resolveMode(null, null, null, 0.0, empty, empty))
+                .isEqualTo(CompactionRateLimitOptions.CompactionRateMode.ADAPTIVE);
+        assertThat(CompactionRateLimitOptions.resolveMode(null, null, null, 20.0, empty, empty))
+                .isEqualTo(CompactionRateLimitOptions.CompactionRateMode.STATIC);
+        assertThat(CompactionRateLimitOptions.resolveMode("off", "static", null, 20.0, empty, empty))
+                .isEqualTo(CompactionRateLimitOptions.CompactionRateMode.OFF);
+
+        // 3) CachePolicy & AdaptiveCompactionRateLimiter.Policy validation branches
+        assertThat(new CachePolicy(128).maxBytes()).isZero();
+        assertThat(CachePolicy.ofBytes(1L << 20).capacity()).isGreaterThanOrEqualTo(64);
+        assertThat(CachePolicy.ofBytes(0L).maxBytes()).isZero();
+        assertThatThrownBy(() -> new CachePolicy(-1, 0L)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CachePolicy(1, -1L)).isInstanceOf(IllegalArgumentException.class);
+
+        assertThat(AdaptiveCompactionRateLimiter.Policy.compact().maxMbps()).isEqualTo(64.0);
+        assertThat(AdaptiveCompactionRateLimiter.Policy.performance().maxMbps()).isEqualTo(160.0);
+        assertThatThrownBy(() -> new AdaptiveCompactionRateLimiter.Policy(0, 6, 10, 8, 20, 64, 25, 500))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AdaptiveCompactionRateLimiter.Policy(6, 6, 10, 8, 20, 64, 25, 500))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AdaptiveCompactionRateLimiter.Policy(3, 6, 6, 8, 20, 64, 25, 500))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AdaptiveCompactionRateLimiter.Policy(3, 6, 10, 0, 20, 64, 25, 500))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AdaptiveCompactionRateLimiter.Policy(3, 6, 10, 24, 20, 64, 25, 500))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AdaptiveCompactionRateLimiter.Policy(3, 6, 10, 8, 20, 10, 25, 500))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AdaptiveCompactionRateLimiter.Policy(3, 6, 10, 8, 20, 64, 0, 500))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AdaptiveCompactionRateLimiter.Policy(3, 6, 10, 8, 20, 64, 25, 5))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static void writeRandomTables(
             ColdStorageEngine cold, int tableCount, int keysPerTable, int valBytes, long seed) throws Exception {
         SplittableRandom rng = new SplittableRandom(seed);
