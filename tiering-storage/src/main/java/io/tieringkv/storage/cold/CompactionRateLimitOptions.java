@@ -47,7 +47,7 @@ public final class CompactionRateLimitOptions {
             return switch (norm) {
                 case "adaptive", "auto" -> ADAPTIVE;
                 case "static", "fixed" -> STATIC;
-                case "off", "none", "disabled" -> OFF;
+                case "off", "none", "disabled", "false", "0" -> OFF;
                 default -> throw new IllegalArgumentException(
                         "invalid storage.compaction-rate-mode: " + raw + " (expected adaptive | static | off)");
             };
