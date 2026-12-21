@@ -22,6 +22,9 @@ public class SSTableReader implements AutoCloseable {
 
     /** 随机 pread 模式下累计读取达到该字节数即触发全文件 DONTNEED，将单表 OS 页缓存锁死在 <= 4 MiB。 */
     private static final long ADVISE_READ_THRESHOLD_BYTES = 4L << 20;
+    /** 平台工作线程（command-shard / compaction）复用的 pread 暂存缓冲上限（64 KiB），虚拟线程跳过以防膨胀。 */
+    private static final int READ_SCRATCH_MAX_BYTES = 64 * 1024;
+    private static final ThreadLocal<byte[]> READ_SCRATCH = new ThreadLocal<>();
 
     private final Path path;
     private final SSTableMeta meta;
@@ -149,7 +152,7 @@ public class SSTableReader implements AutoCloseable {
 
     /** 读取块为 ByteBuffer（FileChannel 无状态并发 pread；mmap 子类覆写为零拷贝切片）。 */
     protected ByteBuffer readBlockBuffer(BlockIndex.IndexEntry blockEntry) throws IOException {
-        byte[] bytes = readFully(channel, blockEntry.offset(), blockEntry.size());
+        ByteBuffer buf = readFullyToBuffer(channel, blockEntry.offset(), blockEntry.size());
         if (fadviseMode == ColdIoOptions.ColdFadviseMode.ALWAYS
                 && bytesReadSinceAdvise.addAndGet(blockEntry.size()) >= ADVISE_READ_THRESHOLD_BYTES) {
             long drained = bytesReadSinceAdvise.getAndSet(0L);
@@ -157,7 +160,7 @@ public class SSTableReader implements AutoCloseable {
                 PosixFadviseNative.adviseDontNeedFile(path, meta.fileSize());
             }
         }
-        return ByteBuffer.wrap(bytes);
+        return buf;
     }
 
     ColdIoOptions.ColdFadviseMode fadviseMode() {
@@ -200,6 +203,33 @@ public class SSTableReader implements AutoCloseable {
             }
         }
         return -1;
+    }
+
+    private static ByteBuffer readFullyToBuffer(FileChannel channel, long position, int length) throws IOException {
+        final byte[] backing;
+        if (!Thread.currentThread().isVirtual() && length <= READ_SCRATCH_MAX_BYTES) {
+            byte[] cached = READ_SCRATCH.get();
+            if (cached == null || cached.length < length) {
+                int cap = Math.min(READ_SCRATCH_MAX_BYTES,
+                        Math.max(8192, Integer.highestOneBit(Math.max(1, length - 1)) << 1));
+                cached = new byte[Math.max(length, cap)];
+                READ_SCRATCH.set(cached);
+            }
+            backing = cached;
+        } else {
+            backing = new byte[length];
+        }
+        ByteBuffer buffer = ByteBuffer.wrap(backing, 0, length);
+        int read = 0;
+        while (read < length) {
+            int n = channel.read(buffer, position + read);
+            if (n < 0) {
+                throw new ColdCorruptionException("unexpected eof in " + channel);
+            }
+            read += n;
+        }
+        buffer.flip();
+        return buffer;
     }
 
     static byte[] readFully(FileChannel channel, long position, int length) throws IOException {

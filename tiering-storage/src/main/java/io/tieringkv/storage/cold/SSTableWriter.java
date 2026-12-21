@@ -40,6 +40,7 @@ public final class SSTableWriter implements AutoCloseable {
     private final List<KeyValueEntry> blockBuffer = new ArrayList<>();
     private final KeyFilter bloom;
     private final int[] lz4HashTable;
+    private final byte[] lz4CompressedScratch;
     private int blockBytes;
     private byte[] lastBlockKey;
     private long offset;
@@ -106,6 +107,9 @@ public final class SSTableWriter implements AutoCloseable {
         this.lz4HashTable = this.formatOptions.blockFormat() == SstableFormatOptions.BLOCK_FORMAT_V2
                 && this.formatOptions.compression() == SstableFormatOptions.COMPRESSION_LZ4
                 ? Lz4BlockCodec.newHashTable()
+                : null;
+        this.lz4CompressedScratch = this.lz4HashTable != null
+                ? new byte[Math.max(8192, blockTargetBytes + 1024)]
                 : null;
     }
 
@@ -231,7 +235,7 @@ public final class SSTableWriter implements AutoCloseable {
         }
         byte[] data = formatOptions.blockFormat() == SstableFormatOptions.BLOCK_FORMAT_V2
                 ? Block.encodeV2(blockBuffer, formatOptions.compression(),
-                        formatOptions.restartInterval(), lz4HashTable)
+                        formatOptions.restartInterval(), lz4HashTable, lz4CompressedScratch)
                 : Block.encode(blockBuffer);
         out.write(data);
         index.add(new BlockIndex.IndexEntry(blockBuffer.get(0).key(), offset, data.length));

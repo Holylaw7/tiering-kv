@@ -81,11 +81,21 @@ public final class Block {
                 SstableFormatOptions.DEFAULT_RESTART_INTERVAL, null);
     }
 
+    /** 可复用 LZ4 哈希表与压缩暂存缓冲的重载，供 SSTableWriter 消除不可压缩块上的临时数组分配。 */
     public static byte[] encodeV2(
             List<KeyValueEntry> entries,
             byte compression,
             int restartInterval,
             int[] lz4HashTable) {
+        return encodeV2(entries, compression, restartInterval, lz4HashTable, null);
+    }
+
+    static byte[] encodeV2(
+            List<KeyValueEntry> entries,
+            byte compression,
+            int restartInterval,
+            int[] lz4HashTable,
+            byte[] compressedScratch) {
         if (compression != SstableFormatOptions.COMPRESSION_NONE
                 && compression != SstableFormatOptions.COMPRESSION_LZ4) {
             throw new IllegalArgumentException("unsupported compression: " + compression);
@@ -177,7 +187,10 @@ public final class Block {
             int minSavings = Math.max(16, bodyLen >>> 4);
             int maxCompressedLen = bodyLen - minSavings;
             if (maxCompressedLen > 0) {
-                byte[] compressed = new byte[HEADER_SIZE_V2 + maxCompressedLen];
+                int needed = HEADER_SIZE_V2 + maxCompressedLen;
+                byte[] compressed = (compressedScratch != null && compressedScratch.length >= needed)
+                        ? compressedScratch
+                        : new byte[needed];
                 int compLen = Lz4BlockCodec.compress(
                         uncompressed, HEADER_SIZE_V2, bodyLen,
                         compressed, HEADER_SIZE_V2, maxCompressedLen,
@@ -596,8 +609,19 @@ public final class Block {
         }
 
         int restartArrayStart = bodyStart + uncompressedLen - Integer.BYTES - numRestarts * Integer.BYTES;
-        int entriesLen = restartArrayStart - bodyStart;
+        return searchLiveValueV2Body(
+                bodyBuf, bodyStart, restartArrayStart, numRestarts, targetKey, copier, nowMillis);
+    }
 
+    private static Object searchLiveValueV2Body(
+            ByteBuffer bodyBuf,
+            int bodyStart,
+            int restartArrayStart,
+            int numRestarts,
+            byte[] targetKey,
+            ColdValueCopier<?> copier,
+            long nowMillis) {
+        int entriesLen = restartArrayStart - bodyStart;
         int targetLen = targetKey.length;
         int low = 0;
         int high = numRestarts - 1;
@@ -674,7 +698,6 @@ public final class Block {
         if (bestRestart < 0) {
             return null;
         }
-
         int bucketStartRel = bodyBuf.getInt(restartArrayStart + bestRestart * Integer.BYTES);
         int bucketEnd;
         if (bestRestart + 1 < numRestarts) {
@@ -686,7 +709,21 @@ public final class Block {
         } else {
             bucketEnd = restartArrayStart;
         }
+        return scanLiveValueV2Bucket(
+                bodyBuf, bestKeyPos, bestKeyLen, bestValLen, bestMatchedPrefix,
+                bucketEnd, targetKey, copier, nowMillis);
+    }
 
+    private static Object scanLiveValueV2Bucket(
+            ByteBuffer bodyBuf,
+            int bestKeyPos,
+            int bestKeyLen,
+            int bestValLen,
+            int bestMatchedPrefix,
+            int bucketEnd,
+            byte[] targetKey,
+            ColdValueCopier<?> copier,
+            long nowMillis) {
         int prevKeyLen = bestKeyLen;
         int matchedPrefix = bestMatchedPrefix;
         int pos = skipEntryTail(bodyBuf, bestKeyPos + bestKeyLen, bucketEnd, bestValLen);

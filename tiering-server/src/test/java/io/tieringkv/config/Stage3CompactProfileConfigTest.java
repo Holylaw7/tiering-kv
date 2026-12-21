@@ -273,5 +273,38 @@ class Stage3CompactProfileConfigTest {
         VectorIndexStore store = new VectorIndexStore(6);
         VectorIndexSyncStorageEngine sync = new VectorIndexSyncStorageEngine(hot, store);
         assertThat(rehydrate.invoke(null, "never", sync, hot, store, null, null, null)).isEqualTo(0);
+
+        // 验证 1C 容器下保留最小并发分片下限 4（不突破配置上限），多核按配置上限扩展
+        Method shardMethod = Main.class.getDeclaredMethod("resolveShardCount", int.class, int.class);
+        shardMethod.setAccessible(true);
+        assertThat(shardMethod.invoke(null, 16, 1)).isEqualTo(4);
+        assertThat(shardMethod.invoke(null, 4, 1)).isEqualTo(4);
+        assertThat(shardMethod.invoke(null, 2, 1)).isEqualTo(2);
+        assertThat(shardMethod.invoke(null, 16, 16)).isEqualTo(16);
+
+        // 验证 1C 自适应限速策略与多核策略隔离，以及 buildBlockCachePolicy 严格守容
+        Method ratePolicyMethod = Main.class.getDeclaredMethod(
+                "resolveAdaptiveCompactionPolicy", RuntimeProfile.class, int.class);
+        ratePolicyMethod.setAccessible(true);
+        io.tieringkv.storage.cold.AdaptiveCompactionRateLimiter.Policy p1c =
+                (io.tieringkv.storage.cold.AdaptiveCompactionRateLimiter.Policy)
+                        ratePolicyMethod.invoke(null, RuntimeProfile.STANDARD, 1);
+        assertThat(p1c.minMbps()).isEqualTo(2.0);
+        assertThat(p1c.maxMbps()).isEqualTo(64.0);
+        assertThat(p1c.adjustIntervalMillis()).isEqualTo(200L);
+        io.tieringkv.storage.cold.AdaptiveCompactionRateLimiter.Policy p4c =
+                (io.tieringkv.storage.cold.AdaptiveCompactionRateLimiter.Policy)
+                        ratePolicyMethod.invoke(null, RuntimeProfile.STANDARD, 4);
+        assertThat(p4c).isEqualTo(RuntimeProfile.STANDARD.adaptiveRatePolicy());
+
+        Method cachePolicyMethod = Main.class.getDeclaredMethod(
+                "buildBlockCachePolicy", int.class, long.class, boolean.class);
+        cachePolicyMethod.setAccessible(true);
+        CachePolicy implicitPolicy = (CachePolicy) cachePolicyMethod.invoke(null, 2048, 64L << 20, false);
+        assertThat(implicitPolicy.capacity()).isEqualTo(2048);
+        assertThat(implicitPolicy.maxBytes()).isEqualTo(64L << 20);
+        CachePolicy explicitCliPolicy = (CachePolicy) cachePolicyMethod.invoke(null, 2048, 64L << 20, true);
+        assertThat(explicitCliPolicy.capacity()).isGreaterThanOrEqualTo(16_384);
+        assertThat(explicitCliPolicy.maxBytes()).isEqualTo(64L << 20);
     }
 }

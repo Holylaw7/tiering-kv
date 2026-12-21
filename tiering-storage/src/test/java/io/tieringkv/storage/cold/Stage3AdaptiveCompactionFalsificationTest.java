@@ -247,4 +247,100 @@ class Stage3AdaptiveCompactionFalsificationTest {
         assertThat(elapsedMs).isLessThan(200L);
         assertThat(unexpected.get()).isNull();
     }
+
+    @Test
+    void sizeTieredPartialCompactionSkipsLargerBaseTableAndPreservesTombstonesAgainstResurrection() throws Exception {
+        Path dir = tempDir.resolve("stcs-tombstone-safe");
+        ColdStorageEngine.Config cfg = ColdStorageEngine.Config.defaults(dir)
+                .withCompactionThreshold(4)
+                .withTombstoneCompaction(0.80, 10_000L) // 高阈值确保走常规 Size-Tiered 部分合并而非墓碑全合并
+                .withCompactionRateMode(CompactionRateLimitOptions.CompactionRateMode.OFF);
+
+        long baseTableId;
+        long now = System.currentTimeMillis();
+        byte[] payload = new byte[512];
+        java.util.Arrays.fill(payload, (byte) 'B');
+        try (ColdStorageEngine cold = new ColdStorageEngine(cfg)) {
+            // 暂挂自动触发，写满 1 张 L1 大底表 + 4 张 L0 小表后再显式调用 compactIfNeeded()
+            cold.setCompactionTrigger(() -> { });
+            // 1) 写入 1 张较大的 L1 底表（400 键 × 512B）
+            List<KeyValueEntry> baseEntries = new ArrayList<>(400);
+            for (int i = 0; i < 400; i++) {
+                baseEntries.add(KeyValueEntry.live(
+                        String.format("stcs:%04d", i).getBytes(StandardCharsets.UTF_8),
+                        payload, now, StorageEngine.NO_TTL, i + 1L));
+            }
+            SSTableMeta baseMeta = cold.writeTable(baseEntries);
+            baseTableId = baseMeta.id();
+
+            // 2) 连续写入 4 张小 L0 表（每张约 10 KiB），并在新表中写入 stcs:0000..0019 的墓碑
+            for (int t = 0; t < 4; t++) {
+                List<KeyValueEntry> small = new ArrayList<>(25);
+                for (int j = 0; j < 20; j++) {
+                    byte[] k = String.format("l0:%d:%03d", t, j).getBytes(StandardCharsets.UTF_8);
+                    small.add(KeyValueEntry.live(k, new byte[128], now, StorageEngine.NO_TTL, 1000L + t * 100L + j));
+                }
+                for (int d = 0; d < 5; d++) {
+                    int idx = t * 5 + d;
+                    byte[] dk = String.format("stcs:%04d", idx).getBytes(StandardCharsets.UTF_8);
+                    small.add(KeyValueEntry.tombstone(dk, now + 10L, 5000L + idx));
+                }
+                cold.writeTable(small);
+            }
+            assertThat(cold.tablesSnapshot()).hasSize(5);
+
+            // 触发 IF_NEEDED：应仅合并 4 张小 L0 表（dropTombstones=false），保留大底表原封不动
+            boolean merged = cold.compactIfNeeded();
+            assertThat(merged).isTrue();
+            List<SSTableMeta> after = cold.tablesSnapshot();
+            assertThat(after).hasSize(2);
+            assertThat(after.get(0).id())
+                    .as("large L1 base table must not be rewritten during L0 size-tiered minor compaction")
+                    .isEqualTo(baseTableId);
+
+            // 严禁旧值复活：stcs:0000..0019 必须仍为 null，其余存活键完整可读
+            for (int d = 0; d < 20; d++) {
+                byte[] dk = String.format("stcs:%04d", d).getBytes(StandardCharsets.UTF_8);
+                assertThat(cold.get(dk)).as("deleted key stcs:%04d must not resurrect", d).isNull();
+            }
+            for (int alive = 20; alive < 40; alive++) {
+                byte[] ak = String.format("stcs:%04d", alive).getBytes(StandardCharsets.UTF_8);
+                assertThat(cold.get(ak)).isEqualTo(payload);
+            }
+        }
+
+        // 重启后再验证无复活、数据完整
+        try (ColdStorageEngine reopened = new ColdStorageEngine(cfg)) {
+            assertThat(reopened.tablesSnapshot()).hasSize(2);
+            for (int d = 0; d < 20; d++) {
+                byte[] dk = String.format("stcs:%04d", d).getBytes(StandardCharsets.UTF_8);
+                assertThat(reopened.get(dk)).isNull();
+            }
+            assertThat(reopened.get("stcs:0025".getBytes(StandardCharsets.UTF_8))).isEqualTo(payload);
+        }
+    }
+
+    @Test
+    void adaptiveRateLimiterYieldsOnForegroundReadBusyAndOverridesAtCriticalWatermark() {
+        AtomicInteger sstCount = new AtomicInteger(6);
+        AtomicLong fsyncP99Nanos = new AtomicLong(1_000_000L);
+        java.util.concurrent.atomic.AtomicBoolean readBusy = new java.util.concurrent.atomic.AtomicBoolean(true);
+
+        AdaptiveCompactionRateLimiter.Policy policy = new AdaptiveCompactionRateLimiter.Policy(
+                3, 6, 10, 2.0, 24.0, 48.0, 25.0, 200L);
+        AdaptiveCompactionRateLimiter limiter = new AdaptiveCompactionRateLimiter(
+                policy, sstCount::get, fsyncP99Nanos::get, null);
+        limiter.setForegroundReadBusySupplier(readBusy::get);
+
+        // 1) 前台冷读繁忙且未触及 critical 水位 -> 立即退让至 minMbps (2.0 MB/s)
+        assertThat(limiter.evaluateNow()).isEqualTo(2.0);
+        // 2) 触及 critical 水位（>= 10）-> 强制覆盖读避让并快速爬坡清理积压
+        sstCount.set(10);
+        assertThat(limiter.evaluateNow()).isGreaterThan(10.0);
+        // 3) 水位回落且前台冷读空闲 -> 恢复常规 AIMD 爬坡
+        sstCount.set(6);
+        readBusy.set(false);
+        double beforeIdle = limiter.currentRateMbps();
+        assertThat(limiter.evaluateNow()).isGreaterThan(beforeIdle);
+    }
 }

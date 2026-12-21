@@ -2,6 +2,7 @@ package io.tieringkv.storage.cold;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.DoubleConsumer;
 import java.util.function.IntSupplier;
 import java.util.function.LongConsumer;
@@ -103,6 +104,7 @@ public final class AdaptiveCompactionRateLimiter extends CompactionRateLimiter {
     private final long adjustIntervalNanos;
     private final IntSupplier sstableCountSupplier;
     private volatile LongSupplier walFsyncP99NanosSupplier;
+    private volatile BooleanSupplier foregroundReadBusySupplier = () -> false;
     private volatile DoubleConsumer rateChangeListener;
     private volatile Runnable brakeListener;
     private final AtomicLong lastAdjustNanos;
@@ -132,6 +134,11 @@ public final class AdaptiveCompactionRateLimiter extends CompactionRateLimiter {
 
     public void setWalFsyncP99NanosSupplier(LongSupplier supplier) {
         this.walFsyncP99NanosSupplier = supplier == null ? () -> 0L : supplier;
+    }
+
+    /** 设置前台冷读活跃检测器（1C 环境下前台冷盘随机读繁忙且未触及 critical 水位时自动退让至 minMbps）。 */
+    public void setForegroundReadBusySupplier(BooleanSupplier supplier) {
+        this.foregroundReadBusySupplier = supplier == null ? () -> false : supplier;
     }
 
     public void setRateChangeListener(DoubleConsumer listener) {
@@ -173,7 +180,10 @@ public final class AdaptiveCompactionRateLimiter extends CompactionRateLimiter {
         double fsyncP99Ms = fsyncNanos / 1_000_000.0;
         double cur = this.currentRateMbps;
         boolean braked = fsyncP99Ms > policy.walFsyncBrakeMs();
-        double next = computeNextRateMbps(policy, cur, sst, fsyncP99Ms);
+        boolean readYield = !braked && sst < policy.criticalWatermark() && foregroundReadBusySupplier.getAsBoolean();
+        double next = readYield
+                ? policy.minMbps()
+                : computeNextRateMbps(policy, cur, sst, fsyncP99Ms);
         this.currentRateMbps = next;
         updateRateBytesPerSec(CompactionRateLimitOptions.mbpsToBytesPerSec(next));
         adjustments.increment();

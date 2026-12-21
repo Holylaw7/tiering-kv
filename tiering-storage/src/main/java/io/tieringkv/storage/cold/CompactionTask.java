@@ -64,10 +64,14 @@ public final class CompactionTask {
             MergingIterator merged = new MergingIterator(sources);
             long now = System.currentTimeMillis();
             checkNotCancelled();
+            ColdIoOptions.ColdFadviseMode outputFadvise =
+                    config.coldFadviseMode() == ColdIoOptions.ColdFadviseMode.ALWAYS
+                            ? ColdIoOptions.ColdFadviseMode.ALWAYS
+                            : ColdIoOptions.ColdFadviseMode.OFF;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), outputId,
                     bloomInsertions,
                     config.bloomBitsPerKey(), config.blockTargetBytes(),
-                    config.formatOptions(), rateLimiter, config.coldFadviseMode())) {
+                    config.formatOptions(), rateLimiter, outputFadvise)) {
                 long scanned = 0L;
                 while (merged.hasNext()) {
                     if ((++scanned & (CANCEL_CHECK_INTERVAL - 1)) == 0L) {

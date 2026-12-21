@@ -314,9 +314,16 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
      * 在 64 线程冷读下的状态字缓存行乒乓与 {@code ThreadLocalHoldCounter} 分配）；
      * 写路径（flush/compaction/clear/pin）按 {@code 0..15} 严格升序加齐全部写锁，保证 100% 强互斥与无死锁。
      */
-    private static final int READ_LOCK_STRIPES = 16;
+    private static final int READ_LOCK_STRIPES = resolveReadLockStripes();
     private static final int READ_LOCK_MASK = READ_LOCK_STRIPES - 1;
     private final StripedLock[] rwStripes = initStripes();
+
+    private static int resolveReadLockStripes() {
+        int cpus = Math.max(1, Runtime.getRuntime().availableProcessors());
+        int highest = Integer.highestOneBit(cpus);
+        int pow2 = highest == cpus ? cpus : highest << 1;
+        return Math.min(16, Math.max(1, pow2));
+    }
 
     private static StripedLock[] initStripes() {
         StripedLock[] stripes = new StripedLock[READ_LOCK_STRIPES];
@@ -327,6 +334,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     private int readStripeIndex() {
+        if (READ_LOCK_MASK == 0) {
+            return 0;
+        }
         long tid = Thread.currentThread().threadId();
         return (int) ((tid ^ (tid >>> 4)) & READ_LOCK_MASK);
     }
@@ -569,6 +579,15 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     listener.run();
                 }
             });
+            if (ioStats != null && Runtime.getRuntime().availableProcessors() <= 1) {
+                final java.util.concurrent.atomic.AtomicLong lastObservedReads =
+                        new java.util.concurrent.atomic.AtomicLong();
+                adaptive.setForegroundReadBusySupplier(() -> {
+                    long cur = ioStats.readCount();
+                    long prev = lastObservedReads.getAndSet(cur);
+                    return (cur - prev) >= 8L;
+                });
+            }
             this.adaptiveRateLimiter = adaptive;
             this.compactionRateLimiter = adaptive;
         } else if (config.compactionRateMode() == CompactionRateLimitOptions.CompactionRateMode.STATIC) {
@@ -688,6 +707,36 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
      *       交由分片工作线程走完整 {@link #readLiveValue} 路径加载并回填缓存。</li>
      * </ul>
      */
+    /**
+     * 自适应事件循环冷缓存内联探针开关（Stage 3 / ADR-0405）：
+     * 在均匀随机冷盘扫描（BlockCache 命中率 &lt; 15%）场景下关闭事件循环上的重复 Bloom/Index 探测，
+     * 避免对 85%+ 必走磁盘的请求在事件循环与分片线程间做双倍元数据扫描；
+     * 每 512 次冷缓存访问自动滑窗重评，工作负载切回热 Zipf 时毫秒级自动恢复内联直出。
+     */
+    private static final long INLINE_PROBE_EVAL_WINDOW = 512L;
+    private volatile boolean inlineColdProbeEnabled = true;
+    private final java.util.concurrent.atomic.AtomicLong inlineProbeLastTotal = new java.util.concurrent.atomic.AtomicLong();
+    private volatile long inlineProbeLastHits;
+
+    private void maybeUpdateInlineProbePolicy() {
+        if (blockCache == null) {
+            return;
+        }
+        io.tieringkv.cache.block.CacheStatistics stats = blockCache.statistics();
+        long hits = stats.hits();
+        long total = hits + stats.misses();
+        long prevTotal = inlineProbeLastTotal.get();
+        if (total - prevTotal < INLINE_PROBE_EVAL_WINDOW) {
+            return;
+        }
+        if (inlineProbeLastTotal.compareAndSet(prevTotal, total)) {
+            long windowTotal = total - prevTotal;
+            long windowHits = hits - inlineProbeLastHits;
+            inlineProbeLastHits = hits;
+            inlineColdProbeEnabled = windowTotal <= 0L || (windowHits * 100L >= windowTotal * 15L);
+        }
+    }
+
     public Object tryReadCachedLiveValue(byte[] key,
                                          Function<byte[], ?> pendingMapper,
                                          ColdValueCopier<?> copier,
@@ -708,7 +757,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             if (slots.length == 0) {
                 return notFound;
             }
-            if (blockCache == null) {
+            if (blockCache == null || !inlineColdProbeEnabled || blockCache.usedBytes() == 0L) {
                 return NEEDS_ASYNC_IO;
             }
             for (int i = slots.length - 1; i >= 0; i--) {
@@ -1007,10 +1056,16 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 flushPendingLocked(false);
             }
             long writtenTombstones;
+            // WRITE_SCAN 模式保留刚刷盘热 L0 表的内核可回收页缓存（高时间局部性且 pread 零 VmRSS 计费），
+            // 仅在 Compaction 归并写与 DiskIterator 顺序扫时驱逐页缓存；ALWAYS（--profile=compact）则全量即时驱逐。
+            ColdIoOptions.ColdFadviseMode flushFadvise =
+                    config.coldFadviseMode() == ColdIoOptions.ColdFadviseMode.ALWAYS
+                            ? ColdIoOptions.ColdFadviseMode.ALWAYS
+                            : ColdIoOptions.ColdFadviseMode.OFF;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     Math.max(1, entries.size()), config.bloomBitsPerKey(),
                     config.blockTargetBytes(), config.formatOptions(),
-                    null, config.coldFadviseMode())) {
+                    null, flushFadvise)) {
                 for (KeyValueEntry entry : entries) {
                     writer.writeEntry(entry);
                 }
@@ -1376,8 +1431,42 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     if (tables.size() < 2 && !(tombstoneTriggered && tables.size() == 1)) {
                         return null;
                     }
-                    inputs = List.copyOf(tables);
-                    dropTombstones = true;
+                    if (mode == CompactionMode.IF_NEEDED
+                            && !tombstoneTriggered
+                            && tables.size() < Math.max(16, config.compactionThreshold() * 4)) {
+                        // Stage 3 通用尺寸分层选择（Size-Tiered / Universal Compaction Size-Ratio）：
+                        // 当已凑足阈值批次的较新小表且更老表显著大于当前批次平均尺寸（>= 2×，已属更深 L1 层）时，
+                        // 仅合并较新小表并保留墓碑（dropTombstones=false），彻底消除 O(N^2) 大底表反复重写与 1C CPU 争抢；
+                        // 墓碑触发或全层尺寸均衡时执行全量合并（dropTombstones=true）。
+                        int n = tables.size();
+                        int threshold = config.compactionThreshold();
+                        int start = n - 1;
+                        long subsetBytes = Math.max(1L, tables.get(start).fileSize());
+                        while (start > 0) {
+                            SSTableMeta older = tables.get(start - 1);
+                            long olderBytes = Math.max(1L, older.fileSize());
+                            int picked = n - start;
+                            if (picked < 2) {
+                                start--;
+                                subsetBytes += olderBytes;
+                                continue;
+                            }
+                            if (picked >= threshold && olderBytes * picked >= subsetBytes * 2L) {
+                                break;
+                            }
+                            if (olderBytes <= subsetBytes) {
+                                start--;
+                                subsetBytes += olderBytes;
+                            } else {
+                                break;
+                            }
+                        }
+                        inputs = List.copyOf(tables.subList(start, n));
+                        dropTombstones = (start == 0);
+                    } else {
+                        inputs = List.copyOf(tables);
+                        dropTombstones = true;
+                    }
                 }
                 long outputId = nextTableId++;
                 long capturedClearEpoch = this.clearEpoch;
@@ -1470,9 +1559,13 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             List<KeyValueEntry> entries = new ArrayList<>(pending.values());
             SSTableMeta meta;
             long writtenTombstones;
+            ColdIoOptions.ColdFadviseMode flushFadvise =
+                    config.coldFadviseMode() == ColdIoOptions.ColdFadviseMode.ALWAYS
+                            ? ColdIoOptions.ColdFadviseMode.ALWAYS
+                            : ColdIoOptions.ColdFadviseMode.OFF;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     entries.size(), config.bloomBitsPerKey(), config.blockTargetBytes(),
-                    config.formatOptions(), null, config.coldFadviseMode())) {
+                    config.formatOptions(), null, flushFadvise)) {
                 for (KeyValueEntry entry : entries) {
                     writer.writeEntry(entry);
                 }
@@ -1568,25 +1661,43 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 if (ioStats != null) {
                     ioStats.recordCacheHit();
                 }
+                maybeUpdateInlineProbePolicy();
                 return cached;
             }
             if (ioStats != null) {
                 ioStats.recordCacheMiss();
             }
-            BlockIndex.IndexEntry blockEntry = reader.blockEntryAt(blockIdx);
-            long t0 = System.nanoTime();
-            ByteBuffer raw = reader.readBlockBuffer(blockEntry);
-            if (ioStats != null) {
-                ioStats.recordRead(System.nanoTime() - t0);
-            }
-            ByteBuffer prepared = Block.verifyAndDecompress(raw);
-            // 先写入 BlockCache 再执行 copier，确保缓存写入异常时绝不泄漏外部拷贝产出（如 RespEncodedBuf）
-            blockCache.put(cacheKey, prepared);
-            return Block.findLiveValue(prepared, key, copier, nowMillis, false);
+            maybeUpdateInlineProbePolicy();
+            return loadColdBlockAndFindLiveValue(reader, blockIdx, cacheKey, key, nowMillis, copier);
         } catch (IOException e) {
             throw new ColdCorruptionException(
                     "read " + meta.fileName() + " failed: " + e.getMessage());
         }
+    }
+
+    private Object loadColdBlockAndFindLiveValue(
+            SSTableReader reader,
+            int blockIdx,
+            CacheKey cacheKey,
+            byte[] key,
+            long nowMillis,
+            ColdValueCopier<?> copier) throws IOException {
+        BlockIndex.IndexEntry blockEntry = reader.blockEntryAt(blockIdx);
+        long t0 = System.nanoTime();
+        ByteBuffer raw = reader.readBlockBuffer(blockEntry);
+        if (ioStats != null) {
+            ioStats.recordRead(System.nanoTime() - t0);
+        }
+        // 扫描/均匀随机冷读保护（Stage 3）：当滑窗 BlockCache 命中率已低于 15% 且缓存非空时，
+        // 仅抽样准入 1/8 未命中块（按块哈希稳定采样，确保工作负载切回热 Zipf 时热点块迅速自愈恢复 100% 准入），
+        // 其余 7/8 直接单遍验签查值并绕过 BlockCache 写锁/8 KiB 堆外拷贝/驱逐抖动。
+        if (!inlineColdProbeEnabled && blockCache.usedBytes() > 0L && (cacheKey.hashCode() & 7) != 0) {
+            return Block.findLiveValue(raw, key, copier, nowMillis, true);
+        }
+        ByteBuffer prepared = Block.verifyAndDecompress(raw);
+        // 先写入 BlockCache 再执行 copier，确保缓存写入异常时绝不泄漏外部拷贝产出（如 RespEncodedBuf）
+        blockCache.put(cacheKey, prepared);
+        return Block.findLiveValue(prepared, key, copier, nowMillis, false);
     }
 
     private SSTableReader readerForSlot(TableSlot slot) {

@@ -46,6 +46,7 @@ import io.tieringkv.storage.archive.LocalFilesystemArchiveStore;
 import io.tieringkv.storage.archive.S3ArchiveStore;
 import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.archive.WalArchiver;
+import io.tieringkv.storage.cold.AdaptiveCompactionRateLimiter;
 import io.tieringkv.storage.cold.ColdIoOptions;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.cold.CompactionRateLimitOptions;
@@ -181,13 +182,15 @@ public final class Main {
                         System::getProperty,
                         System::getenv);
         Path coldDir = Path.of(config.storage().coldDir());
+        AdaptiveCompactionRateLimiter.Policy effectiveAdaptivePolicy =
+                resolveAdaptiveCompactionPolicy(profile, Runtime.getRuntime().availableProcessors());
         ColdStorageEngine.Config coldCfg = ColdStorageEngine.Config.defaults(coldDir)
                 .withFormatOptions(config.storage().sstableFormatOptions())
                 .withPendingThresholdBytes(config.storage().coldPendingThresholdBytes())
                 .withCompactionThreshold(compactionThreshold)
                 .withCompactionRateLimitMbps(compactionRateLimitMbps)
                 .withCompactionRateMode(compactionRateMode)
-                .withAdaptiveRatePolicy(profile.adaptiveRatePolicy())
+                .withAdaptiveRatePolicy(effectiveAdaptivePolicy)
                 .withColdIoMode(coldIoMode)
                 .withColdFadviseMode(coldFadviseMode)
                 .withTombstoneCompaction(
@@ -258,8 +261,9 @@ public final class Main {
         StorageEngine storage = new TrackingStorageEngine(
                 new HotKeyStorageEngine(walStorage, hotKeyCache),
                 evictionManager);
-        int shards = Math.min(config.workers().shardCount(),
-                Math.max(1, Runtime.getRuntime().availableProcessors()));
+        int shards = resolveShardCount(
+                config.workers().shardCount(),
+                Runtime.getRuntime().availableProcessors());
         KeyShardExecutor executor = new KeyShardExecutor(shards, "command-shard", config.wal().batchMaxEntries());
         MetricsRegistry metrics = new MetricsRegistry();
         // M3-B1 + Wave 3C K1 + v6.5.1 P0-02：向量索引冷启动加载 default（优先 default.vidx，回退 default.tvif）
@@ -592,7 +596,37 @@ public final class Main {
             int expandedCap = Math.max(configuredCapacity, CachePolicy.ofBytes(maxBytes).capacity());
             return CachePolicy.of(expandedCap, maxBytes);
         }
-        return CachePolicy.of(configuredCapacity, maxBytes);
+        // 同时严守 YAML cache.block-size 条目上限与 block-cache-max-bytes 字节上限（取更严格者）
+        return new CachePolicy(configuredCapacity, maxBytes);
+    }
+
+    /**
+     * 计算命令分片执行器线程数（Stage 3 / ADR-0405）：
+     * 在 1C/2C 环境下保留最小冷盘与 WAL 分片并发下限 {@code min(configured, 4)}，
+     * 避免 1C 下单分片把冷读 pread 与 HDD fsync=ALWAYS 写入全部串行成 QD=1；同时严格不突破 YAML/Profile 配置上限。
+     */
+    static int resolveShardCount(int configuredShards, int availableProcessors) {
+        int configured = Math.max(1, configuredShards);
+        int cpus = Math.max(1, availableProcessors);
+        int minIoConcurrency = Math.min(configured, 4);
+        return Math.min(configured, Math.max(minIoConcurrency, cpus));
+    }
+
+    static AdaptiveCompactionRateLimiter.Policy resolveAdaptiveCompactionPolicy(
+            RuntimeProfile profile, int availableProcessors) {
+        AdaptiveCompactionRateLimiter.Policy base = profile.adaptiveRatePolicy();
+        if (Math.max(1, availableProcessors) <= 1) {
+            // 1C 容器：前台空闲读时允许最高 64 MB/s 快速消化 L0 积压减少表数；前台冷读活跃时 200ms 内退让至 2 MB/s
+            double maxMbps = Math.min(base.maxMbps(), 64.0);
+            double baseMbps = Math.min(maxMbps, Math.max(base.baseMbps(), 16.0));
+            double minMbps = Math.min(base.minMbps(), 2.0);
+            long adjustMs = Math.min(base.adjustIntervalMillis(), 200L);
+            return new AdaptiveCompactionRateLimiter.Policy(
+                    base.lowWatermark(), base.highWatermark(), base.criticalWatermark(),
+                    minMbps, baseMbps, maxMbps,
+                    base.walFsyncBrakeMs(), adjustMs);
+        }
+        return base;
     }
 
     static int resolveCompactionThreshold(String cliValue, int configuredValue) {

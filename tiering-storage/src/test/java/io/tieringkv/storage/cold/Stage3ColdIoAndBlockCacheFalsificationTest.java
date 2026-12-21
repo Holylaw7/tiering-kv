@@ -301,6 +301,55 @@ class Stage3ColdIoAndBlockCacheFalsificationTest {
         }
     }
 
+    @Test
+    void preadScratchWorksAcrossPlatformVirtualAndLargeBlocksAndCrcMatchesDirectAndHeap() throws Exception {
+        // 1) 验证 ChecksumValidator.crc32c 在带偏移量的 HeapByteBuffer 与 DirectByteBuffer 上完全等价
+        byte[] backing = new byte[4096];
+        new SplittableRandom(777L).nextBytes(backing);
+        ByteBuffer heapSlice = ByteBuffer.wrap(backing, 128, 2048).slice();
+        ByteBuffer direct = ByteBuffer.allocateDirect(2048);
+        direct.put(backing, 128, 2048).flip();
+        long expectedCrc = io.tieringkv.storage.wal.ChecksumValidator.crc32c(backing, 128 + 37, 1500);
+        assertThat(io.tieringkv.storage.wal.ChecksumValidator.crc32c(heapSlice, 37, 1500)).isEqualTo(expectedCrc);
+        assertThat(io.tieringkv.storage.wal.ChecksumValidator.crc32c(direct, 37, 1500)).isEqualTo(expectedCrc);
+
+        // 2) 验证平台线程（走 64 KiB READ_SCRATCH）、虚拟线程（跳过 ThreadLocal）与超大块（> 64 KiB）均精确可读
+        Path coldDir = tempDir.resolve("scratch-verify");
+        ColdStorageEngine.Config cfg = ColdStorageEngine.Config.defaults(coldDir)
+                .withColdIoMode(ColdIoOptions.ColdIoMode.PREAD)
+                .withCompactionThreshold(100);
+        byte[] smallKey = "k:small".getBytes(StandardCharsets.UTF_8);
+        byte[] largeKey = "k:large".getBytes(StandardCharsets.UTF_8);
+        byte[] smallVal = new byte[4096];
+        byte[] largeVal = new byte[96 * 1024]; // 超过 64 KiB READ_SCRATCH_MAX_BYTES
+        SplittableRandom rng = new SplittableRandom(999L);
+        rng.nextBytes(smallVal);
+        rng.nextBytes(largeVal);
+        long now = System.currentTimeMillis();
+        try (ColdStorageEngine cold = new ColdStorageEngine(cfg)) {
+            cold.writeTable(List.of(
+                    KeyValueEntry.live(largeKey, largeVal, now, StorageEngine.NO_TTL, 1L),
+                    KeyValueEntry.live(smallKey, smallVal, now, StorageEngine.NO_TTL, 2L)));
+
+            // 平台线程读取小块与超大块
+            assertThat(cold.get(smallKey)).isEqualTo(smallVal);
+            assertThat(cold.get(largeKey)).isEqualTo(largeVal);
+
+            // 虚拟线程读取（必须跳过 ThreadLocal 复用且返回一致值）
+            java.util.concurrent.atomic.AtomicReference<Throwable> vtErr = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread vt = Thread.ofVirtual().start(() -> {
+                try {
+                    assertThat(cold.get(smallKey)).isEqualTo(smallVal);
+                    assertThat(cold.get(largeKey)).isEqualTo(largeVal);
+                } catch (Throwable t) {
+                    vtErr.set(t);
+                }
+            });
+            vt.join(5_000L);
+            assertThat(vtErr.get()).isNull();
+        }
+    }
+
     private static void writeRandomTables(
             ColdStorageEngine cold, int tableCount, int keysPerTable, int valBytes, long seed) throws Exception {
         SplittableRandom rng = new SplittableRandom(seed);

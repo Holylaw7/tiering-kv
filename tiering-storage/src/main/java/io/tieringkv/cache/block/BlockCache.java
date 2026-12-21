@@ -215,7 +215,9 @@ public final class BlockCache {
         private final LinkedHashSet<CacheKey> ghostSet;
 
         S3FifoShard(int capacity, long maxBytes, MemoryPool memoryPool, CacheStatistics statistics) {
-            int stripeCount = capacity >= 32 ? DEFAULT_READ_STRIPES : SMALL_READ_STRIPES;
+            int maxStripes = capacity >= 32 ? DEFAULT_READ_STRIPES : SMALL_READ_STRIPES;
+            int cpuStripes = nextPowerOfTwo(Math.max(1, Runtime.getRuntime().availableProcessors()));
+            int stripeCount = Math.min(maxStripes, cpuStripes);
             this.readStripes = new PaddedStampedLock[stripeCount];
             for (int i = 0; i < stripeCount; i++) {
                 this.readStripes[i] = new PaddedStampedLock();
@@ -234,7 +236,15 @@ public final class BlockCache {
             this.ghostSet = new LinkedHashSet<>(Math.max(8, this.ghostCapacity + 2));
         }
 
+        private static int nextPowerOfTwo(int v) {
+            int highest = Integer.highestOneBit(Math.max(1, v));
+            return highest == v ? v : highest << 1;
+        }
+
         private int readStripeIndex() {
+            if (stripeMask == 0) {
+                return 0;
+            }
             long tid = Thread.currentThread().threadId();
             return (int) ((tid ^ (tid >>> 4)) & stripeMask);
         }
@@ -347,43 +357,56 @@ public final class BlockCache {
             if (maxBytes > 0L && entryBytes > maxBytes) {
                 return;
             }
+            if (readStripes.length == 1) {
+                long stamp = readStripes[0].lock.writeLock();
+                try {
+                    putLocked(key, data, dataLen, entryBytes);
+                } finally {
+                    readStripes[0].lock.unlockWrite(stamp);
+                }
+                return;
+            }
             long[] stamps = lockAllWriteStripes();
             try {
-                if (capacity <= 0 || index.containsKey(key)) {
-                    return;
-                }
-                while (index.size() >= capacity
-                        || (maxBytes > 0L && usedBytes + entryBytes > maxBytes)) {
-                    if (!evictOne()) {
-                        break;
-                    }
-                }
-                if (maxBytes > 0L && usedBytes + entryBytes > maxBytes) {
-                    return;
-                }
-                ByteBuffer copy = memoryPool.allocateRaw(dataLen);
-                boolean installed = false;
-                try {
-                    copy.put(data.duplicate());
-                    copy.flip();
-                    Node node = new Node(key, copy);
-                    if (mainCapacity > 0 && ghostSet.remove(key)) {
-                        // Ghost 再准入：二次出现的冷块直接进入 Main 队列
-                        mainQueue.addLast(node);
-                    } else {
-                        smallQueue.addLast(node);
-                    }
-                    index.put(key, node);
-                    usedBytes += copy.capacity();
-                    usedBytesGauge.set(usedBytes);
-                    installed = true;
-                } finally {
-                    if (!installed) {
-                        memoryPool.release(copy);
-                    }
-                }
+                putLocked(key, data, dataLen, entryBytes);
             } finally {
                 unlockAllWriteStripes(stamps);
+            }
+        }
+
+        private void putLocked(CacheKey key, ByteBuffer data, int dataLen, int entryBytes) {
+            if (capacity <= 0 || index.containsKey(key)) {
+                return;
+            }
+            while (index.size() >= capacity
+                    || (maxBytes > 0L && usedBytes + entryBytes > maxBytes)) {
+                if (!evictOne()) {
+                    break;
+                }
+            }
+            if (maxBytes > 0L && usedBytes + entryBytes > maxBytes) {
+                return;
+            }
+            ByteBuffer copy = memoryPool.allocateRaw(dataLen);
+            boolean installed = false;
+            try {
+                copy.put(data.duplicate());
+                copy.flip();
+                Node node = new Node(key, copy);
+                if (mainCapacity > 0 && ghostSet.remove(key)) {
+                    // Ghost 再准入：二次出现的冷块直接进入 Main 队列
+                    mainQueue.addLast(node);
+                } else {
+                    smallQueue.addLast(node);
+                }
+                index.put(key, node);
+                usedBytes += copy.capacity();
+                usedBytesGauge.set(usedBytes);
+                installed = true;
+            } finally {
+                if (!installed) {
+                    memoryPool.release(copy);
+                }
             }
         }
 
