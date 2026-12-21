@@ -52,6 +52,33 @@ Every ADR must explicitly verify compliance with all project redlines:
 - **Runtime safety**: zero `DirectByteBuffer` ownership escape (`P0-10` zero
   UAF); zero `jdk.VirtualThreadPinned` regressions on hot paths.
 
+### Subsystem-Specific ADR Checklist (On-Demand)
+
+Consult only the rows matching subsystems touched by the current Wave:
+
+- **Multi-Key / Cross-Shard Operations (`RENAME`, `MULTI/EXEC`, etc.)**:
+  acquire locks in a single canonical ascending key/stripe order to prevent
+  deadlocks, and preserve TTLs plus cross-type invariants.
+- **Hot/Cold Storage RMW & Cluster Replication (`SET NX|XX|GET`, `SADD`,
+  `RENAME`, etc.)**: execute atomically under a single `L3(keyLock)`, never
+  re-enter `L3` while holding `L4`/`L5`, preserve `TK\x00` string isolation,
+  and wire every new atomic write into `ReplicatedStorageEngine` (Raft
+  `AtomicOp`).
+- **Iterators & Cursors (`SCAN`, `HSCAN`, `SSCAN`, `ZSCAN`)**: align cursor
+  progression with `StorageIterator` via unsigned lexicographical order
+  (`Arrays.compareUnsigned`), forbid full-DB key snapshots, and bound `COUNT`
+  plus glob/regex complexity.
+- **Netty I/O & Async Fan-Out (Backpressure, `Pub/Sub`, `BLPOP`)**: coalesce
+  EventLoop wakeups with an `AtomicBoolean`, couple `isWritable()` /
+  `channelWritabilityChanged` with hard output-buffer limits, pre-compile
+  pattern matchers on subscribe, and cancel blocking waits immediately on
+  disconnect.
+- **Protocol/Codec Bounds & Failure Observability**: validate remaining payload
+  bytes and upper limits before allocating arrays/collections, keep
+  `jdk.VirtualThreadPinned = 0`, and emit rate-limited `ERROR` logs for
+  disk/WAL `IOException` strictly outside `L5a`/`L5b` locks with metrics
+  exposed.
+
 ## Step 3: Required ADR Structure
 
 Draft `docs/adr/ADR-<next>-<slug>.md` (next sequential number after the highest

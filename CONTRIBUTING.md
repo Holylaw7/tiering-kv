@@ -35,5 +35,13 @@
 ## 4. 分支、提交与文档同步
 
 1. 从 `develop` 拉取特性或修复分支（`feat/*`、`fix/*`、`docs/*`），提交遵循 Conventional Commits；
-2. 禁止通过删除或弱化既有测试断言换取绿灯；核心模块改动须同步更新受控文档与 ADR；
+2. 核心模块改动须同步更新受控文档与 ADR；
 3. 任何发版前必须保证 `bash scripts/version-check.sh` 一次通过（含 `PROJECT_STATE.md` 在内的全仓受控文件版本精确一致）。
+
+## 5. Engineering Redlines (Always-On)
+
+- **Red → Green**：所有 Bug 修复与不变量变更必须先红后绿；严禁静默修改或削弱既有测试断言，涉及契约变更必须在 ADR 中列明并获批。
+- **格式兼容**：SSTable、WAL、`checkpoint.bin`、TKCL/TKML 磁盘格式默认向后兼容，除非 ADR 显式批准版本迁移。
+- **质量与安全门禁**：`SpotBugs High = 0`、`JaCoCo 4/4`、`.trivyignore = 0`（零 CVE 例外）、`tiering-storage` 零重依赖。
+- **隐私零泄漏**：严禁将服务器 IP、SSH 别名、主机名、密钥或凭据写入仓库代码、脚本、测试或 Markdown 报告。
+- **工作区整洁**：提交前清理临时排查脚本，保持原子提交且范围严格对齐 ADR。
