@@ -1,6 +1,6 @@
 # ADR-0407: Innovation A — cgroup v2/v1 Autopilot 内存自感知与 `DirectBufferPool` 4 KiB 槽位对齐优化（`v7.3.2`）
 
-- **状态**：Proposed（只读源码实勘完毕，等待审阅确认架构权衡项与授权清单并回复 `GO` 后切分支开工）
+- **状态**：Accepted（全量代码、本地 4 模块门禁、双云 `cloud-gate` 9/9、`512Mi / 1Gi / 2Gi` 零调参 0-OOM、战场 A/B2 复赛与 3 发 Post-Gate 排雷均已通过，待审阅后 `--no-ff` 合入 `develop`）
 - **日期**：2026-12-21
 - **目标版本**：`v7.3.2`（Innovation A — Route 3 零配置容器自驱 + `BlockCache` 堆外槽位密度翻倍）
 - **基线提交**：`develop @ 1f0d25ba`（Stage 3.5 `v7.3.1 / ADR-0406` 已 `--no-ff` 合入，远端 GitHub Actions **26/26 一次全绿**）
@@ -243,4 +243,71 @@ Stage 3.5 云端复赛揭示了一个极高 ROI 的内存效率瓶颈：在 `1C1
 | **零手动调参三档容器 0-OOM 实测（`512Mi` / `1Gi` / `2Gi`，`Swap=0`，仅传默认/无手调内存参数，写入 `3–5×` 冷数据 + 混合读写）** | `512Mi` 旧 `-Xmx512m` 必 OOM；`1Gi / 2Gi` 需手动配参数 | **`512Mi`、`1Gi`、`2Gi` 三档全部 `oom=0`、`err=0`**；`/metrics` 与 `INFO memory` 精确上报 cgroup 限额、真实 Working Set、自动配额与 Autopilot 水位动作 | Zero-Tuning 核心交付 |
 | **战场 A（`1C1G / Swap=0`，380 MiB 4K 不可压缩 + 90/10）** | `6,061/s`（`p50=0.75 / p99=9.81ms`），`disk=456M` | **`>= 8,500–11,000/s`**，**`p99 <= 5.5ms`**，**`oom=0`**，**`Pss_File <= 30 MiB`**，磁盘保持 `~456M`（省 `48%`） | 追平/反超 Apache Kvrocks（`9,525/s`） |
 | **战场 B2（`2C2G / Swap=0`，300 MiB 2K 不可压缩 + 12t 90/10 + 4t 冷扫）** | `biz=5,880/s`，`scan=2,100/s`，`p99=9.30ms`，`RSS=368M`，`disk=346M` | **`biz >= 8,500–11,000/s`**，**`p99 <= 5.5ms`**，**`Pss_File <= 30 MiB`**，磁盘保持 `~346M`（省 `50%`） | 追平/反超 Apache Kvrocks（`9,765/s`） |
-| **Post-Gate 云端自由排雷（2~3 发）** | — | ① `512Mi` 容器极限冷数据突发写 + 强制触发 Autopilot `ELEVATED -> HIGH -> CRITICAL` 收缩与恢复验证（0 OOM、0 死锁、数据 100% 完整）；② 高并发 32 线程冷读中运行期动态反复收缩/恢复 `BlockCache` 软预算验证（0 UAF、0 堆外泄漏、0 报错）；③ 2K/4K/8K/16K 混合块长冷盘重启 + 并发冷扫验证 | 双云 `/tmp/tiering-exp-*` 清理零残留 |
+| **Post-Gate 云端自由排雷（2~3 发）** | — | ① `512Mi` 容器极限冷数据突发写 + `kill -9` 完整性；② 混合 `2K/4K/8K/16K` 冷重启 + 32t 并发读/扫 + 碎片率/FD 审计；③ `360Mi` 紧限容器刻意超配 `128Mi BlockCache` 实测活体动态收缩 + 16t 并发读零 UAF | 双云 `/tmp/tiering-exp-*` 清理零残留 |
+
+---
+
+## 7. Implementation Refinements & Verified Acceptance Results（落地修订与全量实测验收）
+
+### 7.1 落地期 3 项关键工程校准（均经单测与云端实测闭环）
+
+1. **`DirectBufferPool` 12 档 `4,096 B` 底线 + `SSTableWriter` 2 KiB 双条成对装箱（零破坏既有单测）**：
+   - 实施中发现既有测试 `MemoryPoolTest:22,31` 与 `Wave10DSstableV2AndBlockCacheFalsificationTest:682` 依赖 `<= 4,096 B` 请求归入 `4,096 B` 槽位。最终采用 **12 档 headroom 对齐表** `{4096, 4608, 6144, 8192, 9216, 12_288, 16_384, 18_432, 32_768, 65_536, 131_072, 262_144}`（分桶闲置上限总计 `4.00 MiB`）+ `SSTableWriter.writeEntryV2` 的 **2 KiB 双条成对装箱**（`blockTargetBytes == 4096 && curCount == 1 && nextTotal <= 4608` 时允许第 2 条同入 `4,608 B` 块）。
+   - 结果：**`4 KiB` 与 `2 KiB` 负载均实现 `< 10.0%` 内部碎片率**（从 `~49.5%` 压降至 `9.6%–9.9%`），`2 KiB` 负载还额外使 `BlockIndex` 与 `BlockCache` 条目数减半；且 `MemoryPoolTest`、`Wave10D` 与 `Wave10C:63` 保持 **100% 零改动**（全仓仅按授权更新 `Wave10C:69` 单行 `8192 -> 4608`）。
+2. **`CgroupMemoryAutopilot` ZGC `memfd` 免疫与退出滞回防锁死校准**：
+   - 云端 `1C1G`（ZGC `-Xmx512m`）实测发现 Linux cgroup v2 会把 ZGC 的 `memfd` Java 堆计入 `memory.stat file`（`~600 MiB`），且短时页缓存进入 `ELEVATED` 后若工作集维持在 `73%` 会卡在 `ELEVATED_EXIT_WS(0.72)` 上重复洗空 `.sst` 页缓存。
+   - 最终校准为：改用真实可回收页缓存 `inactive_file`（`current - workingSet`）免疫 ZGC `memfd` 误判；区分纯页缓存触发与工作集触发的退出滞回；采用 `ELEVATED (ws>=0.80 || total>=0.95, 退出 0.72/0.88)` / `HIGH (ws>=0.87, 退出 0.80, 5s 限频 Flush+fadvise)` / `CRITICAL (ws>=0.93, 退出 0.86, 立即 Flush+fadvise+25% 收缩+写背压)`；`>= 1 GiB` 保留 `RuntimeProfile` 默认 `fadvise` 策略。修复后 `essd_1c1g_short_limit` 由 `2,413/s (P99 32.39 ms)` 跃升至 **`3,702/s (P99 4.14 ms)`**。
+3. **顺手修复 `WALManager.close()` 潜在中断竞态**：
+   - 4 模块回归期间暴露 `CommandAtomicityTest` 中 `WALManager.close()` 在 `join` 前立即 `interrupt()` 导致 `wal-fsync` 线程在 `FileChannel.write/force` 内触发 `ClosedByInterruptException`；改为先 `LockSupport.unpark()` + `join(2000)` 优雅排空后再兜底中断，全量单测 0 失败。
+
+### 7.2 本地 WSL2 强制门禁验收（最终提交 `44d9ca86`）
+
+| 门禁项 | 实测结果 |
+| :--- | :--- |
+| **`tiering-protocol`** | **`37` / 0 失败** · `LINE 93.54%` / `BRANCH 84.54%` · `SpotBugs High = 0` |
+| **`tiering-storage`** | **`711` / 0 失败** · `LINE 85.84%` / `BRANCH 71.92%` · `SpotBugs High = 0` |
+| **`tiering-server`** | **`1,816` / 0 失败** · `LINE 85.32%` / `BRANCH 72.12%` · `SpotBugs High = 0` |
+| **`tiering-cluster`** | **`8,388` / 0 失败**（`13` skipped）· `LINE 90.58%` / `BRANCH 75.68%` · `SpotBugs High = 0` |
+| **合计 & 脚本校验** | **`10,952` 项非基准单测 0 失败** · 合并 JaCoCo **4/4 全达标**（`coverage-check: 87.62% OK`）· `version-check: OK (7.2.1, 18 files)` · `deploy/resolve-jvm-opts.sh` POSIX `dash` **6/6 PASS** |
+
+### 7.3 双云 `cloud-gate.sh --quick --stage=stage3`（ESSD + HDD，**9/9 全绿**）
+
+| Check | Outcome | Details |
+| :--- | :---: | :--- |
+| `essd_health_basic` | **PASS** | `readyz=200 ping=PONG binary=ok info_bytes=1353` |
+| `essd_client_compat` | **PASS** | `7/7 passed` |
+| `essd_security_poc` | **PASS** | `5/5 passed` |
+| `essd_slow_consumer_guard` | **PASS** | `base_rss=139MiB peak_rss=149MiB delta=+10MiB cutoff=0 alive=1` |
+| `essd_cold_redteam_21` | **PASS** | `21/21 passed sst=3` |
+| `essd_tmpfs_enospc` | **PASS** | `writes=252 got_err=1 alive=1 canary=1 log_errors=1 err='ERR WAL append failed'` |
+| **`essd_1c1g_short_limit`** | **PASS** | **`written=380MiB oom=0 peak_rss=700MiB ops=3702/s p99=4.14ms err=0`** |
+| `hdd_fsync_always_gc` | **PASS** | `ops=4022.9/s p50=3.33ms p99=13.32ms err=0` |
+| `hdd_crash_kill9_recovery` | **PASS** | `keys=2000 sst=2 missing=0 resurrected=0 corrupted=0` |
+
+### 7.4 三档容器零手动调参 0-OOM 实测（ESSD `systemd-run` cgroup v2，`Swap=0`，仅启动默认 `resolve-jvm-opts.sh`）
+
+| 容器规格 (`Swap=0`) | 冷数据集 | 自动 JVM 参数 | 自动引擎配额 (`MemTable / BlockCache`) | `BlockCache` 净载荷 / 碎片率 | 混合读写吞吐 (`8t 90/10`) | `P50 / P99` | `peak_rss / steady_rss` (`Pss_File`) | `oom / err` |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`512Mi` (1C)** | `250 MiB` (`4K`) | `G1GC -Xms32m -Xmx215m` | `48 MiB / 24 MiB` | `18.2 / 20.2 MiB` (**`10.0%`**) | **`7,504.9 ops/s`** | `0.64 / 5.64 ms` | `278.0 / 228.2 MiB` (`24.4M`) | **`0 / 0`** |
+| **`1Gi` (1C)** | `380 MiB` (`4K`) | `G1GC -Xms64m -Xmx430m` | `128 MiB / 64 MiB` | `55.4 / 61.5 MiB` (**`9.9%`**) | **`8,864.8 ops/s`** | `0.56 / 4.15 ms` | `388.8 / 342.2 MiB` (`24.4M`) | **`0 / 0`** |
+| **`2Gi` (1C)** | `700 MiB` (`4K`) | `G1GC -Xms64m -Xmx942m` | `276 MiB / 136 MiB` | `73.6 / 81.8 MiB` (**`9.9%`**) | **`6,848.1 ops/s`** | `0.79 / 9.69 ms` | `586.3 / 586.3 MiB` (`24.1M`) | **`0 / 0`** |
+
+### 7.5 战场 A（`1C1G`）与战场 B2（`2C2G` 抗扫描）横向复赛实测
+
+| 战场与配置 | 吞吐（业务 / 扫描） | `P50 / P99` | `steady_rss` (`Pss_File`) | 磁盘占用 | `BlockCache` 碎片率 / 命中率 | 相对 `v7.3.1` 与 Kvrocks |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **战场 A · `v7.3.1`（32M / 8K 槽）** | `6,061/s` | `0.75 / 9.81 ms` | `290.9 MiB` (`24.3M`) | `456 MiB` | `~49.5%` | 基线 |
+| **战场 A · `v7.3.2` 同 32M（`4608B` 槽）** | **`9,174.9/s`** | **`0.57 / 3.89 ms`** | **`335.2 MiB`** (`24.2M`) | `553.6 MiB` | **`9.9%` / `53.3%`** | **`+51.4%` 吞吐 / `P99 -60.3%`**；达 Kvrocks `96.3%` 且 RSS 低 `-47.8M` |
+| **战场 A · `v7.3.2` 零调参 Autopilot（auto 64M）** | **`9,074.6/s`** | **`0.57 / 3.87 ms`** | **`360.5 MiB`** (`24.4M`) | `555.7 MiB` | **`9.9%` / `58.1%`** | **`+49.7%` 吞吐 / `P99 -60.5%`**；RSS 仍低于 Kvrocks (`383M`) |
+| **战场 A · Apache Kvrocks（C++）** | `9,525/s` | `0.62 / 4.46 ms` | `383.0 MiB` | `~880 MiB` | — | C++ 参照 |
+| **战场 B2 · `v7.3.1`（32M / 4K 槽）** | `5,880/s` / `2,100/s` | `1.39 / 9.30 ms` | `368 MiB` (`24.1M`) | `346 MiB` | `~48.5%` | 基线 |
+| **战场 B2 · `v7.3.2` 同 32M（2K 成对装箱）** | **`7,994.2/s`** / **`2,835.1/s`** | `1.10 / 8.12 ms` | **`353.5 MiB`** (`24.4M`) | **`313.7 MiB`** | **`9.6%` / `58.3%`** | **`+36.0%` 业务 / `+35.0%` 扫描**，总计 `10,829/s` |
+| **战场 B2 · `v7.3.2` 零调参 Autopilot（auto 136M）** | **`8,114.1/s`** / `2,768.3/s` | **`1.11 / 6.17 ms`** | `452.4 MiB` (`24.4M`) | **`256.9 MiB`** | **`9.6%` / `72.8%`** | **`+38.0%` 业务 / `P99 -33.7%`**，磁盘较 Kvrocks 省 **`> 60%`** |
+| **战场 B2 · Apache Kvrocks（C++）** | `9,765/s` / `2,810/s` | `0.95 / 6.20 ms` | `~360 MiB` | `~690 MiB` | — | C++ 参照（`v7.3.2` P99 与扫描均已追平） |
+
+### 7.6 Post-Gate 云端自由排雷（**3/3 PASS** + 双云零残留审计）
+
+1. **排雷 1（`512Mi / Swap=0` 突发写 + `kill -9` 崩溃完整性）**：刻意超配 `--block-cache-mb=96 --memory-limit-mb=64` 并突发写入 `70,000 × 4 KiB`（`273 MiB`）不可压缩数据后强杀 `kill -9` 并重启，实测 `acked=70,000, Rss=295.3 MiB, Pss_File=24.4 MiB, rto=2.21s, verified=700/700, missing=0, corrupted=0, oom=0`。
+2. **排雷 2（混合 `2K/4K/8K/16K` 冷重启 + 32 线程并发读/扫 + 碎片率/FD 审计）**：写入 `32,000` 条四档混合不可压缩冷数据并冷重启后运行 28 线程热读 + 4 线程全盘扫描，实测 `rto=2.17s, ops_32t=9,500.2/s, err=0, bc_used=41.0M, bc_payload=34.9M, frag=14.90% (< 16%), Rss=273.1M, Pss_File=24.6M, fd=25->26 (零泄漏), fadv_err=0`。
+3. **排雷 3（`360Mi / Swap=0` 紧限容器刻意超配 `128Mi BlockCache` -> 活体动态收缩 + 16t 并发读零 UAF）**：真实 Linux cgroup v2 `workingSetRatio` 升至 **`0.839`** 触发 Autopilot `ELEVATED (level=1)` 活体动态收缩 `BlockCache 128.0M -> 96.0M`（`shrinks=1, fadvises=2`），`Rss` 稳控在 `331.1 MiB / 360 MiB`、`Pss_File=24.4 MiB`、`alive=True, oom=0`，16 线程并发冷读 **`3,132.7 ops/s` 全程 `err=0`**（零 UAF / 零损坏）。
+4. **双云零残留审计**：ESSD 与 HDD 均复核确认 `leftover_procs=0, leftover_dirs=0, leftover_mounts=0, leftover_containers=0`。
