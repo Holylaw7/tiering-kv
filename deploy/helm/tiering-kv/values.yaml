@@ -21,6 +21,8 @@ tieringKv:
   # 如显式设为 io_uring，需在 Linux 5.10+ 节点配置自定义 seccompProfile 放行 io_uring_setup/enter/register 并核验 RLIMIT_MEMLOCK，
   # 不满足条件时自动安全降级至 epoll -> nio（可通过 RESP `INFO server` 的 io_transport* 字段核验）。
   transport: "auto"
+  # 运行态 Profile（Stage 3 / ADR-0405）：standard | compact | performance（按 TIERING_PROFILE 注入，不影响显式 javaOpts）
+  profile: "standard"
   javaOpts: "-XX:+UseZGC -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow -Xmx1g"
   ports:
     resp: 6379

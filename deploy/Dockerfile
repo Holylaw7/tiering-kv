@@ -35,7 +35,10 @@ RUN apt-get update \
     && chown -R 10001:10001 /app /data
 COPY --from=build --chown=10001:10001 /tmp/tiering-kv.jar /app/tiering-kv.jar
 USER 10001:10001
-ENV JAVA_OPTS="-XX:+UseZGC -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow -Xmx1g"
+# Stage 3 / ADR-0405：默认导出 MALLOC_ARENA_MAX=2 与紧凑 Profile，在未显式覆写 JAVA_OPTS 时按有效 Profile 自动选择 G1GC 紧凑或 ZGC 参数，不篡改/重复拼接 "$@"
+ENV MALLOC_ARENA_MAX="2"
+ENV TIERING_PROFILE="compact"
+ENV JAVA_OPTS=""
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
   CMD /bin/bash -c 'if (exec 3<>/dev/tcp/127.0.0.1/9100) 2>/dev/null; then exec 3>&-; curl -fsS http://127.0.0.1:9100/healthz >/dev/null; exit $?; fi; for p in 6379 7000 7100 7200 7201 7300; do if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then exec 3>&-; exit 0; fi; done; exit 1'
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/tiering-kv.jar \"$@\"", "--"]
+ENTRYPOINT ["sh", "-c", "PROFILE=\"${TIERING_PROFILE:-compact}\"; prev=\"\"; for a in \"$@\"; do if [ \"$prev\" = \"--profile\" ]; then PROFILE=\"$a\"; prev=\"\"; elif [ \"$a\" = \"--profile\" ]; then prev=\"--profile\"; else case \"$a\" in --profile=*) PROFILE=\"${a#--profile=}\" ;; esac; prev=\"\"; fi; done; if [ -z \"$JAVA_OPTS\" ]; then case \"$PROFILE\" in compact|low-memory|low_memory) JAVA_OPTS=\"-XX:+UseG1GC -Xms128m -Xmx512m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 -Djdk.nio.maxCachedBufferSize=262144 -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow\" ;; performance|perf) JAVA_OPTS=\"-XX:+UseZGC -Xms512m -Xmx2g -XX:+ZUncommit -XX:ZUncommitDelay=30 -Djdk.nio.maxCachedBufferSize=262144 -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow\" ;; *) JAVA_OPTS=\"-XX:+UseZGC -XX:+ZUncommit -XX:ZUncommitDelay=30 -Djdk.nio.maxCachedBufferSize=262144 -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow -Xmx1g\" ;; esac; fi; exec java $JAVA_OPTS -jar /app/tiering-kv.jar \"$@\"", "--"]

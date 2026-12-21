@@ -47,6 +47,7 @@ wal:
 
 cache:
   block-size: 1024
+  # block-cache-max-bytes: 67108864  # BlockCache 堆外总字节上限（默认 standard=64 MiB / compact=32 MiB / performance=128 MiB；0 表示仅按 block-size 条目限容，ADR-0405）
   hotkey-window-ms: 1000
   hotkey-threshold: 1000
   max-hot-keys: 1024
@@ -67,6 +68,13 @@ storage:
   # sstable-compression: lz4    # Block v2 压缩算法：lz4 | none（可被 TIERING_SSTABLE_COMPRESSION / -Dtiering.sstable.compression 覆写）
   # sstable-restart-interval: 8  # Block v2 Restart 二分步长 [1..255]
   # compaction-rate-limit-mbps: 0 # 后台 Compaction 写入限速（MB/s，默认 0 不限速；HDD/慢盘推荐如 20，可被 CLI / -Dtieringkv.storage.compaction-rate-limit-mbps / TIERING_COMPACTION_RATE_LIMIT_MBPS 覆写，ADR-0402）
+  # cold-io-mode: pread           # 冷盘读取模式：pread（默认，零 mmap RSS 驻留）| mmap（ADR-0405）
+  # cold-fadvise: write_scan      # Linux FFM posix_fadvise(DONTNEED) 策略：write_scan（默认）| always（compact 默认）| off
+  # compaction-threshold: 4       # 早期 L0 Compaction 触发 SSTable 阈值（默认 4，范围 [2, 1024]）
+  # tombstone-compaction-ratio: 0.25    # 冷层墓碑占比回收门限（0 关闭，默认 0.25）
+  # tombstone-compaction-min-count: 1000 # 墓碑占比回收最小绝对条数（默认 1000）
+  # compaction-rate-mode: adaptive      # Compaction 限速模式：adaptive（默认 AIMD + WAL fsync P99 刹车）| static | off
+  # cold-pending-threshold-bytes: 4194304 # 冷层 pending 写缓冲刷盘阈值（compact 默认 2 MiB）
 
 vector:
   # index-dir: ./data/vector
