@@ -1,6 +1,5 @@
 package io.tieringkv.storage.cold;
 
-import io.tieringkv.cache.block.CacheKey;
 import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.cold.filter.KeyFilter;
 import io.tieringkv.storage.io.ColdFadviseExecutor;
@@ -32,7 +31,6 @@ public class SSTableReader implements AutoCloseable {
     private final SSTableMeta meta;
     private final FileChannel channel;
     private final BlockIndex index;
-    private final CacheKey[] blockCacheKeys;
     private final KeyFilter bloom;
     private final SSTableWriter.FooterInfo footerInfo;
     private final ColdIoOptions.ColdFadviseMode fadviseMode;
@@ -52,13 +50,6 @@ public class SSTableReader implements AutoCloseable {
         this.meta = meta;
         this.channel = channel;
         this.index = index;
-        List<BlockIndex.IndexEntry> idxEntries = index.entries();
-        CacheKey[] keys = new CacheKey[idxEntries.size()];
-        long tableId = meta.id();
-        for (int i = 0; i < keys.length; i++) {
-            keys[i] = new CacheKey(tableId, idxEntries.get(i).offset());
-        }
-        this.blockCacheKeys = keys;
         this.bloom = bloom;
         this.footerInfo = footerInfo;
         this.fadviseMode = fadviseMode == null ? ColdIoOptions.ColdFadviseMode.OFF : fadviseMode;
@@ -118,8 +109,9 @@ public class SSTableReader implements AutoCloseable {
         if (!bloom.mightContain(key)) {
             return null;
         }
-        BlockIndex.IndexEntry blockEntry = index.findBlock(key);
-        return Block.findEntry(readBlockBuffer(blockEntry), key, true);
+        int blockIdx = index.findBlockIndex(key);
+        return Block.findEntry(
+                readBlockBuffer(index.blockOffsetAt(blockIdx), index.blockSizeAt(blockIdx)), key, true);
     }
 
     /** 无 BlockCache 路径的存活值零拷贝直出（Wave 11C / ADR-0401）。 */
@@ -130,33 +122,44 @@ public class SSTableReader implements AutoCloseable {
         if (!bloom.mightContain(key)) {
             return null;
         }
-        BlockIndex.IndexEntry blockEntry = index.findBlock(key);
-        return Block.findLiveValue(readBlockBuffer(blockEntry), key, copier, nowMillis, true);
+        int blockIdx = index.findBlockIndex(key);
+        return Block.findLiveValue(
+                readBlockBuffer(index.blockOffsetAt(blockIdx), index.blockSizeAt(blockIdx)),
+                key, copier, nowMillis, true);
     }
 
-    /** 定位 key 所在块（供 BlockCache 键计算）。 */
+    /** 定位 key 所在块（供兼容路径使用）。 */
     BlockIndex.IndexEntry locateBlock(byte[] key) {
         return index.findBlock(key);
     }
 
-    /** 定位 key 所在块下标，配合 {@link #cacheKeyAt(int)} 实现热路径零 {@code CacheKey} 分配。 */
+    /** 定位 key 所在块下标，配合 {@link #blockOffsetAt(int)} / {@link #blockSizeAt(int)} 零对象分配访问。 */
     int locateBlockIndex(byte[] key) {
         return index.findBlockIndex(key);
     }
 
-    BlockIndex.IndexEntry blockEntryAt(int blockIndex) {
-        return index.entries().get(blockIndex);
+    long blockOffsetAt(int blockIndex) {
+        return index.blockOffsetAt(blockIndex);
     }
 
-    CacheKey cacheKeyAt(int blockIndex) {
-        return blockCacheKeys[blockIndex];
+    int blockSizeAt(int blockIndex) {
+        return index.blockSizeAt(blockIndex);
+    }
+
+    BlockIndex.IndexEntry blockEntryAt(int blockIndex) {
+        return index.entryAt(blockIndex);
+    }
+
+    /** 读取块为 ByteBuffer（兼容入口：委托零对象原始区间重载体）。 */
+    protected ByteBuffer readBlockBuffer(BlockIndex.IndexEntry blockEntry) throws IOException {
+        return readBlockBuffer(blockEntry.offset(), blockEntry.size());
     }
 
     /** 读取块为 ByteBuffer（FileChannel 无状态并发 pread；mmap 子类覆写为零拷贝切片）。 */
-    protected ByteBuffer readBlockBuffer(BlockIndex.IndexEntry blockEntry) throws IOException {
-        ByteBuffer buf = readFullyToBuffer(channel, blockEntry.offset(), blockEntry.size());
+    protected ByteBuffer readBlockBuffer(long offset, int size) throws IOException {
+        ByteBuffer buf = readFullyToBuffer(channel, offset, size);
         if (fadviseMode == ColdIoOptions.ColdFadviseMode.ALWAYS
-                && bytesReadSinceAdvise.addAndGet(blockEntry.size()) >= ADVISE_READ_THRESHOLD_BYTES) {
+                && bytesReadSinceAdvise.addAndGet(size) >= ADVISE_READ_THRESHOLD_BYTES) {
             long drained = bytesReadSinceAdvise.getAndSet(0L);
             if (drained >= ADVISE_READ_THRESHOLD_BYTES) {
                 ColdFadviseExecutor.enqueueDontNeedFile(path, meta.fileSize());
@@ -174,7 +177,7 @@ public class SSTableReader implements AutoCloseable {
     }
 
     public DiskIterator iterator() throws IOException {
-        return new DiskIterator(this, index.entries());
+        return new DiskIterator(this, index);
     }
 
     /** 供 DiskIterator 读取指定数据块。 */

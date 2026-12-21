@@ -59,8 +59,8 @@ public final class MmapSSTableReader extends SSTableReader {
     }
 
     @Override
-    protected ByteBuffer readBlockBuffer(BlockIndex.IndexEntry blockEntry) {
-        return mappedFile.region(blockEntry.offset(), blockEntry.size()).view();
+    protected ByteBuffer readBlockBuffer(long offset, int size) {
+        return mappedFile.region(offset, size).view();
     }
 
     @Override
