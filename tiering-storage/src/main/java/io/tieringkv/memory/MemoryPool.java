@@ -35,6 +35,11 @@ public final class MemoryPool implements AutoCloseable {
         return pool.pooledBytes();
     }
 
+    /** 排空 DirectBufferPool 中全部闲置堆外缓冲（ADR-0407 Autopilot 高水位释放用）。 */
+    public long trimIdle() {
+        return pool.trimIdle();
+    }
+
     @Override
     public void close() {
         // 池内引用清空后由 GC/Cleaner 回收 native 内存
