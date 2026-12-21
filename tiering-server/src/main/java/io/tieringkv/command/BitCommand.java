@@ -69,7 +69,7 @@ public final class BitCommand implements Command {
                     "ERR bit is not an integer or out of range");
         }
         long byteIndex = offset / 8;
-        if (byteIndex >= Integer.MAX_VALUE) {
+        if (byteIndex >= CommandLimits.maxStringBytes()) {
             return new RespError(
                     "ERR string exceeds maximum allowed size");
         }

@@ -11,6 +11,7 @@ public final class SetCodec {
     }
 
     public static byte[] encode(Set<ByteArrayKey> members) {
+        CodecBounds.checkCollectionWriteLimits(members.size(), 0);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(TypedValueCodec.encodeInt(members.size()));
         for (ByteArrayKey member : members) {
@@ -18,20 +19,18 @@ public final class SetCodec {
                     member.data().length));
             out.writeBytes(member.data());
         }
-        return out.toByteArray();
+        byte[] encoded = out.toByteArray();
+        CodecBounds.checkCollectionWriteLimits(members.size(), encoded.length);
+        return encoded;
     }
 
     public static Set<ByteArrayKey> decode(byte[] payload) {
-        int count = TypedValueCodec.decodeInt(payload, 0);
+        int count = CodecBounds.readCount(payload, 0, 4);
         int offset = 4;
-        Set<ByteArrayKey> members = new LinkedHashSet<>(count);
+        Set<ByteArrayKey> members = new LinkedHashSet<>(CodecBounds.initialCapacity(count));
         for (int i = 0; i < count; i++) {
-            int length = TypedValueCodec.decodeInt(payload,
-                    offset);
-            byte[] member = new byte[length];
-            System.arraycopy(payload, offset + 4, member, 0,
-                    length);
-            offset += 4 + length;
+            byte[] member = CodecBounds.readLengthPrefixedBytes(payload, offset);
+            offset += 4 + member.length;
             members.add(new ByteArrayKey(member));
         }
         return members;

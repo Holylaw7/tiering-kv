@@ -16,6 +16,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -48,6 +49,8 @@ public final class ConnectionContext {
     private final Set<String> subscribedChannels = ConcurrentHashMap.newKeySet();
     private final Set<String> subscribedPatterns = ConcurrentHashMap.newKeySet();
     private final Queue<RespValue> extraFrames = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Set<Runnable> disconnectHooks = ConcurrentHashMap.newKeySet();
     private volatile boolean inMulti;
     private final List<RespCommand> txnQueue = new ArrayList<>();
     private final Map<ByteArrayKey, Long> watched = new HashMap<>();
@@ -208,6 +211,28 @@ public final class ConnectionContext {
         return extraFrames.poll();
     }
 
+    public boolean isClosed() {
+        return closed.get();
+    }
+
+    /**
+     * 注册断连即时取消钩子（ADR-0404 B2-P1-3：BLPOP/BRPOP 虚拟线程零延迟取消）；
+     * 返回解绑函数供正常退出时清理。
+     */
+    public Runnable registerDisconnectHook(Runnable hook) {
+        if (hook == null) {
+            return () -> {
+            };
+        }
+        disconnectHooks.add(hook);
+        if (closed.get() && disconnectHooks.remove(hook)) {
+            hook.run();
+            return () -> {
+            };
+        }
+        return () -> disconnectHooks.remove(hook);
+    }
+
     public RespVersion version() {
         return version;
     }
@@ -282,8 +307,18 @@ public final class ConnectionContext {
         return true;
     }
 
-    /** 连接关闭清理：注销会话 + 退订 + 清空事务 + 重置协议版本。 */
+    /** 连接关闭清理：标记关闭并触发取消钩子 + 注销会话 + 退订 + 清空事务 + 重置协议版本。 */
     public void cleanup() {
+        closed.set(true);
+        for (Runnable hook : List.copyOf(disconnectHooks)) {
+            if (disconnectHooks.remove(hook)) {
+                try {
+                    hook.run();
+                } catch (RuntimeException ignored) {
+                    // 尽力唤醒阻塞等待者，不阻断连接清理
+                }
+            }
+        }
         unregisterActive();
         SHARED_BROKER.unsubscribeAll(subscriber);
         subscribedChannels.clear();

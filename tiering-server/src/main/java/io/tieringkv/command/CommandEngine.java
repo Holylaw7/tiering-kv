@@ -260,13 +260,23 @@ public final class CommandEngine {
             return new RespError(OOM_ERROR);
         }
         if (slowLog == null) {
-            return handler.execute(command.args(), storage);
+            return executeSafe(handler, command.args());
         }
         long startNanos = System.nanoTime();
         try {
-            return handler.execute(command.args(), storage);
+            return executeSafe(handler, command.args());
         } finally {
             slowLog.record(name, command.args(), System.nanoTime() - startNanos);
+        }
+    }
+
+    private RespValue executeSafe(Command handler, List<byte[]> args) {
+        try {
+            return handler.execute(args, storage);
+        } catch (io.tieringkv.storage.types.CodecBounds.CollectionLimitExceededException e) {
+            return new RespError("ERR collection size limit exceeded");
+        } catch (io.tieringkv.storage.types.CodecBounds.CorruptValueException e) {
+            return new RespError("ERR corrupt stored value");
         }
     }
 
@@ -1148,12 +1158,20 @@ public final class CommandEngine {
                     callback.accept(new RespError(OOM_ERROR), null);
                     return;
                 }
+                if (captured != null && captured.isClosed()) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
+                }
                 RespValue immediate = listCommand.tryBlockingPopNow(spec, storage);
                 if (immediate != null) {
                     callback.accept(immediate, null);
                     return;
                 }
                 if (spec.timeoutMillis() > 0 && System.currentTimeMillis() >= deadline) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
+                }
+                if (captured != null && captured.isClosed()) {
                     callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
                     return;
                 }
@@ -1178,12 +1196,27 @@ public final class CommandEngine {
                                   BiConsumer<RespValue, Throwable> callback) {
         try {
             while (!Thread.currentThread().isInterrupted()) {
+                if (captured != null && captured.isClosed()) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
+                }
                 long remaining = deadline == Long.MAX_VALUE
                         ? 50L
                         : deadline - System.currentTimeMillis();
                 if (remaining > 0) {
-                    io.tieringkv.operations.BlockingListNotifier.awaitAnyPush(
-                            spec.keys(), Math.min(remaining, 50L));
+                    boolean active = io.tieringkv.operations.BlockingListNotifier.awaitAnyPush(
+                            spec.keys(),
+                            Math.min(remaining, 50L),
+                            captured == null ? null : captured::isClosed,
+                            captured == null ? null : captured::registerDisconnectHook);
+                    if (!active || (captured != null && captured.isClosed())) {
+                        callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                        return;
+                    }
+                }
+                if (captured != null && captured.isClosed()) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
                 }
                 boolean timedOut = deadline != Long.MAX_VALUE
                         && System.currentTimeMillis() >= deadline;
@@ -1192,6 +1225,11 @@ public final class CommandEngine {
                 boolean submitted = executor.submit(routingKey, () -> {
                     ConnectionContext previous = ConnectionContext.current();
                     try {
+                        // 分片 worker 执行 pop 前最终守卫：客户端已断开绝不消费队列元素（ADR-0404 B2-P1-3）
+                        if (captured != null && captured.isClosed()) {
+                            attempt.complete(io.tieringkv.protocol.RespNull.ARRAY);
+                            return;
+                        }
                         if (captured != null) {
                             ConnectionContext.attach(captured);
                         } else {
@@ -1209,6 +1247,10 @@ public final class CommandEngine {
                     return;
                 }
                 RespValue popped = attempt.get();
+                if (captured != null && captured.isClosed()) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
+                }
                 if (popped != null) {
                     callback.accept(popped, null);
                     return;

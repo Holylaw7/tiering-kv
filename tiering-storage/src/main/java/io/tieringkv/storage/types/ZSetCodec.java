@@ -15,6 +15,7 @@ public final class ZSetCodec {
     }
 
     public static byte[] encode(List<Member> members) {
+        CodecBounds.checkCollectionWriteLimits(members.size(), 0);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(TypedValueCodec.encodeInt(members.size()));
         for (Member member : members) {
@@ -28,25 +29,20 @@ public final class ZSetCodec {
                     member.member().data().length));
             out.writeBytes(member.member().data());
         }
-        return out.toByteArray();
+        byte[] encoded = out.toByteArray();
+        CodecBounds.checkCollectionWriteLimits(members.size(), encoded.length);
+        return encoded;
     }
 
     public static List<Member> decode(byte[] payload) {
-        int count = TypedValueCodec.decodeInt(payload, 0);
+        int count = CodecBounds.readCount(payload, 0, 12);
         int offset = 4;
-        List<Member> members = new ArrayList<>(count);
+        List<Member> members = new ArrayList<>(CodecBounds.initialCapacity(count));
         for (int i = 0; i < count; i++) {
-            long bits = 0;
-            for (int b = 0; b < 8; b++) {
-                bits = (bits << 8) | (payload[offset + b] & 0xff);
-            }
+            long bits = CodecBounds.readLong(payload, offset);
             offset += 8;
-            int length = TypedValueCodec.decodeInt(payload,
-                    offset);
-            byte[] member = new byte[length];
-            System.arraycopy(payload, offset + 4, member, 0,
-                    length);
-            offset += 4 + length;
+            byte[] member = CodecBounds.readLengthPrefixedBytes(payload, offset);
+            offset += 4 + member.length;
             members.add(new Member(Double.longBitsToDouble(bits),
                     new ByteArrayKey(member)));
         }

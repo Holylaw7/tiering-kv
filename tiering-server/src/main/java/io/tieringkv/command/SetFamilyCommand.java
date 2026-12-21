@@ -313,6 +313,13 @@ public final class SetFamilyCommand implements Command {
                         random.nextInt(ordered.size())).data());
             }
             long count = CommandUtil.parseLong(args.get(1));
+            long maxRandom = CommandLimits.maxRandomCount();
+            if (count == Long.MIN_VALUE || Math.abs(count) > maxRandom) {
+                return new RespError("ERR value is out of range");
+            }
+            if (ordered.isEmpty() || count == 0L) {
+                return new RespArray(List.of());
+            }
             List<ByteArrayKey> result = new ArrayList<>();
             if (count >= 0) {
                 // 正值：抽后移除，保证结果去重（Redis 语义）

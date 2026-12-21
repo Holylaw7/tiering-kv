@@ -41,6 +41,7 @@ public final class StreamCodec {
 
     public static byte[] encode(List<Entry> entries,
                                 List<Group> groups) {
+        CodecBounds.checkCollectionWriteLimits(entries.size(), 0);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(TypedValueCodec.encodeInt(entries.size()));
         for (Entry entry : entries) {
@@ -71,27 +72,28 @@ public final class StreamCodec {
             out.writeBytes(TypedValueCodec.encodeInt(
                     group.deadLetters()));
         }
-        return out.toByteArray();
+        byte[] encoded = out.toByteArray();
+        CodecBounds.checkCollectionWriteLimits(entries.size(), encoded.length);
+        return encoded;
     }
 
     public static Decoded decodeAll(byte[] payload) {
-        int count = TypedValueCodec.decodeInt(payload, 0);
+        int count = CodecBounds.readCount(payload, 0, 20);
         int offset = 4;
-        List<Entry> entries = new ArrayList<>(count);
+        List<Entry> entries = new ArrayList<>(CodecBounds.initialCapacity(count));
         for (int i = 0; i < count; i++) {
-            long ms = readLong(payload, offset);
+            long ms = CodecBounds.readLong(payload, offset);
             offset += 8;
-            long seq = readLong(payload, offset);
+            long seq = CodecBounds.readLong(payload, offset);
             offset += 8;
-            int fields = TypedValueCodec.decodeInt(payload,
-                    offset);
+            int fields = CodecBounds.readCount(payload, offset, 8);
             offset += 4;
             Map<ByteArrayKey, byte[]> map =
-                    new LinkedHashMap<>(fields);
+                    new LinkedHashMap<>(CodecBounds.initialCapacity(fields));
             for (int f = 0; f < fields; f++) {
-                byte[] field = readBytes(payload, offset);
+                byte[] field = CodecBounds.readLengthPrefixedBytes(payload, offset);
                 offset += 4 + field.length;
-                byte[] value = readBytes(payload, offset);
+                byte[] value = CodecBounds.readLengthPrefixedBytes(payload, offset);
                 offset += 4 + value.length;
                 map.put(new ByteArrayKey(field), value);
             }
@@ -99,26 +101,24 @@ public final class StreamCodec {
         }
         List<Group> groups = new ArrayList<>();
         if (offset < payload.length) {
-            int groupCount = TypedValueCodec.decodeInt(payload,
-                    offset);
+            int groupCount = CodecBounds.readCount(payload, offset, 24);
             offset += 4;
             for (int g = 0; g < groupCount; g++) {
-                byte[] nameBytes = readBytes(payload, offset);
+                byte[] nameBytes = CodecBounds.readLengthPrefixedBytes(payload, offset);
                 offset += 4 + nameBytes.length;
-                long lastMs = readLong(payload, offset);
+                long lastMs = CodecBounds.readLong(payload, offset);
                 offset += 8;
-                long lastSeq = readLong(payload, offset);
+                long lastSeq = CodecBounds.readLong(payload, offset);
                 offset += 8;
-                int pendingCount = TypedValueCodec.decodeInt(
-                        payload, offset);
+                int pendingCount = CodecBounds.readCount(payload, offset, 20);
                 offset += 4;
-                List<Pending> pending = new ArrayList<>();
+                List<Pending> pending = new ArrayList<>(CodecBounds.initialCapacity(pendingCount));
                 for (int p = 0; p < pendingCount; p++) {
-                    long pMs = readLong(payload, offset);
+                    long pMs = CodecBounds.readLong(payload, offset);
                     offset += 8;
-                    long pSeq = readLong(payload, offset);
+                    long pSeq = CodecBounds.readLong(payload, offset);
                     offset += 8;
-                    byte[] consumer = readBytes(payload, offset);
+                    byte[] consumer = CodecBounds.readLengthPrefixedBytes(payload, offset);
                     offset += 4 + consumer.length;
                     pending.add(new Pending(pMs, pSeq,
                             new String(consumer,
@@ -126,8 +126,7 @@ public final class StreamCodec {
                 }
                 int deadLetters = 0;
                 if (offset + 4 <= payload.length) {
-                    deadLetters = TypedValueCodec.decodeInt(
-                            payload, offset);
+                    deadLetters = CodecBounds.readInt(payload, offset);
                     offset += 4;
                 }
                 groups.add(new Group(new String(nameBytes,
@@ -149,25 +148,9 @@ public final class StreamCodec {
         }
     }
 
-    private static long readLong(byte[] payload, int offset) {
-        long value = 0;
-        for (int i = 0; i < 8; i++) {
-            value = (value << 8)
-                    | (payload[offset + i] & 0xff);
-        }
-        return value;
-    }
-
     private static void writeBytes(ByteArrayOutputStream out,
                                    byte[] bytes) {
         out.writeBytes(TypedValueCodec.encodeInt(bytes.length));
         out.writeBytes(bytes);
-    }
-
-    private static byte[] readBytes(byte[] payload, int offset) {
-        int length = TypedValueCodec.decodeInt(payload, offset);
-        byte[] bytes = new byte[length];
-        System.arraycopy(payload, offset + 4, bytes, 0, length);
-        return bytes;
     }
 }
