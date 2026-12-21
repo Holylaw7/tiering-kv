@@ -198,6 +198,7 @@ public final class ManagementHttpServer implements AutoCloseable {
             counter(sb, "tieringkv_wal_write_records_total", "Total WAL records written", records);
             gauge(sb, "tieringkv_wal_avg_batch_size", "Average WAL records per write batch", avgBatch);
             counter(sb, "tieringkv_wal_write_bytes_total", "Total WAL bytes written", walManager.totalBytesWritten());
+            counter(sb, "tieringkv_wal_write_errors_total", "Total WAL write/fsync/rotate I/O errors", walManager.totalWriteErrors());
             counter(sb, "tieringkv_wal_fsync_total", "Total WAL fdatasync/fsync invocations", walManager.totalFsyncCount());
             gauge(sb, "tieringkv_wal_fsync_max_ms", "Max WAL fsync duration in ms",
                     walManager.maxFsyncNanos() / 1_000_000.0);

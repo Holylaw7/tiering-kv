@@ -342,6 +342,19 @@ public final class WALManager implements AutoCloseable {
         return sum;
     }
 
+    /** 累计 WAL 写/刷盘/滚动 I/O 失败次数（ADR-0404 B2-P1-12，供 Prometheus 监控与告警）。 */
+    public long totalWriteErrors() {
+        WALShard[] current = this.shards;
+        if (current == null) {
+            return 0L;
+        }
+        long sum = 0L;
+        for (WALShard shard : current) {
+            sum += shard.writeErrors();
+        }
+        return sum;
+    }
+
     public long totalFsyncCount() {
         WALShard[] current = this.shards;
         if (current == null) {
@@ -899,9 +912,11 @@ public final class WALManager implements AutoCloseable {
         WALShard[] current = ensureShardsOpen();
         int ioLockedCount = 0;
         int shardLockedCount = 0;
-        long epoch;
+        long epoch = 0L;
         long[] clearSeqs = new long[current.length];
         List<WALPosition> postPositions = new ArrayList<>(current.length);
+        IOException clearIoErr = null;
+        WALShard failedShard = null;
         try {
             for (int i = 0; i < current.length; i++) {
                 current[i].lockIo();
@@ -916,9 +931,15 @@ public final class WALManager implements AutoCloseable {
             }
             epoch = nextClearEpochFloor.incrementAndGet();
             for (int i = 0; i < current.length; i++) {
-                WALShard.ShardClearPosition pos = current[i].appendClearBarrierLocked(epoch, timestamp);
-                clearSeqs[i] = pos.clearSegmentSequence();
-                postPositions.add(pos.postPosition());
+                try {
+                    WALShard.ShardClearPosition pos = current[i].appendClearBarrierLocked(epoch, timestamp);
+                    clearSeqs[i] = pos.clearSegmentSequence();
+                    postPositions.add(pos.postPosition());
+                } catch (IOException e) {
+                    clearIoErr = e;
+                    failedShard = current[i];
+                    break;
+                }
             }
         } finally {
             for (int i = shardLockedCount - 1; i >= 0; i--) {
@@ -928,10 +949,17 @@ public final class WALManager implements AutoCloseable {
                 current[i].unlockIo();
             }
         }
+        if (clearIoErr != null) {
+            failedShard.recordWriteError("clear_all barrier", clearIoErr);
+            throw new WalWriteException("WAL clear_all barrier append failed on shard " + failedShard.shardId(), clearIoErr);
+        }
         committedClearEpoch.accumulateAndGet(epoch, Math::max);
         try {
             writeClearEpochFile(config.directory(), epoch);
         } catch (IOException e) {
+            if (current.length > 0) {
+                current[0].recordWriteError("clear.epoch persist", e);
+            }
             throw new WalWriteException("WAL clear.epoch persist failed", e);
         }
         return new ClearBarrierCommit(epoch, clearSeqs, List.copyOf(postPositions));
