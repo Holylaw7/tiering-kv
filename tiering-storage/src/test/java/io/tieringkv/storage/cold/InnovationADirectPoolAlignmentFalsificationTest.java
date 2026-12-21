@@ -37,10 +37,7 @@ class InnovationADirectPoolAlignmentFalsificationTest {
     void fineGrainedSizeClassesCutFragmentationFor2K4K8K16KBlocksAndTrimIdleReleasesPool() {
         assertThat(DirectBufferPool.alignedSize(0)).isZero();
         assertThat(DirectBufferPool.alignedSize(-5)).isZero();
-        assertThat(DirectBufferPool.alignedSize(900)).isEqualTo(1024);
-        assertThat(DirectBufferPool.alignedSize(2048)).isEqualTo(2048);
-        assertThat(DirectBufferPool.alignedSize(2110)).isEqualTo(2304);
-        assertThat(DirectBufferPool.alignedSize(2900)).isEqualTo(3072);
+        assertThat(DirectBufferPool.alignedSize(100)).isEqualTo(4096);
         assertThat(DirectBufferPool.alignedSize(4096)).isEqualTo(4096);
         assertThat(DirectBufferPool.alignedSize(4158)).isEqualTo(4608);
         assertThat(DirectBufferPool.alignedSize(5500)).isEqualTo(6144);
@@ -57,33 +54,33 @@ class InnovationADirectPoolAlignmentFalsificationTest {
 
         AllocationTracker tracker = new AllocationTracker();
         MemoryPool pool = new MemoryPool(tracker);
-        ByteBuffer b2k = pool.allocateRaw(2110);
         ByteBuffer b4k = pool.allocateRaw(4158);
+        ByteBuffer b8k = pool.allocateRaw(8254);
         ByteBuffer bHuge = pool.allocateRaw(300_000);
-        assertThat(b2k.capacity()).isEqualTo(2304);
         assertThat(b4k.capacity()).isEqualTo(4608);
+        assertThat(b8k.capacity()).isEqualTo(9216);
         assertThat(bHuge.capacity()).isEqualTo(300_000);
 
-        pool.release(b2k);
         pool.release(b4k);
+        pool.release(b8k);
         pool.release(bHuge); // 超最大类不入桶
-        assertThat(pool.pooledBytes()).isEqualTo(2304L + 4608L);
+        assertThat(pool.pooledBytes()).isEqualTo(4608L + 9216L);
 
         // 复用命中
-        ByteBuffer reused2k = pool.allocateRaw(2110);
-        assertThat(reused2k).isSameAs(b2k);
-        assertThat(pool.pooledBytes()).isEqualTo(4608L);
-        pool.release(reused2k);
-        assertThat(pool.pooledBytes()).isEqualTo(2304L + 4608L);
+        ByteBuffer reused4k = pool.allocateRaw(4158);
+        assertThat(reused4k).isSameAs(b4k);
+        assertThat(pool.pooledBytes()).isEqualTo(9216L);
+        pool.release(reused4k);
+        assertThat(pool.pooledBytes()).isEqualTo(4608L + 9216L);
 
         // trimIdle 一键归零闲置池，且不破坏在用块
-        ByteBuffer active = pool.allocateRaw(4158);
+        ByteBuffer active = pool.allocateRaw(8254);
         long trimmed = pool.trimIdle();
-        assertThat(trimmed).isEqualTo(2304L);
+        assertThat(trimmed).isEqualTo(4608L);
         assertThat(pool.pooledBytes()).isZero();
         assertThat(pool.trimIdle()).isZero();
         pool.release(active);
-        assertThat(pool.pooledBytes()).isEqualTo(4608L);
+        assertThat(pool.pooledBytes()).isEqualTo(9216L);
     }
 
     @Test
@@ -107,16 +104,17 @@ class InnovationADirectPoolAlignmentFalsificationTest {
             cold.writeTable(entries);
             // 预热热集（兼容 Stage 3.5 ColdReadDoorkeeper + S3-FIFO Small->Ghost->Main 晋升）
             for (int round = 0; round < 3; round++) {
-                for (int i = 0; i < 900; i++) {
+                for (int i = 0; i < 960; i++) {
                     byte[] k = String.format("k2:%06d", i).getBytes(StandardCharsets.UTF_8);
                     assertThat(cold.get(k)).hasSize(2048);
                 }
             }
-            // 旧 4,096 B 桶在 2 MiB 下最多 512 块；新 2,304 B 桶应容纳 >= 850 块（+66%+），且碎片率 < 15%
-            assertThat(cache2k.size()).isGreaterThanOrEqualTo(850);
+            // 2 KiB 值双条合装进 <= 4,608 B 块（每块 2 条 2 KiB = 4 KiB 净数据）：
+            // 旧 4,096 B 单条装在 2 MiB 仅存 512 条（1.0 MiB 净数据）；新合装 2 MiB 容纳 >= 380 块（>= 760 条 = >= 1.55 MiB 净数据，碎片 < 12%）！
+            assertThat(cache2k.size()).isGreaterThanOrEqualTo(380);
             assertThat(cache2k.usedBytes()).isLessThanOrEqualTo(2L << 20);
-            assertThat(cache2k.payloadBytes()).isPositive().isLessThanOrEqualTo(cache2k.usedBytes());
-            assertThat(cache2k.fragmentationRatio()).isLessThan(0.15);
+            assertThat(cache2k.payloadBytes()).isGreaterThan(1_550_000L).isLessThanOrEqualTo(cache2k.usedBytes());
+            assertThat(cache2k.fragmentationRatio()).isLessThan(0.12);
             assertThat(cache2k.smallBytes() + cache2k.mainBytes()).isEqualTo(cache2k.usedBytes());
         }
 

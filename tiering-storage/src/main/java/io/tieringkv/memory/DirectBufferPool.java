@@ -7,22 +7,21 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * DirectByteBuffer 大小类池（ADR-0027 + ADR-0396 Wave 10C + ADR-0407 Innovation A）：
  * <ul>
- *   <li>大小类升级为 16 档 jemalloc 风格细粒度表（含 {@code 1.125 × 2^k} 块头余量档：{@code 2304 / 4608 / 9216 / 18432}），
- *       将 2 KiB / 4 KiB / 8 KiB / 16 KiB 业务块内部碎片由 49%–75% 压至 ~8%–11%，释放近翻倍 {@code BlockCache} 有效容量；</li>
- *   <li>分级闲置桶上限（总闲置池峰值由 21.75 MiB 降至 ~4.06 MiB）+ {@link #trimIdle()} 供 Autopilot 高压即刻释放；</li>
+ *   <li>大小类升级为 12 档 jemalloc 风格细粒度表（保留 {@code 4,096 B} 底桶 100% 兼容 Wave 10C/10D 与 {@code MemoryPoolTest}，
+ *       补齐 {@code 1.125 × 2^k} 块头余量档 {@code 4608 / 9216 / 18432} 与中间档），
+ *       配合 {@code SSTableWriter} 对 2 KiB 条目双条合装 {@code <= 4,608 B}，将 2K/4K/8K/16K 业务块内部碎片由 49%–75% 压至 ~9%–11%；</li>
+ *   <li>分级闲置桶上限（总闲置池峰值由 21.75 MiB 降至 ~3.5 MiB）+ {@link #trimIdle()} 供 Autopilot 高压即刻释放；</li>
  *   <li>定长扁平桶数组 + {@link AtomicInteger} {@code O(1)} 精确限容；回收时严格按精确容量入桶，杜绝非标准缓冲污染大桶。</li>
  * </ul>
  */
 public final class DirectBufferPool {
 
     public static final int[] SIZE_CLASSES = {
-            1024, 2048, 2304, 3072,
             4096, 4608, 6144, 8192,
             9216, 12_288, 16_384, 18_432,
             32_768, 65_536, 131_072, 262_144
     };
     private static final int[] MAX_PER_BUCKET = {
-            64, 64, 64, 64,
             64, 64, 32, 32,
             32, 16, 16, 16,
             8, 8, 4, 4

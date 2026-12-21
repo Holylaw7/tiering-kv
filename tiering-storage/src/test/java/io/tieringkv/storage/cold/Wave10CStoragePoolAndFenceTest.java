@@ -59,13 +59,11 @@ class Wave10CStoragePoolAndFenceTest {
             }
             int cachedBlocks = blockCache.size();
             assertThat(cachedBlocks).isGreaterThan(20);
-            // 关键红线断言：满 4 KiB 块命中 4,096 B 桶，更小的尾块命中更紧凑细粒度桶（ADR-0407），总堆外严守 <= cachedBlocks * 4096 B
-            assertThat(tracker.snapshot().liveBytes())
-                    .isPositive()
-                    .isLessThanOrEqualTo(cachedBlocks * 4096L);
+            // 关键红线断言：每个 4 KiB 目标块 100% 命中 4,096 B 桶（而非旧版 16,384 B，省 75% 堆外内存）
+            assertThat(tracker.snapshot().liveBytes()).isEqualTo(cachedBlocks * 4096L);
         }
 
-        // 存量 4,113 B 旧块经 ADR-0407 16 档细粒度对齐命中 4,608 B 桶（较旧 8,192 B 再省 43.7%），且非标准小缓冲绝不污染池桶
+        // 存量 4,113 B 旧块经 ADR-0407 细粒度对齐命中 4,608 B 桶（较旧 8,192 B 再省 43.7%），且非标准小缓冲绝不污染池桶
         DirectBufferPool rawPool = new DirectBufferPool(new AllocationTracker());
         ByteBuffer legacy = rawPool.allocate(4113);
         assertThat(legacy.capacity()).isEqualTo(4608);
