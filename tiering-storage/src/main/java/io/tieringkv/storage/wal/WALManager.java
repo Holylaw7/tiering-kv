@@ -1383,12 +1383,21 @@ public final class WALManager implements AutoCloseable {
             flusherThread = null;
         }
         if (threadToStop != null) {
+            // 仅通过 closed=true + LockSupport.unpark 温和唤醒：严禁在 flusher 可能处于 FileChannel.write/force
+            // 期间提前调用 interrupt()，避免 AbstractInterruptibleChannel 触发 ClosedByInterruptException 关闭段句柄
             LockSupport.unpark(threadToStop);
-            threadToStop.interrupt();
             try {
                 threadToStop.join(2_000L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            }
+            if (threadToStop.isAlive()) {
+                threadToStop.interrupt();
+                try {
+                    threadToStop.join(500L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
         try {
