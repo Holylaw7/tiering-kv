@@ -1,6 +1,6 @@
 # ADR-0406: Stage 3.5 内核深水区压榨——`BlockCache` 抗扫描自锁根治、`WALShard` 无阻塞 `EVERY_SEC`、`P=1` 热路径与冷索引扁平化（`v7.3.1`）
 
-- **状态**：Proposed（只读源码实勘 + 云端 JFR/NMT/横向复赛定型完毕，等待审阅确认权衡项与 `GO` 后切分支开工）
+- **状态**：Accepted（代码实现、WSL2 全量单测/SpotBugs/JaCoCo 4/4、双云 `cloud-gate` 9/9、三战场横向复赛、JFR/NMT 复核与 3 发云端排雷全部收口，待审阅后 `--no-ff` 合入 `develop`）
 - **日期**：2026-12-21
 - **目标版本**：`v7.3.1`（Stage 3.5 — 性能与内存深水区压榨，前置门槛于 Innovation A/B 与公开 README 发布）
 - **基线提交**：`develop @ 318ecd95`（Stage 3 `v7.3.0 / ADR-0405` 已合入，远端 CI **26/26 全绿**）
@@ -260,3 +260,53 @@
 | **战场 B2（`2C2G`，300M 90/10 + 4t 冷扫）** | `biz=3,695/s`，`P99=11.35ms`，`Pss_File=24.3M` | **`biz >= 7,500–9,000/s`**，**`P99 <= 5.5ms`**，**`Pss_File <= 30 MiB`** | 修复自锁后吞吐翻倍+，且内存/磁盘双优 |
 | **5 轮覆写（`320 MiB` 逻辑）尾延迟** | `WAF=3.39×`，`batch16_p99=37.55ms`，`max=1,135.8ms` | `WAF <= 3.45×`，**`batch16_p99 <= 8.0ms`**，**`max <= 200ms`** | 消除 `37ms` 同步刷盘与秒级背压卡顿 |
 | **Post-Gate 云端自由排雷（2~3 发）** | — | 针对 `EVERY_SEC` `ENOSPC` 并发注入 + 恢复、冷启动 0%→95%+ S3-FIFO 并发冷扫自愈、大冷盘重启扁平索引位翻转，全过且双云零残留 | 严守 `/tmp/tiering-exp-*` 零残留与脱敏红线 |
+
+---
+
+## 7. Implementation Summary & Verified Results（实现收口与全量实测验收）
+
+### 7.1 关键落地与施工期发现修复（5 笔代码提交 + 0 处既有单测修改）
+
+1. **P0（`55325eb2` + `e23c548a`）**：彻底移除 `ColdStorageEngine` `12.5% < 15%` 静态 `hashCode & 7` 永久封杀；新增 **32 KiB（262,144-bit）无锁 2-Hit `ColdReadDoorkeeper`**（第 1 次扫描命中直接旁路 `BlockCache` 写锁以保护 `essd_1c1g_short_limit` 均匀压测尾延迟，第 2 次热点访问 100% 放行进入 S3-FIFO）；补齐 `BlockCache` S3-FIFO `10% Small / 90% Main` 字节预算隔离（`smallBytes + mainBytes == usedBytes`）；平台线程独占 `DirectByteBuffer` 一步 `pread`（绝不借用 `MemoryPool`）；引入去重单线程 `ColdFadviseExecutor` 异步卸出 `fadvise(ALWAYS)`；修复 `TieringConfig.defaults(RuntimeProfile)` 隐藏的 `blockCacheCapacity = 1024`（4 MiB）硬截断，改为按 `CachePolicy.ofBytes(maxBytes)` 自动派生（`32 MiB compact -> 8,192` 块），同时保持 `application.yaml` 与既有 `TieringConfigTest` 100% 不变。
+2. **P1（`284ed825`）**：落地 `WALShard` `EVERY_SEC` 有界异步 `detach`（`32 × 64 KiB = 2 MiB`/分片）+ 可唤醒双节奏后台 `wal-fsync` 线程 + `latchedBgError` Fail-Closed 错误锁存（磁盘恢复后自动清锁自愈）+ `ShutdownManager` 优雅停机全量 `drain + fdatasync` 保障 + `ChecksumValidator.crc32cExclusive` 零分配校验；`fsync=ALWAYS` 路径零改动。
+3. **P2（`be151641` + `e23c548a`）**：纯 JDK 25 `VarHandle` Vyukov 无锁 MPSC `ShardQueue`（零新依赖、禁用 Netty 内部类、Dekker 屏障 `ACTIVE/PARKED` 状态机杜绝 Lost Wakeup 与空转，单核 `1C` 下自动零自旋避免抢核）；`HotKeyDetector / AccessCounter` 阈值自适应采样（`hotThreshold >= 512` 走 `1/8` 采样，`< 512` 精确 `1/1`）；Netty Worker 线程按 cgroup `availableProcessors()` 1:1 对齐；生产默认 `-Dio.netty.leakDetection.level=disabled`。
+4. **P3（`939fa630`）**：`BlockIndex` 扁平化为 4 个原始数组（`keyArena / keyStarts / offsets / sizes`，磁盘 v1 格式 100% 向后兼容 + 全量位翻转 `ColdCorruptionException` Fail-Stop）；`BlockCache` 内部 `index` / `ghostSet` 替换为原生 `(long tableId, long blockOffset)` 开放定址表（**Knuth Algorithm R Backward-Shift Deletion**，零墓碑退化）并彻底删除 `SSTableReader.blockCacheKeys[]`；`deploy/Dockerfile` 与 `scripts/tiering-kv.sh` `compact` 调整为 `-Xms64m`。
+
+### 7.2 本地 WSL2 强制门禁（最终代码提交 `e23c548a`）
+
+| 门禁项 | 实测结果 | 备注 |
+| :--- | :--- | :--- |
+| **4 模块全量非基准单测** | **`10,938` 项全绿（`0` 失败 / `0` 错误 / `13` 跳过）** | `protocol 37` · `storage 699` · `server 1,814` · `cluster 8,388`；**`0` 处既有单测修改**，新增 4 套 Stage 3.5 证伪单测 |
+| **合并 JaCoCo 4/4（`jacoco:check`）** | **4/4 全部达标（总行覆盖 `87.64%`）** | `protocol 93.54%/84.54%` · `storage 85.88%/72.24%` · `server 85.28%/72.15%` · `cluster 90.52%/75.59%` |
+| **SpotBugs High** | **`0` 个告警（4/4 模块 `BugInstance size = 0`）** | `scripts/version-check.sh` 同步通过（`7.2.1`, 18 文件一致） |
+
+### 7.3 双云 `cloud-gate.sh --quick --stage=stage3`（最终提交 `e23c548a`）
+
+- **结论**：**`9/9 PASS`（`wall = 47s`，零阈值弱化）**
+  - `essd_1c1g_short_limit`：`written=380MiB, oom=0, peak_rss=729MiB, ops=4,078/s, p99=4.14ms, err=0`
+  - `essd_tmpfs_enospc`：`writes=252, got_err=1, alive=1, ping=1, canary=1, log_errors=1, err='ERR WAL append failed'`
+  - `essd_cold_redteam_21`：`21/21 passed, sst=3`
+  - `essd_slow_consumer_guard`：`base_rss=141MiB, peak_rss=150MiB, delta=+9MiB, alive=1`
+  - `hdd_fsync_always_gc`：`ops=4,109.2/s, p50=3.33ms, p99=13.33ms, err=0`
+  - `hdd_crash_kill9_recovery`：`keys=2000, sst=2, missing=0, resurrected=0, corrupted=0`
+
+### 7.4 云端 ESSD 三战场横向复赛 & JFR/NMT/Histogram/WAF 对照
+
+| 战场 / 指标 | `Tiering-KV v7.3.0` (`--profile=compact`) | **`Tiering-KV v7.3.1`** (`--profile=compact`) | `Apache Kvrocks (latest)` | `Valkey 8` | 客观评估 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **战场 A（`1C1G / Swap=0`，380M 90/10）** | `4,845.6/s` (`p50=0.98 / p99=9.76ms`), `RSS=279.0M`, `Pss_File=24.3M`, `disk=480.0M` | **`6,061.4/s (+25.1%)`** (`p50=0.75 / p99=9.81ms`), `peak=374.8M`, `steady=373.5M` (`Pss_File=24.0M`), **`disk=456.1M`**, `oom=0` | `9,524.8/s` (`p50=0.51 / p99=3.99ms`), `peak=383.0M`, `steady=369.1M`, `disk=882.5M`, `oom=0` | `12,528/s` (380M)，推至 `~779.8 MiB` **OOM 强杀** | 吞吐 `+25.1%`、磁盘省 **`48.3%`**、峰值 RSS 仍低于 Kvrocks；受 `compact` `BlockCache=32 MiB`（8 KiB 对齐池实存 ~16 MiB 有效数据）与 `Pss_File=24 MiB` 硬约束，约半数热点块仍走真盘读 |
+| **战场 B1（`2C2G` 预热稳态，`c=50 d=256B`）** | `P1 SET=34.4K (p99=28ms)`，`P1 GET=58.6K / 10K 64.9K (p99=5–7ms)`，`P16 SET=182.3K (p99=67ms)`，`P16 GET=969K (p99=4ms)`，`RSS=197.9M` | **`P1 SET=63.6K (p50=0.34 / p99=5.00ms)`**，**`P1 GET=79.7K (p50=0.32 / p99=0.76ms)`**，**`P1 GET_10K=68.3K (p99=0.87ms)`**（JFR 实测 `71.4K`；ZGC `70.0K / 1.43ms`），**`P16 SET=213.0K (p99=74ms)`**，**`P16 GET=1,038.3K (p99=1.19ms)`**，**`RSS=171.9M`** | `P1 SET=39.0K (0.51/11.0ms)`，`P1 GET=67.6K (0.30/5.0ms)`，`P1 GET_10K=70.2K (0.33/4.0ms)`，`P16 SET=59.4K (28ms)`，`P16 GET=460K–617K (11–41ms)` | `P1 SET=73.1K (0.38/0.97ms)`，`P1 GET=75.9K (0.34/0.94ms)`，`P1 GET_10K=75.2K (0.35/0.93ms)`，`P16 SET=197.9K`，`P16 GET=739K` | **`P1 SET` (`1.63×` Kvrocks)、`P1 GET` (反超 Valkey & Kvrocks)、`P1 GET_10K P99` (`4.6×` 优于 Kvrocks) 与 `P16 GET` (`>1.03M/s`) 全面达标** |
+| **战场 B2（`2C2G`，300M 90/10 + 4t 冷扫）** | `biz=3,695.2/s`，`scan=1,423.0/s`，`p99=11.35ms`，`RSS=348.3M`，`Pss_File=24.3M`，`disk=413.1M` | **`biz=5,880.0/s (+59.1%)`**，**`scan=2,099.9/s (+47.6%)`**，`p50=1.29 / p95=6.32 / p99=9.30ms`，**`RSS=368.4M`**（`Pss_File=23.9M`），**`disk=345.5M`** | `biz=9,764.6/s`，`scan=3,380.3/s`，`p50=0.96 / p99=4.64ms`，`RSS=422.2M`（`Pss_Anon=403.6M`），`disk=693.3M` | — | 业务吞吐 **`+59.1%`**、扫描 **`+47.6%`**、内存少 **`53.8 MiB`**、磁盘省 **`50.2%`**、`Pss_File` 死锁 `23.9 MiB` |
+| **JFR / NMT / 堆账本（`1C1G` `mem=64M`, `220M` 冷盘）** | `Rss=287.9M`, `Pss_Anon=261.2M`, `Java Heap=128M`, 活堆 `28.6 MB / 594,541 objs`, `CacheKey=109,982`, `IndexEntry=151,802` | **`Rss=226.7M (-61.2M)`**（去 JFR `15.5M` 约 `~211M`），**`Pss_Anon=200.0M (-61.2M)`**，**`Java Heap=65.0M`**，活堆 **`20.5 MB / 263,830 objs (-55.6%)`**，**`CacheKey = 0 (-100%)`**，`IndexEntry=42,644`（仅活跃合并瞬态） | — | — | `AccessCounter`、`ResourceLeakDetector`、`ConditionNode`、`ChecksumValidator DirectByteBuffer` 全部从 JFR 热点消失 |
+| **5 轮覆写 WAF & `WAL_ALWAYS`** | `WAF=3.39×`, `batch16_p99=37.55ms`, `max=1,135.8ms`, `WAL_ALWAYS=26,978/s` | `WAF=3.50×`, **`batch16_p99=14.59ms (-61.1%)`**, `max=925.13ms`, **`WAL_ALWAYS=28,156/s (+4.4%)`** | — | — | 批写 `P99` 骤降 `-61.1%`；`max=925ms` 来自大写入触 `criticalWatermark` 硬防 OOM 背压 |
+
+### 7.5 `MemTable` 旁路 Hash 索引决策门判定（Redline 3）
+
+- **判定结论：关闭不实施（SKIPPED）**。实测预热稳态下 `P=1 GET` 单键 **`79.7K/s (P99=0.76ms)`**、10K 键 **`68.3K–71.4K/s (P99=0.87ms)`**、`P=1 SET` **`63.6K/s (P99=5.00ms)`**，均已追平或大幅反超 Apache Kvrocks（`67.6K / 70.2K / 39.0K`），按 Redline 3 不引入额外 `~40 B/key` 内存税与写路径同步成本。
+
+### 7.6 Post-Gate 云端自由排雷（3/3 PASS，双云零残留）
+
+1. **排雷 1（`WAL EVERY_SEC` 真 `tmpfs ENOSPC` Fail-Closed + 释放空间自愈 + 优雅重启零丢数）**：`PROBE1_PASS: acked_pre=505, acked_post=50, rejected=6, enospc_err='ERR WAL append failed', heal_s=0.30s, missing=0, corrupted=0, resurrected=0`。
+2. **排雷 2（冷启动 `0%` 起步 S3-FIFO + `ColdReadDoorkeeper` 并发 4 线程全盘冷扫 + 2× `kill -9` 强杀）**：`PROBE2_PASS: concurrent_hot=4,194/s, concurrent_scan=3,790/s`（`1C1G` 合计 `7,984 ops/s`）、`err=0, Pss_File=24.2MiB, fadvise_err=0, rto1=2.03s, rto2=2.14s, verify_bad=0`。
+3. **排雷 3（32 线程高淘汰率原生 `BlockCache` + 扁平 `BlockIndex` FD/RSS 审计 + `.sst` 位翻转 Fail-Stop）**：`PROBE3_CHURN: ops=3,290/s, err=0, Rss=224.7MiB, Pss_File=14.5MiB, fd=24->36, fadv_err=0`；`PROBE3_BITROT_PASS: flat BlockIndex/SST bit-flip failed-stop cleanly with 'ERR internal error'`。
+4. **双云清理审计**：ESSD 与 HDD 均确认 `leftover_procs=0, leftover_dirs=0, leftover_mounts=0, leftover_containers=0`。

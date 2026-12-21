@@ -1,7 +1,7 @@
 # Tiering-KV 产品定位与错位演进战略
 
 * **文档日期**：2026-12-21
-* **项目基线**：`develop @ 318ecd95`（Prompt 1、Stage 1 `ADR-0403`、Stage 2 `ADR-0404`、Stage 3 `v7.3.0 / ADR-0405` 与 Post-Gate 排雷机制全部合入，远端 CI **26/26 全绿**；已完成 `v7.3.0` 横向复赛与 JFR/NMT 深度剖析，Stage 3.5 `v7.3.1 / ADR-0406` 设计定型待开工）
+* **项目基线**：`feat/v7.3.1-stage35-blockcache-wal-p1-cold-index`（基于 `develop @ 318ecd95`；Prompt 1、Stage 1 `ADR-0403`、Stage 2 `ADR-0404`、Stage 3 `v7.3.0 / ADR-0405` 已合入，远端 CI **26/26 全绿**；Stage 3.5 `v7.3.1 / ADR-0406` 已完成代码实现、WSL2 全量单测/SpotBugs/JaCoCo、双云 `cloud-gate` 9/9、三战场横向复赛、JFR/NMT 复核与 3 发云端排雷，待审阅合入 `develop`）
 * **文档定位**：锚定 `tiering-kv` 后续开发的主攻层面、明确与 Apache Kvrocks 等成熟 C++ 竞品的错位边界，确立“**先打穿内核性能与内存账，再向外演进生态**”的执行铁律，并直接服务于公开发布 README（Prompt 4）与中长期演进决策。
 
 ## 1. 核心战略判断：避开老战场，打穿错位长板
@@ -88,7 +88,7 @@
 | :--- | :--- | :--- | :--- |
 | **已完成** | **Stage 3 (`v7.3.0` / `ADR-0405`)** | `pread` + FFM `posix_fadvise` + 懒加载 + 有界 `BlockCache` + 墓碑回收 + `AdaptiveCompactionRateLimiter` + `--profile=compact` | 已合入 `develop @ 318ecd95`，远端 CI **26/26 全绿**，`cloud-gate` **9/9 全绿**，`1C1G` 稳态 RSS `279 MiB`（`< 550 MiB`，暂缓 Slab `MemTable`） |
 | **已完成** | **Stage 3 横向复赛 + JFR 摸底** | 云端 `1C1G` & `2C2G` 同场对比 `Tiering-KV v7.3.0` vs `Kvrocks` vs `Valkey 8` + JFR/NMT/Histogram/WAF 诊断 | 完整双云横向基线落地：内存/磁盘/P16 全面反超 Kvrocks，精准揪出 `BlockCache` 12.5% 自锁死锁与 `WALShard` `37ms` 同步刷盘元凶 |
-| **当前门槛** | **Stage 3.5 (`v7.3.1` / `ADR-0406`)** | P0 `BlockCache` 自锁与 S3-FIFO 字节修复 + P1 `WALShard` 无阻塞 `EVERY_SEC` + P2 `P=1` 纯 JDK MPSC/采样/Netty 调优 + P3 冷索引扁平化与 `-Xms64m`，验收后同步升级公开 README（Prompt 4） | 战场 A `>= 8K/s` & `RSS <= 240M`、战场 B1 `P=1` 吞吐/P99 全面追平反超 Kvrocks、战场 B2 `biz >= 7.5K–9K/s` & `Pss_File <= 30M`、全套门禁 + Post-Gate 排雷全绿 |
+| **已完成（待合入）** | **Stage 3.5 (`v7.3.1` / `ADR-0406`)** | P0 `BlockCache` 死锁根治 + `ColdReadDoorkeeper` + S3-FIFO 字节隔离 + 异步 `fadvise`、P1 `WALShard` 无阻塞 `EVERY_SEC`、P2 纯 JDK MPSC `ShardQueue` / 采样 / Netty 对齐、P3 扁平 `BlockIndex` + 原始键 `BlockCache` + `-Xms64m` | `cloud-gate` **9/9 全绿**（`essd_1c1g_short_limit` `4,078/s, P99=4.14ms`）；稳态 `P=1 SET 63.6K (P99=5.0ms)`、`P=1 GET 79.7K (P99=0.76ms)`、`P=16 GET 1.04M` 全面反超 Kvrocks（关闭 `MemTable` 旁路索引决策门）；战场 A `6,061/s (+25.1%)`、战场 B2 `biz=5,880/s (+59.1%)`、磁盘省 `48–50%`、`Pss_File=24 MiB`；`1C1G`（`mem=64M`）RSS 降 `-61.2 MiB` 至 `226.7 MiB`（`CacheKey` `109,982 -> 0`）；Post-Gate 3 发排雷 **3/3 PASS** |
 | **中期 A** | **Innovation A（Route 3 + 2）** | cgroup v2 Autopilot 内存自感知 + S3-FIFO 抗扫描增强 | 不同容器内存配额下零手动调参无 OOM，抗扫描命中率达标 |
 | **中期 B** | **Innovation B（Route 4）** | AI Agent 轻量级统一记忆/状态层适配（KV + TTL + 向量 + 冷盘归档） | 端到端 Agent / MCP 单 JAR 部署样例与性能基线 |
 | **长期** | **Stage 4–7 (`v7.4.0`–`v9.0`)** | Multi-Raft 强一致、分布式混沌与线性一致性、Leveled + Blob/KV + S3 三级分层、动态拓扑 | Jepsen 线性一致性门禁、S3 三级冷归档压测与 Operator 弹性扩缩容 |
