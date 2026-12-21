@@ -72,7 +72,7 @@ public final class WALRecord {
         if (val.length > 0) {
             dst.put(val);
         }
-        long crc = ChecksumValidator.crc32c(dst, startPos, payloadLength);
+        long crc = ChecksumValidator.crc32cExclusive(dst, startPos, payloadLength);
         dst.putLong(crc);
         return payloadLength + CHECKSUM_SIZE;
     }

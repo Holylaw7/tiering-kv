@@ -39,7 +39,10 @@ final class WALShard implements AutoCloseable {
     private static final long UNSET_ERROR_LOG_NANOS = Long.MIN_VALUE;
 
     private static final int STAGE_BUF_BYTES = 64 * 1024;
-    private static final int MAX_POOLED_STAGE_BUFFERS = 2;
+    /** 复用已排空的 64 KiB 堆外暂存缓冲池上限（Stage 3.5 扩至 8，承接 40ms fdatasync 期间异步摘离）。 */
+    private static final int MAX_POOLED_STAGE_BUFFERS = 8;
+    /** EVERY_SEC/NO 异步待落盘队列有界上限（32 × 64 KiB = 2 MiB/分片），超限自动回落 ioLock 背压。 */
+    private static final int MAX_ASYNC_PENDING_CHUNKS = 32;
     private static final int INITIAL_LARGE_BUF_BYTES = 256 * 1024;
     private static final int MAX_RETAINED_LARGE_BUF_BYTES = 2 * 1024 * 1024;
     private static final int MAX_GROUP_BATCH_ENTRIES = 64;
@@ -76,7 +79,9 @@ final class WALShard implements AutoCloseable {
     private long stageBaseOff;
     private volatile boolean stagePending;
     private volatile boolean pendingCutFlushes;
-    private long lastInlineSyncCheckMillis;
+    /** 后台刷盘 I/O 故障（如 ENOSPC）Fail-Closed 锁存器：非空时立即阻断前台新写入，待落盘自愈后清零。 */
+    private volatile IOException latchedBgError;
+    private final Runnable asyncWakeup;
     private ByteBuffer largeBuffer = ByteBuffer.allocateDirect(INITIAL_LARGE_BUF_BYTES).order(ByteOrder.BIG_ENDIAN);
     private volatile boolean closed;
     /** 归档安全水位守卫（ADR-0377）：启用后 pruneSegmentsBefore 严禁删除尚未归档的封闭 WAL 段。 */
@@ -100,12 +105,22 @@ final class WALShard implements AutoCloseable {
             WALConfig shardConfig,
             IoUringWalSubmitter ioUringSubmitter,
             WalFsyncLatencyWindow sharedFsyncWindow) throws IOException {
+        this(shardId, shardConfig, ioUringSubmitter, sharedFsyncWindow, null);
+    }
+
+    WALShard(
+            int shardId,
+            WALConfig shardConfig,
+            IoUringWalSubmitter ioUringSubmitter,
+            WalFsyncLatencyWindow sharedFsyncWindow,
+            Runnable asyncWakeup) throws IOException {
         this.shardId = shardId;
         this.config = shardConfig;
         this.segments = new SegmentManager(shardConfig, ioUringSubmitter);
         this.writer = new WALWriter(segments, shardConfig.fsyncPolicy(), sharedFsyncWindow);
         this.stageBaseSeq = writer.currentSequence();
         this.stageBaseOff = writer.currentSize();
+        this.asyncWakeup = asyncWakeup;
     }
 
     int shardId() {
@@ -240,32 +255,56 @@ final class WALShard implements AutoCloseable {
         long seq = localSequence.incrementAndGet();
         int needed = WALRecord.encodedSize(key, op == WALEntry.Operation.PUT ? value : null);
 
-        // 快路径：仅持 L5b(shardLock) 写入 stageBuffer，绝不等待慢盘 L5a(ioLock)
+        // 快路径：仅持 L5b(shardLock) 写入 stageBuffer；满 64 KiB 或触段上限时在有界配额内 O(1) 异步摘离，
+        // 绝不等待后台 37-40ms fdatasync 所持的 L5a(ioLock)；遭遇后台 ENOSPC 锁存故障时立即 Fail-Closed。
+        IOException latchedErr = null;
+        boolean wakeAsync = false;
+        long fastToken = 0L;
+        boolean fastHandled = false;
         shardLock.lock();
         try {
             if (closed) {
                 throw new WalWriteException("WAL is closed", null);
             }
-            WALConfig.FsyncPolicy policy = writer.fsyncPolicy();
-            boolean needEverySecInlineForce = policy == WALConfig.FsyncPolicy.EVERY_SEC
-                    && (timestamp - lastInlineSyncCheckMillis >= 1000L);
-            if (policy != WALConfig.FsyncPolicy.ALWAYS
-                    && needed <= stageBuffer.remaining()
-                    && (stageBaseOff + stageBuffer.position() + needed) <= config.maxSegmentBytes()
-                    && !needEverySecInlineForce) {
-                long logicalOff = stageBaseOff + stageBuffer.position();
-                long token = trackInFlight
-                        ? inFlight.register(stageBaseSeq, logicalOff)
-                        : 0L;
-                WALRecord.encodeInto(op, timestamp, key, value, ttlMillis, seq, stageBuffer);
-                stagePending = true;
-                writeBatches.increment();
-                writeRecords.increment();
-                logicalBytesWritten.add(needed);
-                return token;
+            IOException bgErr = latchedBgError;
+            if (bgErr != null) {
+                latchedErr = bgErr;
+            } else {
+                WALConfig.FsyncPolicy policy = writer.fsyncPolicy();
+                if (policy != WALConfig.FsyncPolicy.ALWAYS && needed <= stageBuffer.capacity()) {
+                    boolean needDetach = needed > stageBuffer.remaining()
+                            || (stageBaseOff + stageBuffer.position() + needed) > config.maxSegmentBytes();
+                    if (needDetach && stageBuffer.position() > 0 && pendingFlushes.size() < MAX_ASYNC_PENDING_CHUNKS) {
+                        detachStageBufferLocked(true);
+                        wakeAsync = true;
+                    }
+                    if (needed <= stageBuffer.remaining()
+                            && (stageBaseOff + stageBuffer.position() + needed) <= config.maxSegmentBytes()) {
+                        long logicalOff = stageBaseOff + stageBuffer.position();
+                        fastToken = trackInFlight
+                                ? inFlight.register(stageBaseSeq, logicalOff)
+                                : 0L;
+                        WALRecord.encodeInto(op, timestamp, key, value, ttlMillis, seq, stageBuffer);
+                        stagePending = true;
+                        writeBatches.increment();
+                        writeRecords.increment();
+                        logicalBytesWritten.add(needed);
+                        fastHandled = true;
+                    }
+                }
             }
         } finally {
             shardLock.unlock();
+        }
+        if (latchedErr != null) {
+            recordWriteError("append (fail-closed)", latchedErr);
+            throw new WalWriteException("WAL append rejected after background I/O failure", latchedErr);
+        }
+        if (fastHandled) {
+            if (wakeAsync && asyncWakeup != null) {
+                asyncWakeup.run();
+            }
+            return fastToken;
         }
 
         // 慢路径：严格遵循 L5a(ioLock) -> L5b(shardLock)，先按 FIFO 排空全部待落盘缓冲再执行本次写入
@@ -287,6 +326,7 @@ final class WALShard implements AutoCloseable {
             }
         } catch (IOException e) {
             ioErr = e;
+            latchedBgError = e;
         } finally {
             ioLock.unlock();
         }
@@ -308,11 +348,8 @@ final class WALShard implements AutoCloseable {
             drainAllPendingAndStageHoldingBothLocks(true);
             return appendImmediateHoldingBothLocks(op, timestamp, key, value, ttlMillis, seq, needed, trackInFlight);
         }
-        boolean needEverySecInlineForce = writer.fsyncPolicy() == WALConfig.FsyncPolicy.EVERY_SEC
-                && (timestamp - lastInlineSyncCheckMillis >= 1000L);
         if (stageBuffer.position() > 0 && (stageBuffer.remaining() < needed
-                || (stageBaseOff + stageBuffer.position() + needed) >= config.maxSegmentBytes()
-                || needEverySecInlineForce)) {
+                || (stageBaseOff + stageBuffer.position() + needed) >= config.maxSegmentBytes())) {
             // 先把此前已确认的暂存记录落盘，既保 P0-14 瞬时失败不丢旧记录，又防本次未确认记录泄露落盘
             drainAllPendingAndStageHoldingBothLocks(true);
         }
@@ -325,19 +362,19 @@ final class WALShard implements AutoCloseable {
         stagePending = true;
 
         boolean hitSegmentLimit = (stageBaseOff + stageBuffer.position()) >= config.maxSegmentBytes();
-        if (hitSegmentLimit || needEverySecInlineForce) {
+        if (hitSegmentLimit) {
             stageBuffer.flip();
             boolean written = false;
             try {
-                writer.appendBuffer(stageBuffer);
+                writer.appendBuffer(stageBuffer, false);
                 written = true;
                 stageBuffer.clear();
                 stagePending = false;
                 syncStageBaseFromWriterLocked();
                 writer.rotateIfNeeded(config.maxSegmentBytes());
                 syncStageBaseFromWriterLocked();
-                if (needEverySecInlineForce) {
-                    lastInlineSyncCheckMillis = timestamp;
+                if (writer.fsyncPolicy() == WALConfig.FsyncPolicy.NO) {
+                    latchedBgError = null;
                 }
             } catch (IOException e) {
                 syncStageBaseFromWriterLocked();
@@ -385,9 +422,13 @@ final class WALShard implements AutoCloseable {
                 ? inFlight.register(writer.currentSequence(), writer.currentSize())
                 : 0L;
         try {
-            writer.appendBuffer(buf);
+            writer.appendBuffer(buf, false);
             writer.rotateIfNeeded(config.maxSegmentBytes());
             syncStageBaseFromWriterLocked();
+            WALConfig.FsyncPolicy p = writer.fsyncPolicy();
+            if (p == WALConfig.FsyncPolicy.ALWAYS || p == WALConfig.FsyncPolicy.NO) {
+                latchedBgError = null;
+            }
             writeBatches.increment();
             writeRecords.increment();
             logicalBytesWritten.add(needed);
@@ -428,37 +469,60 @@ final class WALShard implements AutoCloseable {
         }
         int totalBytes = (int) Math.min(totalBytesLong, Integer.MAX_VALUE);
 
-        // 快路径：仅持 L5b(shardLock) 直接暂存聚合
+        // 快路径：仅持 L5b(shardLock) 直接暂存聚合，并在有界队列配额内 O(1) 异步摘离，绝不阻塞于 fdatasync
+        IOException latchedErr = null;
+        boolean wakeAsync = false;
+        long fastToken = 0L;
+        boolean fastHandled = false;
         shardLock.lock();
         try {
             if (closed) {
                 throw new WalWriteException("WAL is closed", null);
             }
-            WALConfig.FsyncPolicy policy = writer.fsyncPolicy();
-            boolean needEverySecInlineForce = policy == WALConfig.FsyncPolicy.EVERY_SEC
-                    && (nowMillis - lastInlineSyncCheckMillis >= 1000L);
-            if (policy != WALConfig.FsyncPolicy.ALWAYS
-                    && totalBytes <= stageBuffer.remaining()
-                    && (stageBaseOff + stageBuffer.position() + totalBytes) <= config.maxSegmentBytes()
-                    && !needEverySecInlineForce) {
-                long baseSeq = localSequence.getAndAdd(count);
-                long logicalOff = stageBaseOff + stageBuffer.position();
-                long token = inFlight.register(stageBaseSeq, logicalOff);
-                for (int i = 0; i < count; i++) {
-                    WriteOp op = ops.get(i);
-                    WALRecord.encodeInto(
-                            op.delete() ? WALEntry.Operation.DELETE : WALEntry.Operation.PUT,
-                            nowMillis, op.key(), op.value(), op.ttlMillis(),
-                            baseSeq + i + 1, stageBuffer);
+            IOException bgErr = latchedBgError;
+            if (bgErr != null) {
+                latchedErr = bgErr;
+            } else {
+                WALConfig.FsyncPolicy policy = writer.fsyncPolicy();
+                if (policy != WALConfig.FsyncPolicy.ALWAYS && totalBytes <= stageBuffer.capacity()) {
+                    boolean needDetach = totalBytes > stageBuffer.remaining()
+                            || (stageBaseOff + stageBuffer.position() + totalBytes) > config.maxSegmentBytes();
+                    if (needDetach && stageBuffer.position() > 0 && pendingFlushes.size() < MAX_ASYNC_PENDING_CHUNKS) {
+                        detachStageBufferLocked(true);
+                        wakeAsync = true;
+                    }
+                    if (totalBytes <= stageBuffer.remaining()
+                            && (stageBaseOff + stageBuffer.position() + totalBytes) <= config.maxSegmentBytes()) {
+                        long baseSeq = localSequence.getAndAdd(count);
+                        long logicalOff = stageBaseOff + stageBuffer.position();
+                        fastToken = inFlight.register(stageBaseSeq, logicalOff);
+                        for (int i = 0; i < count; i++) {
+                            WriteOp op = ops.get(i);
+                            WALRecord.encodeInto(
+                                    op.delete() ? WALEntry.Operation.DELETE : WALEntry.Operation.PUT,
+                                    nowMillis, op.key(), op.value(), op.ttlMillis(),
+                                    baseSeq + i + 1, stageBuffer);
+                        }
+                        stagePending = true;
+                        writeBatches.increment();
+                        writeRecords.add(count);
+                        logicalBytesWritten.add(totalBytes);
+                        fastHandled = true;
+                    }
                 }
-                stagePending = true;
-                writeBatches.increment();
-                writeRecords.add(count);
-                logicalBytesWritten.add(totalBytes);
-                return token;
             }
         } finally {
             shardLock.unlock();
+        }
+        if (latchedErr != null) {
+            recordWriteError("batch append (fail-closed)", latchedErr);
+            throw new WalWriteException("WAL batch append rejected after background I/O failure", latchedErr);
+        }
+        if (fastHandled) {
+            if (wakeAsync && asyncWakeup != null) {
+                asyncWakeup.run();
+            }
+            return fastToken;
         }
 
         // 慢路径：L5a(ioLock) -> L5b(shardLock)
@@ -476,11 +540,8 @@ final class WALShard implements AutoCloseable {
                 long baseSeq = localSequence.getAndAdd(count);
 
                 if (policy != WALConfig.FsyncPolicy.ALWAYS && totalBytes <= stageBuffer.capacity()) {
-                    boolean needEverySecInlineForce = policy == WALConfig.FsyncPolicy.EVERY_SEC
-                            && (nowMillis - lastInlineSyncCheckMillis >= 1000L);
                     if (stageBuffer.position() > 0 && (stageBuffer.remaining() < totalBytes
-                            || (stageBaseOff + stageBuffer.position() + totalBytes) >= config.maxSegmentBytes()
-                            || needEverySecInlineForce)) {
+                            || (stageBaseOff + stageBuffer.position() + totalBytes) >= config.maxSegmentBytes())) {
                         drainAllPendingAndStageHoldingBothLocks(true);
                     }
                     long logicalOff = stageBaseOff + stageBuffer.position();
@@ -496,19 +557,19 @@ final class WALShard implements AutoCloseable {
                     stagePending = true;
 
                     boolean hitSegmentLimit = (stageBaseOff + stageBuffer.position()) >= config.maxSegmentBytes();
-                    if (hitSegmentLimit || needEverySecInlineForce) {
+                    if (hitSegmentLimit) {
                         stageBuffer.flip();
                         boolean written = false;
                         try {
-                            writer.appendBuffer(stageBuffer);
+                            writer.appendBuffer(stageBuffer, false);
                             written = true;
                             stageBuffer.clear();
                             stagePending = false;
                             syncStageBaseFromWriterLocked();
                             writer.rotateIfNeeded(config.maxSegmentBytes());
                             syncStageBaseFromWriterLocked();
-                            if (needEverySecInlineForce) {
-                                lastInlineSyncCheckMillis = nowMillis;
+                            if (policy == WALConfig.FsyncPolicy.NO) {
+                                latchedBgError = null;
                             }
                         } catch (IOException e) {
                             syncStageBaseFromWriterLocked();
@@ -535,7 +596,7 @@ final class WALShard implements AutoCloseable {
                     return token;
                 }
 
-                // ALWAYS 或超大批次：先排空暂存，再整批直写 + 单次 fsync
+                // ALWAYS 或超大批次：先排空暂存，再整批直写 + 单次 fsync（EVERY_SEC/NO 超大批次走 pwrite64 不阻塞 fdatasync）
                 drainAllPendingAndStageHoldingBothLocks(true);
                 ByteBuffer buf = acquireLargeBuffer(totalBytes);
                 buf.clear();
@@ -549,9 +610,12 @@ final class WALShard implements AutoCloseable {
                 buf.flip();
                 long token = inFlight.register(writer.currentSequence(), writer.currentSize());
                 try {
-                    writer.appendBuffer(buf);
+                    writer.appendBuffer(buf, false);
                     writer.rotateIfNeeded(config.maxSegmentBytes());
                     syncStageBaseFromWriterLocked();
+                    if (policy == WALConfig.FsyncPolicy.ALWAYS || policy == WALConfig.FsyncPolicy.NO) {
+                        latchedBgError = null;
+                    }
                     writeBatches.increment();
                     writeRecords.add(count);
                     logicalBytesWritten.add(totalBytes);
@@ -565,6 +629,7 @@ final class WALShard implements AutoCloseable {
             }
         } catch (IOException e) {
             ioErr = e;
+            latchedBgError = e;
         } finally {
             ioLock.unlock();
         }
@@ -638,7 +703,7 @@ final class WALShard implements AutoCloseable {
                             + ") actual=(" + actualSeq + "," + actualOff + ")");
                 }
             }
-            writer.appendBuffer(chunk.buffer);
+            writer.appendBuffer(chunk.buffer, false);
         }
         if (chunk.rotateAfter && writer.currentSequence() == chunk.expectedSeq) {
             writer.rotateIfNeeded(0L);
@@ -818,12 +883,45 @@ final class WALShard implements AutoCloseable {
         }
     }
 
-    /** 后台 EVERY_SEC 定时刷盘：仅在 L5a 落盘 fdatasync，不阻塞 L5b 切面捕获或新热写；磁盘错误在锁外限频上报。 */
+    /**
+     * 后台即时排空已摘离的 {@code pendingFlushes} 到 OS 页缓存（纯 {@code pwrite64}，不执行 {@code fdatasync}），
+     * 及时回收 {@code stageBuffer} 池并把异步落盘 I/O 故障（如 ENOSPC）立即锁存至 {@link #latchedBgError}。
+     */
+    void drainPendingAsyncQuietly() {
+        if (closed || !pendingCutFlushes) {
+            return;
+        }
+        IOException ioErr = null;
+        ioLock.lock();
+        try {
+            if (closed || !pendingCutFlushes) {
+                return;
+            }
+            drainPendingFlushesUnderIoLock();
+            if (writer.fsyncPolicy() == WALConfig.FsyncPolicy.NO) {
+                latchedBgError = null;
+            }
+        } catch (IOException e) {
+            ioErr = e;
+            latchedBgError = e;
+        } finally {
+            ioLock.unlock();
+        }
+        if (ioErr != null) {
+            recordWriteError("background async write", ioErr);
+        }
+    }
+
+    boolean hasLatchedBackgroundError() {
+        return latchedBgError != null;
+    }
+
+    /** 后台 EVERY_SEC 定时刷盘：仅在 L5a 落盘 fdatasync，不阻塞 L5b 切面捕获或新热写；故障锁存 Fail-Closed 并在恢复后自愈。 */
     void flushQuietly() {
         if (closed || writer.fsyncPolicy() != WALConfig.FsyncPolicy.EVERY_SEC) {
             return;
         }
-        if (!stagePending && !pendingCutFlushes && !writer.hasPendingWrites()) {
+        if (!stagePending && !pendingCutFlushes && !writer.hasPendingWrites() && latchedBgError == null) {
             return;
         }
         IOException ioErr = null;
@@ -840,14 +938,10 @@ final class WALShard implements AutoCloseable {
             }
             drainPendingFlushesUnderIoLock();
             writer.force();
-            shardLock.lock();
-            try {
-                lastInlineSyncCheckMillis = System.currentTimeMillis();
-            } finally {
-                shardLock.unlock();
-            }
+            latchedBgError = null;
         } catch (IOException e) {
             ioErr = e;
+            latchedBgError = e;
         } finally {
             ioLock.unlock();
         }
@@ -904,8 +998,10 @@ final class WALShard implements AutoCloseable {
             try {
                 drainPendingFlushesUnderIoLock();
                 writer.force();
+                latchedBgError = null;
             } catch (IOException e) {
                 ioErr = e;
+                latchedBgError = e;
             }
         } finally {
             ioLock.unlock();
@@ -929,8 +1025,12 @@ final class WALShard implements AutoCloseable {
                     drainAllPendingAndStageHoldingBothLocks(false);
                     writer.rotateIfNeeded(0);
                     syncStageBaseFromWriterLocked();
+                    if (writer.fsyncPolicy() == WALConfig.FsyncPolicy.NO) {
+                        latchedBgError = null;
+                    }
                 } catch (IOException e) {
                     ioErr = e;
+                    latchedBgError = e;
                 }
             } finally {
                 shardLock.unlock();

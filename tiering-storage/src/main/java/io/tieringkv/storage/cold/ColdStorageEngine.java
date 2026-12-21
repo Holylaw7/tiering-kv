@@ -1,7 +1,6 @@
 package io.tieringkv.storage.cold;
 
 import io.tieringkv.cache.block.BlockCache;
-import io.tieringkv.cache.block.CacheKey;
 import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.io.IOStatistics;
@@ -717,6 +716,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private volatile boolean inlineColdProbeEnabled = true;
     private final java.util.concurrent.atomic.AtomicLong inlineProbeLastTotal = new java.util.concurrent.atomic.AtomicLong();
     private volatile long inlineProbeLastHits;
+    /** Stage 3.5 / ADR-0406 P0：32 KiB 无锁二次命中看门器（低命中冷扫期放行 100% 二次命中热点块、旁路 ~90%+ 一次性随机扫块）。 */
+    private final ColdReadDoorkeeper coldReadDoorkeeper = new ColdReadDoorkeeper();
 
     private void maybeUpdateInlineProbePolicy() {
         if (blockCache == null) {
@@ -774,9 +775,11 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     continue;
                 }
                 int blockIdx = reader.locateBlockIndex(key);
-                CacheKey cacheKey = reader.cacheKeyAt(blockIdx);
+                long tableId = slot.meta.id();
+                long blockOffset = reader.blockOffsetAt(blockIdx);
                 Object cached = blockCache.tryQueryReadOnly(
-                        cacheKey,
+                        tableId,
+                        blockOffset,
                         key,
                         copier,
                         now,
@@ -1594,16 +1597,18 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
-    /** BlockCache 路径（B3 + v7.0.1 + Wave 10D 零分配读锁优化）：预建 CacheKey + 只读视图 + 静态方法引用。 */
+    /** BlockCache 路径（B3 + v7.0.1 + Wave 10D + Stage 3.5 原始双长整型零分配读锁优化）。 */
     private KeyValueEntry readEntryWithCache(SSTableMeta meta, SSTableReader reader, byte[] key) {
         try {
             if (!reader.mightContain(key)) {
                 return null;
             }
             int blockIdx = reader.locateBlockIndex(key);
-            CacheKey cacheKey = reader.cacheKeyAt(blockIdx);
+            long tableId = meta.id();
+            long blockOffset = reader.blockOffsetAt(blockIdx);
             KeyValueEntry cached = blockCache.queryReadOnly(
-                    cacheKey,
+                    tableId,
+                    blockOffset,
                     key,
                     Block::findEntryCached,
                     CACHE_MISS);
@@ -1616,15 +1621,15 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             if (ioStats != null) {
                 ioStats.recordCacheMiss();
             }
-            BlockIndex.IndexEntry blockEntry = reader.blockEntryAt(blockIdx);
+            int blockSize = reader.blockSizeAt(blockIdx);
             long t0 = System.nanoTime();
-            ByteBuffer raw = reader.readBlockBuffer(blockEntry);
+            ByteBuffer raw = reader.readBlockBuffer(blockOffset, blockSize);
             if (ioStats != null) {
                 ioStats.recordRead(System.nanoTime() - t0);
             }
             ByteBuffer prepared = Block.verifyAndDecompress(raw);
             KeyValueEntry found = Block.findEntry(prepared, key, false);
-            blockCache.put(cacheKey, prepared);
+            blockCache.put(tableId, blockOffset, prepared);
             return found;
         } catch (IOException e) {
             throw new ColdCorruptionException(
@@ -1641,7 +1646,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
-    /** BlockCache 冷读零拷贝直出路径（Wave 11C / ADR-0401）：与 {@link #readEntryWithCache} 保持 100% 一致指标与缓存准入。 */
+    /** BlockCache 冷读零拷贝直出路径（Wave 11C + Stage 3.5 P3 零 CacheKey/IndexEntry 分配）。 */
     private Object readLiveValueWithCache(
             SSTableMeta meta, SSTableReader reader, byte[] key, long nowMillis, ColdValueCopier<?> copier) {
         try {
@@ -1649,9 +1654,11 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 return null;
             }
             int blockIdx = reader.locateBlockIndex(key);
-            CacheKey cacheKey = reader.cacheKeyAt(blockIdx);
+            long tableId = meta.id();
+            long blockOffset = reader.blockOffsetAt(blockIdx);
             Object cached = blockCache.queryReadOnly(
-                    cacheKey,
+                    tableId,
+                    blockOffset,
                     key,
                     copier,
                     nowMillis,
@@ -1668,7 +1675,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 ioStats.recordCacheMiss();
             }
             maybeUpdateInlineProbePolicy();
-            return loadColdBlockAndFindLiveValue(reader, blockIdx, cacheKey, key, nowMillis, copier);
+            return loadColdBlockAndFindLiveValue(
+                    reader, tableId, blockOffset, reader.blockSizeAt(blockIdx), key, nowMillis, copier);
         } catch (IOException e) {
             throw new ColdCorruptionException(
                     "read " + meta.fileName() + " failed: " + e.getMessage());
@@ -1677,26 +1685,28 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
     private Object loadColdBlockAndFindLiveValue(
             SSTableReader reader,
-            int blockIdx,
-            CacheKey cacheKey,
+            long tableId,
+            long blockOffset,
+            int blockSize,
             byte[] key,
             long nowMillis,
             ColdValueCopier<?> copier) throws IOException {
-        BlockIndex.IndexEntry blockEntry = reader.blockEntryAt(blockIdx);
         long t0 = System.nanoTime();
-        ByteBuffer raw = reader.readBlockBuffer(blockEntry);
+        ByteBuffer raw = reader.readBlockBuffer(blockOffset, blockSize);
         if (ioStats != null) {
             ioStats.recordRead(System.nanoTime() - t0);
         }
-        // 扫描/均匀随机冷读保护（Stage 3）：当滑窗 BlockCache 命中率已低于 15% 且缓存非空时，
-        // 仅抽样准入 1/8 未命中块（按块哈希稳定采样，确保工作负载切回热 Zipf 时热点块迅速自愈恢复 100% 准入），
-        // 其余 7/8 直接单遍验签查值并绕过 BlockCache 写锁/8 KiB 堆外拷贝/驱逐抖动。
-        if (!inlineColdProbeEnabled && blockCache.usedBytes() > 0L && (cacheKey.hashCode() & 7) != 0) {
+        // Stage 3.5 / ADR-0406：低命中（< 15%）随机/扫描期启用 32 KiB 无锁二次命中看门器（TinyLFU Doorkeeper）：
+        // - 一次性冷扫/均匀随机未命中（首次出现）直接单遍验签查值并旁路 BlockCache 写锁/8 KiB 堆外拷贝/淘汰抖动；
+        // - 任何热点块在第 2 次访问时 100% 放行进入 S3-FIFO BlockCache（彻底消除旧版 hashCode & 7 == 0 永久封杀 87.5% 死锁）。
+        if (!inlineColdProbeEnabled
+                && blockCache.usedBytes() > 0L
+                && !coldReadDoorkeeper.seenBeforeOrRecord(tableId, blockOffset)) {
             return Block.findLiveValue(raw, key, copier, nowMillis, true);
         }
         ByteBuffer prepared = Block.verifyAndDecompress(raw);
         // 先写入 BlockCache 再执行 copier，确保缓存写入异常时绝不泄漏外部拷贝产出（如 RespEncodedBuf）
-        blockCache.put(cacheKey, prepared);
+        blockCache.put(tableId, blockOffset, prepared);
         return Block.findLiveValue(prepared, key, copier, nowMillis, false);
     }
 
@@ -2123,6 +2133,62 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     private record RetiredReader(long id, SSTableReader reader, Path path) {
+    }
+
+    /**
+     * 32 KiB（262,144 bit）无锁二次命中布隆看门器（Stage 3.5 / ADR-0406）：
+     * 仅在滑窗命中率 < 15% 时启用；首次冷未命中写 2 bit 并旁路 BlockCache 写锁，二次访问 100% 准入；
+     * 每累计 65,536 次新插入自动滑窗清零防位图饱和，零堆分配。
+     */
+    private static final class ColdReadDoorkeeper {
+        private static final int WORDS = 4096; // 4096 * 8 = 32 KiB = 262,144 bits
+        private static final int BIT_MASK = (WORDS << 6) - 1;
+        private static final int RESET_INSERT_THRESHOLD = 65_536;
+
+        private final java.util.concurrent.atomic.AtomicLongArray bits =
+                new java.util.concurrent.atomic.AtomicLongArray(WORDS);
+        private final java.util.concurrent.atomic.AtomicInteger inserts =
+                new java.util.concurrent.atomic.AtomicInteger();
+
+        boolean seenBeforeOrRecord(long tableId, long blockOffset) {
+            int h = io.tieringkv.cache.block.CacheKey.hash(tableId, blockOffset);
+            int b1 = h & BIT_MASK;
+            int b2 = ((h >>> 14) ^ (h * 0x9e3779b1)) & BIT_MASK;
+            int w1 = b1 >>> 6;
+            int w2 = b2 >>> 6;
+            long m1 = 1L << (b1 & 63);
+            long m2 = 1L << (b2 & 63);
+            long v1 = bits.get(w1);
+            long v2 = bits.get(w2);
+            if ((v1 & m1) != 0L && (v2 & m2) != 0L) {
+                return true;
+            }
+            if ((v1 & m1) == 0L) {
+                setBit(w1, m1, v1);
+            }
+            if ((v2 & m2) == 0L) {
+                setBit(w2, m2, v2);
+            }
+            if (inserts.incrementAndGet() >= RESET_INSERT_THRESHOLD
+                    && inserts.getAndSet(0) >= RESET_INSERT_THRESHOLD) {
+                for (int i = 0; i < WORDS; i++) {
+                    if (bits.get(i) != 0L) {
+                        bits.set(i, 0L);
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void setBit(int word, long mask, long observed) {
+            long cur = observed;
+            while ((cur & mask) == 0L) {
+                if (bits.compareAndSet(word, cur, cur | mask)) {
+                    return;
+                }
+                cur = bits.get(word);
+            }
+        }
     }
 
     /** 过滤 tombstone / 过期条目的迭代包装。 */

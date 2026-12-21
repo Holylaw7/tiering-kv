@@ -64,11 +64,19 @@ public final class AccessCounter {
 
     /** 记录访问并返回当前窗口估算计数（无锁、零堆分配）。 */
     public long record(byte[] key, long nowMillis, long windowMillis) {
+        return record(key, nowMillis, windowMillis, 1);
+    }
+
+    /**
+     * 按权重步长记录访问（Stage 3.5 / ADR-0406 P2）：配合 {@link HotKeyDetector} 高阈值 1/8 采样，
+     * 单遍哈希计算 {@code (h1, fp)}，零堆分配。
+     */
+    public long record(byte[] key, long nowMillis, long windowMillis, int weight) {
+        int step = Math.max(1, weight);
         long window = nowMillis / windowMillis;
         maybeAdvanceWindow(window);
         long h1 = hash1(key);
-        long h2 = hash2(key);
-        int fp = fingerprint(h2);
+        int fp = fingerprintSinglePass(key, h1);
         int maxCount = 0;
 
         for (int r = 0; r < rows; r++) {
@@ -78,17 +86,17 @@ public final class AccessCounter {
                 int curCnt = (int) cur;
                 int curFp = (int) (cur >>> 32);
                 if (curCnt == 0) {
-                    if (buckets.compareAndSet(slot, 0L, pack(fp, 1))) {
+                    if (buckets.compareAndSet(slot, 0L, pack(fp, step))) {
                         occupiedBuckets.incrementAndGet();
-                        if (1 > maxCount) {
-                            maxCount = 1;
+                        if (step > maxCount) {
+                            maxCount = step;
                         }
                         break;
                     }
                     continue;
                 }
                 if (curFp == fp) {
-                    int next = curCnt < Integer.MAX_VALUE ? curCnt + 1 : curCnt;
+                    int next = curCnt <= Integer.MAX_VALUE - step ? curCnt + step : Integer.MAX_VALUE;
                     if (buckets.compareAndSet(slot, cur, pack(fp, next))) {
                         if (next > maxCount) {
                             maxCount = next;
@@ -104,9 +112,9 @@ public final class AccessCounter {
                             && (ThreadLocalRandom.current().nextInt() & 0xFFFF) < threshold) {
                         int dec = curCnt - 1;
                         if (dec == 0) {
-                            if (buckets.compareAndSet(slot, cur, pack(fp, 1))) {
-                                if (1 > maxCount) {
-                                    maxCount = 1;
+                            if (buckets.compareAndSet(slot, cur, pack(fp, step))) {
+                                if (step > maxCount) {
+                                    maxCount = step;
                                 }
                                 break;
                             }
@@ -121,7 +129,7 @@ public final class AccessCounter {
                 break;
             }
         }
-        return maxCount == 0 ? 1L : maxCount;
+        return maxCount == 0 ? step : maxCount;
     }
 
     private void maybeAdvanceWindow(long window) {
@@ -152,7 +160,7 @@ public final class AccessCounter {
             return 0L;
         }
         long h1 = hash1(key);
-        int fp = fingerprint(hash2(key));
+        int fp = fingerprintSinglePass(key, h1);
         int maxCount = 0;
         for (int r = 0; r < rows; r++) {
             long cur = buckets.get(slotFor(r, h1));
@@ -170,7 +178,7 @@ public final class AccessCounter {
             return;
         }
         long h1 = hash1(key);
-        int fp = fingerprint(hash2(key));
+        int fp = fingerprintSinglePass(key, h1);
         for (int r = 0; r < rows; r++) {
             int slot = slotFor(r, h1);
             long cur = buckets.get(slot);
@@ -215,7 +223,8 @@ public final class AccessCounter {
         return (((long) fp) << 32) | (count & 0xFFFF_FFFFL);
     }
 
-    private static int fingerprint(long h2) {
+    private static int fingerprintSinglePass(byte[] key, long h1) {
+        long h2 = mix64(h1 ^ 0x9E3779B97F4A7C15L ^ ((long) key.length * 0xBF58476D1CE4E5B9L));
         int fp = (int) (h2 ^ (h2 >>> 32));
         return fp == 0 ? 1 : fp;
     }
@@ -227,14 +236,6 @@ public final class AccessCounter {
             h *= 0x100000001B3L;
         }
         return mix64(h ^ key.length);
-    }
-
-    private static long hash2(byte[] key) {
-        long h = 0x9E3779B97F4A7C15L ^ ((long) key.length * 0xBF58476D1CE4E5B9L);
-        for (int i = key.length - 1; i >= 0; i--) {
-            h = (h * 0x94D049BB133111EBL) ^ (key[i] & 0xFFL);
-        }
-        return mix64(h);
     }
 
     private static long mix64(long z) {

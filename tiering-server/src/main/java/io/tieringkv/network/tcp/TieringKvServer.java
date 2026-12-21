@@ -34,6 +34,8 @@ import java.util.function.Supplier;
  */
 public final class TieringKvServer implements AutoCloseable {
 
+    public static final String SYSPROP_NETTY_WORKER_THREADS = "tieringkv.netty.worker-threads";
+    public static final String ENV_NETTY_WORKER_THREADS = "TIERING_NETTY_WORKER_THREADS";
     private static final int DEFAULT_BACKLOG = 4096;
     private static final WriteBufferWaterMark DEFAULT_WATER_MARK =
             new WriteBufferWaterMark(64 * 1024, 512 * 1024);
@@ -82,7 +84,8 @@ public final class TieringKvServer implements AutoCloseable {
     }
 
     public void start() throws InterruptedException {
-        NettyTransportFactory.ServerTransport transport = NettyTransportFactory.openServerTransport(1, 0);
+        NettyTransportFactory.ServerTransport transport =
+                NettyTransportFactory.openServerTransport(1, resolveWorkerThreads());
         activeTransport = transport.resolution();
         bossGroup = transport.bossGroup();
         workerGroup = transport.workerGroup();
@@ -118,6 +121,33 @@ public final class TieringKvServer implements AutoCloseable {
             }
             throw ex;
         }
+    }
+
+    /**
+     * 计算 Netty Worker EventLoop 线程数（Stage 3.5 / ADR-0406 P2）：
+     * 默认 1:1 对齐 cgroup 可用核数（{@code availableProcessors()}），消除 2C 下 Netty 默认 2×核数（4 线程）
+     * 与分片工作线程争核导致的内核态切换税；支持通过 {@code -Dtieringkv.netty.worker-threads} 或环境变量显式覆盖。
+     */
+    static int resolveWorkerThreads() {
+        return resolveWorkerThreads(
+                System.getProperty(SYSPROP_NETTY_WORKER_THREADS),
+                System.getenv(ENV_NETTY_WORKER_THREADS),
+                Runtime.getRuntime().availableProcessors());
+    }
+
+    static int resolveWorkerThreads(String sysProp, String envVal, int availableProcessors) {
+        String raw = (sysProp != null && !sysProp.isBlank()) ? sysProp : envVal;
+        if (raw != null && !raw.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(raw.trim());
+                if (parsed > 0) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // 非法值安全回退至 availableProcessors()
+            }
+        }
+        return Math.max(1, availableProcessors);
     }
 
     private void applyIdleTimeoutToActiveChannels(int seconds) {
