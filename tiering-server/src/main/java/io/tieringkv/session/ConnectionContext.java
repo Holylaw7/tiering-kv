@@ -6,10 +6,13 @@ import io.tieringkv.pubsub.ConnectionSubscriber;
 import io.tieringkv.pubsub.PubSubBroker;
 import io.tieringkv.storage.types.ByteArrayKey;
 
-import java.util.HashMap;
-import java.util.Map;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 连接级上下文（ADR-0283/0287）：协议版本 + Pub/Sub 订阅 + 事务队列。
@@ -25,11 +28,15 @@ public final class ConnectionContext {
             ThreadLocal.withInitial(Holder::new);
     private static final PubSubBroker SHARED_BROKER =
             new PubSubBroker();
+    private static final AtomicLong NEXT_ID = new AtomicLong(1L);
 
+    private final long id = NEXT_ID.getAndIncrement();
     private volatile RespVersion version = RespVersion.RESP2;
     private volatile String authenticatedUser;
     private final ConnectionSubscriber subscriber =
             new ConnectionSubscriber();
+    private final Set<String> subscribedChannels = ConcurrentHashMap.newKeySet();
+    private final Set<String> subscribedPatterns = ConcurrentHashMap.newKeySet();
     private volatile boolean inMulti;
     private final List<RespCommand> txnQueue = new ArrayList<>();
     private final Map<ByteArrayKey, Long> watched = new HashMap<>();
@@ -69,6 +76,14 @@ public final class ConnectionContext {
 
     public static PubSubBroker sharedBroker() {
         return SHARED_BROKER;
+    }
+
+    public long id() {
+        return id;
+    }
+
+    public boolean isSubscribed() {
+        return !subscribedChannels.isEmpty() || !subscribedPatterns.isEmpty();
     }
 
     public RespVersion version() {
@@ -148,6 +163,8 @@ public final class ConnectionContext {
     /** 连接关闭清理：退订 + 清空事务 + 重置协议版本。 */
     public void cleanup() {
         SHARED_BROKER.unsubscribeAll(subscriber);
+        subscribedChannels.clear();
+        subscribedPatterns.clear();
         clearTxnQueue();
         unwatchAll();
         version = RespVersion.RESP2;
