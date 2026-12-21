@@ -538,6 +538,31 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         return compacting.get();
     }
 
+    /**
+     * 无锁异步投递全部活跃冷表页缓存清理任务（ADR-0407 Autopilot 高水位页缓存卸压入口）：
+     * 仅遍历 {@code volatile tableSlots} 并向去重单线程 {@link io.tieringkv.storage.io.ColdFadviseExecutor}
+     * 投递，全程不持 {@code rwLock}、不阻塞前台读写、严守 {@code ENOENT} 静默红线。
+     *
+     * @return 成功入队的文件数量（非 Linux / FFM 未激活返回 0）
+     */
+    public int adviseAllOpenTablesDontNeedAsync() {
+        TableSlot[] slots = this.tableSlots;
+        if (slots == null || slots.length == 0) {
+            return 0;
+        }
+        int enqueued = 0;
+        Path dir = config.directory();
+        for (TableSlot slot : slots) {
+            if (slot != null && slot.meta != null) {
+                if (io.tieringkv.storage.io.ColdFadviseExecutor.enqueueDontNeedFile(
+                        dir.resolve(slot.meta.fileName()), slot.meta.fileSize())) {
+                    enqueued++;
+                }
+            }
+        }
+        return enqueued;
+    }
+
     public ColdStorageEngine(Config config) throws IOException {
         this(config, null, null);
     }
