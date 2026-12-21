@@ -170,21 +170,21 @@ class InnovationACgroupDetectorAndPlannerTest {
         assertThat(p1g.blockCacheMaxBytes()).isEqualTo(64L * mib);
         assertThat(p1g.walShards()).isEqualTo(4);
         assertThat(p1g.workerShardCount()).isEqualTo(4);
-        assertThat(p1g.coldFadviseMode()).isEqualTo(ColdIoOptions.ColdFadviseMode.ALWAYS);
+        assertThat(p1g.coldFadviseMode()).isNull();
 
         // 2 GiB 容器（auto -Xmx942m）
         MemoryBudgetPlanner.BudgetPlan p2g = MemoryBudgetPlanner.plan(2048L * mib, 942L * mib);
         assertThat(p2g.memTableLimitBytes()).isBetween(256L * mib, 320L * mib);
         assertThat(p2g.blockCacheMaxBytes()).isBetween(128L * mib, 144L * mib);
         assertThat(p2g.walShards()).isEqualTo(8);
-        assertThat(p2g.coldFadviseMode()).isEqualTo(ColdIoOptions.ColdFadviseMode.ALWAYS);
+        assertThat(p2g.coldFadviseMode()).isNull();
 
         // 4 GiB 容器（-Xmx2048m）
         MemoryBudgetPlanner.BudgetPlan p4g = MemoryBudgetPlanner.plan(4096L * mib, 2048L * mib);
         assertThat(p4g.memTableLimitBytes()).isBetween(512L * mib, 716L * mib);
         assertThat(p4g.blockCacheMaxBytes()).isBetween(256L * mib, 320L * mib);
         assertThat(p4g.walShards()).isEqualTo(16);
-        assertThat(p4g.coldFadviseMode()).isEqualTo(ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+        assertThat(p4g.coldFadviseMode()).isNull();
 
         // 护栏验证：4 GiB 容器但手动传了极小 -Xmx128m -> MemTable 必须受 0.35 * 128m 夹紧防 OOM
         MemoryBudgetPlanner.BudgetPlan smallHeap = MemoryBudgetPlanner.plan(4096L * mib, 128L * mib);

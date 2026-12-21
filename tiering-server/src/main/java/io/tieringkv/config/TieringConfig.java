@@ -1172,7 +1172,7 @@ public record TieringConfig(
             if (!exp.migrationWorkers()) {
                 migrationWorkers = plan.migrationWorkers();
             }
-            if (!cliFadviseExplicit && !exp.coldFadvise()) {
+            if (!cliFadviseExplicit && !exp.coldFadvise() && plan.coldFadviseMode() != null) {
                 coldFadvise = plan.coldFadviseMode().configName();
             }
             if (!exp.coldPendingThresholdBytes()) {

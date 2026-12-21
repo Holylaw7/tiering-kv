@@ -29,17 +29,19 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
     public static final long DEFAULT_SAMPLE_INTERVAL_MILLIS = 1000L;
     public static final long DEFAULT_DOWNGRADE_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(2L);
     public static final long DEFAULT_RECOVERY_STEP_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    public static final long DEFAULT_HIGH_FLUSH_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    public static final long DEFAULT_FADVISE_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(5L);
 
-    static final double ELEVATED_ENTER_WS = 0.75;
-    static final double ELEVATED_ENTER_TOTAL = 0.88;
-    static final double ELEVATED_EXIT_WS = 0.68;
-    static final double ELEVATED_EXIT_TOTAL = 0.80;
+    static final double ELEVATED_ENTER_WS = 0.80;
+    static final double ELEVATED_ENTER_TOTAL = 0.94;
+    static final double ELEVATED_EXIT_WS = 0.72;
+    static final double ELEVATED_EXIT_TOTAL = 0.86;
 
-    static final double HIGH_ENTER_WS = 0.85;
-    static final double HIGH_EXIT_WS = 0.78;
+    static final double HIGH_ENTER_WS = 0.87;
+    static final double HIGH_EXIT_WS = 0.80;
 
-    static final double CRITICAL_ENTER_WS = 0.92;
-    static final double CRITICAL_EXIT_WS = 0.85;
+    static final double CRITICAL_ENTER_WS = 0.93;
+    static final double CRITICAL_EXIT_WS = 0.86;
 
     static final long FILE_CACHE_FADVISE_THRESHOLD_BYTES = 32L << 20;
     static final long HIGH_CACHE_FLOOR_BYTES = 4L << 20;
@@ -108,6 +110,8 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
     private PressureLevel currentLevel;
     private long lastTransitionNanos;
     private long lastRecoveryStepNanos;
+    private long lastHighFlushNanos;
+    private long lastFadviseNanos;
     private long currentBlockCacheTargetBytes;
     private boolean backpressureActive;
     private long flushTriggers;
@@ -318,26 +322,25 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
             case ELEVATED -> {
                 releaseBackpressureIfNeeded();
                 if (cg.fileBytes() >= FILE_CACHE_FADVISE_THRESHOLD_BYTES || totalRatio >= ELEVATED_ENTER_TOTAL) {
-                    triggerFadvise();
+                    maybeTriggerFadvise(now, false);
                 }
-                if (memUsed > 0L && memRatio >= 0.50) {
-                    triggerFlush();
-                }
-                // 仅当真实不可回收工作集超 ELEVATED 门限时收缩 BlockCache；纯页缓存膨胀只发 fadvise 不伤热缓存
+                // ELEVATED 阶段仅做无感卸压（限频异步 fadvise + BlockCache 75% 软收缩），不打断正常 MemTable 刷盘节拍防 1C 写放大风暴
                 if (wsRatio >= ELEVATED_ENTER_WS) {
                     shrinkBlockCache(scaledBudget(0.75, HIGH_CACHE_FLOOR_BYTES));
                 }
             }
             case HIGH -> {
                 releaseBackpressureIfNeeded();
-                triggerFadvise();
-                if (memUsed > 0L && memRatio >= 0.25) {
+                maybeTriggerFadvise(now, false);
+                if (memUsed > 0L && memRatio >= 0.50
+                        && (lastHighFlushNanos == 0L || (now - lastHighFlushNanos) >= DEFAULT_HIGH_FLUSH_COOLDOWN_NANOS)) {
+                    lastHighFlushNanos = now;
                     triggerFlush();
                 }
                 shrinkBlockCache(scaledBudget(0.50, HIGH_CACHE_FLOOR_BYTES));
             }
             case CRITICAL -> {
-                triggerFadvise();
+                maybeTriggerFadvise(now, true);
                 if (memUsed > 0L) {
                     triggerFlush();
                 }
@@ -392,7 +395,11 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
         flushTrigger.run();
     }
 
-    private void triggerFadvise() {
+    private void maybeTriggerFadvise(long now, boolean immediate) {
+        if (!immediate && lastFadviseNanos != 0L && (now - lastFadviseNanos) < DEFAULT_FADVISE_COOLDOWN_NANOS) {
+            return;
+        }
+        lastFadviseNanos = now;
         fadviseTriggers++;
         fadviseTrigger.run();
     }

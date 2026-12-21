@@ -89,7 +89,7 @@ class InnovationAConfigPrecedenceAndObservabilityTest {
         assertThat(yamlBeatsAuto.memory().maxBytes()).isEqualTo(200L * mib); // YAML 显式胜出
         assertThat(yamlBeatsAuto.wal().shardCount()).isEqualTo(8);            // YAML 显式胜出
         assertThat(yamlBeatsAuto.cache().blockCacheMaxBytes()).isEqualTo(64L * mib); // Autopilot 1Gi 自动配额生效
-        assertThat(yamlBeatsAuto.storage().coldFadvise()).isEqualTo("always");       // Autopilot 生效
+        assertThat(yamlBeatsAuto.storage().coldFadvise()).isEqualTo("write_scan");   // >= 1Gi 保留 Profile 默认 fadvise 交由运行期 Autopilot 按需触发
 
         // 4) ENV > YAML 显式，-D > ENV，CLI --memory-limit-mb > -D
         Map<String, String> env = Map.of(
@@ -137,7 +137,7 @@ class InnovationAConfigPrecedenceAndObservabilityTest {
 
         MemoryManager mm = new MemoryManager(64L * mib, -1L);
         AtomicReference<CgroupMemorySnapshot> probe = new AtomicReference<>(
-                cgroupLimit(512L * mib, 400L * mib, 40L * mib)); // ~78% -> ELEVATED
+                cgroupLimit(512L * mib, 420L * mib, 40L * mib)); // ~82% -> ELEVATED
 
         try (CgroupMemoryAutopilot autopilot = new CgroupMemoryAutopilot(
                 MemoryAutopilotMode.AUTO, probe.get(), probe::get,
@@ -160,7 +160,7 @@ class InnovationAConfigPrecedenceAndObservabilityTest {
                     .contains("block_cache_fragmentation_ratio:0.0977\r\n")
                     .contains("cgroup_version:v2\r\n")
                     .contains("cgroup_memory_limit_bytes:" + (512L * mib) + "\r\n")
-                    .contains("cgroup_memory_working_set_bytes:" + (400L * mib) + "\r\n")
+                    .contains("cgroup_memory_working_set_bytes:" + (420L * mib) + "\r\n")
                     .contains("memory_autopilot_mode:auto\r\n")
                     .contains("memory_autopilot_active:1\r\n")
                     .contains("memory_autopilot_level:elevated\r\n")
@@ -188,7 +188,7 @@ class InnovationAConfigPrecedenceAndObservabilityTest {
                         .contains("tieringkv_block_cache_effective_max_bytes " + (12L * mib) + "\n")
                         .contains("tieringkv_block_cache_fragmentation_ratio 0.098\n")
                         .contains("tieringkv_cgroup_memory_limit_bytes " + (512L * mib) + "\n")
-                        .contains("tieringkv_cgroup_memory_working_set_bytes " + (400L * mib) + "\n")
+                        .contains("tieringkv_cgroup_memory_working_set_bytes " + (420L * mib) + "\n")
                         .contains("tieringkv_cgroup_oom_events_total 1\n")
                         .contains("tieringkv_memory_autopilot_active 1\n")
                         .contains("tieringkv_memory_autopilot_level 1\n")

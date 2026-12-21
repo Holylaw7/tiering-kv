@@ -88,29 +88,30 @@ public final class MemoryBudgetPlanner {
             walMaxSeg = 8L * MIB;
             workerShards = 4;
             migrationWorkers = 1;
-            coldPending = 1L * MIB;
+            coldPending = 2L * MIB;
             fadviseMode = ColdIoOptions.ColdFadviseMode.ALWAYS;
         } else if (containerLimitBytes <= ONE_HALF_GIB) {
             walShards = 4;
             walMaxSeg = 16L * MIB;
             workerShards = 4;
             migrationWorkers = 2;
-            coldPending = 2L * MIB;
-            fadviseMode = ColdIoOptions.ColdFadviseMode.ALWAYS;
+            coldPending = 4L * MIB;
+            // >= 1 GiB 保留 Profile 默认（compact=ALWAYS / standard=WRITE_SCAN），由运行期 Autopilot 在 total>=88% 按需异步 fadvise
+            fadviseMode = null;
         } else if (containerLimitBytes <= TWO_HALF_GIB) {
             walShards = 8;
             walMaxSeg = 32L * MIB;
             workerShards = 8;
             migrationWorkers = 2;
             coldPending = 4L * MIB;
-            fadviseMode = ColdIoOptions.ColdFadviseMode.ALWAYS;
+            fadviseMode = null;
         } else {
             walShards = 16;
             walMaxSeg = 64L * MIB;
             workerShards = 16;
             migrationWorkers = 2;
             coldPending = 4L * MIB;
-            fadviseMode = ColdIoOptions.ColdFadviseMode.WRITE_SCAN;
+            fadviseMode = null;
         }
 
         return new BudgetPlan(

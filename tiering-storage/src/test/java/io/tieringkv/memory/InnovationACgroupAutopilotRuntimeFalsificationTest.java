@@ -83,31 +83,38 @@ class InnovationACgroupAutopilotRuntimeFalsificationTest {
             assertThat(autopilot.isActive()).isTrue();
             assertThat(autopilot.snapshot().level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.NORMAL);
 
-            // 1) 纯页缓存膨胀（total=0.90, workingSet=0.45, file=200M）：只触发 fadvise，绝不误杀 BlockCache！
-            probe.set(snapOf(0.45, 0.90, 200L << 20));
+            // 1) 纯页缓存膨胀（total=0.95, workingSet=0.45, file=200M）：只触发 fadvise，绝不误杀 BlockCache！
+            probe.set(snapOf(0.45, 0.95, 200L << 20));
             CgroupMemoryAutopilot.Snapshot s1 = autopilot.evaluateOnce();
             assertThat(s1.level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.ELEVATED);
             assertThat(fadvises.get()).isEqualTo(1);
             assertThat(cache.effectiveMaxBytes()).isEqualTo(baseCache); // 零误杀！
             assertThat(s1.cacheShrinks()).isZero();
 
-            // 2) 仍在滞回带内（total=0.84 >= 0.80）即使过了冷却期也不回落 NORMAL
+            // 2) 仍在滞回带内（total=0.90 >= 0.86）即使过了冷却期也不回落 NORMAL
             fakeNanos.addAndGet(cooldown * 2);
-            probe.set(snapOf(0.45, 0.84, 100L << 20));
+            probe.set(snapOf(0.45, 0.90, 100L << 20));
             assertThat(autopilot.evaluateOnce().level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.ELEVATED);
 
-            // 3) 真实工作集升至 0.76 -> ELEVATED 收缩 BlockCache 至 75% (12 MiB) + 触发 Flush + trimIdle
-            probe.set(snapOf(0.76, 0.78, 10L << 20));
+            // 3) 真实工作集升至 0.81 -> ELEVATED 收缩 BlockCache 至 75% (12 MiB) + trimIdle（不扰动 MemTable 刷盘节拍）
+            probe.set(snapOf(0.81, 0.82, 10L << 20));
             CgroupMemoryAutopilot.Snapshot s2 = autopilot.evaluateOnce();
             assertThat(s2.level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.ELEVATED);
             assertThat(cache.effectiveMaxBytes()).isEqualTo(12L << 20);
             assertThat(cache.usedBytes()).isLessThanOrEqualTo(12L << 20);
             assertThat(pool.pooledBytes()).isZero();
-            assertThat(flushes.get()).isPositive();
+            assertThat(flushes.get()).isZero();
             assertThat(s2.cacheShrinks()).isEqualTo(1L);
 
-            // 4) 突刺至 0.93 -> 零冷却即时跳至 CRITICAL：收缩至 25% (4 MiB) + 激活写背压
-            probe.set(snapOf(0.93, 0.95, 20L << 20));
+            // 3b) 升至 HIGH (0.88) -> 收缩至 50% (8 MiB) + 触发限频提前 Flush
+            probe.set(snapOf(0.88, 0.89, 10L << 20));
+            CgroupMemoryAutopilot.Snapshot s2b = autopilot.evaluateOnce();
+            assertThat(s2b.level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.HIGH);
+            assertThat(cache.effectiveMaxBytes()).isEqualTo(8L << 20);
+            assertThat(flushes.get()).isEqualTo(1);
+
+            // 4) 突刺至 0.94 -> 零冷却即时跳至 CRITICAL：收缩至 25% (4 MiB) + 激活写背压
+            probe.set(snapOf(0.94, 0.95, 20L << 20));
             CgroupMemoryAutopilot.Snapshot s3 = autopilot.evaluateOnce();
             assertThat(s3.level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.CRITICAL);
             assertThat(cache.effectiveMaxBytes()).isEqualTo(4L << 20);
@@ -128,8 +135,8 @@ class InnovationACgroupAutopilotRuntimeFalsificationTest {
             Thread.sleep(50L);
             assertThat(writer.isAlive()).isTrue();
 
-            // 压力降至 0.80 但冷却期未过 -> 保持 CRITICAL 防抖
-            probe.set(snapOf(0.80, 0.82, 10L << 20));
+            // 压力降至 0.82 但冷却期未过 -> 保持 CRITICAL 防抖
+            probe.set(snapOf(0.82, 0.84, 10L << 20));
             fakeNanos.addAndGet(cooldown / 2);
             assertThat(autopilot.evaluateOnce().level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.CRITICAL);
 
