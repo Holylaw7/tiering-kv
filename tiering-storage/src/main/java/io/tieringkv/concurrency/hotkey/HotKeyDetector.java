@@ -19,9 +19,14 @@ public final class HotKeyDetector {
     private static final long HIGH_FREQ_SAMPLE_THRESHOLD = 512L;
     private static final int SAMPLE_STEP = 32;
     private static final int SAMPLE_MASK = SAMPLE_STEP - 1;
+    /** Stage 3.5 / ADR-0406 P2：仅在生产高阈值（>= 512，如默认 1000）对非热键启用 1/8 采样，低阈值单测保持 1/1 精确计数。 */
+    private static final long NON_HOT_SAMPLE_POLICY_THRESHOLD = 512L;
+    private static final int NON_HOT_SAMPLE_STEP = 8;
 
     private final AccessCounter counter = new AccessCounter();
     private final HotKeyPolicy policy;
+    private final int nonHotSampleStep;
+    private final int nonHotSampleMask;
     private final ConcurrentHashMap<HotKeyBytes, HotSlot> hotKeys = new ConcurrentHashMap<>();
     private final Object admissionLock = new Object();
     /** 满容时当前热键集最低观测频次（无锁快速拒绝门限，防非热温键争抢 admissionLock）。 */
@@ -29,6 +34,8 @@ public final class HotKeyDetector {
 
     public HotKeyDetector(HotKeyPolicy policy) {
         this.policy = policy;
+        this.nonHotSampleStep = policy.hotThreshold() >= NON_HOT_SAMPLE_POLICY_THRESHOLD ? NON_HOT_SAMPLE_STEP : 1;
+        this.nonHotSampleMask = this.nonHotSampleStep - 1;
     }
 
     /** 记录访问并返回是否热点。 */
@@ -57,7 +64,10 @@ public final class HotKeyDetector {
                 return true;
             }
         }
-        long count = counter.record(key, nowMillis, policy.windowMillis());
+        if (nonHotSampleStep > 1 && (ThreadLocalRandom.current().nextInt() & nonHotSampleMask) != 0) {
+            return false;
+        }
+        long count = counter.record(key, nowMillis, policy.windowMillis(), nonHotSampleStep);
         if (count >= policy.hotThreshold()) {
             // 无锁快速拒绝：满容且未超过当前最冷热键频次时直接返回，零锁竞争
             if (hotKeys.size() >= policy.maxHotKeys() && count <= minHotCount) {
