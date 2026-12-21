@@ -3,6 +3,7 @@ package io.tieringkv.storage.cold;
 import io.tieringkv.cache.block.CacheKey;
 import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.cold.filter.KeyFilter;
+import io.tieringkv.storage.io.ColdFadviseExecutor;
 import io.tieringkv.storage.io.PosixFadviseNative;
 import io.tieringkv.storage.memory.KeyValueEntry;
 
@@ -22,9 +23,10 @@ public class SSTableReader implements AutoCloseable {
 
     /** 随机 pread 模式下累计读取达到该字节数即触发全文件 DONTNEED，将单表 OS 页缓存锁死在 <= 4 MiB。 */
     private static final long ADVISE_READ_THRESHOLD_BYTES = 4L << 20;
-    /** 平台工作线程（command-shard / compaction）复用的 pread 暂存缓冲上限（64 KiB），虚拟线程跳过以防膨胀。 */
+    /** 平台工作线程（command-shard / compaction）复用的 pread 堆外直读暂存缓冲上限（64 KiB），虚拟线程跳过以防膨胀。 */
     private static final int READ_SCRATCH_MAX_BYTES = 64 * 1024;
-    private static final ThreadLocal<byte[]> READ_SCRATCH = new ThreadLocal<>();
+    /** 独立于 BlockCache MemoryPool 的平台线程独占 DirectByteBuffer（零堆↔堆外二次拷贝，守住 Wave10C 池追踪契约）。 */
+    private static final ThreadLocal<ByteBuffer> READ_DIRECT_SCRATCH = new ThreadLocal<>();
 
     private final Path path;
     private final SSTableMeta meta;
@@ -157,7 +159,7 @@ public class SSTableReader implements AutoCloseable {
                 && bytesReadSinceAdvise.addAndGet(blockEntry.size()) >= ADVISE_READ_THRESHOLD_BYTES) {
             long drained = bytesReadSinceAdvise.getAndSet(0L);
             if (drained >= ADVISE_READ_THRESHOLD_BYTES) {
-                PosixFadviseNative.adviseDontNeedFile(path, meta.fileSize());
+                ColdFadviseExecutor.enqueueDontNeedFile(path, meta.fileSize());
             }
         }
         return buf;
@@ -206,20 +208,21 @@ public class SSTableReader implements AutoCloseable {
     }
 
     private static ByteBuffer readFullyToBuffer(FileChannel channel, long position, int length) throws IOException {
-        final byte[] backing;
+        final ByteBuffer buffer;
         if (!Thread.currentThread().isVirtual() && length <= READ_SCRATCH_MAX_BYTES) {
-            byte[] cached = READ_SCRATCH.get();
-            if (cached == null || cached.length < length) {
+            ByteBuffer cached = READ_DIRECT_SCRATCH.get();
+            if (cached == null || cached.capacity() < length) {
                 int cap = Math.min(READ_SCRATCH_MAX_BYTES,
                         Math.max(8192, Integer.highestOneBit(Math.max(1, length - 1)) << 1));
-                cached = new byte[Math.max(length, cap)];
-                READ_SCRATCH.set(cached);
+                cached = ByteBuffer.allocateDirect(Math.max(length, cap));
+                READ_DIRECT_SCRATCH.set(cached);
             }
-            backing = cached;
+            cached.clear();
+            cached.limit(length);
+            buffer = cached;
         } else {
-            backing = new byte[length];
+            buffer = ByteBuffer.allocate(length);
         }
-        ByteBuffer buffer = ByteBuffer.wrap(backing, 0, length);
         int read = 0;
         while (read < length) {
             int n = channel.read(buffer, position + read);

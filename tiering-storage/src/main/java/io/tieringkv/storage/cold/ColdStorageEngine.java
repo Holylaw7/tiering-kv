@@ -1688,12 +1688,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         if (ioStats != null) {
             ioStats.recordRead(System.nanoTime() - t0);
         }
-        // 扫描/均匀随机冷读保护（Stage 3）：当滑窗 BlockCache 命中率已低于 15% 且缓存非空时，
-        // 仅抽样准入 1/8 未命中块（按块哈希稳定采样，确保工作负载切回热 Zipf 时热点块迅速自愈恢复 100% 准入），
-        // 其余 7/8 直接单遍验签查值并绕过 BlockCache 写锁/8 KiB 堆外拷贝/驱逐抖动。
-        if (!inlineColdProbeEnabled && blockCache.usedBytes() > 0L && (cacheKey.hashCode() & 7) != 0) {
-            return Block.findLiveValue(raw, key, copier, nowMillis, true);
-        }
+        // Stage 3.5 / ADR-0406：移除静态 hashCode & 7 == 0 封杀（根治 12.5% < 15% 热点冷启动永不自愈死锁），
+        // 统一交由 S3-FIFO Small(10%)/Main(90%)/Ghost 字节有界抗扫描队列自然隔离一次性冷扫并快速回填热块。
         ByteBuffer prepared = Block.verifyAndDecompress(raw);
         // 先写入 BlockCache 再执行 copier，确保缓存写入异常时绝不泄漏外部拷贝产出（如 RespEncodedBuf）
         blockCache.put(cacheKey, prepared);
