@@ -1,5 +1,6 @@
 package io.tieringkv.cache.block;
 
+import io.tieringkv.memory.DirectBufferPool;
 import io.tieringkv.memory.MemoryPool;
 
 import java.lang.invoke.MethodHandles;
@@ -11,6 +12,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -42,14 +44,20 @@ public final class BlockCache {
         this.policy = policy;
         this.memoryPool = memoryPool;
         int totalCapacity = Math.max(0, policy.capacity());
+        long totalMaxBytes = Math.max(0L, policy.maxBytes());
         int shardCount = computeShardCount(totalCapacity);
         this.shards = new S3FifoShard[shardCount];
         this.shardMask = shardCount - 1;
         int base = shardCount == 0 ? 0 : totalCapacity / shardCount;
         int remainder = shardCount == 0 ? 0 : totalCapacity % shardCount;
+        long bytesBase = (shardCount == 0 || totalMaxBytes == 0L) ? 0L : totalMaxBytes / shardCount;
+        long bytesRem = (shardCount == 0 || totalMaxBytes == 0L) ? 0L : totalMaxBytes % shardCount;
         for (int i = 0; i < shardCount; i++) {
             int cap = base + (i < remainder ? 1 : 0);
-            this.shards[i] = new S3FifoShard(cap, memoryPool, statistics);
+            long shardMaxBytes = totalMaxBytes == 0L
+                    ? 0L
+                    : Math.max(4096L, bytesBase + (i < bytesRem ? 1L : 0L));
+            this.shards[i] = new S3FifoShard(cap, shardMaxBytes, memoryPool, statistics);
         }
     }
 
@@ -147,6 +155,20 @@ public final class BlockCache {
         return shards.length;
     }
 
+    /** 当前已缓存块占用的堆外池字节总数（O(shards) 无锁读取，精确对齐 DirectBufferPool 桶容量）。 */
+    public long usedBytes() {
+        long total = 0L;
+        for (S3FifoShard shard : shards) {
+            total += shard.usedBytes();
+        }
+        return total;
+    }
+
+    /** 配置的最大字节上限（0 表示仅按条目数限容）。 */
+    public long maxBytes() {
+        return policy.maxBytes();
+    }
+
     public CacheStatistics statistics() {
         return statistics;
     }
@@ -178,25 +200,31 @@ public final class BlockCache {
         private final int stripeMask;
 
         private final int capacity;
+        private final long maxBytes;
         private final int smallCapacity;
         private final int mainCapacity;
         private final int ghostCapacity;
         private final MemoryPool memoryPool;
         private final CacheStatistics statistics;
+        private long usedBytes;
+        private final AtomicLong usedBytesGauge = new AtomicLong();
 
         private final Map<CacheKey, Node> index;
         private final ArrayDeque<Node> smallQueue;
         private final ArrayDeque<Node> mainQueue;
         private final LinkedHashSet<CacheKey> ghostSet;
 
-        S3FifoShard(int capacity, MemoryPool memoryPool, CacheStatistics statistics) {
-            int stripeCount = capacity >= 32 ? DEFAULT_READ_STRIPES : SMALL_READ_STRIPES;
+        S3FifoShard(int capacity, long maxBytes, MemoryPool memoryPool, CacheStatistics statistics) {
+            int maxStripes = capacity >= 32 ? DEFAULT_READ_STRIPES : SMALL_READ_STRIPES;
+            int cpuStripes = nextPowerOfTwo(Math.max(1, Runtime.getRuntime().availableProcessors()));
+            int stripeCount = Math.min(maxStripes, cpuStripes);
             this.readStripes = new PaddedStampedLock[stripeCount];
             for (int i = 0; i < stripeCount; i++) {
                 this.readStripes[i] = new PaddedStampedLock();
             }
             this.stripeMask = stripeCount - 1;
             this.capacity = capacity;
+            this.maxBytes = Math.max(0L, maxBytes);
             this.smallCapacity = capacity <= 0 ? 0 : Math.max(1, capacity / 10);
             this.mainCapacity = Math.max(0, capacity - this.smallCapacity);
             this.ghostCapacity = Math.max(1, this.mainCapacity);
@@ -208,7 +236,15 @@ public final class BlockCache {
             this.ghostSet = new LinkedHashSet<>(Math.max(8, this.ghostCapacity + 2));
         }
 
+        private static int nextPowerOfTwo(int v) {
+            int highest = Integer.highestOneBit(Math.max(1, v));
+            return highest == v ? v : highest << 1;
+        }
+
         private int readStripeIndex() {
+            if (stripeMask == 0) {
+                return 0;
+            }
             long tid = Thread.currentThread().threadId();
             return (int) ((tid ^ (tid >>> 4)) & stripeMask);
         }
@@ -315,37 +351,62 @@ public final class BlockCache {
         }
 
         void put(CacheKey key, ByteBuffer data) {
+            int dataLen = data.remaining();
+            int entryBytes = DirectBufferPool.alignedSize(dataLen);
+            // 防巨型单块洗池护栏：超整分片字节配额的超大块直接跳过缓存，不驱逐热块
+            if (maxBytes > 0L && entryBytes > maxBytes) {
+                return;
+            }
+            if (readStripes.length == 1) {
+                long stamp = readStripes[0].lock.writeLock();
+                try {
+                    putLocked(key, data, dataLen, entryBytes);
+                } finally {
+                    readStripes[0].lock.unlockWrite(stamp);
+                }
+                return;
+            }
             long[] stamps = lockAllWriteStripes();
             try {
-                if (capacity <= 0 || index.containsKey(key)) {
-                    return;
-                }
-                while (index.size() >= capacity) {
-                    if (!evictOne()) {
-                        break;
-                    }
-                }
-                ByteBuffer copy = memoryPool.allocateRaw(data.remaining());
-                boolean installed = false;
-                try {
-                    copy.put(data.duplicate());
-                    copy.flip();
-                    Node node = new Node(key, copy);
-                    if (mainCapacity > 0 && ghostSet.remove(key)) {
-                        // Ghost 再准入：二次出现的冷块直接进入 Main 队列
-                        mainQueue.addLast(node);
-                    } else {
-                        smallQueue.addLast(node);
-                    }
-                    index.put(key, node);
-                    installed = true;
-                } finally {
-                    if (!installed) {
-                        memoryPool.release(copy);
-                    }
-                }
+                putLocked(key, data, dataLen, entryBytes);
             } finally {
                 unlockAllWriteStripes(stamps);
+            }
+        }
+
+        private void putLocked(CacheKey key, ByteBuffer data, int dataLen, int entryBytes) {
+            if (capacity <= 0 || index.containsKey(key)) {
+                return;
+            }
+            while (index.size() >= capacity
+                    || (maxBytes > 0L && usedBytes + entryBytes > maxBytes)) {
+                if (!evictOne()) {
+                    break;
+                }
+            }
+            if (maxBytes > 0L && usedBytes + entryBytes > maxBytes) {
+                return;
+            }
+            ByteBuffer copy = memoryPool.allocateRaw(dataLen);
+            boolean installed = false;
+            try {
+                copy.put(data.duplicate());
+                copy.flip();
+                Node node = new Node(key, copy);
+                if (mainCapacity > 0 && ghostSet.remove(key)) {
+                    // Ghost 再准入：二次出现的冷块直接进入 Main 队列
+                    mainQueue.addLast(node);
+                } else {
+                    smallQueue.addLast(node);
+                }
+                index.put(key, node);
+                usedBytes += copy.capacity();
+                usedBytesGauge.set(usedBytes);
+                installed = true;
+            } finally {
+                if (!installed) {
+                    memoryPool.release(copy);
+                }
             }
         }
 
@@ -416,6 +477,8 @@ public final class BlockCache {
         private void evictNode(Node node, boolean recordGhost) {
             node.removed = true;
             index.remove(node.key);
+            usedBytes = Math.max(0L, usedBytes - node.buffer.capacity());
+            usedBytesGauge.set(usedBytes);
             memoryPool.release(node.buffer);
             statistics.eviction();
             if (recordGhost && mainCapacity > 0) {
@@ -439,12 +502,14 @@ public final class BlockCache {
                     if (entry.getKey().tableId() == tableId) {
                         Node node = entry.getValue();
                         node.removed = true;
+                        usedBytes = Math.max(0L, usedBytes - node.buffer.capacity());
                         memoryPool.release(node.buffer);
                         it.remove();
                         anyRemoved = true;
                     }
                 }
                 if (anyRemoved) {
+                    usedBytesGauge.set(usedBytes);
                     smallQueue.removeIf(n -> n.removed);
                     mainQueue.removeIf(n -> n.removed);
                 }
@@ -465,9 +530,15 @@ public final class BlockCache {
                 smallQueue.clear();
                 mainQueue.clear();
                 ghostSet.clear();
+                usedBytes = 0L;
+                usedBytesGauge.set(0L);
             } finally {
                 unlockAllWriteStripes(stamps);
             }
+        }
+
+        long usedBytes() {
+            return usedBytesGauge.get();
         }
 
         int size() {

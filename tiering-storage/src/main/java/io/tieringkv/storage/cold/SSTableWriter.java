@@ -3,6 +3,7 @@ package io.tieringkv.storage.cold;
 import io.tieringkv.storage.cold.filter.BlockedBloomFilter;
 import io.tieringkv.storage.cold.filter.BloomFilter;
 import io.tieringkv.storage.cold.filter.KeyFilter;
+import io.tieringkv.storage.io.PosixFadviseNative;
 import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.wal.ChecksumValidator;
 
@@ -34,14 +35,17 @@ public final class SSTableWriter implements AutoCloseable {
     private final OutputStream out;
     private final int blockTargetBytes;
     private final SstableFormatOptions formatOptions;
+    private final ColdIoOptions.ColdFadviseMode fadviseMode;
     private final List<BlockIndex.IndexEntry> index = new ArrayList<>();
     private final List<KeyValueEntry> blockBuffer = new ArrayList<>();
     private final KeyFilter bloom;
     private final int[] lz4HashTable;
+    private final byte[] lz4CompressedScratch;
     private int blockBytes;
     private byte[] lastBlockKey;
     private long offset;
     private long entryCount;
+    private long tombstoneCount;
     private byte[] firstKey;
     private byte[] lastKey;
     private boolean finished;
@@ -73,6 +77,19 @@ public final class SSTableWriter implements AutoCloseable {
             int blockTargetBytes,
             SstableFormatOptions formatOptions,
             CompactionRateLimiter rateLimiter) throws IOException {
+        this(directory, id, expectedInsertions, bitsPerKey, blockTargetBytes,
+                formatOptions, rateLimiter, ColdIoOptions.ColdFadviseMode.OFF);
+    }
+
+    public SSTableWriter(
+            Path directory,
+            long id,
+            int expectedInsertions,
+            double bitsPerKey,
+            int blockTargetBytes,
+            SstableFormatOptions formatOptions,
+            CompactionRateLimiter rateLimiter,
+            ColdIoOptions.ColdFadviseMode fadviseMode) throws IOException {
         this.id = id;
         this.path = directory.resolve(String.format("%08d.sst", id));
         this.rawOut = new FileOutputStream(path.toFile());
@@ -83,12 +100,16 @@ public final class SSTableWriter implements AutoCloseable {
         this.out = new BufferedOutputStream(sink, 64 * 1024);
         this.blockTargetBytes = blockTargetBytes;
         this.formatOptions = formatOptions == null ? SstableFormatOptions.resolveDefault() : formatOptions;
+        this.fadviseMode = fadviseMode == null ? ColdIoOptions.ColdFadviseMode.OFF : fadviseMode;
         this.bloom = this.formatOptions.bloomFormat() == KeyFilter.FORMAT_BLOCKED_BLOOM_V2
                 ? new BlockedBloomFilter(expectedInsertions, bitsPerKey)
                 : new BloomFilter(expectedInsertions, bitsPerKey);
         this.lz4HashTable = this.formatOptions.blockFormat() == SstableFormatOptions.BLOCK_FORMAT_V2
                 && this.formatOptions.compression() == SstableFormatOptions.COMPRESSION_LZ4
                 ? Lz4BlockCodec.newHashTable()
+                : null;
+        this.lz4CompressedScratch = this.lz4HashTable != null
+                ? new byte[Math.max(8192, blockTargetBytes + 1024)]
                 : null;
     }
 
@@ -104,6 +125,14 @@ public final class SSTableWriter implements AutoCloseable {
         }
         bloom.put(entry.key());
         entryCount++;
+        if (entry.deleted()) {
+            tombstoneCount++;
+        }
+    }
+
+    /** 本表已写入的墓碑条目总数（供 Stage 3 墓碑占比 Compaction 零格式变更精确追踪）。 */
+    public long tombstoneCount() {
+        return tombstoneCount;
     }
 
     private void writeEntryV1(KeyValueEntry entry) throws IOException {
@@ -174,6 +203,10 @@ public final class SSTableWriter implements AutoCloseable {
         rawOut.getChannel().force(true);
         out.close();
         finished = true;
+        // Stage 3 / ADR-0405：force(true) 后全部页已变干净，立即提示 Linux 驱逐新写 SSTable 的 OS 页缓存
+        if (fadviseMode != ColdIoOptions.ColdFadviseMode.OFF) {
+            PosixFadviseNative.adviseDontNeedFile(path, offset);
+        }
         return new SSTableMeta(
                 id,
                 path.getFileName().toString(),
@@ -187,7 +220,9 @@ public final class SSTableWriter implements AutoCloseable {
     public void close() throws IOException {
         if (!finished) {
             try {
-                out.close();
+                // ADR-0405（根治 Wave11D 中断抖动 #1）：取消/异常路径严禁经 out.close() 触发 BufferedOutputStream.flush()
+                // 向 ThrottledOutputStream 再写残余字节；直接关闭底层 rawOut 后立即删除半成品 .sst
+                rawOut.close();
             } finally {
                 Files.deleteIfExists(path); // 未完成文件不落库
             }
@@ -200,7 +235,7 @@ public final class SSTableWriter implements AutoCloseable {
         }
         byte[] data = formatOptions.blockFormat() == SstableFormatOptions.BLOCK_FORMAT_V2
                 ? Block.encodeV2(blockBuffer, formatOptions.compression(),
-                        formatOptions.restartInterval(), lz4HashTable)
+                        formatOptions.restartInterval(), lz4HashTable, lz4CompressedScratch)
                 : Block.encode(blockBuffer);
         out.write(data);
         index.add(new BlockIndex.IndexEntry(blockBuffer.get(0).key(), offset, data.length));

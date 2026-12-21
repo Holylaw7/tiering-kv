@@ -3,6 +3,7 @@ package io.tieringkv;
 import io.tieringkv.command.CommandEngine;
 import io.tieringkv.command.CommandRegistry;
 import io.tieringkv.command.RuntimeConfigBridge;
+import io.tieringkv.config.RuntimeProfile;
 import io.tieringkv.config.TieringConfig;
 import io.tieringkv.cache.block.BlockCache;
 import io.tieringkv.cache.block.CachePolicy;
@@ -45,9 +46,12 @@ import io.tieringkv.storage.archive.LocalFilesystemArchiveStore;
 import io.tieringkv.storage.archive.S3ArchiveStore;
 import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.archive.WalArchiver;
+import io.tieringkv.storage.cold.AdaptiveCompactionRateLimiter;
+import io.tieringkv.storage.cold.ColdIoOptions;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.cold.CompactionRateLimitOptions;
 import io.tieringkv.storage.io.IOStatistics;
+import io.tieringkv.storage.io.PosixFadviseNative;
 import io.tieringkv.storage.tiering.TieringController;
 import io.tieringkv.storage.tiering.TieringReadStorageEngine;
 import io.tieringkv.storage.tiering.TieringStorageEngine;
@@ -60,10 +64,14 @@ import io.tieringkv.storage.wal.WALStorageEngine;
 import io.tieringkv.vector.collection.VectorCollectionRegistry;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 import io.tieringkv.storage.memory.MemoryManager;
 import io.tieringkv.storage.memory.MemTable;
 import org.slf4j.Logger;
@@ -71,6 +79,9 @@ import org.slf4j.LoggerFactory;
 
 /** Tiering-KV 入口：默认监听 0.0.0.0:6379。 */
 public final class Main {
+
+    public static final String SYSPROP_VECTOR_REHYDRATE_COLD = "tieringkv.vector.rehydrate-cold";
+    public static final String ENV_VECTOR_REHYDRATE_COLD = "TIERING_VECTOR_REHYDRATE_COLD";
 
     private static final Logger log = LoggerFactory.getLogger(Main.class);
 
@@ -90,13 +101,15 @@ public final class Main {
             throw new IllegalArgumentException("unsupported --mode: " + mode
                     + " (expected standalone | cluster-node | gateway)");
         }
-        // v6.5.1 P0-12：显式指定 --config 时必须 Fail-Closed；未指定时仅在默认路径不存在时回退 defaults()
+        // v6.5.1 P0-12 + Stage 3 ADR-0405：先解析运行态 Profile（CLI > -D > ENV > standard），再按 YAML 显式项压过 Profile 装配
+        RuntimeProfile profile = RuntimeProfile.resolve(
+                cli.get("profile"), System::getProperty, System::getenv);
         String explicitConfig = cli.get("config");
         TieringConfig config = explicitConfig != null
-                ? TieringConfig.load(Path.of(explicitConfig))
-                : TieringConfig.loadOptional(Path.of("config/application.yaml"));
+                ? TieringConfig.load(Path.of(explicitConfig), profile)
+                : TieringConfig.loadOptional(Path.of("config/application.yaml"), profile);
         config.validate();
-        log.info("effective configuration: {}", config.describe());
+        log.info("effective configuration (profile={}): {}", profile.configName(), config.describe());
         TieringConfig.Server srv = config.server();
         ServerConfig.TlsConfig tlsConfig = srv.tls() != null && srv.tls().enabled()
                 ? new ServerConfig.TlsConfig(
@@ -133,19 +146,71 @@ public final class Main {
                 walManager.shardCount(), walManager.activeIoBackend(), walManager.preallocateEnabled(),
                 stats.recordsScanned(), stats.recordsApplied(), stats.segmentsReplayed());
         MemoryPool memoryPool = new MemoryPool();
-        BlockCache blockCache = new BlockCache(
-                new CachePolicy(config.cache().blockCacheCapacity()), memoryPool);
+        long blockCacheMaxBytes = resolveBlockCacheMaxBytes(
+                cli.get("block-cache-mb"), config.cache().blockCacheMaxBytes());
+        CachePolicy cachePolicy = buildBlockCachePolicy(
+                config.cache().blockCacheCapacity(),
+                blockCacheMaxBytes,
+                cli.containsKey("block-cache-mb"));
+        BlockCache blockCache = new BlockCache(cachePolicy, memoryPool);
         IOStatistics ioStats = new IOStatistics();
+        ColdIoOptions.ColdIoMode coldIoMode = ColdIoOptions.resolveIoMode(
+                cli.get("cold-io-mode"),
+                config.storage().coldIoMode(),
+                profile.coldIoMode(),
+                System::getProperty,
+                System::getenv);
+        ColdIoOptions.ColdFadviseMode coldFadviseMode = ColdIoOptions.resolveFadviseMode(
+                cli.get("cold-fadvise"),
+                config.storage().coldFadvise(),
+                profile.coldFadviseMode(),
+                System::getProperty,
+                System::getenv);
+        int compactionThreshold = resolveCompactionThreshold(
+                cli.get("compaction-threshold"), config.storage().compactionThreshold());
         double compactionRateLimitMbps = CompactionRateLimitOptions.resolveMbps(
                 cli.get("compaction-rate-limit-mbps"),
                 config.storage().compactionRateLimitMbps(),
                 System::getProperty,
                 System::getenv);
-        ColdStorageEngine cold = new ColdStorageEngine(
-                ColdStorageEngine.Config.defaults(Path.of(config.storage().coldDir()))
-                        .withFormatOptions(config.storage().sstableFormatOptions())
-                        .withCompactionRateLimitMbps(compactionRateLimitMbps),
-                blockCache, ioStats, true);
+        CompactionRateLimitOptions.CompactionRateMode compactionRateMode =
+                CompactionRateLimitOptions.resolveMode(
+                        cli.get("compaction-rate-mode"),
+                        config.storage().compactionRateMode(),
+                        profile.compactionRateMode(),
+                        compactionRateLimitMbps,
+                        System::getProperty,
+                        System::getenv);
+        Path coldDir = Path.of(config.storage().coldDir());
+        AdaptiveCompactionRateLimiter.Policy effectiveAdaptivePolicy =
+                resolveAdaptiveCompactionPolicy(profile, Runtime.getRuntime().availableProcessors());
+        ColdStorageEngine.Config coldCfg = ColdStorageEngine.Config.defaults(coldDir)
+                .withFormatOptions(config.storage().sstableFormatOptions())
+                .withPendingThresholdBytes(config.storage().coldPendingThresholdBytes())
+                .withCompactionThreshold(compactionThreshold)
+                .withCompactionRateLimitMbps(compactionRateLimitMbps)
+                .withCompactionRateMode(compactionRateMode)
+                .withAdaptiveRatePolicy(effectiveAdaptivePolicy)
+                .withColdIoMode(coldIoMode)
+                .withColdFadviseMode(coldFadviseMode)
+                .withTombstoneCompaction(
+                        config.storage().tombstoneCompactionRatio(),
+                        config.storage().tombstoneCompactionMinCount());
+        ColdStorageEngine cold = new ColdStorageEngine(coldCfg, blockCache, ioStats);
+        log.info("Cold storage initialized: ioMode={} fadvise={} (ffmActive={}, reason={}) "
+                        + "blockCacheCap={} blockCacheMaxBytes={} compactionThreshold={} "
+                        + "compactionRateMode={} rateLimitMbps={} tables={} openReaders={}",
+                cold.activeColdIoMode().configName(),
+                cold.coldFadviseMode().configName(),
+                PosixFadviseNative.isActive(),
+                PosixFadviseNative.fallbackReason(),
+                cachePolicy.capacity(),
+                cachePolicy.maxBytes(),
+                compactionThreshold,
+                cold.compactionRateMode().configName(),
+                cold.compactionRateLimitMbps(),
+                cold.tablesSnapshot().size(),
+                cold.openReaderCount());
         boolean coldReconciled = cold.reconcileClearEpoch(walManager.committedClearEpoch());
         walManager.advanceEpochFloor(cold.clearEpoch());
         if (coldReconciled) {
@@ -196,8 +261,9 @@ public final class Main {
         StorageEngine storage = new TrackingStorageEngine(
                 new HotKeyStorageEngine(walStorage, hotKeyCache),
                 evictionManager);
-        int shards = Math.min(config.workers().shardCount(),
-                Math.max(1, Runtime.getRuntime().availableProcessors()));
+        int shards = resolveShardCount(
+                config.workers().shardCount(),
+                Runtime.getRuntime().availableProcessors());
         KeyShardExecutor executor = new KeyShardExecutor(shards, "command-shard", config.wal().batchMaxEntries());
         MetricsRegistry metrics = new MetricsRegistry();
         // M3-B1 + Wave 3C K1 + v6.5.1 P0-02：向量索引冷启动加载 default（优先 default.vidx，回退 default.tvif）
@@ -216,11 +282,17 @@ public final class Main {
                 cli.get("cold-zero-copy"), config.storage().coldZeroCopy(),
                 System::getProperty, System::getenv);
         StorageEngine tieredStorage = new TieringReadStorageEngine(storage, cold, coldZeroCopy);
+        Path coldVectorMarker = VectorIndexSyncStorageEngine.coldVectorMarkerPath(coldDir);
         VectorIndexSyncStorageEngine syncStorage = new VectorIndexSyncStorageEngine(
-                tieredStorage, vectorStore, observability.vector());
-        int rehydrated = syncStorage.rehydrateFromStorage();
+                tieredStorage, vectorStore, observability.vector(), coldVectorMarker);
+        String vectorRehydrateMode = resolveVectorRehydrateColdMode(
+                cli.get("vector-rehydrate-cold"), System::getProperty, System::getenv);
+        int rehydrated = rehydrateVectorsOnStartup(
+                vectorRehydrateMode, syncStorage, storage, vectorStore,
+                vectorCheckpointFile, vectorDir, coldVectorMarker);
         if (rehydrated > 0) {
-            log.info("Vector index rehydrated: entries={} total={}", rehydrated, vectorStore.size());
+            log.info("Vector index rehydrated: entries={} total={} mode={}",
+                    rehydrated, vectorStore.size(), vectorRehydrateMode);
         }
         // v6.5.1 P0-11：将背压装饰器置于外侧，确保 BackPressureController.awaitWritable() 永在 L3(keyLock) 之前执行
         StorageEngine commandStorage = new TieringStorageEngine(syncStorage, tiering);
@@ -273,7 +345,8 @@ public final class Main {
                 metrics, memoryManager, commandStorage::size,
                 config.server().port(), ServerVersion.current(),
                 tiering.metrics(), blockCache.statistics()::snapshot,
-                null, snapshotCoordinator, walManager, walArchiver); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
+                null, snapshotCoordinator, walManager, walArchiver,
+                blockCache, cold); // F3：INFO 不触发刷新、不等待刷新，只读最近一次快照
         Map<String, Supplier<String>> infoSections =
                 new HashMap<>(observability.infoSections());
         infoSections.putAll(serverInfo.sections());
@@ -321,7 +394,9 @@ public final class Main {
                     observability,
                     slowLog,
                     walManager,
-                    memoryPool);
+                    memoryPool,
+                    blockCache,
+                    cold);
             managementHttp.start();
             log.info("Tiering-KV management HTTP listening on {} (/healthz, /readyz, /metrics)",
                     managementHttp.boundPort());
@@ -455,16 +530,182 @@ public final class Main {
         return scheduler;
     }
 
-    private static Map<String, String> parseArgs(String[] args) {
+    /**
+     * 解析 CLI 参数（Stage 3 / ADR-0405）：同时支持 {@code --key=value} 与 {@code --key value} 双形态，
+     * 对孤立无值参数或空键/空值执行严格 Fail-Closed 校验。
+     */
+    static Map<String, String> parseArgs(String[] args) {
         Map<String, String> options = new HashMap<>();
         if (args == null) {
             return options;
         }
-        for (int i = 0; i + 1 < args.length; i += 2) {
-            if (args[i].startsWith("--")) {
-                options.put(args[i].substring(2), args[i + 1]);
+        int i = 0;
+        while (i < args.length) {
+            String arg = args[i];
+            if (arg == null || !arg.startsWith("--")) {
+                throw new IllegalArgumentException("unexpected CLI argument (expected --key=value or --key value): " + arg);
+            }
+            String body = arg.substring(2);
+            if (body.isEmpty()) {
+                throw new IllegalArgumentException("empty CLI option '--'");
+            }
+            int eq = body.indexOf('=');
+            if (eq >= 0) {
+                String key = body.substring(0, eq).trim();
+                String val = body.substring(eq + 1);
+                if (key.isEmpty() || val.isEmpty()) {
+                    throw new IllegalArgumentException("invalid CLI option (empty key or value): " + arg);
+                }
+                options.put(key, val);
+                i++;
+            } else {
+                if (i + 1 >= args.length || args[i + 1] == null || args[i + 1].startsWith("--")) {
+                    throw new IllegalArgumentException("missing value for CLI option: " + arg);
+                }
+                options.put(body.trim(), args[i + 1]);
+                i += 2;
             }
         }
         return options;
+    }
+
+    static long resolveBlockCacheMaxBytes(String cliBlockCacheMb, long configuredMaxBytes) {
+        if (cliBlockCacheMb == null || cliBlockCacheMb.isBlank()) {
+            return configuredMaxBytes;
+        }
+        long mb;
+        try {
+            mb = Long.parseLong(cliBlockCacheMb.trim());
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("invalid --block-cache-mb: " + cliBlockCacheMb, ex);
+        }
+        if (mb < 0L || mb > (Long.MAX_VALUE >> 20)) {
+            throw new IllegalArgumentException("--block-cache-mb must be >= 0, got: " + cliBlockCacheMb);
+        }
+        return mb << 20;
+    }
+
+    static CachePolicy buildBlockCachePolicy(
+            int configuredCapacity,
+            long maxBytes,
+            boolean explicitCliByteBudget) {
+        if (maxBytes <= 0L) {
+            return CachePolicy.of(configuredCapacity, 0L);
+        }
+        if (explicitCliByteBudget) {
+            int expandedCap = Math.max(configuredCapacity, CachePolicy.ofBytes(maxBytes).capacity());
+            return CachePolicy.of(expandedCap, maxBytes);
+        }
+        // 同时严守 YAML cache.block-size 条目上限与 block-cache-max-bytes 字节上限（取更严格者）
+        return new CachePolicy(configuredCapacity, maxBytes);
+    }
+
+    /**
+     * 计算命令分片执行器线程数（Stage 3 / ADR-0405）：
+     * 在 1C/2C 环境下保留最小冷盘与 WAL 分片并发下限 {@code min(configured, 4)}，
+     * 避免 1C 下单分片把冷读 pread 与 HDD fsync=ALWAYS 写入全部串行成 QD=1；同时严格不突破 YAML/Profile 配置上限。
+     */
+    static int resolveShardCount(int configuredShards, int availableProcessors) {
+        int configured = Math.max(1, configuredShards);
+        int cpus = Math.max(1, availableProcessors);
+        int minIoConcurrency = Math.min(configured, 4);
+        return Math.min(configured, Math.max(minIoConcurrency, cpus));
+    }
+
+    static AdaptiveCompactionRateLimiter.Policy resolveAdaptiveCompactionPolicy(
+            RuntimeProfile profile, int availableProcessors) {
+        AdaptiveCompactionRateLimiter.Policy base = profile.adaptiveRatePolicy();
+        if (Math.max(1, availableProcessors) <= 1) {
+            // 1C 容器：前台空闲读时允许最高 64 MB/s 快速消化 L0 积压减少表数；前台冷读活跃时 200ms 内退让至 2 MB/s
+            double maxMbps = Math.min(base.maxMbps(), 64.0);
+            double baseMbps = Math.min(maxMbps, Math.max(base.baseMbps(), 16.0));
+            double minMbps = Math.min(base.minMbps(), 2.0);
+            long adjustMs = Math.min(base.adjustIntervalMillis(), 200L);
+            return new AdaptiveCompactionRateLimiter.Policy(
+                    base.lowWatermark(), base.highWatermark(), base.criticalWatermark(),
+                    minMbps, baseMbps, maxMbps,
+                    base.walFsyncBrakeMs(), adjustMs);
+        }
+        return base;
+    }
+
+    static int resolveCompactionThreshold(String cliValue, int configuredValue) {
+        if (cliValue == null || cliValue.isBlank()) {
+            return configuredValue;
+        }
+        final int parsed;
+        try {
+            parsed = Integer.parseInt(cliValue.trim());
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("invalid --compaction-threshold: " + cliValue, ex);
+        }
+        if (parsed < TieringConfig.MIN_COMPACTION_THRESHOLD
+                || parsed > TieringConfig.MAX_COMPACTION_THRESHOLD) {
+            throw new IllegalArgumentException(
+                    "--compaction-threshold must be in [" + TieringConfig.MIN_COMPACTION_THRESHOLD
+                            + ", " + TieringConfig.MAX_COMPACTION_THRESHOLD + "], got: " + parsed);
+        }
+        return parsed;
+    }
+
+    static String resolveVectorRehydrateColdMode(
+            String cliOverride,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        String raw = cliOverride;
+        if ((raw == null || raw.isBlank()) && propLookup != null) {
+            raw = propLookup.apply(SYSPROP_VECTOR_REHYDRATE_COLD);
+        }
+        if ((raw == null || raw.isBlank()) && envLookup != null) {
+            raw = envLookup.apply(ENV_VECTOR_REHYDRATE_COLD);
+        }
+        if (raw == null || raw.isBlank()) {
+            return "auto";
+        }
+        String norm = raw.trim().toLowerCase(Locale.ROOT);
+        return switch (norm) {
+            case "auto", "always", "never" -> norm;
+            default -> throw new IllegalArgumentException(
+                    "invalid --vector-rehydrate-cold: " + raw + " (expected auto | always | never)");
+        };
+    }
+
+    static int rehydrateVectorsOnStartup(
+            String mode,
+            VectorIndexSyncStorageEngine syncStorage,
+            StorageEngine hotStorage,
+            VectorIndexStore vectorStore,
+            Path vectorCheckpointFile,
+            Path vectorDir,
+            Path coldVectorMarker) {
+        if ("never".equals(mode)) {
+            return 0;
+        }
+        if ("always".equals(mode)) {
+            return syncStorage.rehydrateFromStorage();
+        }
+        boolean coldHint = VectorIndexSyncStorageEngine.hasColdVectorMarker(coldVectorMarker)
+                || (vectorStore != null && vectorStore.size() > 0)
+                || (vectorCheckpointFile != null && Files.exists(vectorCheckpointFile))
+                || hasAnyTvifFile(vectorDir);
+        if (coldHint) {
+            return syncStorage.rehydrateFromStorage();
+        }
+        int hotRehydrated = syncStorage.rehydrateFromHotOnly(hotStorage);
+        if (hotRehydrated > 0) {
+            return syncStorage.rehydrateFromStorage();
+        }
+        return 0;
+    }
+
+    private static boolean hasAnyTvifFile(Path vectorDir) {
+        if (vectorDir == null || !Files.isDirectory(vectorDir)) {
+            return false;
+        }
+        try (Stream<Path> s = Files.list(vectorDir)) {
+            return s.anyMatch(p -> p.getFileName().toString().endsWith(".tvif"));
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 }

@@ -1,11 +1,15 @@
 package io.tieringkv.observability;
 
+import io.tieringkv.cache.block.BlockCache;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.network.tcp.NettyTransportFactory;
 import io.tieringkv.storage.archive.SnapshotArchiver;
 import io.tieringkv.storage.archive.WalArchiver;
+import io.tieringkv.storage.cold.ColdIoOptions;
+import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.io.PosixFadviseNative;
 import io.tieringkv.storage.memory.MemoryManager;
 import io.tieringkv.storage.tiering.StorageMetrics;
 import io.tieringkv.storage.wal.WALManager;
@@ -41,6 +45,8 @@ public final class ServerInfoProvider {
     private final PhysicalSnapshotCoordinator snapshotCoordinator;
     private final WALManager walManager;
     private final WalArchiver walArchiver;
+    private final BlockCache blockCache;
+    private final ColdStorageEngine coldStorage;
 
     public ServerInfoProvider(MetricsRegistry metrics,
                               MemoryManager memory,
@@ -106,6 +112,24 @@ public final class ServerInfoProvider {
                               PhysicalSnapshotCoordinator snapshotCoordinator,
                               WALManager walManager,
                               WalArchiver walArchiver) {
+        this(metrics, memory, keyCount, port, version, storageMetrics, cacheStats,
+                refreshGauges, snapshotCoordinator, walManager, walArchiver, null, null);
+    }
+
+    /** Stage 3 / ADR-0405 完整构造：补充冷盘 I/O 模式、FFM fadvise、有界 BlockCache 与自适应限速指标。 */
+    public ServerInfoProvider(MetricsRegistry metrics,
+                              MemoryManager memory,
+                              Supplier<Long> keyCount,
+                              int port,
+                              String version,
+                              StorageMetrics storageMetrics,
+                              Supplier<CacheStatistics.Snapshot> cacheStats,
+                              Runnable refreshGauges,
+                              PhysicalSnapshotCoordinator snapshotCoordinator,
+                              WALManager walManager,
+                              WalArchiver walArchiver,
+                              BlockCache blockCache,
+                              ColdStorageEngine coldStorage) {
         if (metrics == null) {
             throw new IllegalArgumentException("metrics required");
         }
@@ -123,6 +147,8 @@ public final class ServerInfoProvider {
         this.snapshotCoordinator = snapshotCoordinator;
         this.walManager = walManager;
         this.walArchiver = walArchiver;
+        this.blockCache = blockCache;
+        this.coldStorage = coldStorage;
     }
 
     /** 单个 section 的提供者（INFO &lt;section&gt; 使用）。 */
@@ -256,43 +282,63 @@ public final class ServerInfoProvider {
         long total = hot + cold;
         double coldShare = total == 0 ? 0 : cold / (double) total;
         long flushTotal = effective.flushCount();
-        return "# Tiering\r\n"
-                + "tiering_memtable_used_bytes:" + hot + "\r\n"
-                + "tiering_memtable_max_bytes:" + effective.memoryMaxBytes() + "\r\n"
-                + "tiering_memtable_entries:" + effective.memoryEntryCount() + "\r\n"
-                + "tiering_cold_sstable_count:" + effective.coldSstableCount() + "\r\n"
-                + "tiering_cold_disk_usage_bytes:" + cold + "\r\n"
-                + "tiering_cold_share:" + String.format(Locale.ROOT, "%.4f", coldShare) + "\r\n"
-                + "tiering_hot_keys:" + effective.memoryEntryCount() + "\r\n"
-                + "tiering_cold_entries:" + effective.coldEntryCount() + "\r\n"
-                + "tiering_cold_pending_entries:" + effective.coldPendingEntries() + "\r\n"
-                + "tiering_cold_pending_bytes:" + effective.coldPendingBytes() + "\r\n"
-                + "tiering_hot_key_share:" + String.format(Locale.ROOT, "%.4f", hotKeyShare(effective)) + "\r\n"
-                + "tiering_flush_count:" + flushTotal + "\r\n"
-                + "tiering_flush_bytes:" + effective.flushBytes() + "\r\n"
-                + "tiering_migration_pending:" + effective.migrationPending() + "\r\n"
-                + "tiering_migration_success:" + effective.migrationSuccess() + "\r\n"
-                + "tiering_migration_failed:" + effective.migrationFailed() + "\r\n"
-                + "tiering_block_cache_hits:" + cache.hits() + "\r\n"
-                + "tiering_block_cache_misses:" + cache.misses() + "\r\n"
-                + "tiering_block_cache_evictions:" + cache.evictions() + "\r\n"
-                + "tiering_compaction_count:" + effective.compactionCount() + "\r\n"
-                + "tiering_compaction_input_bytes:" + effective.compactionInputBytes() + "\r\n"
-                + "tiering_compaction_output_bytes:" + effective.compactionOutputBytes() + "\r\n"
-                + "tiering_compaction_latency_ms:"
-                + String.format(Locale.ROOT, "%.3f", effective.compactionCount() == 0 ? 0
-                        : effective.compactionLatencyNanos() / (double) effective.compactionCount() / 1_000_000.0)
-                + "\r\n"
-                + "tiering_compaction_throttled_ms_total:"
-                + String.format(Locale.ROOT, "%.3f", effective.compactionThrottledNanos() / 1_000_000.0)
-                + "\r\n"
-                + "tiering_compaction_rate_limit_mbps:"
-                + String.format(Locale.ROOT, "%.2f", effective.compactionRateLimitMbps())
-                + "\r\n"
-                + "tiering_flush_in_progress:" + effective.flushInProgress() + "\r\n"
-                + "tiering_compaction_in_progress:" + effective.compactionInProgress() + "\r\n"
-                + "tiering_block_cache_hit_rate:"
-                + String.format(Locale.ROOT, "%.4f", cache.hitRate()) + "\r\n";
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("# Tiering\r\n")
+                .append("tiering_memtable_used_bytes:").append(hot).append("\r\n")
+                .append("tiering_memtable_max_bytes:").append(effective.memoryMaxBytes()).append("\r\n")
+                .append("tiering_memtable_entries:").append(effective.memoryEntryCount()).append("\r\n")
+                .append("tiering_cold_sstable_count:").append(effective.coldSstableCount()).append("\r\n")
+                .append("tiering_cold_disk_usage_bytes:").append(cold).append("\r\n")
+                .append("tiering_cold_share:").append(String.format(Locale.ROOT, "%.4f", coldShare)).append("\r\n")
+                .append("tiering_hot_keys:").append(effective.memoryEntryCount()).append("\r\n")
+                .append("tiering_cold_entries:").append(effective.coldEntryCount()).append("\r\n")
+                .append("tiering_cold_pending_entries:").append(effective.coldPendingEntries()).append("\r\n")
+                .append("tiering_cold_pending_bytes:").append(effective.coldPendingBytes()).append("\r\n")
+                .append("tiering_hot_key_share:").append(String.format(Locale.ROOT, "%.4f", hotKeyShare(effective))).append("\r\n")
+                .append("tiering_flush_count:").append(flushTotal).append("\r\n")
+                .append("tiering_flush_bytes:").append(effective.flushBytes()).append("\r\n")
+                .append("tiering_migration_pending:").append(effective.migrationPending()).append("\r\n")
+                .append("tiering_migration_success:").append(effective.migrationSuccess()).append("\r\n")
+                .append("tiering_migration_failed:").append(effective.migrationFailed()).append("\r\n")
+                .append("tiering_block_cache_hits:").append(cache.hits()).append("\r\n")
+                .append("tiering_block_cache_misses:").append(cache.misses()).append("\r\n")
+                .append("tiering_block_cache_evictions:").append(cache.evictions()).append("\r\n")
+                .append("tiering_compaction_count:").append(effective.compactionCount()).append("\r\n")
+                .append("tiering_compaction_input_bytes:").append(effective.compactionInputBytes()).append("\r\n")
+                .append("tiering_compaction_output_bytes:").append(effective.compactionOutputBytes()).append("\r\n")
+                .append("tiering_compaction_latency_ms:")
+                .append(String.format(Locale.ROOT, "%.3f", effective.compactionCount() == 0 ? 0
+                        : effective.compactionLatencyNanos() / (double) effective.compactionCount() / 1_000_000.0))
+                .append("\r\n")
+                .append("tiering_compaction_throttled_ms_total:")
+                .append(String.format(Locale.ROOT, "%.3f", effective.compactionThrottledNanos() / 1_000_000.0))
+                .append("\r\n")
+                .append("tiering_compaction_rate_limit_mbps:")
+                .append(String.format(Locale.ROOT, "%.2f", effective.compactionRateLimitMbps()))
+                .append("\r\n")
+                .append("tiering_compaction_adaptive_brakes:")
+                .append(effective.compactionAdaptiveBrakes())
+                .append("\r\n")
+                .append("tiering_flush_in_progress:").append(effective.flushInProgress()).append("\r\n")
+                .append("tiering_compaction_in_progress:").append(effective.compactionInProgress()).append("\r\n")
+                .append("tiering_block_cache_hit_rate:")
+                .append(String.format(Locale.ROOT, "%.4f", cache.hitRate())).append("\r\n");
+        if (blockCache != null) {
+            sb.append("tiering_block_cache_used_bytes:").append(blockCache.usedBytes()).append("\r\n")
+                    .append("tiering_block_cache_max_bytes:").append(blockCache.maxBytes()).append("\r\n");
+        }
+        if (coldStorage != null) {
+            boolean fadviseActive = PosixFadviseNative.isActive()
+                    && coldStorage.coldFadviseMode() != ColdIoOptions.ColdFadviseMode.OFF;
+            sb.append("tiering_cold_io_mode:").append(coldStorage.activeColdIoMode().configName()).append("\r\n")
+                    .append("tiering_cold_fadvise_mode:").append(coldStorage.coldFadviseMode().configName()).append("\r\n")
+                    .append("tiering_cold_fadvise_active:").append(fadviseActive ? 1 : 0).append("\r\n")
+                    .append("tiering_cold_fadvise_calls:").append(PosixFadviseNative.adviseCallsTotal()).append("\r\n")
+                    .append("tiering_cold_fadvise_bytes:").append(PosixFadviseNative.adviseBytesTotal()).append("\r\n")
+                    .append("tiering_cold_fadvise_errors:").append(PosixFadviseNative.adviseErrorsTotal()).append("\r\n")
+                    .append("tiering_compaction_rate_mode:").append(coldStorage.compactionRateMode().configName()).append("\r\n");
+        }
+        return sb.toString();
     }
 
     /** 热层键占（热 + 冷表条目）的比例，用于前端键分布条。 */
@@ -359,6 +405,9 @@ public final class ServerInfoProvider {
                     .append("wal_fsync_count:").append(walManager.totalFsyncCount()).append("\r\n")
                     .append("wal_fsync_max_ms:")
                     .append(String.format(Locale.ROOT, "%.3f", walManager.maxFsyncNanos() / 1_000_000.0))
+                    .append("\r\n")
+                    .append("wal_fsync_p99_ms:")
+                    .append(String.format(Locale.ROOT, "%.3f", walManager.recentFsyncP99Nanos() / 1_000_000.0))
                     .append("\r\n");
         }
         if (walArchiver != null) {

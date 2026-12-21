@@ -128,6 +128,17 @@ existing file in `docs/adr/`) with these mandatory sections:
      `jepsen-e2e`, `block-device-chaos`, `helm-cluster-pitr-kind-e2e`,
      `spotbugs-high`, `kernel-coverage-gate`).
 
+## Post-Gate Cloud Mine-Sweeping (L2/L3 Waves Only, Optional for Docs/Minor Fixes)
+
+After `cloud-gate.sh` passes and before reporting ready-to-merge, run **2–3 short adversarial/boundary probes** on the cloud hosts (via `.env.cloud-test.local`) targeting the *blind spots of the newly written code*—never repeating checks already covered by `cloud-gate.sh`:
+
+- **Scope & Budget**: Max 3 probes, `<= 3 min` each (`<= 10 min` total), isolated under `/tmp/tiering-exp-*` with strict `trap` cleanup (`leftover_procs=0, leftover_dirs=0, leftover_mounts=0`).
+- **Examples of High-Value Probes**: Crash (`kill -9`) mid-compaction or mid-lazy-startup, concurrent hot/cold RMW + eviction + compaction races, extreme payload/tombstone/cgroup boundary pressure, JFR / `smaps_rollup` / `iostat` anomaly checks.
+- **Outcome Loop**:
+  - If a real bug or performance cliff is exposed: convert it into a permanent `Red -> Green` unit/falsification test, fix it cleanly, and re-verify gates.
+  - If all probes hold: include a concise summary (probe hypothesis + raw cloud metrics + pass/fail) in the final handoff report.
+- **Hard Guardrails**: Never commit IPs/SSH aliases/keys/scratch scripts; keep working tree spotless before reporting.
+
 ## Output Format
 
 Present:

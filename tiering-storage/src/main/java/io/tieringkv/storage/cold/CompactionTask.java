@@ -1,8 +1,10 @@
 package io.tieringkv.storage.cold;
 
+import io.tieringkv.storage.io.PosixFadviseNative;
 import io.tieringkv.storage.memory.KeyValueEntry;
 
 import java.io.IOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
@@ -18,6 +20,7 @@ public final class CompactionTask {
     private final boolean dropTombstones;
     private final CompactionRateLimiter rateLimiter;
     private final BooleanSupplier cancelSignal;
+    private long lastOutputTombstoneCount;
 
     public CompactionTask(ColdStorageEngine.Config config, List<SSTableMeta> inputs, long outputId) {
         this(config, inputs, outputId, true, null, null);
@@ -53,17 +56,22 @@ public final class CompactionTask {
         try {
             List<MergingIterator.Source> sources = new ArrayList<>(inputs.size());
             for (int i = 0; i < inputs.size(); i++) {
-                SSTableReader reader = SSTableReader.open(inputs.get(i), config.directory());
+                SSTableReader reader = SSTableReader.open(
+                        inputs.get(i), config.directory(), config.coldFadviseMode());
                 readers.add(reader);
                 sources.add(new MergingIterator.Source(reader.iterator(), i));
             }
             MergingIterator merged = new MergingIterator(sources);
             long now = System.currentTimeMillis();
             checkNotCancelled();
+            ColdIoOptions.ColdFadviseMode outputFadvise =
+                    config.coldFadviseMode() == ColdIoOptions.ColdFadviseMode.ALWAYS
+                            ? ColdIoOptions.ColdFadviseMode.ALWAYS
+                            : ColdIoOptions.ColdFadviseMode.OFF;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), outputId,
                     bloomInsertions,
                     config.bloomBitsPerKey(), config.blockTargetBytes(),
-                    config.formatOptions(), rateLimiter)) {
+                    config.formatOptions(), rateLimiter, outputFadvise)) {
                 long scanned = 0L;
                 while (merged.hasNext()) {
                     if ((++scanned & (CANCEL_CHECK_INTERVAL - 1)) == 0L) {
@@ -88,8 +96,26 @@ public final class CompactionTask {
                     writer.writeEntry(entry);
                 }
                 checkNotCancelled();
-                return writer.finish();
+                SSTableMeta result = writer.finish();
+                this.lastOutputTombstoneCount = writer.tombstoneCount();
+                return result;
             }
+        } catch (CompactionCancelledException cancelled) {
+            throw cancelled;
+        } catch (ClosedByInterruptException interruptedIo) {
+            throw new CompactionCancelledException("compaction interrupted during disk I/O");
+        } catch (ColdCorruptionException corruption) {
+            // ADR-0405（根治 Wave11D 中断抖动 #2）：FileChannel.read 遭线程中断抛出 ClosedByInterruptException
+            // 被 DiskIterator 包装为 ColdCorruptionException，若为中断/取消态须准确还原为 CompactionCancelledException
+            if (isCancellationCause(corruption)) {
+                throw new CompactionCancelledException("compaction cancelled during block read");
+            }
+            throw corruption;
+        } catch (IOException io) {
+            if (isCancellationCause(io)) {
+                throw new CompactionCancelledException("compaction cancelled during I/O");
+            }
+            throw io;
         } finally {
             IOException firstErr = null;
             for (SSTableReader reader : readers) {
@@ -102,11 +128,35 @@ public final class CompactionTask {
                         firstErr.addSuppressed(ex);
                     }
                 }
+                if (config.coldFadviseMode() != ColdIoOptions.ColdFadviseMode.OFF) {
+                    PosixFadviseNative.adviseDontNeedFile(reader.path(), reader.meta().fileSize());
+                }
             }
             if (firstErr != null) {
                 throw firstErr;
             }
         }
+    }
+
+    /** 最近一次成功产出的输出 SSTable 内部墓碑数（dropTombstones=true 时恒为 0）。 */
+    public long lastOutputTombstoneCount() {
+        return lastOutputTombstoneCount;
+    }
+
+    private boolean isCancellationCause(Throwable err) {
+        if ((cancelSignal != null && cancelSignal.getAsBoolean())
+                || (rateLimiter != null && rateLimiter.isCancelled())
+                || Thread.currentThread().isInterrupted()) {
+            return true;
+        }
+        Throwable cursor = err;
+        while (cursor != null) {
+            if (cursor instanceof ClosedByInterruptException || cursor instanceof CompactionCancelledException) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     private void checkNotCancelled() throws CompactionCancelledException {

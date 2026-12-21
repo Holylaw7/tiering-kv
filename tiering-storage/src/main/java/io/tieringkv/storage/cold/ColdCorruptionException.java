@@ -6,4 +6,8 @@ public final class ColdCorruptionException extends RuntimeException {
     public ColdCorruptionException(String message) {
         super(message);
     }
+
+    public ColdCorruptionException(String message, Throwable cause) {
+        super(message, cause);
+    }
 }

@@ -11,14 +11,14 @@
 | **产品定位** | 轻量级低内存冷热分层 KV（`1C1G / 1C2G / 2C4G / 512Mi–1Gi Pod` 稳扛 `5–10×` 冷数据） |
 | **活跃分支** | `main`（生产发布）、`develop`（日常集成）、`release/6.9`（JDK 21 长期维护分支） |
 | **运行时与核心底座** | **JDK 25 LTS**（`maven.compiler.release=25`）· **Spring Boot 4.2.0**（Spring Framework 7.1.0 / Jackson 3.1.8）· **Netty 4.1.137.Final**（`io_uring 0.0.26.Final`）· **fabric8 6.13.4** |
-| **最新 ADR 编号** | **`ADR-0402`**（下一顺延编号：`ADR-0403`，目录 [docs/adr/](docs/adr/)） |
+| **最新 ADR 编号** | **`ADR-0405`**（下一顺延编号：`ADR-0406`，目录 [docs/adr/](docs/adr/)） |
 | **兼容与依赖红线** | `tiering-storage` 零新增重型第三方依赖；100% 向前兼容 v1/v2 SSTable、`TKCL v1`、`txn-meta.log` v1/v2、`TKVS v2` 与 S3 PITR |
 
 ## 2. 最近验证与云端长稳基线
 
 - **远端 Linux CI（`develop`）**：**26/26 全绿**（`build` 1/1、`test` 16/16 含 `kernel-coverage-gate` / `spotbugs-high` / `security-scan` Trivy 0-CVE 零例外 / `multiarch-build-check`、`transaction-e2e` 9/9 含 `jepsen-e2e` / `block-device-chaos` / `helm-cluster-pitr-kind-e2e`）。
 - **正式发布门禁（`v7.2.1` `release.yml`）**：**5/5 全绿**（Benchmark + Trivy 零例外 + 4 套 `linux/amd64, linux/arm64` GHCR 镜像 + `oci://ghcr.io/holylaw7/charts/tiering-kv:7.2.1` + CycloneDX 1.5 SBOM）。
-- **本地内核回归**：4 核心模块（`protocol/storage/server/cluster`）**`10,859` 项非基准单测 0 失败**、`SpotBugs High = 0`、`JaCoCo 4/4` 达标。
+- **本地内核回归（Stage 3 `ADR-0405` 收口）**：4 核心模块（`protocol/storage/server/cluster`）**`10,926` 项非基准单测 0 失败**、`SpotBugs High = 0`、合并 `jacoco:check` 4/4 全达标（`LINE 87.73%`：`protocol 93.40%/84.54%`、`storage 85.90%/72.23%`、`server 82.66%/72.14%`、`cluster 90.07%/75.69%`）、`Wave11D` 50 轮连跑 `50/50 PASS`；双云 `./scripts/cloud-gate.sh --quick --stage=stage3` 连续 3 次 **9/9 全绿**（`essd_1c1g_short_limit` 中位 `4,957 ops/s` / `P99 3.33 ms` / `RSS 604 MiB` / `oom=0`），`essd_1c1g_cold_stress` 吞吐 `+173.5%`（`9,095/s`）、RSS `-40.3%`（`333.5 MiB`）、P99 `-87.5%`（`4.55 ms`），`1C1G --profile=compact` 峰值 RSS `330.6–349.5 MiB`（远低于 `550 MiB` 门控线，正式判定免做 Slab `MemTable`），3 项 Post-Gate 云端对抗排雷 `3/3 PASS`；详见 [v7.3.0-stage3-report.md](docs/benchmark/v7.3.0-stage3-report.md)。
 - **4 轮云端长稳压测全部 `SOAK_TEST_PASSED`**（合计 74h、54.58 亿 ops、46 次 `kill -9`，0 errors / 0 corruptions / 0 堆外泄漏；归档于 [docs/benchmark/v7.2.1/](docs/benchmark/v7.2.1/) 报告 `01`–`14`）：2C4G 云 HDD 24h (`1.28B ops`, `14.8K/s`, `direct 26 MiB`) & 24h `kill -9` (`1.15B ops`, `46/46 CRASH_VERIFY OK`)；4C8G ESSD 2h (`325M`, `45.1K/s`, `P99 0.34–0.68ms`) & 24h 500k (`2.70B`, `31.3K/s`, 静态 20 MB/s 限速阻塞 `51.18%` 触发 `300ms` stall 与 `3,802 MiB` 尖刺)。
 - **核心诊断、对标与故障/安全 POC 基线（`03`–`14`）**：ZGC 默认底噪 `~690 MiB` 致 `1C1G` 在 `cold=363 MiB` 撞页缓存悬崖（`-94%` / P99 `150×`），`MALLOC_ARENA_MAX=2 + G1GC` 降至 `326 MiB`（空载 `103 MiB`）；`817 MiB` 冷启动 `9.36s / 1,738 MiB`；`fsync=ALWAYS` ESSD `14.5K/s`；`2C2G` 300MiB 90/10+扫描反超 Kvrocks（`4,007 vs 3,817 ops/s`，P99 `10.02 vs 11.17ms`，`Pss_Anon 255 vs 256.1 MiB`），JSON LZ4 `4.62×` 省盘 `74.9%`，冷层红队 `21/21 PASS`；`WAF 4.22×`、90% 删滞留 `50.7 MiB`、SST 位翻转 Fail-Stop、WAL 尾截断无损、`VirtualThreadPinned=0`、`MULTI/EXEC` 零死锁、`SIGTERM 100.2ms` 零丢数、二进制安全 `27/27`；已复现 16 慢消费者 3s RSS `+753 MiB`、`HELLO 3`/`SUBSCRIBE` 协议 Bug、`ACL`/`BLPOP`/`MGET`/`SETRANGE` 安全 POC、`SET NX PX`/`SELECT 0`/`ZSCAN` 缺口与 `ENOSPC` 缺日志。
 
@@ -34,9 +34,9 @@
 
 ## 4. 七阶段 + 创新路线排期与双云门禁
 
-- **`Stage 1 (v7.2.2 / ADR-0403)`**：Batch 1 单机持久化与冷热并发不变量
-- **`Stage 2 (v7.2.3)`**：Batch 2 抗 OOM 背压、协议/框架兼容与安全边界
-- **`Stage 3 (v7.3.0 公开发布线)`**：`pread` + 有界 BlockCache + 早期/墓碑占比 L0 Compaction + 自适应限速 + `--profile=compact`（`MALLOC_ARENA_MAX=2 + G1GC`）
+- **`Stage 1 (v7.2.2 / ADR-0403)`**：✅ 已完成并合入 `develop`（Batch 1 单机持久化与冷热并发不变量）
+- **`Stage 2 (v7.2.3 / ADR-0404)`**：✅ 已完成并合入 `develop`（Batch 2 抗 OOM 背压、协议/框架兼容与安全边界，远端 CI 26/26 全绿）
+- **`Stage 3 (v7.3.0 / ADR-0405 公开发布线)`**：✅ 已完成并合入 `develop`（`pread` + FFM `posix_fadvise` + 懒加载 + 有界 `BlockCache` + 早期/STCS/墓碑占比 Compaction + 自适应限速 + `--profile=compact`；`1C1G` 突围成功，Slab `MemTable` `< 550 MiB` 决策门关闭不实施）
 - **`Innovation A`**：Route 3（零配置 cgroup Autopilot）+ Route 2（S3-FIFO 驱逐）
 - **`Innovation B`**：Route 4（AI Agent / LLM 记忆 drop-in 适配）
 - **`Stage 4 (v7.4.0)`**：Batch 3 Multi-Raft / 2PC / RPC 加固

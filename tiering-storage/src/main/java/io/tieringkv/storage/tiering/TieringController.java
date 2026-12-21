@@ -89,7 +89,20 @@ public final class TieringController implements AutoCloseable {
             this.migrationScheduler = createdMigrationScheduler;
             cold.setCompactionListener(this::onCompaction);
             cold.setCompactionThrottledListener(metrics::recordCompactionThrottled);
+            cold.setCompactionRateChangeListener(metrics::setCompactionRateLimitMbps);
+            cold.setAdaptiveBrakeListener(metrics::recordAdaptiveCompactionBrake);
             cold.setCompactionTrigger(this::scheduleAsyncCompaction);
+            if (wal != null) {
+                // ALWAYS 下每次写前台同步等待 fsync，全权重触发 25ms/50ms 刹车保护慢盘前台；
+                // EVERY_SEC/NO 下 fsync 为后台每秒大段异步刷盘（不阻塞前台写），仅在极端盘卡死（>1000ms）时降速，
+                // 避免 1C 突发写入期间单次 250~400ms 的 8 MiB WAL 异步刷盘在 64 样本窗中持续锁死 Compaction 在 8 MB/s。
+                cold.setWalFsyncP99NanosSupplier(() -> {
+                    long p99 = wal.recentFsyncP99Nanos();
+                    return wal.fsyncPolicy() == io.tieringkv.storage.wal.WALConfig.FsyncPolicy.ALWAYS
+                            ? p99
+                            : (p99 / 40L);
+                });
+            }
             ColdTombstoneReconciler.installColdExpiryReconciler(memTable, wal, cold);
             if (wal != null) {
                 wal.setBeforeCheckpointHook(() -> ColdTombstoneReconciler.reconcileTombstonesAndFlush(memTable, cold));

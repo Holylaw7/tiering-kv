@@ -66,8 +66,13 @@ final class ShardWorker implements Runnable {
             if (first == null) {
                 continue;
             }
-            drained.add(first);
-            queue.drainTo(drained, MAX_DRAIN_BATCH - 1);
+            // 将单任务快路径与多任务批聚合路径彻底分离，避免 1C 环境下 C2 把冷读与批量写内联成巨型单方法
+            int extra = queue.drainTo(drained, MAX_DRAIN_BATCH - 1);
+            if (extra == 0) {
+                runIsolated(first);
+                continue;
+            }
+            drained.add(0, first);
             executeDrained(drained, batchScratch);
             drained.clear();
         }

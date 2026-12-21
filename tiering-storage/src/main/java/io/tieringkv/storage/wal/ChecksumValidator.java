@@ -47,7 +47,11 @@ public final class ChecksumValidator {
     public static long crc32c(ByteBuffer data, int offset, int length) {
         CRC32C crc = TL_CRC.get();
         crc.reset();
-        crc.update(data.slice(offset, length));
+        if (data.hasArray()) {
+            crc.update(data.array(), data.arrayOffset() + offset, length);
+        } else {
+            crc.update(data.slice(offset, length));
+        }
         return crc.getValue();
     }
 }

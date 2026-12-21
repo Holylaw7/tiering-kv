@@ -14,13 +14,16 @@ import io.tieringkv.protocol.RespValue;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.security.AclPolicy;
 import io.tieringkv.session.ConnectionContext;
+import io.tieringkv.storage.AbstractStorageDecorator;
 import io.tieringkv.storage.ColdReadOptions;
 import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.VectorIndexSyncStorageEngine;
 import io.tieringkv.storage.WriteOp;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.memory.BatchWriteRequest;
 import io.tieringkv.storage.memory.Mutation;
+import io.tieringkv.storage.tiering.TieringStorageEngine;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
 
@@ -159,6 +162,8 @@ public final class CommandEngine {
 
     private final CommandRegistry registry;
     private final StorageEngine storage;
+    /** 剥离纯写侧透传装饰器（TieringStorageEngine / VectorIndexSyncStorageEngine）后的直读目标，消除递归装饰器内联与虚派发开销。 */
+    private final StorageEngine directReadStorage;
     private final CommandExecutor executor;
     private final java.util.function.BooleanSupplier memoryPressure;
     private final AclPolicy aclPolicy;
@@ -222,6 +227,7 @@ public final class CommandEngine {
                          boolean coldZeroCopyEnabled) {
         this.registry = registry;
         this.storage = storage;
+        this.directReadStorage = unwrapPassThroughReadDecorators(storage);
         this.executor = executor;
         this.memoryPressure = memoryPressure;
         this.aclPolicy = aclPolicy;
@@ -432,7 +438,7 @@ public final class CommandEngine {
             }
         }
         long startNanos = slowLog != null ? System.nanoTime() : 0L;
-        Object result = storage.tryReadCachedDirectOrHot(key, bridge, bridge, InlineGetBridge.NOT_FOUND);
+        Object result = directReadStorage.tryReadCachedDirectOrHot(key, bridge, bridge, InlineGetBridge.NOT_FOUND);
         if (result == ColdStorageEngine.NEEDS_ASYNC_IO) {
             return false;
         }
@@ -470,7 +476,7 @@ public final class CommandEngine {
         ColdValueCopier<RespValue> copier = (allowDirectResponseBuf && coldZeroCopyEnabled)
                 ? COLD_RESP_COPIER
                 : COLD_HEAP_RESP_COPIER;
-        Object result = storage.tryReadCachedDirectOrHot(
+        Object result = directReadStorage.tryReadCachedDirectOrHot(
                 key, CommandEngine::toGetRespValue, copier, RespNull.BULK_STRING);
         if (result == ColdStorageEngine.NEEDS_ASYNC_IO) {
             return null;
@@ -637,13 +643,21 @@ public final class CommandEngine {
 
     private RespValue executeFastGetValue(byte[] key, boolean allowDirectResponseBuf) {
         if (allowDirectResponseBuf && coldZeroCopyEnabled) {
-            return storage.readColdDirectOrHot(
+            return directReadStorage.readColdDirectOrHot(
                     key,
                     CommandEngine::toGetRespValue,
                     COLD_RESP_COPIER,
                     RespNull.BULK_STRING);
         }
-        return toGetRespValue(storage.get(key));
+        return toGetRespValue(directReadStorage.get(key));
+    }
+
+    private static StorageEngine unwrapPassThroughReadDecorators(StorageEngine engine) {
+        StorageEngine cursor = engine;
+        while (cursor instanceof TieringStorageEngine || cursor instanceof VectorIndexSyncStorageEngine) {
+            cursor = ((AbstractStorageDecorator) cursor).unwrapDelegate();
+        }
+        return cursor;
     }
 
     static RespValue toGetRespValue(byte[] value) {
