@@ -25,8 +25,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.StampedLock;
+import java.util.function.DoubleConsumer;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 
 /**
@@ -37,6 +39,12 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
 
     /** Wave 10D Blocked Bloom 默认位密度（10.5 bpk 精确理论 FPR = 0.7810%，严格优于 v1 0.82%）。 */
     public static final double DEFAULT_BLOOM_BITS_PER_KEY = 10.5;
+    /** Stage 3 / ADR-0405：早期 L0 Compaction 默认触发阈值（由 8 降至 4，压低 L0 积压与读放大）。 */
+    public static final int DEFAULT_COMPACTION_THRESHOLD = 4;
+    /** Stage 3 / ADR-0405：默认墓碑占比回收门限（25%）。 */
+    public static final double DEFAULT_TOMBSTONE_COMPACTION_RATIO = 0.25;
+    /** Stage 3 / ADR-0405：默认墓碑回收最小绝对条数（防极小表频繁合并）。 */
+    public static final long DEFAULT_TOMBSTONE_COMPACTION_MIN_COUNT = 1_000L;
 
     public record Config(
             Path directory,
@@ -47,13 +55,34 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             SstableFormatOptions formatOptions,
             double compactionRateLimitMbps,
             ColdIoOptions.ColdIoMode coldIoMode,
-            ColdIoOptions.ColdFadviseMode coldFadviseMode) {
+            ColdIoOptions.ColdFadviseMode coldFadviseMode,
+            double tombstoneCompactionRatio,
+            long tombstoneCompactionMinCount,
+            CompactionRateLimitOptions.CompactionRateMode compactionRateMode,
+            AdaptiveCompactionRateLimiter.Policy adaptiveRatePolicy) {
 
         public Config {
             formatOptions = formatOptions == null ? SstableFormatOptions.resolveDefault() : formatOptions;
             compactionRateLimitMbps = CompactionRateLimitOptions.validateMbps(compactionRateLimitMbps);
             coldIoMode = coldIoMode == null ? ColdIoOptions.ColdIoMode.PREAD : coldIoMode;
             coldFadviseMode = coldFadviseMode == null ? ColdIoOptions.ColdFadviseMode.WRITE_SCAN : coldFadviseMode;
+            if (!Double.isFinite(tombstoneCompactionRatio)
+                    || tombstoneCompactionRatio < 0.0 || tombstoneCompactionRatio > 1.0) {
+                throw new IllegalArgumentException(
+                        "tombstoneCompactionRatio must be in [0.0, 1.0], got: " + tombstoneCompactionRatio);
+            }
+            if (tombstoneCompactionMinCount < 1L) {
+                throw new IllegalArgumentException(
+                        "tombstoneCompactionMinCount must be >= 1, got: " + tombstoneCompactionMinCount);
+            }
+            if (compactionRateMode == null) {
+                compactionRateMode = compactionRateLimitMbps > 0.0
+                        ? CompactionRateLimitOptions.CompactionRateMode.STATIC
+                        : CompactionRateLimitOptions.CompactionRateMode.OFF;
+            }
+            adaptiveRatePolicy = adaptiveRatePolicy == null
+                    ? AdaptiveCompactionRateLimiter.Policy.defaults()
+                    : adaptiveRatePolicy;
         }
 
         public Config(
@@ -66,7 +95,11 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     compactionThreshold, SstableFormatOptions.resolveDefault(),
                     CompactionRateLimitOptions.resolveDefaultMbps(),
                     ColdIoOptions.ColdIoMode.PREAD,
-                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN,
+                    DEFAULT_TOMBSTONE_COMPACTION_RATIO,
+                    DEFAULT_TOMBSTONE_COMPACTION_MIN_COUNT,
+                    null,
+                    AdaptiveCompactionRateLimiter.Policy.defaults());
         }
 
         public Config(
@@ -80,7 +113,11 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     compactionThreshold, formatOptions,
                     CompactionRateLimitOptions.resolveDefaultMbps(),
                     ColdIoOptions.ColdIoMode.PREAD,
-                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN,
+                    DEFAULT_TOMBSTONE_COMPACTION_RATIO,
+                    DEFAULT_TOMBSTONE_COMPACTION_MIN_COUNT,
+                    null,
+                    AdaptiveCompactionRateLimiter.Policy.defaults());
         }
 
         public Config(
@@ -94,39 +131,129 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             this(directory, blockTargetBytes, bloomBitsPerKey, pendingThresholdBytes,
                     compactionThreshold, formatOptions, compactionRateLimitMbps,
                     ColdIoOptions.ColdIoMode.PREAD,
-                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN,
+                    DEFAULT_TOMBSTONE_COMPACTION_RATIO,
+                    DEFAULT_TOMBSTONE_COMPACTION_MIN_COUNT,
+                    null,
+                    AdaptiveCompactionRateLimiter.Policy.defaults());
+        }
+
+        public Config(
+                Path directory,
+                int blockTargetBytes,
+                double bloomBitsPerKey,
+                long pendingThresholdBytes,
+                int compactionThreshold,
+                SstableFormatOptions formatOptions,
+                double compactionRateLimitMbps,
+                ColdIoOptions.ColdIoMode coldIoMode,
+                ColdIoOptions.ColdFadviseMode coldFadviseMode) {
+            this(directory, blockTargetBytes, bloomBitsPerKey, pendingThresholdBytes,
+                    compactionThreshold, formatOptions, compactionRateLimitMbps,
+                    coldIoMode, coldFadviseMode,
+                    DEFAULT_TOMBSTONE_COMPACTION_RATIO,
+                    DEFAULT_TOMBSTONE_COMPACTION_MIN_COUNT,
+                    null,
+                    AdaptiveCompactionRateLimiter.Policy.defaults());
         }
 
         public Config withFormatOptions(SstableFormatOptions options) {
             return new Config(directory, blockTargetBytes, bloomBitsPerKey,
                     pendingThresholdBytes, compactionThreshold, options,
-                    compactionRateLimitMbps, coldIoMode, coldFadviseMode);
+                    compactionRateLimitMbps, coldIoMode, coldFadviseMode,
+                    tombstoneCompactionRatio, tombstoneCompactionMinCount,
+                    compactionRateMode, adaptiveRatePolicy);
         }
 
         public Config withCompactionRateLimitMbps(double mbps) {
+            CompactionRateLimitOptions.CompactionRateMode nextMode =
+                    compactionRateMode == CompactionRateLimitOptions.CompactionRateMode.ADAPTIVE
+                            ? CompactionRateLimitOptions.CompactionRateMode.ADAPTIVE
+                            : (mbps > 0.0
+                                    ? CompactionRateLimitOptions.CompactionRateMode.STATIC
+                                    : CompactionRateLimitOptions.CompactionRateMode.OFF);
             return new Config(directory, blockTargetBytes, bloomBitsPerKey,
                     pendingThresholdBytes, compactionThreshold, formatOptions,
-                    mbps, coldIoMode, coldFadviseMode);
+                    mbps, coldIoMode, coldFadviseMode,
+                    tombstoneCompactionRatio, tombstoneCompactionMinCount,
+                    nextMode, adaptiveRatePolicy);
+        }
+
+        public Config withCompactionThreshold(int threshold) {
+            if (threshold < 2) {
+                throw new IllegalArgumentException("compactionThreshold must be >= 2, got: " + threshold);
+            }
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    pendingThresholdBytes, threshold, formatOptions,
+                    compactionRateLimitMbps, coldIoMode, coldFadviseMode,
+                    tombstoneCompactionRatio, tombstoneCompactionMinCount,
+                    compactionRateMode, adaptiveRatePolicy);
+        }
+
+        public Config withPendingThresholdBytes(long bytes) {
+            if (bytes < 1L) {
+                throw new IllegalArgumentException("pendingThresholdBytes must be >= 1, got: " + bytes);
+            }
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    bytes, compactionThreshold, formatOptions,
+                    compactionRateLimitMbps, coldIoMode, coldFadviseMode,
+                    tombstoneCompactionRatio, tombstoneCompactionMinCount,
+                    compactionRateMode, adaptiveRatePolicy);
         }
 
         public Config withColdIoMode(ColdIoOptions.ColdIoMode mode) {
             return new Config(directory, blockTargetBytes, bloomBitsPerKey,
                     pendingThresholdBytes, compactionThreshold, formatOptions,
-                    compactionRateLimitMbps, mode, coldFadviseMode);
+                    compactionRateLimitMbps, mode, coldFadviseMode,
+                    tombstoneCompactionRatio, tombstoneCompactionMinCount,
+                    compactionRateMode, adaptiveRatePolicy);
         }
 
         public Config withColdFadviseMode(ColdIoOptions.ColdFadviseMode mode) {
             return new Config(directory, blockTargetBytes, bloomBitsPerKey,
                     pendingThresholdBytes, compactionThreshold, formatOptions,
-                    compactionRateLimitMbps, coldIoMode, mode);
+                    compactionRateLimitMbps, coldIoMode, mode,
+                    tombstoneCompactionRatio, tombstoneCompactionMinCount,
+                    compactionRateMode, adaptiveRatePolicy);
+        }
+
+        public Config withTombstoneCompaction(double ratio, long minCount) {
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    pendingThresholdBytes, compactionThreshold, formatOptions,
+                    compactionRateLimitMbps, coldIoMode, coldFadviseMode,
+                    ratio, minCount, compactionRateMode, adaptiveRatePolicy);
+        }
+
+        public Config withCompactionRateMode(CompactionRateLimitOptions.CompactionRateMode mode) {
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    pendingThresholdBytes, compactionThreshold, formatOptions,
+                    compactionRateLimitMbps, coldIoMode, coldFadviseMode,
+                    tombstoneCompactionRatio, tombstoneCompactionMinCount,
+                    mode, adaptiveRatePolicy);
+        }
+
+        public Config withAdaptiveRatePolicy(AdaptiveCompactionRateLimiter.Policy policy) {
+            return new Config(directory, blockTargetBytes, bloomBitsPerKey,
+                    pendingThresholdBytes, compactionThreshold, formatOptions,
+                    compactionRateLimitMbps, coldIoMode, coldFadviseMode,
+                    tombstoneCompactionRatio, tombstoneCompactionMinCount,
+                    compactionRateMode, policy);
         }
 
         public static Config defaults(Path directory) {
-            return new Config(directory, 4096, DEFAULT_BLOOM_BITS_PER_KEY, 4L << 20, 8,
+            double defaultMbps = CompactionRateLimitOptions.resolveDefaultMbps();
+            return new Config(directory, 4096, DEFAULT_BLOOM_BITS_PER_KEY, 4L << 20,
+                    DEFAULT_COMPACTION_THRESHOLD,
                     SstableFormatOptions.resolveDefault(),
-                    CompactionRateLimitOptions.resolveDefaultMbps(),
+                    defaultMbps,
                     ColdIoOptions.ColdIoMode.PREAD,
-                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN);
+                    ColdIoOptions.ColdFadviseMode.WRITE_SCAN,
+                    DEFAULT_TOMBSTONE_COMPACTION_RATIO,
+                    DEFAULT_TOMBSTONE_COMPACTION_MIN_COUNT,
+                    defaultMbps > 0.0
+                            ? CompactionRateLimitOptions.CompactionRateMode.STATIC
+                            : CompactionRateLimitOptions.CompactionRateMode.OFF,
+                    AdaptiveCompactionRateLimiter.Policy.defaults());
         }
     }
 
@@ -252,6 +379,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private long clearEpoch;
     private long nextTableId = 1;
     private long pendingBytes;
+    private long pendingTombstoneCount;
+    /** 内存精确追踪每张 SSTable 内部墓碑数（Manifest v2 零格式变更，支持高墓碑占比自动回收）。 */
+    private final Map<Long, Long> tableTombstoneCounts = new HashMap<>();
     /** 存活键计数缓存（TD-086）：写入置脏，查询时惰性重算。 */
     /**
      * 存活键计数（F1，ADR-0370）：对上层只暴露快照值，不在 INFO 请求线程里全量扫描。
@@ -270,11 +400,15 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private final java.util.concurrent.atomic.AtomicBoolean compacting =
             new java.util.concurrent.atomic.AtomicBoolean();
     private volatile Thread activeCompactionThread;
-    /** Wave 11D：Compaction 写入限速器（默认 0 MB/s 时为 null，零开销）。 */
+    /** Wave 11D / Stage 3：Compaction 写入限速器（OFF 时为 null 零开销；ADAPTIVE 时为 AdaptiveCompactionRateLimiter）。 */
     private final CompactionRateLimiter compactionRateLimiter;
+    private final AdaptiveCompactionRateLimiter adaptiveRateLimiter;
     private final java.util.concurrent.atomic.LongAdder compactionThrottledNanos =
             new java.util.concurrent.atomic.LongAdder();
     private volatile LongConsumer compactionThrottledListener;
+    private volatile DoubleConsumer compactionRateChangeListener;
+    private volatile Runnable adaptiveBrakeListener;
+    private volatile LongSupplier walFsyncP99NanosSupplier = () -> 0L;
     /** 可选异步合并触发器（由 TieringController 接入独立单线程 compactionPool，脱离 L1/L3/L4 锁与 flushWorkers）。 */
     private volatile Runnable compactionTrigger;
     /** 范围围栏剪枝跳过表计数（ADR-0396 Wave 10C / Wave 10D LongAdder 消除 64 线程缓存行乒乓）。 */
@@ -297,13 +431,66 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         this.compactionThrottledListener = listener;
     }
 
+    /** 注册自适应调速后最新速率监听（TieringController 同步发布至 StorageMetrics）。 */
+    public void setCompactionRateChangeListener(DoubleConsumer listener) {
+        this.compactionRateChangeListener = listener;
+    }
+
+    /** 注册前台 WAL fsync P99 刹车事件监听（TieringController 同步计数至 StorageMetrics）。 */
+    public void setAdaptiveBrakeListener(Runnable listener) {
+        this.adaptiveBrakeListener = listener;
+    }
+
+    /** 注入前台滑动窗口 WAL fsync P99 纳秒供应商（供 AdaptiveCompactionRateLimiter 主动刹车）。 */
+    public void setWalFsyncP99NanosSupplier(LongSupplier supplier) {
+        LongSupplier effective = supplier == null ? () -> 0L : supplier;
+        this.walFsyncP99NanosSupplier = effective;
+        if (this.adaptiveRateLimiter != null) {
+            this.adaptiveRateLimiter.setWalFsyncP99NanosSupplier(effective);
+        }
+    }
+
     /** 注册异步 Compaction 触发器（生产环境由 TieringController 绑定单线程 compactionPool）。 */
     public void setCompactionTrigger(Runnable trigger) {
         this.compactionTrigger = trigger;
     }
 
     public double compactionRateLimitMbps() {
+        if (adaptiveRateLimiter != null) {
+            return adaptiveRateLimiter.currentRateMbps();
+        }
         return config.compactionRateLimitMbps();
+    }
+
+    public CompactionRateLimitOptions.CompactionRateMode compactionRateMode() {
+        return config.compactionRateMode();
+    }
+
+    public long adaptiveCompactionBrakes() {
+        return adaptiveRateLimiter == null ? 0L : adaptiveRateLimiter.brakeCount();
+    }
+
+    /** 当前内存追踪到的冷层墓碑总数（pending + 活跃 SSTable 内存计数，供观测与测试）。 */
+    public long trackedTombstoneCount() {
+        int stripe = readStripeIndex();
+        long stamp = lockReadStripe(stripe);
+        try {
+            long total = pendingTombstoneCount;
+            for (SSTableMeta meta : tables) {
+                total += tableTombstoneCounts.getOrDefault(meta.id(), 0L);
+            }
+            return total;
+        } finally {
+            unlockReadStripe(stripe, stamp);
+        }
+    }
+
+    AdaptiveCompactionRateLimiter adaptiveRateLimiter() {
+        return adaptiveRateLimiter;
+    }
+
+    private int currentSstableCount() {
+        return tableSlots.length;
     }
 
     public long compactionThrottledNanos() {
@@ -364,8 +551,34 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         this.blockCache = blockCache;
         this.ioStats = ioStats;
         this.useMmap = useMmap;
-        this.compactionRateLimiter = CompactionRateLimiter.ofMbps(
-                config.compactionRateLimitMbps(), this::onCompactionThrottled);
+        if (config.compactionRateMode() == CompactionRateLimitOptions.CompactionRateMode.ADAPTIVE) {
+            AdaptiveCompactionRateLimiter adaptive = new AdaptiveCompactionRateLimiter(
+                    config.adaptiveRatePolicy(),
+                    this::currentSstableCount,
+                    () -> this.walFsyncP99NanosSupplier.getAsLong(),
+                    this::onCompactionThrottled);
+            adaptive.setRateChangeListener(rate -> {
+                DoubleConsumer listener = this.compactionRateChangeListener;
+                if (listener != null) {
+                    listener.accept(rate);
+                }
+            });
+            adaptive.setBrakeListener(() -> {
+                Runnable listener = this.adaptiveBrakeListener;
+                if (listener != null) {
+                    listener.run();
+                }
+            });
+            this.adaptiveRateLimiter = adaptive;
+            this.compactionRateLimiter = adaptive;
+        } else if (config.compactionRateMode() == CompactionRateLimitOptions.CompactionRateMode.STATIC) {
+            this.adaptiveRateLimiter = null;
+            this.compactionRateLimiter = CompactionRateLimiter.ofMbps(
+                    config.compactionRateLimitMbps(), this::onCompactionThrottled);
+        } else {
+            this.adaptiveRateLimiter = null;
+            this.compactionRateLimiter = null;
+        }
         Files.createDirectories(config.directory());
         Manifest.ManifestState manifestState = Manifest.readState(config.directory());
         this.clearEpoch = manifestState.clearEpoch();
@@ -631,15 +844,17 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         long stamp = lockReadStripe(stripe);
         try {
             long total = 0L;
+            long tombstones = 0L;
             for (SSTableMeta meta : tables) {
                 total += meta.entryCount();
+                tombstones += tableTombstoneCounts.getOrDefault(meta.id(), 0L);
             }
             for (KeyValueEntry entry : pending.values()) {
                 if (entry.isLive(now)) {
                     total++;
                 }
             }
-            liveCountCache = Math.max(0L, total);
+            liveCountCache = Math.max(0L, total - tombstones - pendingTombstoneCount);
             liveCountDirty = false;
             liveCountKnown = true;
         } finally {
@@ -706,11 +921,27 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         long[] stamps = lockAllWriteStripes();
         try {
             ensureOpen();
-            pending.put(Keys.wrap(entry.key()), entry);
+            KeyValueEntry prev = pending.put(Keys.wrap(entry.key()), entry);
+            if (prev != null) {
+                pendingBytes = Math.max(0L, pendingBytes - prev.size());
+                if (prev.deleted()) {
+                    pendingTombstoneCount = Math.max(0L, pendingTombstoneCount - 1L);
+                }
+            }
             pendingBytes += entry.size();
+            if (entry.deleted()) {
+                pendingTombstoneCount++;
+            }
             invalidateLiveCount();
-            if (pendingBytes >= config.pendingThresholdBytes()) {
+            boolean flushForSize = pendingBytes >= config.pendingThresholdBytes();
+            boolean flushForTombstones = !flushForSize
+                    && !compacting.get()
+                    && pendingTombstoneCount > 0L
+                    && needsTombstoneCompactionLocked();
+            if (flushForSize || flushForTombstones) {
                 shouldCompact = flushPendingLocked(false);
+            } else if (!compacting.get() && needsTombstoneCompactionLocked()) {
+                shouldCompact = true;
             }
         } finally {
             unlockAllWriteStripes(stamps);
@@ -775,6 +1006,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             if (!pending.isEmpty()) {
                 flushPendingLocked(false);
             }
+            long writtenTombstones;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     Math.max(1, entries.size()), config.bloomBitsPerKey(),
                     config.blockTargetBytes(), config.formatOptions(),
@@ -783,13 +1015,15 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     writer.writeEntry(entry);
                 }
                 meta = writer.finish();
+                writtenTombstones = writer.tombstoneCount();
             }
             nextTableId++;
             tables.add(meta);
+            tableTombstoneCounts.put(meta.id(), writtenTombstones);
             syncTableSlotsLocked();
             Manifest.write(config.directory(), clearEpoch, tables);
             invalidateLiveCount();
-            shouldCompact = tables.size() >= config.compactionThreshold();
+            shouldCompact = tables.size() >= config.compactionThreshold() || needsTombstoneCompactionLocked();
         } finally {
             unlockAllWriteStripes(stamps);
         }
@@ -891,6 +1125,10 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     void installCompaction(SSTableMeta output, List<SSTableMeta> inputs) throws IOException {
+        installCompaction(output, inputs, 0L);
+    }
+
+    void installCompaction(SSTableMeta output, List<SSTableMeta> inputs, long outputTombstoneCount) throws IOException {
         java.util.Set<Long> inputIds = new java.util.HashSet<>(inputs.size());
         for (SSTableMeta input : inputs) {
             inputIds.add(input.id());
@@ -918,6 +1156,10 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
         tables.clear();
         tables.addAll(nextTables);
+        for (SSTableMeta input : inputs) {
+            tableTombstoneCounts.remove(input.id());
+        }
+        tableTombstoneCounts.put(output.id(), Math.max(0L, outputTombstoneCount));
         nextTableId = Math.max(nextTableId, output.id() + 1);
         Manifest.write(config.directory(), clearEpoch, tables);
         for (SSTableMeta input : inputs) {
@@ -999,19 +1241,24 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         boolean pinsReleased = false;
         boolean needRetrigger = false;
         try {
-            output = new CompactionTask(
+            if (adaptiveRateLimiter != null) {
+                adaptiveRateLimiter.evaluateNow();
+            }
+            CompactionTask task = new CompactionTask(
                     config,
                     plan.inputs(),
                     plan.outputId(),
                     plan.dropTombstones(),
                     compactionRateLimiter,
-                    this::isClosingOrClosed).run();
+                    this::isClosingOrClosed);
+            output = task.run();
+            long outputTombstones = task.lastOutputTombstoneCount();
             long[] installStamps = lockAllWriteStripes();
             try {
                 if (!closed && !closing
                         && this.clearEpoch == plan.capturedClearEpoch()
                         && allInputsPresentLocked(plan.inputs())) {
-                    installCompaction(output, plan.inputs());
+                    installCompaction(output, plan.inputs(), outputTombstones);
                     if (plan.leveled() != null) {
                         plan.leveled().promoteMerged(
                                 plan.leveledFrom(), plan.leveledOlderTarget(), output);
@@ -1024,7 +1271,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     }
                     installed = true;
                     needRetrigger = !closing && !closed
-                            && tables.size() >= config.compactionThreshold();
+                            && (tables.size() >= config.compactionThreshold()
+                                    || needsTombstoneCompactionLocked());
                 }
             } finally {
                 releasePinsLocked(plan.pinnedIds());
@@ -1045,19 +1293,27 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         } catch (CompactionCancelledException cancelled) {
             return null;
         } finally {
-            // 红线 1：Phase 3 检测到并发 clear/clearToEpoch/close 失效或任意异常/取消时立即物理删除新 .sst，绝不留孤儿文件
-            if (!installed && output != null) {
-                deleteQuietly(output.path(config.directory()));
-            }
-            if (!pinsReleased) {
-                long[] releaseStamps = lockAllWriteStripes();
-                try {
-                    releasePinsLocked(plan.pinnedIds());
-                    cleanupRetiredLocked();
-                } finally {
-                    activeCompactionThread = null;
-                    compacting.set(false);
-                    unlockAllWriteStripes(releaseStamps);
+            // ADR-0405（根治 Wave11D 中断抖动 #4）：暂存并清除中断位，确保 Phase 3 残表删除与 Pin 释放绝不被陈旧中断干扰
+            boolean wasInterrupted = Thread.interrupted();
+            try {
+                // 红线 1：Phase 3 检测到并发 clear/clearToEpoch/close 失效或任意异常/取消时立即物理删除新 .sst，绝不留孤儿文件
+                if (!installed && output != null) {
+                    deleteQuietly(output.path(config.directory()));
+                }
+                if (!pinsReleased) {
+                    long[] releaseStamps = lockAllWriteStripes();
+                    try {
+                        releasePinsLocked(plan.pinnedIds());
+                        cleanupRetiredLocked();
+                    } finally {
+                        activeCompactionThread = null;
+                        compacting.set(false);
+                        unlockAllWriteStripes(releaseStamps);
+                    }
+                }
+            } finally {
+                if (wasInterrupted) {
+                    Thread.currentThread().interrupt();
                 }
             }
         }
@@ -1106,10 +1362,18 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     dropTombstones = !hasDeeperLevels;
                     leveledFrom = from;
                 } else {
-                    if (mode == CompactionMode.IF_NEEDED && tables.size() < config.compactionThreshold()) {
+                    boolean tombstoneTriggered = mode == CompactionMode.IF_NEEDED
+                            && needsTombstoneCompactionLocked();
+                    if (mode == CompactionMode.IF_NEEDED
+                            && tables.size() < config.compactionThreshold()
+                            && !tombstoneTriggered) {
                         return null;
                     }
-                    if (tables.size() < 2) {
+                    if (tombstoneTriggered && pendingTombstoneCount > 0L) {
+                        // Report 10 根治：将 pending 墓碑落成最新表后再合并底表，彻底回收 90% 删除滞留空间
+                        flushPendingLocked(false);
+                    }
+                    if (tables.size() < 2 && !(tombstoneTriggered && tables.size() == 1)) {
                         return null;
                     }
                     inputs = List.copyOf(tables);
@@ -1179,6 +1443,25 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
     }
 
+    private boolean needsTombstoneCompactionLocked() {
+        double ratioThreshold = config.tombstoneCompactionRatio();
+        if (ratioThreshold <= 0.0 || tables.isEmpty()) {
+            return false;
+        }
+        long totalTableEntries = 0L;
+        long totalTableTombstones = 0L;
+        for (SSTableMeta table : tables) {
+            totalTableEntries += table.entryCount();
+            totalTableTombstones += tableTombstoneCounts.getOrDefault(table.id(), 0L);
+        }
+        long totalTombstones = totalTableTombstones + pendingTombstoneCount;
+        long totalEntries = totalTableEntries + pending.size();
+        if (totalTombstones < config.tombstoneCompactionMinCount() || totalEntries <= 0L) {
+            return false;
+        }
+        return ((double) totalTombstones / (double) totalEntries) >= ratioThreshold;
+    }
+
     private boolean flushPendingLocked(boolean ignoredTriggerInline) {
         if (pending.isEmpty()) {
             return false;
@@ -1186,6 +1469,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         try {
             List<KeyValueEntry> entries = new ArrayList<>(pending.values());
             SSTableMeta meta;
+            long writtenTombstones;
             try (SSTableWriter writer = new SSTableWriter(config.directory(), nextTableId,
                     entries.size(), config.bloomBitsPerKey(), config.blockTargetBytes(),
                     config.formatOptions(), null, config.coldFadviseMode())) {
@@ -1193,14 +1477,17 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                     writer.writeEntry(entry);
                 }
                 meta = writer.finish();
+                writtenTombstones = writer.tombstoneCount();
             }
             nextTableId++;
             tables.add(meta);
+            tableTombstoneCounts.put(meta.id(), writtenTombstones);
             syncTableSlotsLocked();
             pending.clear();
             pendingBytes = 0;
+            pendingTombstoneCount = 0;
             Manifest.write(config.directory(), clearEpoch, tables);
-            return tables.size() >= config.compactionThreshold();
+            return tables.size() >= config.compactionThreshold() || needsTombstoneCompactionLocked();
         } catch (IOException e) {
             throw new ColdCorruptionException("pending flush failed: " + e.getMessage());
         }
@@ -1647,6 +1934,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private void clearToEpochLocked(long targetEpoch) {
         pending.clear();
         pendingBytes = 0;
+        pendingTombstoneCount = 0;
+        tableTombstoneCounts.clear();
         for (SSTableMeta table : tables) {
             if (blockCache != null) {
                 blockCache.invalidate(table.id());

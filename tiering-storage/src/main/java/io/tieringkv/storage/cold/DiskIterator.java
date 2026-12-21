@@ -53,7 +53,7 @@ public final class DiskIterator implements StorageIterator {
                     }
                 }
             } catch (java.io.IOException e) {
-                throw new ColdCorruptionException("read block failed: " + e.getMessage());
+                throw new ColdCorruptionException("read block failed: " + e.getMessage(), e);
             }
         }
         return true;

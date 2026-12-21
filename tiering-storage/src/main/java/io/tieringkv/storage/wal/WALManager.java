@@ -141,6 +141,8 @@ public final class WALManager implements AutoCloseable {
         }
     }
 
+    private final WalFsyncLatencyWindow fsyncLatencyWindow = new WalFsyncLatencyWindow();
+
     private void openShardsLocked() throws IOException {
         WALShard[] created = new WALShard[shardCount];
         boolean initFailed = true;
@@ -159,7 +161,7 @@ public final class WALManager implements AutoCloseable {
                     shardCfg = new WALConfig(shardCfg.directory(), shardCfg.maxSegmentBytes(),
                             policy, 1, effectiveIoMode, shardCfg.preallocateSegments());
                 }
-                created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter);
+                created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter, this.fsyncLatencyWindow);
                 if (archiveGuardEnabled) {
                     created[i].enableArchiveGuard(archivedSequences[i]);
                 }
@@ -389,6 +391,11 @@ public final class WALManager implements AutoCloseable {
             max = Math.max(max, shard.fsyncMaxNanos());
         }
         return max;
+    }
+
+    /** 最近 5s 滑动窗口聚合 WAL fsync P99 耗时（纳秒），供自适应 Compaction 刹车与 /metrics 观测。 */
+    public long recentFsyncP99Nanos() {
+        return fsyncLatencyWindow.p99Nanos();
     }
 
     public String activeIoBackend() {

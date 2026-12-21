@@ -216,7 +216,9 @@ public final class SSTableWriter implements AutoCloseable {
     public void close() throws IOException {
         if (!finished) {
             try {
-                out.close();
+                // ADR-0405（根治 Wave11D 中断抖动 #1）：取消/异常路径严禁经 out.close() 触发 BufferedOutputStream.flush()
+                // 向 ThrottledOutputStream 再写残余字节；直接关闭底层 rawOut 后立即删除半成品 .sst
+                rawOut.close();
             } finally {
                 Files.deleteIfExists(path); // 未完成文件不落库
             }

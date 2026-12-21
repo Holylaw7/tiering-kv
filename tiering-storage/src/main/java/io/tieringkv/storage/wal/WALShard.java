@@ -92,10 +92,18 @@ final class WALShard implements AutoCloseable {
     }
 
     WALShard(int shardId, WALConfig shardConfig, IoUringWalSubmitter ioUringSubmitter) throws IOException {
+        this(shardId, shardConfig, ioUringSubmitter, null);
+    }
+
+    WALShard(
+            int shardId,
+            WALConfig shardConfig,
+            IoUringWalSubmitter ioUringSubmitter,
+            WalFsyncLatencyWindow sharedFsyncWindow) throws IOException {
         this.shardId = shardId;
         this.config = shardConfig;
         this.segments = new SegmentManager(shardConfig, ioUringSubmitter);
-        this.writer = new WALWriter(segments, shardConfig.fsyncPolicy());
+        this.writer = new WALWriter(segments, shardConfig.fsyncPolicy(), sharedFsyncWindow);
         this.stageBaseSeq = writer.currentSequence();
         this.stageBaseOff = writer.currentSize();
     }

@@ -89,7 +89,12 @@ public final class TieringController implements AutoCloseable {
             this.migrationScheduler = createdMigrationScheduler;
             cold.setCompactionListener(this::onCompaction);
             cold.setCompactionThrottledListener(metrics::recordCompactionThrottled);
+            cold.setCompactionRateChangeListener(metrics::setCompactionRateLimitMbps);
+            cold.setAdaptiveBrakeListener(metrics::recordAdaptiveCompactionBrake);
             cold.setCompactionTrigger(this::scheduleAsyncCompaction);
+            if (wal != null) {
+                cold.setWalFsyncP99NanosSupplier(wal::recentFsyncP99Nanos);
+            }
             ColdTombstoneReconciler.installColdExpiryReconciler(memTable, wal, cold);
             if (wal != null) {
                 wal.setBeforeCheckpointHook(() -> ColdTombstoneReconciler.reconcileTombstonesAndFlush(memTable, cold));

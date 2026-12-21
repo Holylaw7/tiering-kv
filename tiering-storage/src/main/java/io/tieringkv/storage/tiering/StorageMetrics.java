@@ -45,6 +45,7 @@ public class StorageMetrics {
     private final LongAdder compactionOutputBytes = new LongAdder();
     private final LongAdder compactionLatencyNanos = new LongAdder();
     private final LongAdder compactionThrottledNanos = new LongAdder();
+    private final LongAdder compactionAdaptiveBrakes = new LongAdder();
     private volatile double compactionRateLimitMbps;
 
     public void setMemoryGauges(long usedBytes, long maxBytes, long entryCount) {
@@ -117,6 +118,11 @@ public class StorageMetrics {
         }
     }
 
+    /** 记录自适应 Compaction 限速器因前台 WAL fsync P99 触发的刹车次数（Stage 3 / ADR-0405）。 */
+    public void recordAdaptiveCompactionBrake() {
+        compactionAdaptiveBrakes.increment();
+    }
+
     /** 发布生效的 Compaction 写入限速上限（MB/s，0 表示不限速）。 */
     public void setCompactionRateLimitMbps(double mbps) {
         this.compactionRateLimitMbps = Math.max(0.0, Double.isFinite(mbps) ? mbps : 0.0);
@@ -152,7 +158,8 @@ public class StorageMetrics {
                 compactionOutputBytes.sum(), compactionLatencyNanos.sum(),
                 cold.flushInProgress(), cold.compactionInProgress(),
                 cold.pendingEntries(), cold.pendingBytes(),
-                compactionThrottledNanos.sum(), compactionRateLimitMbps);
+                compactionThrottledNanos.sum(), compactionRateLimitMbps,
+                compactionAdaptiveBrakes.sum());
     }
 
     public record Snapshot(
@@ -178,7 +185,41 @@ public class StorageMetrics {
             long coldPendingEntries,
             long coldPendingBytes,
             long compactionThrottledNanos,
-            double compactionRateLimitMbps) {
+            double compactionRateLimitMbps,
+            long compactionAdaptiveBrakes) {
+
+        public Snapshot(
+                long memoryUsedBytes,
+                long memoryMaxBytes,
+                long memoryEntryCount,
+                long migrationPending,
+                long migrationSuccess,
+                long migrationFailed,
+                long migrationLatencyNanos,
+                long flushCount,
+                long flushBytes,
+                long flushLatencyNanos,
+                long coldSstableCount,
+                long coldDiskUsage,
+                long coldEntryCount,
+                long compactionCount,
+                long compactionInputBytes,
+                long compactionOutputBytes,
+                long compactionLatencyNanos,
+                long flushInProgress,
+                long compactionInProgress,
+                long coldPendingEntries,
+                long coldPendingBytes,
+                long compactionThrottledNanos,
+                double compactionRateLimitMbps) {
+            this(memoryUsedBytes, memoryMaxBytes, memoryEntryCount,
+                    migrationPending, migrationSuccess, migrationFailed, migrationLatencyNanos,
+                    flushCount, flushBytes, flushLatencyNanos,
+                    coldSstableCount, coldDiskUsage, coldEntryCount,
+                    compactionCount, compactionInputBytes, compactionOutputBytes, compactionLatencyNanos,
+                    flushInProgress, compactionInProgress, coldPendingEntries, coldPendingBytes,
+                    compactionThrottledNanos, compactionRateLimitMbps, 0L);
+        }
 
         public Snapshot(
                 long memoryUsedBytes,
@@ -208,7 +249,7 @@ public class StorageMetrics {
                     coldSstableCount, coldDiskUsage, coldEntryCount,
                     compactionCount, compactionInputBytes, compactionOutputBytes, compactionLatencyNanos,
                     flushInProgress, compactionInProgress, coldPendingEntries, coldPendingBytes,
-                    0L, 0.0);
+                    0L, 0.0, 0L);
         }
     }
 }

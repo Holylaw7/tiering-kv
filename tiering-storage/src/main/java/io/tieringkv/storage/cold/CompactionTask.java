@@ -4,6 +4,7 @@ import io.tieringkv.storage.io.PosixFadviseNative;
 import io.tieringkv.storage.memory.KeyValueEntry;
 
 import java.io.IOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
@@ -19,6 +20,7 @@ public final class CompactionTask {
     private final boolean dropTombstones;
     private final CompactionRateLimiter rateLimiter;
     private final BooleanSupplier cancelSignal;
+    private long lastOutputTombstoneCount;
 
     public CompactionTask(ColdStorageEngine.Config config, List<SSTableMeta> inputs, long outputId) {
         this(config, inputs, outputId, true, null, null);
@@ -90,8 +92,26 @@ public final class CompactionTask {
                     writer.writeEntry(entry);
                 }
                 checkNotCancelled();
-                return writer.finish();
+                SSTableMeta result = writer.finish();
+                this.lastOutputTombstoneCount = writer.tombstoneCount();
+                return result;
             }
+        } catch (CompactionCancelledException cancelled) {
+            throw cancelled;
+        } catch (ClosedByInterruptException interruptedIo) {
+            throw new CompactionCancelledException("compaction interrupted during disk I/O");
+        } catch (ColdCorruptionException corruption) {
+            // ADR-0405（根治 Wave11D 中断抖动 #2）：FileChannel.read 遭线程中断抛出 ClosedByInterruptException
+            // 被 DiskIterator 包装为 ColdCorruptionException，若为中断/取消态须准确还原为 CompactionCancelledException
+            if (isCancellationCause(corruption)) {
+                throw new CompactionCancelledException("compaction cancelled during block read");
+            }
+            throw corruption;
+        } catch (IOException io) {
+            if (isCancellationCause(io)) {
+                throw new CompactionCancelledException("compaction cancelled during I/O");
+            }
+            throw io;
         } finally {
             IOException firstErr = null;
             for (SSTableReader reader : readers) {
@@ -112,6 +132,27 @@ public final class CompactionTask {
                 throw firstErr;
             }
         }
+    }
+
+    /** 最近一次成功产出的输出 SSTable 内部墓碑数（dropTombstones=true 时恒为 0）。 */
+    public long lastOutputTombstoneCount() {
+        return lastOutputTombstoneCount;
+    }
+
+    private boolean isCancellationCause(Throwable err) {
+        if ((cancelSignal != null && cancelSignal.getAsBoolean())
+                || (rateLimiter != null && rateLimiter.isCancelled())
+                || Thread.currentThread().isInterrupted()) {
+            return true;
+        }
+        Throwable cursor = err;
+        while (cursor != null) {
+            if (cursor instanceof ClosedByInterruptException || cursor instanceof CompactionCancelledException) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     private void checkNotCancelled() throws CompactionCancelledException {

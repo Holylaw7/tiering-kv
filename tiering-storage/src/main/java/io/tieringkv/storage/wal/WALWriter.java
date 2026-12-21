@@ -29,10 +29,19 @@ public final class WALWriter implements AutoCloseable {
     private final LongAdder fsyncCount = new LongAdder();
     private final LongAdder fsyncTotalNanos = new LongAdder();
     private final AtomicLong fsyncMaxNanos = new AtomicLong();
+    private final WalFsyncLatencyWindow fsyncLatencyWindow;
 
     public WALWriter(SegmentManager segments, WALConfig.FsyncPolicy fsyncPolicy) {
+        this(segments, fsyncPolicy, new WalFsyncLatencyWindow());
+    }
+
+    public WALWriter(
+            SegmentManager segments,
+            WALConfig.FsyncPolicy fsyncPolicy,
+            WalFsyncLatencyWindow fsyncLatencyWindow) {
         this.segments = segments;
         this.fsyncPolicy = fsyncPolicy;
+        this.fsyncLatencyWindow = fsyncLatencyWindow == null ? new WalFsyncLatencyWindow() : fsyncLatencyWindow;
     }
 
     public WALConfig.FsyncPolicy fsyncPolicy() {
@@ -151,6 +160,7 @@ public final class WALWriter implements AutoCloseable {
         fsyncCount.increment();
         fsyncTotalNanos.add(elapsed);
         fsyncMaxNanos.accumulateAndGet(elapsed, Math::max);
+        fsyncLatencyWindow.record(elapsed);
     }
 
     private void applyFsyncAfterAppend(LogSegment segment) throws IOException {
@@ -177,6 +187,7 @@ public final class WALWriter implements AutoCloseable {
         fsyncCount.increment();
         fsyncTotalNanos.add(elapsed);
         fsyncMaxNanos.accumulateAndGet(elapsed, Math::max);
+        fsyncLatencyWindow.record(elapsed);
     }
 
     /** 是否有未落盘的写入（供后台调度判断是否需要 force）。 */
@@ -222,6 +233,11 @@ public final class WALWriter implements AutoCloseable {
 
     public long fsyncMaxNanos() {
         return fsyncMaxNanos.get();
+    }
+
+    /** 最近 5s 滑动窗口 WAL fsync P99 耗时（纳秒）。 */
+    public long recentFsyncP99Nanos() {
+        return fsyncLatencyWindow.p99Nanos();
     }
 
     @Override
