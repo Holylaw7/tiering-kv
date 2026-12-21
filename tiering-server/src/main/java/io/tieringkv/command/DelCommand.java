@@ -7,12 +7,22 @@ import io.tieringkv.storage.StorageEngine;
 
 import java.util.List;
 
-/** DEL key...：返回实际删除的键数量。 */
+/** DEL / UNLINK key...：返回实际删除的键数量。 */
 public final class DelCommand implements Command {
+
+    private final String name;
+
+    public DelCommand() {
+        this("del");
+    }
+
+    public DelCommand(String name) {
+        this.name = name;
+    }
 
     @Override
     public String name() {
-        return "del";
+        return name;
     }
 
     @Override

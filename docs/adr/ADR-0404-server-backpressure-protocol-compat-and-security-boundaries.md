@@ -47,9 +47,9 @@
 | 既有单测位置 | 现有断言内容 | 冲突原因与处理方式 |
 | :--- | :--- | :--- |
 | `SecurityAndRuntimeConfigIntegrationTest.java:85-89` | 断言 `HELLO 3` 返回 `%4` 且循环 `8` 次每次读 `2` 行（假设全为 Bulk String） | 旧测试按 Bug 版 `$1\r\n3\r\n` 编写；修复 `proto` 为 `:3\r\n`（1 行）及新增 `id`/`role` 后，必须将该测试的裸 Socket 读取器升级为标准 RESP3 Map 解析并断言 `proto == :3`、`version == ServerVersion.current()`。 |
-| `Resp3CompatibilityTest.java:90-96` | 断言无会话 `HELLO 3` 返回 `RespArray` 长度 `hasSize(8)` | 若采纳权衡 2 选项 1（新增 `id`、`role` 凑齐 6 对 = 12 元素），需同步更新为 `hasSize(12)` 并验证 `proto` 为 `RespInteger(3)`。 |
-| `PubSubBrokerTest.java:117-139` | 断言 `SUBSCRIBE a b` 返回 `[[subscribe,a,1],[subscribe,b,1]]`，`PSUBSCRIBE user:*` 返回 `[[psubscribe,user:*,1]]` | 旧测试断言的是引发 `redis-py` `IndexError` 的双层嵌套错误格式；修复为标准 3 元素顶层帧后，需同步更新该单测断言标准 3 元素帧格式（并在 TCP 集成测试验证多频道发出 N 个独立 `*3` 帧）。 |
-| `CommandCatalogTest.java:16,35` | 断言默认目录 `hasSize(129)`、默认注册表 `isEqualTo(132)` | 新增 `select`、`unlink`、`rename`、`incrbyfloat`、`sscan`、`zscan` 6 条命令后，同步递增至 `135` / `138`（仍保留精确冻结数量断言与唯一性断言，**不弱化**）。 |
+| `Resp3CompatibilityTest.java:90-96`（及同源 `Resp3FullTypeWireTest.java:67-79`） | 断言无会话 `HELLO 3` 返回 `RespArray` 长度 `hasSize(8)` / `%4` / `*8`，以及 `CONFIG GET *` 返回 `%5` / `*10` | 采纳权衡 2 选项 1（新增 `id`、`role` 凑齐 6 对 = 12 元素）与 `appendonly`（6 对）后，同步更新为 `hasSize(12)` / `%6` / `*12` 并验证 `proto` 为 `RespInteger(3)`。 |
+| `PubSubBrokerTest.java:117-139` | 断言 `SUBSCRIBE a b` 返回 `[[subscribe,a,1],[subscribe,b,1]]`，`PSUBSCRIBE user:*` 返回 `[[psubscribe,user:*,1]]` | 旧测试断言的是引发 `redis-py` `IndexError` 的双层嵌套错误格式；修复为标准 3 元素顶层帧后，同步更新该单测断言标准 3 元素帧格式（并在 TCP 集成测试验证多频道发出 N 个独立 `*3` 帧）。 |
+| `CommandCatalogTest.java:16,35`（及同源冻结数断言 `VectorCommandTest.java:114`、`Phase55ProductionBaselineTest.java:20`） | 断言默认目录 `hasSize(129)`、默认注册表 `isEqualTo(132)` | 新增 `select`、`unlink`、`rename`、`incrbyfloat`、`sscan`、`zscan` 6 条命令后，同步递增至 `135` / `138`（仍保留精确冻结数量断言与唯一性断言，**不弱化**）。 |
 | `AdminCommandTest.java:235` | 断言 `CONFIG GET *` 返回 `5` 对参数 | `RuntimeConfigBridge.snapshot()` 补齐 `appendonly` 后为 `6` 对，同步更新为 `6` 并新增 `appendonly -> 1` 用例。 |
 | `ScriptCommandFamilyTest.java:33-74` | 断言 `SCRIPT LOAD` 返回 40 位 SHA-1 且 `SCRIPT EXISTS` 返回 `[1]` | 按权衡 3 选项 1（Fail-Fast 返回 `NOT_AVAILABLE`）同步更新断言（已获 Tech Lead 显式授权）。 |
 

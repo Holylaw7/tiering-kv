@@ -1,19 +1,27 @@
 package io.tieringkv.pubsub;
 
+import io.tieringkv.util.GlobMatcher;
+
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
- * 本地 Pub/Sub broker（ADR-0282）：channel/pattern 订阅 +
+ * 本地 Pub/Sub broker（ADR-0282 + ADR-0404 B2-P1-8）：channel/pattern 订阅 +
  * 至少一次投递；集群广播经 PubSubForwarder SPI。
+ *
+ * <p>模式订阅在 {@link #psubscribe} 时预编译并缓存线性时间无 ReDoS {@link GlobMatcher.Compiled}，
+ * {@link #publish} 零正则重编译、零额外分配。
  */
 public final class PubSubBroker {
 
+    private record PatternEntry(GlobMatcher.Compiled compiled, Set<Subscriber> subscribers) {
+    }
+
     private final Map<String, Set<Subscriber>> channels =
             new ConcurrentHashMap<>();
-    private final Map<String, Set<Subscriber>> patterns =
+    private final Map<String, PatternEntry> patterns =
             new ConcurrentHashMap<>();
     private volatile PubSubForwarder forwarder =
             PubSubForwarder.noop();
@@ -57,11 +65,13 @@ public final class PubSubBroker {
                           Subscriber subscriber) {
         validate(pattern, subscriber);
         int[] count = new int[1];
-        patterns.compute(pattern, (ignored, existing) -> {
-            Set<Subscriber> set = existing != null ? existing : new CopyOnWriteArraySet<>();
-            set.add(subscriber);
-            count[0] = set.size();
-            return set;
+        patterns.compute(pattern, (key, existing) -> {
+            PatternEntry entry = existing != null
+                    ? existing
+                    : new PatternEntry(GlobMatcher.compile(key), new CopyOnWriteArraySet<>());
+            entry.subscribers().add(subscriber);
+            count[0] = entry.subscribers().size();
+            return entry;
         });
         return count[0];
     }
@@ -70,8 +80,8 @@ public final class PubSubBroker {
                             Subscriber subscriber) {
         validate(pattern, subscriber);
         patterns.computeIfPresent(pattern, (ignored, existing) -> {
-            existing.remove(subscriber);
-            return existing.isEmpty() ? null : existing;
+            existing.subscribers().remove(subscriber);
+            return existing.subscribers().isEmpty() ? null : existing;
         });
         return 0;
     }
@@ -91,10 +101,9 @@ public final class PubSubBroker {
                 receivers++;
             }
         }
-        for (Map.Entry<String, Set<Subscriber>> entry
-                : patterns.entrySet()) {
-            if (patternMatches(entry.getKey(), channel)) {
-                for (Subscriber subscriber : entry.getValue()) {
+        for (PatternEntry entry : patterns.values()) {
+            if (entry.compiled().matches(channel)) {
+                for (Subscriber subscriber : entry.subscribers()) {
                     subscriber.onMessage(channel, message);
                     receivers++;
                 }
@@ -110,8 +119,8 @@ public final class PubSubBroker {
     }
 
     public int patternCount(String pattern) {
-        Set<Subscriber> set = patterns.get(pattern);
-        return set == null ? 0 : set.size();
+        PatternEntry entry = patterns.get(pattern);
+        return entry == null ? 0 : entry.subscribers().size();
     }
 
     /** 退订全部：连接关闭清理（ADR-0288 + v6.5.1 P1-08 原子空桶回收）。 */
@@ -127,8 +136,8 @@ public final class PubSubBroker {
         }
         for (String pattern : patterns.keySet()) {
             patterns.computeIfPresent(pattern, (ignored, existing) -> {
-                existing.remove(subscriber);
-                return existing.isEmpty() ? null : existing;
+                existing.subscribers().remove(subscriber);
+                return existing.subscribers().isEmpty() ? null : existing;
             });
         }
     }
@@ -139,26 +148,10 @@ public final class PubSubBroker {
         patterns.clear();
     }
 
-    /** 通配：* 匹配任意串，? 匹配单字符（与 SCAN 一致）。 */
+    /** 通配：* 匹配任意串，? 匹配单字符（线性时间无 ReDoS，与 SCAN 一致）。 */
     static boolean patternMatches(String pattern,
                                   String channel) {
-        return java.util.regex.Pattern.compile(
-                        globToRegex(pattern))
-                .matcher(channel).matches();
-    }
-
-    private static String globToRegex(String pattern) {
-        StringBuilder builder = new StringBuilder();
-        for (char c : pattern.toCharArray()) {
-            switch (c) {
-                case '*' -> builder.append(".*");
-                case '?' -> builder.append('.');
-                default -> builder.append(
-                        java.util.regex.Pattern.quote(
-                                String.valueOf(c)));
-            }
-        }
-        return builder.toString();
+        return GlobMatcher.matches(pattern, channel);
     }
 
     private static void validate(String name,

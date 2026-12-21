@@ -16,7 +16,7 @@ import io.tieringkv.protocol.RespVersion;
 import io.tieringkv.session.ConnectionContext;
 
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Random;
@@ -24,6 +24,8 @@ import java.util.Set;
 
 /** Set 命令族（ADR-0279）。 */
 public final class SetFamilyCommand implements Command {
+
+    private static final ScanCursorTable SSCAN_CURSORS = new ScanCursorTable();
 
     private final String name;
     private final Random random = new Random();
@@ -57,8 +59,77 @@ public final class SetFamilyCommand implements Command {
                     "sunion");
             case "sdiffstore" -> setOpStore(args, storage,
                     "sdiff");
+            case "sscan" -> sscan(args, storage);
             default -> RespError.unknownCommand(name);
         };
+    }
+
+    private RespValue sscan(List<byte[]> args, StorageEngine storage) {
+        if (args.size() < 2) {
+            return RespError.wrongArity(name);
+        }
+        final long cursor;
+        try {
+            cursor = CommandUtil.parseLong(args.get(1));
+        } catch (NumberFormatException e) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        }
+        if (cursor < 0L) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        }
+        final ScanCursorTable.ScanOptions options;
+        try {
+            options = ScanCursorTable.parseOptions(args, 2);
+        } catch (IllegalArgumentException e) {
+            return new RespError(e.getMessage());
+        }
+        try {
+            Set<ByteArrayKey> members = decode(storage.get(args.get(0)));
+            if (members.isEmpty()) {
+                return new RespArray(List.of(
+                        new RespBulkString(CommandUtil.bytes(0)),
+                        new RespArray(List.of())));
+            }
+            long now = System.currentTimeMillis();
+            ConnectionContext ctx = ConnectionContext.current();
+            String owner = ctx == null ? null : ctx.authenticatedUser();
+            byte[] lastKey = null;
+            if (cursor > 0L) {
+                ScanCursorTable.CursorState state = SSCAN_CURSORS.take(cursor, owner, now);
+                if (state == null) {
+                    return new RespArray(List.of(
+                            new RespBulkString(CommandUtil.bytes(0)),
+                            new RespArray(List.of())));
+                }
+                lastKey = state.lastKey();
+            }
+            List<ByteArrayKey> sorted = new ArrayList<>(members);
+            sorted.sort((a, b) -> Arrays.compareUnsigned(a.data(), b.data()));
+            int start = 0;
+            if (lastKey != null) {
+                while (start < sorted.size()
+                        && Arrays.compareUnsigned(sorted.get(start).data(), lastKey) <= 0) {
+                    start++;
+                }
+            }
+            int end = Math.min(sorted.size(), start + options.count());
+            List<RespValue> out = new ArrayList<>();
+            for (int i = start; i < end; i++) {
+                byte[] memberBytes = sorted.get(i).data();
+                if (options.match() == null || options.match().matches(memberBytes)) {
+                    out.add(new RespBulkString(memberBytes));
+                }
+            }
+            long next = 0L;
+            if (end < sorted.size()) {
+                next = SSCAN_CURSORS.save(cursor, sorted.get(end - 1).data(), owner, now);
+            }
+            return new RespArray(List.of(
+                    new RespBulkString(CommandUtil.bytes(next)),
+                    new RespArray(out)));
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
+        }
     }
 
     private RespValue sadd(List<byte[]> args,
@@ -68,17 +139,22 @@ public final class SetFamilyCommand implements Command {
         }
         try {
             byte[] key = args.get(0);
-            byte[] result = TypeSupport.update(storage, key,
+            long[] addedHolder = {0L};
+            TypeSupport.update(storage, key,
                     current -> {
                         Set<ByteArrayKey> members = decode(current);
+                        long added = 0L;
                         for (int i = 1; i < args.size(); i++) {
-                            members.add(new ByteArrayKey(args.get(i)));
+                            if (members.add(new ByteArrayKey(args.get(i)))) {
+                                added++;
+                            }
                         }
+                        addedHolder[0] = added;
                         return TypedValueCodec.encode(
                                 ValueType.SET,
                                 SetCodec.encode(members));
                     });
-            return new RespInteger(decode(result).size());
+            return new RespInteger(addedHolder[0]);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
@@ -91,25 +167,25 @@ public final class SetFamilyCommand implements Command {
         }
         try {
             byte[] key = args.get(0);
-            Set<ByteArrayKey> before = decode(storage.get(key));
+            long[] removedHolder = {0L};
             TypeSupport.update(storage, key, current -> {
-                Set<ByteArrayKey> members = decode(current);
-                for (int i = 1; i < args.size(); i++) {
-                    members.remove(new ByteArrayKey(args.get(i)));
+                if (current == null) {
+                    removedHolder[0] = 0L;
+                    return null;
                 }
+                Set<ByteArrayKey> members = decode(current);
+                long removed = 0L;
+                for (int i = 1; i < args.size(); i++) {
+                    if (members.remove(new ByteArrayKey(args.get(i)))) {
+                        removed++;
+                    }
+                }
+                removedHolder[0] = removed;
                 return members.isEmpty() ? null
                         : TypedValueCodec.encode(ValueType.SET,
                         SetCodec.encode(members));
             });
-            Set<ByteArrayKey> after = new LinkedHashSet<>();
-            byte[] value = storage.get(key);
-            if (value != null) {
-                after.addAll(decode(value));
-            }
-            long removed = before.stream()
-                    .filter(member -> !after.contains(member))
-                    .count();
-            return new RespInteger(removed);
+            return new RespInteger(removedHolder[0]);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
@@ -172,26 +248,31 @@ public final class SetFamilyCommand implements Command {
             return RespError.wrongArity(name);
         }
         try {
-            int count = args.size() == 2
-                    ? (int) CommandUtil.parseLong(args.get(1))
-                    : 1;
-            if (count < 0) {
+            long requested = args.size() == 2
+                    ? CommandUtil.parseLong(args.get(1))
+                    : 1L;
+            if (requested < 0L) {
                 return new RespError(
                         "ERR value is out of range, must be "
                                 + "positive");
             }
             byte[] key = args.get(0);
-            Set<ByteArrayKey> before = decode(storage.get(key));
             List<ByteArrayKey> removed = new ArrayList<>();
-            List<ByteArrayKey> ordered =
-                    new ArrayList<>(before);
-            for (int i = 0; i < count && !ordered.isEmpty(); i++) {
-                removed.add(ordered.remove(random.nextInt(
-                        ordered.size())));
-            }
             TypeSupport.update(storage, key, current -> {
+                if (current == null) {
+                    return null;
+                }
                 Set<ByteArrayKey> members = decode(current);
-                removed.forEach(members::remove);
+                if (requested == 0L || members.isEmpty()) {
+                    return current;
+                }
+                int toPop = (int) Math.min(requested, members.size());
+                List<ByteArrayKey> ordered = new ArrayList<>(members);
+                for (int i = 0; i < toPop; i++) {
+                    ByteArrayKey chosen = ordered.remove(random.nextInt(ordered.size()));
+                    removed.add(chosen);
+                    members.remove(chosen);
+                }
                 return members.isEmpty() ? null
                         : TypedValueCodec.encode(ValueType.SET,
                         SetCodec.encode(members));

@@ -1185,6 +1185,39 @@ public final class WALManager implements AutoCloseable {
     }
 
     /**
+     * 双键按严格升序 L3 条带（0..255）加锁（ADR-0404 RENAME 跨分片无死锁红线）：
+     * 同条带仅加锁一次，异条带严格先锁低号再锁高号，与 {@link #withBatchKeyLocks} / {@link #runUnderClearBarrier} 锁序完全一致。
+     */
+    public <T> T withDualKeyLock(byte[] key1, byte[] key2, Supplier<T> action) {
+        int s1 = WalShardRouter.keyStripe(key1);
+        int s2 = WalShardRouter.keyStripe(key2);
+        if (s1 == s2) {
+            ReentrantLock lock = keyLocks[s1];
+            lock.lock();
+            try {
+                return action.get();
+            } finally {
+                lock.unlock();
+            }
+        }
+        int first = Math.min(s1, s2);
+        int second = Math.max(s1, s2);
+        ReentrantLock lock1 = keyLocks[first];
+        ReentrantLock lock2 = keyLocks[second];
+        lock1.lock();
+        try {
+            lock2.lock();
+            try {
+                return action.get();
+            } finally {
+                lock2.unlock();
+            }
+        } finally {
+            lock1.unlock();
+        }
+    }
+
+    /**
      * 批量按键条带严格升序加锁（DAG 零死锁保证）：
      * 利用 256-bit 位图去重并按 0..255 升序依次加锁；因 16 分片 FNV-1a 与 256 桶同源，
      * 同分片批次至多触及 16 个独占条带，零跨分片竞争、零堆分配。

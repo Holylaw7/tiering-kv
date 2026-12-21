@@ -15,7 +15,7 @@ public final class WriteCommands {
     private static final Set<String> EXPLICIT = Set.of(
             "set", "setnx", "setex", "psetex", "setrange", "append",
             "incr", "decr", "incrby", "decrby", "incrbyfloat",
-            "getset", "getdel", "mset", "msetnx", "del", "unlink",
+            "getset", "getdel", "mset", "msetnx", "del", "unlink", "rename",
             "expire", "pexpire", "expireat", "pexpireat", "persist",
             "hset", "hmset", "hdel", "hincrby", "hsetnx",
             "lpush", "rpush", "lpop", "rpop", "lset", "lrem", "ltrim",

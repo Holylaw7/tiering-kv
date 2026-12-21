@@ -1,7 +1,6 @@
 package io.tieringkv.command;
 
 import io.tieringkv.protocol.RespArray;
-import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespSimpleString;
@@ -9,53 +8,34 @@ import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.memory.MemTable;
 import org.junit.jupiter.api.Test;
 
-import java.nio.charset.StandardCharsets;
-import java.util.regex.Pattern;
-
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** SCRIPT 命令族（ADR-0340）：LOAD/EXISTS/FLUSH + EVAL 显式不可用。 */
+/** SCRIPT 命令族（ADR-0340 + ADR-0404 权衡 3 选项 1）：无 Lua 运行时下 LOAD/EVAL/EVALSHA 统一诚实 Fail-Fast。 */
 class ScriptCommandFamilyTest {
-
-    private static final Pattern SHA1_HEX = Pattern.compile(
-            "[0-9a-f]{40}");
 
     private TestCommandRunner runner() {
         return new TestCommandRunner(MemTable.create());
     }
 
-    private static String text(RespValue value) {
-        return new String(((RespBulkString) value).bytes(),
-                StandardCharsets.UTF_8);
-    }
-
     @Test
-    void scriptLoadReturnsSha1AndExists() {
+    void scriptLoadFailsFastAndExistsReturnsZeros() {
         TestCommandRunner runner = runner();
-        String sha = text(runner.exec("script", "load",
-                "return 1"));
-        assertThat(SHA1_HEX.matcher(sha).matches()).isTrue();
-        RespArray exists = (RespArray) runner.exec(
-                "script", "exists", sha);
-        assertThat(((RespInteger) exists.values().get(0)).value())
-                .isEqualTo(1);
+        RespValue load = runner.exec("script", "load", "return 1");
+        assertThat(load).isInstanceOf(RespError.class);
+        assertThat(((RespError) load).message())
+                .contains("scripting engine not available");
         RespArray missing = (RespArray) runner.exec(
-                "script", "exists", "0".repeat(40));
-        assertThat(((RespInteger) missing.values().get(0)).value())
-                .isZero();
+                "script", "exists", "0".repeat(40), "a".repeat(40));
+        assertThat(missing.values()).hasSize(2);
+        assertThat(((RespInteger) missing.values().get(0)).value()).isZero();
+        assertThat(((RespInteger) missing.values().get(1)).value()).isZero();
     }
 
     @Test
-    void scriptFlushClearsRegistry() {
+    void scriptFlushReturnsOk() {
         TestCommandRunner runner = runner();
-        String sha = text(runner.exec("script", "load",
-                "return 2"));
         assertThat(runner.exec("script", "flush"))
                 .isEqualTo(new RespSimpleString("OK"));
-        RespArray exists = (RespArray) runner.exec(
-                "script", "exists", sha);
-        assertThat(((RespInteger) exists.values().get(0)).value())
-                .isZero();
     }
 
     @Test
@@ -65,9 +45,7 @@ class ScriptCommandFamilyTest {
         assertThat(eval).isInstanceOf(RespError.class);
         assertThat(((RespError) eval).message())
                 .contains("scripting engine not available");
-        String sha = text(runner.exec("script", "load",
-                "return 1"));
-        RespValue evalsha = runner.exec("evalsha", sha, "0");
+        RespValue evalsha = runner.exec("evalsha", "0".repeat(40), "0");
         assertThat(evalsha).isInstanceOf(RespError.class);
         assertThat(((RespError) evalsha).message())
                 .contains("scripting engine not available");

@@ -4,6 +4,8 @@ import io.tieringkv.storage.AtomicStringOps;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.WriteOp;
+import io.tieringkv.storage.types.TypedValueCodec;
+import io.tieringkv.storage.types.ValueType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -531,6 +533,99 @@ public final class WALStorageEngine
                 wal.completeApply(shardId, token);
             }
             return next;
+        });
+    }
+
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        if (condition == null) {
+            throw new IllegalArgumentException("condition required");
+        }
+        int shardId = wal.routeShard(key);
+        return wal.withKeyLock(key, () -> {
+            byte[] old = delegate.get(key);
+            if (requireStringPrevious && old != null
+                    && TypedValueCodec.typeOf(old) != ValueType.STRING) {
+                throw new WrongValueTypeException();
+            }
+            if (condition == SetCondition.IF_ABSENT && old != null) {
+                return new SetResult(false, old);
+            }
+            if (condition == SetCondition.IF_PRESENT && old == null) {
+                return new SetResult(false, null);
+            }
+            long effectiveTtl = ttlMillis == KEEP_TTL ? remainingTtlForWal(key) : ttlMillis;
+            if (effectiveTtl != NO_TTL && effectiveTtl <= 0L) {
+                if (old != null) {
+                    long token = wal.appendSingleAndTrack(
+                            shardId, WALEntry.Operation.DELETE, System.currentTimeMillis(), key, null, NO_TTL);
+                    try {
+                        delegate.delete(key);
+                        runPendingPostApplyOnce();
+                    } finally {
+                        wal.completeApply(shardId, token);
+                    }
+                } else {
+                    runPendingPostApplyOnce();
+                }
+                return new SetResult(true, old);
+            }
+            long token = wal.appendSingleAndTrack(
+                    shardId, WALEntry.Operation.PUT, System.currentTimeMillis(), key, value, effectiveTtl);
+            try {
+                if (delegate instanceof AtomicStringOps atomic) {
+                    atomic.setConditional(key, value, ttlMillis, SetCondition.ALWAYS, false);
+                } else {
+                    delegate.put(key, value, effectiveTtl);
+                }
+                runPendingPostApplyOnce();
+            } finally {
+                wal.completeApply(shardId, token);
+            }
+            return new SetResult(true, old);
+        });
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        if (Arrays.equals(oldKey, newKey)) {
+            return delegate.exists(oldKey);
+        }
+        return wal.withDualKeyLock(oldKey, newKey, () -> {
+            byte[] raw = delegate.get(oldKey);
+            if (raw == null) {
+                return false;
+            }
+            long ttl = remainingTtlForWal(oldKey);
+            int dstShard = wal.routeShard(newKey);
+            int srcShard = wal.routeShard(oldKey);
+            long now = System.currentTimeMillis();
+            long putToken = wal.appendSingleAndTrack(
+                    dstShard, WALEntry.Operation.PUT, now, newKey, raw, ttl);
+            long delToken = 0L;
+            boolean delTracked = false;
+            try {
+                delToken = wal.appendSingleAndTrack(
+                        srcShard, WALEntry.Operation.DELETE, now, oldKey, null, NO_TTL);
+                delTracked = true;
+                if (delegate instanceof AtomicStringOps atomic) {
+                    atomic.rename(oldKey, newKey);
+                } else {
+                    delegate.put(newKey, raw, ttl);
+                    delegate.delete(oldKey);
+                }
+                runPendingPostApplyOnce();
+                return true;
+            } finally {
+                if (delTracked) {
+                    wal.completeApply(srcShard, delToken);
+                }
+                wal.completeApply(dstShard, putToken);
+            }
         });
     }
 

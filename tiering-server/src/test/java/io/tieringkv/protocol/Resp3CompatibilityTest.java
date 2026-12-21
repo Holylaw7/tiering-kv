@@ -90,10 +90,11 @@ class Resp3CompatibilityTest {
         RespValue result = runner.exec("hello", "3");
         assertThat(result).isInstanceOf(RespArray.class);
         RespArray array = (RespArray) result;
-        assertThat(array.values()).hasSize(8);
+        assertThat(array.values()).hasSize(12);
         assertThat(((RespBulkString) array.values().get(1))
                 .bytes()).isEqualTo("tiering-kv".getBytes(
                 StandardCharsets.UTF_8));
+        assertThat(array.values().get(5)).isEqualTo(new RespInteger(3));
     }
 
     @Test

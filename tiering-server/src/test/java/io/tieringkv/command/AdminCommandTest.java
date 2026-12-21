@@ -232,9 +232,10 @@ class AdminCommandTest {
 
     static Stream<Arguments> configGetMatrix() {
         return Stream.of(
-                Arguments.of("*", 5),
+                Arguments.of("*", 6),
                 Arguments.of("maxmemory", 1),
                 Arguments.of("appendfsync", 1),
+                Arguments.of("appendonly", 1),
                 Arguments.of("max*", 2),
                 Arguments.of("timeout", 1),
                 Arguments.of("save", 1),

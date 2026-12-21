@@ -9,6 +9,8 @@ import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.cold.ColdTombstoneReconciler;
 import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.memory.MemTable;
+import io.tieringkv.storage.types.TypedValueCodec;
+import io.tieringkv.storage.types.ValueType;
 import io.tieringkv.storage.wal.WALStorageEngine;
 
 import java.nio.charset.StandardCharsets;
@@ -621,6 +623,108 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
             return true;
         }
         putWithColdDelete(key, entry.value(), ttl, epochBefore);
+        return true;
+    }
+
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        if (condition == null) {
+            throw new IllegalArgumentException("condition required");
+        }
+        return withKeyLockIfWal(key, () -> {
+            byte[] hotVal = delegate.get(key);
+            if (hotVal != null) {
+                if (walStorage != null) {
+                    return runHotAtomicWithColdDelete(key,
+                            () -> atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious));
+                }
+                SetResult res = atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+                if (res.applied() && cold.hasColdData() && cold.entry(key) != null) {
+                    cold.delete(key);
+                }
+                return res;
+            }
+            if (delegate.hasTombstone(key)) {
+                return atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+            }
+            long epochBefore = cold.clearEpoch();
+            KeyValueEntry coldEntry = cold.entry(key);
+            if (coldEntry == null || cold.clearEpoch() != epochBefore) {
+                return atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+            }
+            byte[] coldVal = coldEntry.value();
+            if (requireStringPrevious && TypedValueCodec.typeOf(coldVal) != ValueType.STRING) {
+                throw new WrongValueTypeException();
+            }
+            if (condition == SetCondition.IF_ABSENT) {
+                return new SetResult(false, coldVal);
+            }
+            long effectiveTtl = ttlMillis == KEEP_TTL ? remainingTtl(coldEntry) : ttlMillis;
+            if (effectiveTtl != NO_TTL && effectiveTtl <= 0L) {
+                deleteWithColdDelete(key, epochBefore);
+                return new SetResult(true, coldVal);
+            }
+            putWithColdDelete(key, value, effectiveTtl, epochBefore);
+            return new SetResult(true, coldVal);
+        });
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        if (Arrays.equals(oldKey, newKey)) {
+            return exists(oldKey);
+        }
+        if (walStorage != null) {
+            if (tieringStorage != null
+                    && !walStorage.walManager().isKeyLockHeldByCurrentThread(oldKey)
+                    && !walStorage.walManager().isKeyLockHeldByCurrentThread(newKey)) {
+                tieringStorage.ensureWritable();
+            }
+            return walStorage.walManager().withDualKeyLock(oldKey, newKey,
+                    () -> renameLocked(oldKey, newKey));
+        }
+        return renameLocked(oldKey, newKey);
+    }
+
+    private boolean renameLocked(byte[] oldKey, byte[] newKey) {
+        if (delegate.get(oldKey) != null) {
+            if (!cold.hasColdData()) {
+                return atomic().rename(oldKey, newKey);
+            }
+            Runnable coldCleanup = () -> {
+                if (cold.hasColdData()) {
+                    if (cold.entry(oldKey) != null) {
+                        cold.delete(oldKey);
+                    }
+                    if (cold.entry(newKey) != null) {
+                        cold.delete(newKey);
+                    }
+                }
+            };
+            if (walStorage != null) {
+                return walStorage.runWithPostApplyHook(coldCleanup, () -> atomic().rename(oldKey, newKey));
+            }
+            boolean ok = atomic().rename(oldKey, newKey);
+            if (ok) {
+                coldCleanup.run();
+            }
+            return ok;
+        }
+        if (delegate.hasTombstone(oldKey)) {
+            return false;
+        }
+        long epochBefore = cold.clearEpoch();
+        KeyValueEntry coldEntry = cold.entry(oldKey);
+        if (coldEntry == null || cold.clearEpoch() != epochBefore) {
+            return false;
+        }
+        long ttl = remainingTtl(coldEntry);
+        putWithColdDelete(newKey, coldEntry.value(), ttl, epochBefore);
+        deleteWithColdDelete(oldKey, epochBefore);
         return true;
     }
 }

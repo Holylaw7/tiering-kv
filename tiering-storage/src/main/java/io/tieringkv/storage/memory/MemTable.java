@@ -4,6 +4,8 @@ import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.AtomicStringOps;
 import io.tieringkv.storage.types.ByteArrayKey;
+import io.tieringkv.storage.types.TypedValueCodec;
+import io.tieringkv.storage.types.ValueType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ServiceLoader;
@@ -852,6 +854,96 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         } finally {
             segment.lock.writeLock().unlock();
         }
+    }
+
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        if (condition == null) {
+            throw new IllegalArgumentException("condition required");
+        }
+        long now = timeSource.nowMillis();
+        Segment segment = segments[segmentIndex(key)];
+        segment.lock.writeLock().lock();
+        try {
+            KeyValueEntry current = liveOrNull(segment, key, now);
+            byte[] old = current == null ? null : current.value();
+            if (requireStringPrevious && old != null
+                    && TypedValueCodec.typeOf(old) != ValueType.STRING) {
+                throw new WrongValueTypeException();
+            }
+            if (condition == SetCondition.IF_ABSENT && current != null) {
+                return new SetResult(false, old);
+            }
+            if (condition == SetCondition.IF_PRESENT && current == null) {
+                return new SetResult(false, null);
+            }
+            long effectiveTtl = ttlMillis == KEEP_TTL
+                    ? remainingTtl(current, now)
+                    : ttlMillis;
+            if (effectiveTtl != NO_TTL && effectiveTtl <= 0L) {
+                if (current != null) {
+                    applyDeleteLocked(segment, key, now, version.next());
+                }
+                return new SetResult(true, old);
+            }
+            applyLiveLocked(segment,
+                    KeyValueEntry.live(key, value, now, effectiveTtl, version.next()),
+                    now);
+            return new SetResult(true, old);
+        } finally {
+            segment.lock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        if (Arrays.equals(oldKey, newKey)) {
+            return exists(oldKey);
+        }
+        long now = timeSource.nowMillis();
+        int srcIdx = segmentIndex(oldKey);
+        int dstIdx = segmentIndex(newKey);
+        if (srcIdx == dstIdx) {
+            Segment seg = segments[srcIdx];
+            seg.lock.writeLock().lock();
+            try {
+                return renameLocked(seg, seg, oldKey, newKey, now);
+            } finally {
+                seg.lock.writeLock().unlock();
+            }
+        }
+        int first = Math.min(srcIdx, dstIdx);
+        int second = Math.max(srcIdx, dstIdx);
+        Segment firstSeg = segments[first];
+        Segment secondSeg = segments[second];
+        firstSeg.lock.writeLock().lock();
+        try {
+            secondSeg.lock.writeLock().lock();
+            try {
+                return renameLocked(segments[srcIdx], segments[dstIdx], oldKey, newKey, now);
+            } finally {
+                secondSeg.lock.writeLock().unlock();
+            }
+        } finally {
+            firstSeg.lock.writeLock().unlock();
+        }
+    }
+
+    private boolean renameLocked(Segment srcSeg, Segment dstSeg, byte[] oldKey, byte[] newKey, long now) {
+        KeyValueEntry src = liveOrNull(srcSeg, oldKey, now);
+        if (src == null) {
+            return false;
+        }
+        long ttl = remainingTtl(src, now);
+        applyLiveLocked(dstSeg,
+                KeyValueEntry.live(newKey, src.value(), now, ttl, version.next()),
+                now);
+        applyDeleteLocked(srcSeg, oldKey, now, version.next());
+        return true;
     }
 
     @Override

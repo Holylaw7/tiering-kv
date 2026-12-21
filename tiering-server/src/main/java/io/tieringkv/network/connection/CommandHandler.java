@@ -223,6 +223,20 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         accepted = true;
         metrics.connectionOpened();
         context = new ConnectionContext();
+        String remote = ctx.channel().remoteAddress() == null
+                ? "127.0.0.1:0"
+                : ctx.channel().remoteAddress().toString().replaceFirst("^/", "");
+        context.registerActive(remote);
+        context.subscriber().setDropListener(metrics::pubsubMessagesDropped);
+        context.subscriber().setPushListener(() -> {
+            if (ctx.channel().isActive()) {
+                try {
+                    ctx.executor().execute(() -> flushAsyncPubSub(ctx));
+                } catch (RuntimeException ignored) {
+                    // EventLoop 已关闭时忽略异步唤醒
+                }
+            }
+        });
         ResponseBuffer responseBuffer = new ResponseBuffer(ctx.alloc());
         batcher = new ResponseBatcher(
                 responseBuffer, 64,
@@ -280,6 +294,8 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             startTimesOverflow.clear();
         }
         if (context != null) {
+            context.subscriber().setPushListener(null);
+            context.subscriber().setDropListener(null);
             context.cleanup();
         }
         if (batcher != null) {
@@ -543,8 +559,9 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                  "multi", "exec", "discard", "watch", "unwatch",
                  "hello", "flushdb", "flushall", "dbsize", "scan",
                  "mget", "mset", "msetnx", "blpop", "brpop", "keys", "client",
+                 "rename",
                  "subscribe", "unsubscribe", "psubscribe", "punsubscribe" -> true;
-            case "del", "exists" -> command.args().size() > 1;
+            case "del", "unlink", "exists" -> command.args().size() > 1;
             default -> false;
         };
     }
@@ -574,6 +591,9 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                                  boolean barrier) {
         if (barrier) {
             barrierRunning = true;
+        }
+        if (context != null) {
+            context.setLastCommandName(command.name());
         }
         recordStartTime(sequence, System.nanoTime());
         metrics.requestStarted();
@@ -634,6 +654,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 batcher.directFlushEncoded(encoded);
             } else {
                 sequencer.complete(sequence, response, batchOffer);
+                drainExtraFrames(batcher);
                 if (!slowDisconnectTriggered && flushNow) {
                     batcher.flush();
                 }
@@ -937,11 +958,57 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         return 0L;
     }
 
-    /** 事件循环内：把连接订阅队列编码为 Push（RESP3）/数组（RESP2）。 */
+    private static final byte[] PUBSUB_MESSAGE_BYTES =
+            "message".getBytes(StandardCharsets.US_ASCII);
+
+    /** 多频道 SUBSCRIBE/UNSUBSCRIBE 附加确认帧按序输出为独立顶层帧（ADR-0404 B2-P1-12）。 */
+    private void drainExtraFrames(ResponseBatcher batcher) {
+        if (context == null || slowDisconnectTriggered) {
+            return;
+        }
+        RespValue extra;
+        while (!slowDisconnectTriggered && (extra = context.pollExtraFrame()) != null) {
+            batcher.offer(extra, false);
+        }
+    }
+
+    /** 合并后的 EventLoop 异步 Pub/Sub 推送（ADR-0404 B2-P1-8：Dekker 合并 + Pub/Sub 4 MiB 硬限熔断）。 */
+    private void flushAsyncPubSub(ChannelHandlerContext ctx) {
+        if (!accepted || slowDisconnectTriggered || !ctx.channel().isActive()
+                || context == null || batcher == null) {
+            return;
+        }
+        ConnectionSubscriber subscriber = context.subscriber();
+        subscriber.clearPushScheduled();
+        if (subscriber.isEmpty()) {
+            return;
+        }
+        batcher.setVersion(context.version());
+        drainPubSub(batcher);
+        if (!slowDisconnectTriggered && inflight == 0 && !reading) {
+            batcher.flush();
+        }
+        if (slowDisconnectTriggered) {
+            return;
+        }
+        if (!ctx.channel().isWritable()) {
+            onChannelUnwritable(ctx);
+            if (slowDisconnectTriggered) {
+                return;
+            }
+        } else if (checkSlowClientLimits(ctx)) {
+            return;
+        }
+        if (!subscriber.isEmpty() && ctx.channel().isActive()) {
+            subscriber.schedulePushIfNeeded();
+        }
+    }
+
+    /** 事件循环内：把连接订阅队列编码为 Push（RESP3）/标准 3 元素 Bulk 数组（RESP2）。 */
     private void drainPubSub(ResponseBatcher batcher) {
         ConnectionSubscriber subscriber = context.subscriber();
         ConnectionSubscriber.Message message;
-        while ((message = subscriber.poll()) != null) {
+        while (!slowDisconnectTriggered && (message = subscriber.poll()) != null) {
             RespValue push;
             if (context.version() == RespVersion.RESP3) {
                 push = new RespPush("message", List.of(
@@ -949,7 +1016,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                         new RespBulkString(message.payload())));
             } else {
                 push = new RespArray(List.of(
-                        new RespSimpleString("message"),
+                        new RespBulkString(PUBSUB_MESSAGE_BYTES),
                         new RespBulkString(message.channel().getBytes(StandardCharsets.UTF_8)),
                         new RespBulkString(message.payload())));
             }

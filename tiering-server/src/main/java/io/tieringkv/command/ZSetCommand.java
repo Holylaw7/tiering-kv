@@ -6,6 +6,7 @@ import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespValue;
+import io.tieringkv.session.ConnectionContext;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.types.ByteArrayKey;
 import io.tieringkv.storage.types.TypedValueCodec;
@@ -14,13 +15,16 @@ import io.tieringkv.storage.types.ZSetCodec;
 import io.tieringkv.storage.types.ZSetCodec.Member;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** ZSet 命令族（ADR-0280）。 */
+/** ZSet 命令族（ADR-0280 + ADR-0404 ZSCAN）。 */
 public final class ZSetCommand implements Command {
+
+    private static final ScanCursorTable ZSCAN_CURSORS = new ScanCursorTable();
 
     private final String name;
 
@@ -51,8 +55,79 @@ public final class ZSetCommand implements Command {
             case "zrangebylex" -> zrangebylex(args, storage);
             case "zlexcount" -> zlexcount(args, storage);
             case "zremrangebylex" -> zremrangebylex(args, storage);
+            case "zscan" -> zscan(args, storage);
             default -> RespError.unknownCommand(name);
         };
+    }
+
+    private RespValue zscan(List<byte[]> args, StorageEngine storage) {
+        if (args.size() < 2) {
+            return RespError.wrongArity(name);
+        }
+        final long cursor;
+        try {
+            cursor = CommandUtil.parseLong(args.get(1));
+        } catch (NumberFormatException e) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        }
+        if (cursor < 0L) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        }
+        final ScanCursorTable.ScanOptions options;
+        try {
+            options = ScanCursorTable.parseOptions(args, 2);
+        } catch (IllegalArgumentException e) {
+            return new RespError(e.getMessage());
+        }
+        try {
+            List<Member> members = decode(storage.get(args.get(0)));
+            if (members.isEmpty()) {
+                return new RespArray(List.of(
+                        new RespBulkString(CommandUtil.bytes(0)),
+                        new RespArray(List.of())));
+            }
+            long now = System.currentTimeMillis();
+            ConnectionContext ctx = ConnectionContext.current();
+            String owner = ctx == null ? null : ctx.authenticatedUser();
+            byte[] lastKey = null;
+            if (cursor > 0L) {
+                ScanCursorTable.CursorState state = ZSCAN_CURSORS.take(cursor, owner, now);
+                if (state == null) {
+                    return new RespArray(List.of(
+                            new RespBulkString(CommandUtil.bytes(0)),
+                            new RespArray(List.of())));
+                }
+                lastKey = state.lastKey();
+            }
+            List<Member> byLex = new ArrayList<>(members);
+            byLex.sort((a, b) -> Arrays.compareUnsigned(a.member().data(), b.member().data()));
+            int start = 0;
+            if (lastKey != null) {
+                while (start < byLex.size()
+                        && Arrays.compareUnsigned(byLex.get(start).member().data(), lastKey) <= 0) {
+                    start++;
+                }
+            }
+            int end = Math.min(byLex.size(), start + options.count());
+            List<RespValue> flat = new ArrayList<>();
+            for (int i = start; i < end; i++) {
+                Member m = byLex.get(i);
+                byte[] memberBytes = m.member().data();
+                if (options.match() == null || options.match().matches(memberBytes)) {
+                    flat.add(new RespBulkString(memberBytes));
+                    flat.add(new RespBulkString(CommandUtil.bytes(TypeSupport.formatScore(m.score()))));
+                }
+            }
+            long next = 0L;
+            if (end < byLex.size()) {
+                next = ZSCAN_CURSORS.save(cursor, byLex.get(end - 1).member().data(), owner, now);
+            }
+            return new RespArray(List.of(
+                    new RespBulkString(CommandUtil.bytes(next)),
+                    new RespArray(flat)));
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
+        }
     }
 
     private RespValue zrangebylex(List<byte[]> args,
@@ -110,17 +185,22 @@ public final class ZSetCommand implements Command {
             LexBound min = parseLexBound(args.get(1));
             LexBound max = parseLexBound(args.get(2));
             byte[] key = args.get(0);
-            int before = decode(storage.get(key)).size();
+            long[] removedHolder = {0L};
             TypeSupport.update(storage, key, current -> {
+                if (current == null) {
+                    removedHolder[0] = 0L;
+                    return null;
+                }
                 List<Member> members = decode(current);
+                int before = members.size();
                 members.removeIf(member -> inLexRange(
                         member.member(), min, max));
+                removedHolder[0] = before - members.size();
                 return members.isEmpty() ? null
                         : TypedValueCodec.encode(ValueType.ZSET,
                         ZSetCodec.encode(members));
             });
-            int after = decode(storage.get(key)).size();
-            return new RespInteger(before - after);
+            return new RespInteger(removedHolder[0]);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
@@ -283,23 +363,29 @@ public final class ZSetCommand implements Command {
         }
         try {
             byte[] key = args.get(0);
-            int before = decode(storage.get(key)).size();
-            byte[] result = TypeSupport.update(storage, key,
+            long[] removedHolder = {0L};
+            TypeSupport.update(storage, key,
                     current -> {
+                        if (current == null) {
+                            removedHolder[0] = 0L;
+                            return null;
+                        }
                         List<Member> members = decode(current);
                         Map<ByteArrayKey, Double> map =
                                 toMap(members);
+                        long removed = 0L;
                         for (int i = 1; i < args.size(); i++) {
-                            map.remove(new ByteArrayKey(args.get(i)));
+                            if (map.remove(new ByteArrayKey(args.get(i))) != null) {
+                                removed++;
+                            }
                         }
+                        removedHolder[0] = removed;
                         return map.isEmpty() ? null
                                 : TypedValueCodec.encode(
                                 ValueType.ZSET,
                                 ZSetCodec.encode(toMembers(map)));
                     });
-            List<Member> after = result == null
-                    ? List.of() : decode(result);
-            return new RespInteger(before - after.size());
+            return new RespInteger(removedHolder[0]);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
