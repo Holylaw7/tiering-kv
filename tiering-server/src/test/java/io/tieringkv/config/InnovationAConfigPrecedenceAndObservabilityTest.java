@@ -137,7 +137,7 @@ class InnovationAConfigPrecedenceAndObservabilityTest {
 
         MemoryManager mm = new MemoryManager(64L * mib, -1L);
         AtomicReference<CgroupMemorySnapshot> probe = new AtomicReference<>(
-                cgroupLimit(512L * mib, 420L * mib, 40L * mib)); // ~82% -> ELEVATED
+                cgroupLimit(512L * mib, 420L * mib, 80L * mib)); // ~82% ws + 40M inactive_file -> ELEVATED (shrink + fadvise)
 
         try (CgroupMemoryAutopilot autopilot = new CgroupMemoryAutopilot(
                 MemoryAutopilotMode.AUTO, probe.get(), probe::get,
