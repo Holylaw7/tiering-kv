@@ -1,217 +1,260 @@
 # Tiering-KV
 
-> Redis 协议兼容的 LSM 冷热分层 KV 存储引擎（Mini Redis）——
-> 内存/磁盘分层 + 分布式事务 + 多模型值 + 向量检索 + SQL + 云原生运行时，
-> 配套 **Vue 3 + Spring Boot 的 Web 运维管理平台**（前后端分离）。
+> **纯 Java 25 LTS（~7.8 MiB 单 JAR、零 JNI）Redis 兼容（RESP2 / RESP3）冷热分层 KV 存储引擎** — 专为 `512Mi–2Gi` 极低内存容器与 `1C1G–2C4G` 轻量云主机打造，开箱即用零调参承载 `5–10×` 于物理内存的磁盘数据量且零 OOM。
 
-**版本：v7.2.1（2026-12-15）** · **约 10,860+ 项全栈非基准测试（`tiering-protocol/storage/server/cluster` + 95+ Operator + 343 控制面 JaCoCo ≥ 72% + 94 Vitest + 9 组 Playwright E2E）+ Wave 11A–11D 全链路性能突破与长稳态工业化闭环（单机热读 `6.35M ops/s` / `P=1` `14 µs`、单机冷读零拷贝直写 `3.44M ops/s` 冷层分配 `-99.8%`/op、集群分布式读 `344.7K ~ 462.8K ops/s` + 二进制安全 `TXN_GET`、MVCC O(1) 版本链 + 预分配集群 WAL 跨 Region 2PC `4.51K~11.9K ops/s` / 单 Region 写 `25.3K ops/s`、3 阶段无锁限速 Compaction 合并期前台冷读 P99 `0.006 ms` `-99.99%` + Checkpoint 后 WAL 旧段安全有界裁剪含归档水位与快照 Pin 守卫 + 便携纯 JDK 25 含崩浸泡套件与跨层 P0 缺陷根治）+ `console-web` Warm Studio Enterprise（Stitch 方案 B）现代企业级 UI 体系 + 纯 Java 25 FFM 跨分片集中式 `O_DIRECT` `io_uring` WAL（`3.85×`）+ 真实 CNCF Dex `v2.45.1` OIDC PKCE & API Key E2E + RustFS 真实 S3 单机 & 分布式跨 Region PITR 灾难恢复 E2E + 双盘 `block-device-chaos` + 双架构 `amd64/arm64` Buildx & OCI Helm Chart / CycloneDX SBOM 门禁 / 0 failures**（内核测试口径见 [docs/testing/measurement-conventions.md](
-docs/testing/measurement-conventions.md)） ·
-技术债 **全量清零**（含 `TD-085` 关闭、`TD-094 v2` Precision Light 重构、`.trivyignore` `0` 例外） ·
-JDK 25 LTS（JDK 21 维护分支：`release/6.9`） · Spring Boot 4.2 / Jackson 3 · 真实 GitHub Runner 26/26 门禁全绿
-（build / test（三分片 + `docker-compose-oidc-e2e` 真实 Dex + `helm-and-observability-lint` + `security-scan` 零例外 Trivy + `container-image-scan` 4 镜像 0 CVE + `multiarch-build-check` `amd64/arm64`）/ transaction-e2e（含 `helm-kind-e2e`、`helm-cluster-kind-e2e`、`helm-cluster-pitr-kind-e2e` 与 `operator-kind-e2e`）/
-release：Benchmark + Trivy 零例外 0 漏洞 + 4 套 `amd64/arm64` 双架构 GHCR 镜像 + `oci://ghcr.io/holylaw7/charts` Helm Chart + CycloneDX 1.5 SBOM 发布）
+[![Java](https://img.shields.io/badge/Java-25_LTS-orange.svg)](https://adoptium.net/)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Holylaw7/tiering-kv)](https://github.com/Holylaw7/tiering-kv/releases)
+[![GHCR](https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-2496ED.svg)](https://github.com/Holylaw7/tiering-kv/pkgs/container/tiering-kv)
+[![Trivy](https://img.shields.io/badge/Trivy-.trivyignore%20%3D%200-brightgreen.svg)](.trivyignore)
 
-## 项目定位
+| **`512Mi / 1Gi / 2Gi` 零调参 `0 OOM`** | **`8h / 2.80 亿 ops / 15× kill -9`** | **`1.04M ops/s` (`P=16 GET`)** | **`~7.8 MiB` 单 JAR 零 JNI** |
+| :---: | :---: | :---: | :---: |
+| cgroup v2/v1 Autopilot 自动推导 `-Xmx` 与引擎配额（`Swap=0`） | `1C1G` 混跑 72 万次校验零丢零损零孤儿 `.sst`，`ERROR=0` | `2C2G` 预热稳态 `P99 1.19 ms`；`P=1 SET 63.6K` / `GET 79.7K` | 纯 JDK 25 FFM，无原生编译依赖；配套 Web 管控台与 Operator |
 
-一个从零实现、具有工程完整性的分布式 KV 存储系统：单机侧对齐 Redis
-协议与冷热分层存储（WAL → MemTable → SSTable → Compaction），分布式
-侧对齐 Raft/Multi-Raft 集群、Region 生命周期、跨地域复制与 Percolator
-风格分布式事务；在此之上提供 JSON / 时序 / 向量 / SQL 多模型能力与
-云原生（Kubernetes Operator、备份恢复、PITR、CDC）生产闭环。
+> **版本与基线说明**：当前最新正式发版标签为 **`v7.2.1`**（POM `revision=7.2.1`，见 [v7.2.1 发布说明](docs/release/v7.2.1-release-notes.md)）；`develop` 分支（`@ 9c7bc81e`）已完整合入 `v7.3.0`–`v7.3.2` 全套低内存冷盘架构、内核压榨、cgroup Autopilot 与发版前加固，待独立 Release Commit 统一升级版本号后发布 `v7.3.2`。下文所有性能与长稳数据均严格标注对应实测 commit 与环境口径。
 
-## 快速开始
+---
 
-前置：JDK 25 LTS + Maven 3.9（JDK 21 存量环境请使用 `release/6.9` 维护分支）。
+## 定位与适用边界
+
+### 为什么做 Tiering-KV？
+
+当业务数据量达到内存的数倍时，纯内存引擎（Redis / Valkey）在 `512Mi–2Gi` 小规格容器下很快撞上内存硬限与 OOM；而成熟的 C++ LSM 替代方案（如基于 RocksDB 的 Apache Kvrocks）需要原生构建，并依赖对数十项参数（`write_buffer_size`、`block_cache`、L0 触发阈值、限速器等）的经验调优。
+
+**Tiering-KV** 选择了一条明确的错位工程路线（详见 [产品定位与错位演进战略](docs/planning/product-positioning-and-evolution-strategy.md)）：
+
+- **极低内存容器零调优**：以单 JAR（`~7.8 MiB`、纯 Java 25、零 JNI）开箱接入现有 Redis 客户端（`redis-cli`、`redis-py`、`Jedis`、`Lettuce`、`go-redis`、`ioredis`），通过 cgroup v2/v1 自感知 Autopilot 自动推导堆上限与热冷缓存配额。
+- **可预期的小规格长稳表现**：面向 `1C1G` / `1C2G` / `2C4G` 云主机与 `512Mi–2Gi` Kubernetes Pod，在 `Swap=0` 硬限下稳态承载数倍于物理内存的冷热混合负载，同时保留热路径高吞吐与抗扫描能力。
+- **清晰的中长期演进主线**：在夯实单机冷热分层底座后，向 **AI Agent 轻量级统一状态与记忆层**（单进程原生提供 KV + TTL + WAL/PITR + 向量检索）与 **Multi-Raft + S3 三级分层强一致存储** 演进。
+
+### 适用场景 vs 不适用场景
+
+| 维度 | 说明 |
+| :--- | :--- |
+| **明确适用** | 1. 预算受限的轻量云主机（`1C1G` / `1C2G` / `2C4G`）或小规格 Pod（`512Mi–2Gi`），需零调参稳定承载 `5–10×` 物理内存的冷热混合数据。<br>2. 希望以纯 Java 25 单 JAR、零 JNI 极简运维，同时开箱获得 RESP2/RESP3 兼容、S3 PITR 灾备、Prometheus 观测与 Web 运维管理平台的中小团队及独立项目。<br>3. 需单机统一承载 KV、TTL、崩溃持久化与轻量向量/多模型状态的边缘服务与 AI Agent 场景。 |
+| **不适用（坦诚劝退）** | 1. **极致纯内存单机延迟竞速**：若全部数据可轻松装入内存且对亚百微秒单机纯内存写入延迟有极限诉求，请直接使用 Redis / Valkey。<br>2. **完整 300+ 命令 / Lua 5.1 / 百万元素大 Key**：本引擎当前提供核心命令集，**不支持 Lua 脚本**（`EVAL`/`EVALSHA`/`SCRIPT LOAD` 明确 Fail-Fast 返回 `NOT_AVAILABLE`），复合结构采用整键编解码并设防 OOM 单集合上限（`65,536` 元素 / `16 MiB`）；若重度依赖 Lua（如 Redisson 复杂锁脚本、BullMQ）或百万元素 SubKey Big Key，请直接选用成熟的 **Apache Kvrocks**。<br>3. **现阶段大规模生产多节点分布式集群**：Multi-Raft 集群与跨 Region 2PC 虽已具备代码与 E2E 验证，但仍处于 Stage 4–5 混沌与线性一致性强化阶段，**暂不建议直接用于关键核心的多节点生产交易**。 |
+
+---
+
+## 5 分钟极速上手（Quick Start）
+
+### 方式 1：Docker 一键启动（推荐，`512Mi` 零手动调参）
+
+容器入口 [deploy/Dockerfile](deploy/Dockerfile) 默认以非 root（`10001:10001`）运行，自动启用 `MALLOC_ARENA_MAX=2`、`TIERING_PROFILE=compact` 与 `TIERING_MEMORY_AUTOPILOT=auto`，启动时经 [deploy/resolve-jvm-opts.sh](deploy/resolve-jvm-opts.sh) 读取容器 cgroup v2/v1 限额自动推导 `-Xmx`（**无需手配任何 JVM 内存参数**）：
 
 ```bash
-# 全量测试（benchmark 组由 release 门禁显式执行）
-mvn -Dsurefire.excludedGroups=benchmark test
+# 从当前仓库构建镜像（含 develop 最新 Autopilot 与前缀 fadvise 能力）
+docker build -f deploy/Dockerfile -t tiering-kv:local .
 
-# 启动单机服务（默认 0.0.0.0:6379，配置见 config/application.yaml）
-mvn exec:java -Dexec.mainClass=io.tieringkv.Main
+# 仅指定容器硬限 --memory=512m --memory-swap=512m（Swap=0），零手动调参启动
+docker run -d --name tiering-kv \
+  --cpus=1 --memory=512m --memory-swap=512m \
+  -p 6379:6379 -p 9100:9100 \
+  -v "$(pwd)/data:/app/data" \
+  tiering-kv:local
 ```
 
+> 若拉取已发布的 `v7.2.1` 官方双架构镜像，可使用 `ghcr.io/holylaw7/tiering-kv:7.2.1`（`linux/amd64` / `linux/arm64`）；待 `v7.3.2` 正式发版后将同步发布对应标签。
+
+### 方式 2：单 JAR 启动与 `redis-cli` 验证
+
+前置要求：**JDK 25 LTS** 与 **Maven 3.9+**（JDK 21 存量环境请切换维护分支 `release/6.9`）。
+
 ```bash
-# redis-cli 验证
+# 1. 构建单机 shaded JAR（约 7.8 MiB，纯 Java 25 零 JNI）
+mvn -pl tiering-server -am -DskipTests package
+
+# 2. 使用官方启动脚本（自动注入 MALLOC_ARENA_MAX=2、cgroup 自动 -Xmx 与紧凑 GC 参数）
+./scripts/tiering-kv.sh --profile=compact
+
+# 或直接运行单 JAR（启用 Linux FFM posix_fadvise 需传 --enable-native-access=ALL-UNNAMED）
+java --enable-native-access=ALL-UNNAMED \
+  -jar tiering-server/target/tiering-server-7.2.1-shaded.jar \
+  --profile=compact --config config/application.yaml
+```
+
+使用任意标准 Redis 客户端验证连接、读写与 Autopilot 运行态：
+
+```bash
 redis-cli -p 6379 PING
-redis-cli -p 6379 SET k v
-redis-cli -p 6379 GET k
-redis-cli -p 6379 INFO
-redis-cli -p 6379 INFO vector        # 可观测性 sections：vector/replication/multimodel/backup/tracing
+redis-cli -p 6379 SET user:1001 "hello-tiering-kv" EX 3600
+redis-cli -p 6379 GET user:1001
+redis-cli -p 6379 INFO memory       # 查看 cgroup 限额、Working Set、Autopilot 水位与 BlockCache 碎片率
+curl -s http://127.0.0.1:9100/readyz && curl -s http://127.0.0.1:9100/metrics | head -n 20
 ```
 
-## Web 运维管理平台（前后端）
+### Web 运维管理平台、Kubernetes Operator 与 Helm 部署
 
-`console-web`（Vue 3 + Vite + Element Plus 按需引入 + ECharts 6）与
-`console-server`（Spring Boot 4.2 + Jackson 3 + JPA + Flyway 12 + MySQL 8）构成独立的**控制面**：
-通过 RESP 协议（支持批量 Pipeline 与 TLS/自定义 CA）纳管内核实例，提供认证授权、
-指标看板、键空间浏览、在线终端、告警与 Webhook 推送、异步备份恢复与审计，不与数据面共享进程。
+- **Web 运维管理平台（前后端分离控制面）**：[console-web/README.md](console-web/README.md)（Vue 3 + Element Plus + ECharts 6）+ [console-server/README.md](console-server/README.md)（Spring Boot 4.2 + Jackson 3 + MySQL 8），支持 OIDC PKCE SSO、细粒度 API Key、实时 SSE 仪表盘、键空间诊断、告警 Webhook、逻辑/物理备份与 S3 PITR。Docker Compose 一键拉起见 [deploy/console/README.md](deploy/console/README.md)：
+  ```bash
+  cd deploy/console && docker compose up -d --build --wait
+  # 访问 http://localhost:8081
+  ```
+- **Kubernetes Operator & Helm Chart**：标准 Helm v3 全栈模板位于 [deploy/helm/tiering-kv/](deploy/helm/tiering-kv/)（`Chart.yaml` / `values.yaml` / `ServiceMonitor` / `PrometheusRule` / `NetworkPolicy`）；fabric8 Operator 部署清单位于 [deploy/operator/](deploy/operator/)，详见 [Operator 运维指南](docs/operator/operator-guide.md) 与 [Kubernetes 生产部署指南](docs/deployment/kubernetes-production-guide.md)。
+- **监控大盘与告警规则**：开箱即用 Grafana 看板与 Prometheus 告警规则见 [deploy/observability/README.md](deploy/observability/README.md)。
 
-![运行总览](console-web/screenshots/02-dashboard.png)
+![Web 运维管理平台总览](console-web/screenshots/02-dashboard.png)
 
-| 模块 | 能力 |
-| --- | --- |
-| 认证 | 企业级 OIDC/OAuth2 PKCE (S256) SSO（零新增依赖 JWKS 非对称验签 + `HttpOnly; SameSite=Lax` 会话 Cookie + 严格边界双重提交 CSRF + 默认 `DENY` Claim→RBAC 映射，兼容 Keycloak/Dex/Okta/Entra ID，`ADR-0390`/`0391`）、细粒度零明文 API Key（`tkv_` 前缀 + SHA-256 常量时间比对 + Default-Deny Scope 白名单 + Prometheus `metrics:read`，`ADR-0389`）、JWT + BCrypt + `token_version` 跨副本实时吊销 + 有界 5s 短缓存（`ADR-0374`）、ADMIN / OPS / VIEWER 三级角色、双维度限流与全量审计 |
-| 总览 | 5s 采集 INFO + `/api/v1/stream/dashboard` SSE 实时数据流（HA 备副本平滑追尾 + 配额回收，`ADR-0375`），Precision Light 视觉体系，QPS/延迟/连接数/键数/内存水位趋势图、`ResizeObserver` 自适应重绘与 SSTable 清单抽屉 |
-| 拓扑 | `/#/topology` 解析 `# Cluster`/`# Transaction`/`# Persistence` 与 16384 HashSlot ECharts 分布图，多 K8s 集群联邦管理（Flyway V15 + VPC 友好 SSRF 守卫 + `Redirect.NEVER` + AES-256-GCM Token + 有界并发扇出，在线扩缩容、滚动升级、按需备份） |
-| 实例 | 纳管、探测连通性与版本、有界连接池复用、RESP TLS 加密传输与自定义 CA PEM 校验、口令静态加密且不回显 |
-| 键空间 | SCAN 游标分页与批量 Pipeline 元数据/值读取、类型识别（string/hash/list/set/zset/json/stream）、值查看与改写、TTL；内置只读「大键 / 前缀 / TTL 诊断」分析器（Top-N BigKeys、命名空间前缀柱图、TTL 健康度分桶与优化建议） |
-| 多模型 | `/#/multimodel` 多模型工作台：Vector HNSW 集合管理/Top-K 相似度检索/索引落盘、TimeSeries 时序 ECharts 折线图与 7 种桶聚合、JSONPath 查询/字段下钻与原地编辑（标准 Redis 自动降级） |
-| 终端 | 任意命令直连执行、危险命令拦截、历史回放 |
-| 告警 | 阈值 + 持续时长规则（Flyway V13 HA 原子持久化状态）、触发/恢复闭环、Webhook 异步推送（HMAC-SHA256 签名 + SSRF IP Pinning + 静默窗口 + 5xx 重试）、事件人工处置 |
-| 备份 | 异步逻辑备份与恢复（100 键批量 Pipeline + 实时进度条 + 同实例并发 `409` 保护）、流式 SHA-256 摘要与归档完整性校验、两步「安全恢复向导」（Dry-Run 冲突预检 + 预恢复自动保护快照）、定时备份策略（Cron + 逻辑/物理双模式 + HA 单活调度与留存清理）、一致物理快照 + WAL 连续归档 + 零依赖 S3 PITR 恢复向导与离线 CLI（`V14`、`ADR-0376`–`0378`） |
-| 审计 | 操作留痕（动作/对象/来源 IP/`Request ID` 全链路追踪/成败），支持 W3C `traceparent` / `X-Request-Id` 串联、按条件检索与 CSV 导出 |
-| 可观测 | Micrometer `/actuator/prometheus` 暴露被纳管实例水位/QPS/P99/冷层 SSTable、RESP 连接池治理与告警/备份/审计计数；Spring Boot 4 `liveness`/`readiness` 探针 + 开箱即用 Grafana 看板与 Prometheus 告警包（`deploy/observability/`） |
+---
 
-本地一键启动（Windows，PowerShell；主干 `v7.x` 需 **JDK 25 LTS**，`scripts/env.ps1` 仅适用于 JDK 21 维护分支 `release/6.9`）：
-
-```powershell
-# 主干（v7.x）：确保 JAVA_HOME 指向 JDK 25 LTS 后直接启动
-# 仅 release/6.9（JDK 21 维护分支）需先执行：. .\scripts\env.ps1
-. .\scripts\dev-up.ps1       # MySQL(3307) + 内核(6379) + 控制面(8080) + 前端(5173)
-```
-
-容器化部署（内核 + 控制面 + 前端 + MySQL，全服务内置 `healthcheck`）：
-
-```bash
-# 开发 / 演示环境
-cd deploy/console && docker compose up -d --build --wait
-# 控制台 http://localhost:8081
-
-# 生产环境覆盖（开启 prod 启动门禁、强口令与加密主密钥约束、DB 登录限流、容器内存上限）
-cp deploy/console/.env.example deploy/console/.env   # 填入生产密钥后执行：
-cd deploy/console && docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
-
-# 双副本高可用覆盖（2 个无状态 console-server 副本 + Nginx 负载均衡 + MySQL 租约锁/共享限流 + RustFS S3）
-cd deploy/console && docker compose -f docker-compose.yml -f docker-compose.ha.yml --profile s3 up -d --build --wait
-```
-
-设计与接口文档：
-[架构](docs/design/console-platform-architecture.md) ·
-[数据模型](docs/design/console-data-model.md) ·
-[REST API](docs/api/console-rest-api.md) ·
-[ADR-0356](docs/adr/ADR-0356-web-console-control-plane.md) /
-[ADR-0357](docs/adr/ADR-0357-console-resp-client-and-metrics.md) /
-[ADR-0358](docs/adr/ADR-0358-logical-backup-format.md)
-
-### 验证证据
-
-| 层级 | 命令 | 结果 |
-| --- | --- | --- |
-| 控制面测试与覆盖率门禁 | `cd console-server && mvn -B test org.jacoco:jacoco-maven-plugin:check` | 203 项测试 0 失败，JaCoCo 行覆盖率 80.74%（≥ 75% 门禁） |
-| 控制面静态缺陷扫描 | `cd console-server && mvn -B -DskipTests test-compile com.github.spotbugs:spotbugs-maven-plugin:check -Dspotbugs.threshold=High -Dspotbugs.failOnError=true` | SpotBugs High 0 缺陷 |
-| 前端质量、构建、单测与安全审计 | `cd console-web && npm run lint && npm run build && npm test && npm audit` | ESLint / `vue-tsc` / Vite 0 告警，38 项 Vitest 全绿，`npm audit` 0 漏洞 |
-| 零例外安全扫描（Trivy） | `trivy fs . --severity CRITICAL,HIGH --ignore-unfixed --ignorefile .trivyignore` | `.trivyignore` 0 有效例外，0 CRITICAL/HIGH |
-| Helm / 观测包 / CycloneDX SBOM 校验 | `helm lint deploy/helm/tiering-kv --strict && bash scripts/sbom.sh --cdx --offline` | 单机/多副本 HA/集群三套模板、10 面板 Grafana、10 条告警规则与 CycloneDX 1.5 SBOM 全绿 |
-| OpenAPI 契约漂移校验 | `cd console-web && npm run gen:api && git diff --exit-code -- src/api/schema.d.ts ../docs/api/openapi.json` | 0 漂移 |
-| 全栈容器 E2E 回归 | `cd console-web && E2E_BASE_URL=http://127.0.0.1:8081 npm run test:e2e` | 9 组 Playwright 规范全绿，双副本 HA 故障转移/探针/Prometheus 指标与跨副本 JWT 吊销、S3/RustFS 门禁全绿 |
-| 负载演示 | `node scripts/demo-load.mjs --seconds 60 --conns 6` | 约 6.7 万 ops/s（本机） |
-
-分布式事务栈（coordinator/participant/metadata/gateway 五容器）：
-
-```bash
-docker compose -f deploy/docker-compose.transaction.yml up -d --wait
-redis-cli -p 6379 SET k v   # 自动 2PC 事务
-```
-
-Kubernetes（Operator 生产清单 + 真实 `kind` 6 阶段全生命周期验证，fabric8 6.13.4）：
-
-```bash
-kubectl apply -f deploy/operator/tieringkvcluster-crd.yaml
-kubectl apply -f deploy/operator/rbac.yaml
-kubectl apply -f deploy/operator/deployment.yaml
-kubectl apply -f deploy/operator/kind-cluster-sample.yaml
-```
-
-## 能力矩阵
-
-| 域 | 能力 |
-| --- | --- |
-| 协议 | RESP2/RESP3 完整类型、Pub/Sub、Redis Cluster 网关（MOVED/ASK/TRYAGAIN + ASKING）、redis-cli 兼容 |
-| 存储 | WAL（CRC32C + 崩溃恢复 + 并行恢复）、MemTable（分段 SkipList + TTL）、SSTable（Bloom/索引/mmap/BlockCache）、Leveled Compaction、冷热分层 + 自动 Flush/迁移 + 背压 |
-| 缓存 | LFU（衰减 + TreeSet 索引）、ARC（byte 口径）、Segment LFU + Async Buffer、Hot Key 缓存 + Request Coalescing |
-| 分布式 | 16384 hash slot、Raft（持久化日志/快照/选举/转移）、Multi-Raft Region、在线迁移、跨地域复制（批量 + 水位 + LWW/CRDT）、Key Sharding 异步执行 |
-| 事务 | MVCC + HLC、Snapshot Read、Percolator 2PC（Prewrite/Commit/Rollback）、锁解析、事务恢复、PITR/CDC、跨集群 2PC |
-| 多模型 | JSON 路径（JSON.SET/GET/...）、时序（TS.ADD/RANGE/INCRBY/...）、VECTOR 值 + HNSW 检索、SQL 引擎（join/聚合/分片执行） |
-| 可观测性 | INFO sections（server/cluster/txn/mvcc/vector/replication/multimodel/backup/tracing）、Prometheus 文本端点（/metrics/prometheus）、W3C traceparent 透传、JFR 管线 |
-| 安全 | RBAC/ACL、mTLS + HMAC 签名 RPC、密钥轮换、证书生命周期、审计/合规证明 |
-| 云原生 | Kubernetes Operator（fabric8 reconcile + CRD 状态）、备份/恢复（含向量索引与复制水位）、滚动升级、优雅停机、容量模型 |
-| 工程 | JDK 25 LTS（JDK 21 维护分支 `release/6.9`）、命令表驱动（CommandCatalog）、包边界固化（PackageBoundaryTest）、26/26 全栈 CI + JFR + 便携浸泡套件、Conventional Commits、ADR 全记录（动态状态见 [PROJECT_STATE.md](PROJECT_STATE.md)） |
-
-## 性能基线（摘要，详见 docs/benchmark/）
-
-| 指标 | 数值 |
-| --- | --- |
-| 存储层 GET（1M 数据集） | P99 ≈ 2.5μs |
-| 网络端到端 GET | P99 ≈ 0.19ms |
-| HNSW 检索（20K×64，v6.3.0） | P50 0.133ms / P99 0.322ms（v6.2.0 0.847ms；SQ8 向量内存 -69%~75%） |
-| 63 万键 × 64B 存活堆（v6.3.0） | 174.0 MB（Sampled-LFU，较旧 LFU 504.0 MB 下降 65.5%，8 线程并发读 9.13×） |
-| 流水线回环吞吐（c=50, P=16） | SET 651K / GET 681K rps（详见 [v6.3.0 压测报告](docs/benchmark/v6.3.0-kernel-optimization-report.md)） |
-| 全栈容器实测（v6.4.0，Docker Linux） | P=16 GET `643,087 rps`（Epoll 较 NIO `+17.7%`/P99 `-36.2%`）、630K 键调优 ZGC RSS `698.1 MiB`、冷热分层 350K 键 `100%` 命中；100K 逻辑备份/Pipeline 恢复 `3.52–3.66s` / `2.57–2.63s`（Local/S3）；双副本 HA 故障转移 `10.70s`（详见 [v6.4.0 全栈容器压测报告](docs/benchmark/v6.4.0-container-and-console-benchmark-report.md)） |
-| Sharded WAL 写路径优化（Docker Linux） | 16 分片 WAL + 64KB 堆外聚合缓冲 + `ShardWorker` 批写 + 4MB 预分配/`fdatasync`：P=16 SET（`EVERY_SEC`）`90.5k → 376.6k rps`（**4.16×**，P50 `9.17→1.04 ms`，达同窗无持久化 Redis 7 的 **55.4%**）；`WAL ALWAYS` `6.15k → 126.6k rps`（**20.6×**，P50 `-96.2%`）；630K 键 ZGC 调优 RSS 降至 `641.7 MiB`（详见 [WAL 写路径优化报告](docs/benchmark/v6.5.0-wal-write-path-report.md)） |
-| WAL Group Commit（fsync=ALWAYS） | 16 线程合并 avgBatch=12.31 writes/fsync，刷盘次数 -91.9% |
-| 并行迁移（100B） | 209MB/s |
-| 虚拟线程服务（JDK 21 POC） | 941K ops/s |
-| WAL append（buffered） | 1.44M ops/s |
-| 冷层 mmap 随机读 | P99 0.012–0.048ms（page-cache 热口径） |
-
-## 发布历史
-
-| 版本 | 日期 | 说明 |
-| --- | --- | --- |
-| v3.7.0 | 2026-08-14 | GA 收口（真实 Runner 门禁 7/7） |
-| v3.7.1 | 2026-08-14 | 维护补丁（依赖漏洞/CI 稳定化） |
-| v4.0.0-rc1 | 2026-08-14 | 向量存储 M1 + 多模型 M2 + 跨集群复制 M3 |
-| v4.1.0 | 2026-08-16 | P4 工程现代化（JDK 21/命令目录）+ 可观测性收口 + 依赖升级 + 发布门禁加固 + 容器级磁盘混沌闭环（TD-046/049）；技术债 49/49 全部关闭 |
-| v5.0.0 | 2026-10-24 | Web 运维管理平台（Vue 3 + Spring Boot）+ INFO 标准 section（ADR-0355）+ MetricsRegistry 接线修复（TD-082） |
-| v5.0.1 | 2026-10-24 | 内存超限改为 OOM 拒绝，修复进程假活（TD-083，ADR-0359） |
-| v5.1.0 | 2026-10-28 | 冷层读回退修复（TD-086/ADR-0361）：迁移后 100% 可读、DBSIZE 精确；容量模型 ≈ 值 + 74B/键 |
-| v5.2.0 | 2026-11-25 | 控制面 O1–O5 生产级增强：异步备份恢复与进度条、RESP 批量 Pipeline + TLS、双维度限流 + HMAC Webhook 告警、前端按需瘦身（CSS -83.3%）与 Dashboard 拆分、SpotBugs/JaCoCo/5 组 E2E 门禁与三镜像 GHCR 发布 |
-| v5.3.0 | 2026-11-25 | 控制面 S3/RustFS 真实对象存储 E2E 闭环（M2）、MySQL 租约锁 + DB 登录限流双副本无状态高可用与实时故障转移门禁（M3）、内核扩展 INFO 段落脱敏透出与系统页分栏观测面板（M4） |
-| v5.4.0 | 2026-11-25 | Kubernetes Operator 真实集群实战闭环（A1–A3）：CRD `status` 子资源与安全 Patch、TCP 探针与真实 RESP 备份 Job、`:8088` 健康服务与 Lease 选主、最小权限 RBAC、真实 `kind` 6 阶段全生命周期门禁 `operator-kind-e2e` 与 4 镜像 GHCR 发布 |
-| v6.0.0 | 2026-11-26 | 控制面底座现代化与零 CVE 例外清零（B1–B3）：Spring Boot 4.2.0 / Spring Framework 7.1.0 / Jackson 3.1.8 / springdoc 3.2.1 / jjwt 0.13.0（零 Jackson 2 `jackson-databind` 残留）、清空 `.trivyignore` 关闭 `TD-085` 并增设常驻 Trivy CI 门禁、`console-web` 升级 ECharts 6.1 / `vue-tsc` 3.3 实现 `npm audit` 全级别 0 漏洞、4 镜像 GHCR 发布 |
-| v6.1.0 | 2026-11-26 | 分布式运维全链路与安全闭环（A1–A3）：分布式 Gateway 全面支持 `SCAN`/`DBSIZE`/`SLOWLOG`/`BGSAVE`/`LASTSAVE` 与 `INFO # Cluster/# Transaction/# Persistence`，Participant 物理快照原子落盘与重启恢复（`operator-kind-e2e` Stage 5 硬断言真实 `DBSIZE>=1` & `BGSAVE`）；控制面 Flyway V11 定时备份策略（Cron + 逻辑/物理双模式 + HA 单活调度与留存清理）及 JWT `token_version` 跨副本即时吊销；7 组 Playwright E2E 与 4 镜像 GHCR 发布 |
-| v6.2.0 | 2026-11-26 | 控制面多模型工作台与集群拓扑/K8s 桥接（C1–C3）：`RespCodec` 兼容 RESP2/RESP3 浮点与 `VECTOR.CHECKPOINT` 落盘接线，落地 `/#/multimodel`（Vector HNSW + TimeSeries ECharts 6 + JSONPath）与 `/#/topology`（16384 HashSlot 分布 + 2PC 事务面板 + 纯 JDK 21 `HttpClient` 零依赖 K8s Operator 桥接）；新增 Flyway 多副本冷启动 MySQL 咨询锁；194 项控制面测试（JaCoCo 80.48%）、8 组 Playwright E2E 与 4 镜像 GHCR 发布 |
-| v6.3.0 | 2026-11-26 | 高性能内核专版（Path B：B1–B4）：零分配 RESP + Linux 原生 Epoll + 批冲刷 + 去争用分片调度（消除 c=200 倒挂、P=16 651k/681k rps）；24-bit 内联 Morris-LFU + `SampledLfuPolicy` + Generational ZGC（63 万键存活堆 `-65.5%`、8 线程读 `9.13×`）；WAL Group Commit（`avgBatch=12.31`）+ 16 分片 S3-FIFO + 并发冷读 + FastRange Bloom；HNSW 扁平图 + SQ8 + FMA 核（20K×64D P99 `0.847→0.322ms`，SQ8 内存 `-69%~75%`）；0 CVE 例外与 4 镜像 GHCR 发布 |
-| v6.4.0 | 2026-11-27 | 企业级运维闭环与云原生标准交付（D1–D4）：Flyway V12 备份流式 SHA-256 摘要/归档完整性校验/Dry-Run 冲突预览与预恢复保护快照；键空间只读 BigKey/前缀/TTL 诊断分析器；零依赖 Micrometer/Prometheus 自定义业务指标（实例水位/RESP 连接池/告警/备份/审计）+ Spring Boot 4 `liveness`/`readiness` 探针 + W3C `traceparent`/`X-Request-Id` 全链路审计追踪；标准 Helm v3 全栈 Chart + Grafana/Prometheus 观测包 + CycloneDX 1.5 SBOM 交付；203 项控制面测试（JaCoCo 80.74%）、38 项 Vitest、9 组 Playwright E2E、4 镜像 GHCR 与 SBOM 资产发布 |
-| v6.5.0 | 2026-12-02 | 高性能写路径、异地 S3 PITR、`io_uring` 与多 K8s 集群联邦专版：16 分片 Sharded WAL + 批写聚合 + 4MB 预分配/`fdatasync`/`O_DIRECT`（`EVERY_SEC` 4.16× / `ALWAYS` 20.57×，RSS 降至 641.7 MiB）+ O(1) `CLEAR_ALL` 屏障；Wave 1–3B 纵深安全（SSRF IP Pinning / V13 HA 告警状态 / Helm NetworkPolicy / 4 镜像 Trivy 0 CVE / Precision Light UI 重构）；Wave 4 全量收口——JWT 5s 短缓存（S5）、SSE 实时流（U1-b）、一致物理快照 + WAL 连续归档 + 零依赖 SigV4 S3 PITR + 离线 CLI + 控制台向导（K3-1/2/3 + V14 + RustFS 真实异地恢复冒烟）、Netty `io_uring` 传输层与安全降级（K2-a，`netty-bom:4.1.137.Final`）及多 K8s 集群联邦（U2 + V15 + VPC 友好 SSRF 守卫 + `Redirect.NEVER`）；307 项控制面测试（JaCoCo 89.33%）、88 项 Vitest、21/21 远端 Linux CI 全绿、4 镜像 GHCR 与 CycloneDX SBOM 发布 |
-| v5.0.3 | 2026-10-24 | 发布链路自动化：任意 v* 标签自动发版，门禁加控制面与前端作业（ADR-0360） |
-| v5.0.2 | 2026-10-24 | 版本号对齐：pom / 脚本 / 文档统一到 5.0.2，构建脚本不再写死构件名 |
-| v4.1.0 维护补丁 | 2026-08-16 | 生产链 TTL 修复（ADR-0351）+ 集群复制原子操作（ADR-0352，TD-081）+ 选举窗口/CI 稳定性加固（ADR-0353）+ RPC ERROR 帧 term 污染修复（ADR-0354）；技术债 50/50；约 6,738 个测试方法 / 14,957 次测试执行全绿 |
-
-## 目录与文档
+## 核心架构亮点
 
 ```text
-src/main/java/io/tieringkv/   协议/存储/集群/事务/多模型/云原生实现
-src/test/java/io/tieringkv/   约 6,738 个测试方法 / 14,957 次测试执行（口径见
-                              docs/testing/measurement-conventions.md）
-docs/adr/                     ADR-0001 ~ ADR-0402（架构决策记录）
-docs/requirements/             需求与验收
-docs/architecture/            总体/存储/网络/并发架构
-docs/design/                  详细设计
-docs/benchmark/               性能报告
-docs/review/                  阶段评审与最终收尾
-docs/planning/                P0–P4 优化路线图 + RFC-0001/0002 规划
-.codex/tasks/                 各 Phase 任务与状态
-deploy/                       Docker/K8s/Operator 产物
-scripts/                      build/benchmark/stress/混沌/发布脚本
-docs/project-history.md       Phase 0–54 逐阶段演进历史（旧 README 归档）
+                    RESP2 / RESP3 Clients (redis-cli / Jedis / Lettuce / redis-py / go-redis)
+                                                      │
+                                   Netty Epoll / io_uring (cgroup 核数对齐)
+                                                      │
+                        Pure JDK 25 VarHandle Vyukov MPSC ShardQueue (零锁无外部依赖)
+                                                      │
+                 ┌────────────────────────────────────┴────────────────────────────────────┐
+                 ▼                                                                         ▼
+   ┌───────────────────────────┐                                            ┌──────────────────────────────┐
+   │  Hot Tier: MemTable       │                                            │  Sharded Async WAL           │
+   │  分段 SkipList + 内联 LFU  │─── 异步分批降冷 (Flush) ──────────────────▶│  EVERY_SEC 32×64KiB 1:1 池化  │
+   │  TTL / 多模型 / 向量索引   │                                            │  异步段尾滚动 + ENOSPC 自愈   │
+   └─────────────┬─────────────┘                                            └──────────────────────────────┘
+                 │ Miss
+                 ▼
+   ┌───────────────────────────────────────────────────────────────────────────────────────────────────────┐
+   │  Cold Tier: Immutable SSTable (v1/v2 LZ4) + 懒加载启动 (仅 Footer/Index/Bloom)                         │
+   │  • BlockCache: S3-FIFO 字节精确记账 + 2-Hit Doorkeeper + 原生 (long,long) 开放寻址 + 12 档 2KiB 对齐池 │
+   │  • Cold I/O : 无状态并发 pread + Java 25 FFM 零 JNI posix_fadvise(DONTNEED) + 前缀区间精准卸压         │
+   │  • Compaction: 早期 L0 (sst>=4) + 墓碑占比回收 + 无锁 AIMD 自适应限速 (walFsyncP99 前台主动刹车)        │
+   └───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                 ▲                                                                         ▲
+                 └───────── cgroup v2/v1 Zero-Config Autopilot（4 级滞回 + 在线无 UAF 缩容）─┘
 ```
 
-更多：动态状态见 [PROJECT_STATE.md](PROJECT_STATE.md)，需求见 [docs/requirements/requirements.md](docs/requirements/requirements.md)，
-架构见 [docs/architecture/overview.md](docs/architecture/overview.md)，
-路线图见 [ROADMAP.md](ROADMAP.md)，变更见 [CHANGELOG.md](CHANGELOG.md)，
-历史演进见 [docs/project-history.md](docs/project-history.md)，
-最终收尾报告见 [docs/review/final-project-closure.md](docs/review/final-project-closure.md)，
-维护期运行手册见 [docs/operations/maintenance-runbook.md](docs/operations/maintenance-runbook.md)，
-测试度量口径见 [docs/testing/measurement-conventions.md](docs/testing/measurement-conventions.md)，
-可复现基准见 [docs/benchmark/reproducible-benchmark-guide.md](docs/benchmark/reproducible-benchmark-guide.md)。
+1. **Java 25 FFM 零 JNI `posix_fadvise` + 前缀区间精准卸压（[ADR-0405](docs/adr/ADR-0405-low-footprint-cold-io-and-adaptive-compaction.md) / `9c7bc81e`）**
+   - 默认冷读模式切为无状态并发 `FileChannel.read(dst, pos)`（`--cold-io-mode=pread`），彻底告别全文件 `mmap` 导致的数百 MiB RSS 膨胀；启动阶段仅加载 Footer / 扁平 Index / Bloom，冷重启不再全盘扫描 Data Block。
+   - 通过 JDK 25 原生 Foreign Function & Memory API 绑定 libc `open`（严格 `firstVariadicArg(2)` 遵守 `amd64/arm64` C 变参 ABI）与 `posix_fadvise(POSIX_FADV_DONTNEED)`，零 JNI、非 Linux 自动降级为 no-op、并发删表 `ENOENT` 静默处理；所有随机读卸压统一收口到异步去重有界队列 `ColdFadviseExecutor`。
+   - 针对小容器纯 OS 页缓存触顶（真实工作集安全 `< 80%` 且 `total >= 95%`）场景，采用零额外对象分配的负值编码前缀清理（`enqueueDontNeedPrefix`），仅精准释放最老 `.sst` 前 `32–80 MiB` 将总占用压回退出线，保留其余压缩热表页缓存，避免整表误清造成的冷读抖动。
+
+2. **cgroup v2/v1 内存自感知与 4 级滞回 Autopilot（[ADR-0407](docs/adr/ADR-0407-cgroup-autopilot-and-direct-pool-alignment.md)）**
+   - 纯 Java 零 JNI `CgroupMemoryDetector` 递归解析 cgroup v2 `memory.{max,high,current,stat}` 与 cgroup v1 层次限额，结合 POSIX [deploy/resolve-jvm-opts.sh](deploy/resolve-jvm-opts.sh) 自动计算 `-Xmx` 与 `MALLOC_ARENA_MAX=2`。
+   - `MemoryBudgetPlanner` 严格遵守 7 级配置优先级（`CLI > -D > ENV > YAML 显式项 > Autopilot > Profile > 默认值`），自动划定 `MemTable`、`BlockCache` 与 WAL/工作分片预算。
+   - 运行期 `CgroupMemoryAutopilot` 基于 `workingSet = current - inactive_file`（与 K8s 口径一致，规避 ZGC `memfd` 干扰）实施 `NORMAL / ELEVATED / HIGH / CRITICAL` 4 级带滞回与冷却期的闭环控制，在全分条写锁保护下安全在线收缩 `BlockCache` 软上限并回收堆外空闲槽（`P0-10` 零堆外 UAF）。
+
+3. **抗扫描 S3-FIFO 字节缓存 + 零 GC 原生索引 + 12 档内存池对齐（[ADR-0406](docs/adr/ADR-0406-stage35-blockcache-wal-p1-and-cold-index-perf.md) / [ADR-0407](docs/adr/ADR-0407-cgroup-autopilot-and-direct-pool-alignment.md)）**
+   - `BlockCache` 采用 S3-FIFO 精确字节隔离（`Small 10% / Main 90% / Ghost`）+ 轻量 `ColdReadDoorkeeper` 2-Hit 准入，根治高冷扫并发下的缓存洗池；内部以原生 `(long tableId, long blockOffset)` Backward-Shift 开放寻址表彻底清零 `CacheKey` 对象（活堆对象数 `-55.6%`），`BlockIndex` 扁平化为 4 组原始数组大幅压低冷盘元数据堆占比。
+   - `DirectBufferPool` 细化为 12 档含帧头 headroom 的槽位（覆盖 `4,608 B` 等常见 4 KiB 解压块区间）并支持 `2 KiB` 成对装箱，将 `BlockCache` 内部碎片率从 **`~49.5%` 压降至 `9.6%–10.0%`**，同等缓存预算下释放近翻倍有效热块容量。
+
+4. **纯 JDK 25 无锁 MPSC `ShardQueue` + 非阻塞异步 WAL + 自适应 Compaction（[ADR-0405](docs/adr/ADR-0405-low-footprint-cold-io-and-adaptive-compaction.md) / [ADR-0406](docs/adr/ADR-0406-stage35-blockcache-wal-p1-and-cold-index-perf.md) / `9c7bc81e`）**
+   - 纯 JDK 25 `VarHandle` 手写 Vyukov 无锁 MPSC `ShardQueue`（零第三方并发库、零 Netty 内部类依赖）搭配显式原子状态机，根除 Lost Wakeup 与空转。
+   - `WALShard` 在 `EVERY_SEC` 模式下通过 `32 × 64 KiB`（1:1 池化、按需惰性分配）异步摘离队列与异步段尾 `forceRotate` 彻底消除前台 `command-shard` 同步 `fdatasync` / `forceMetadata()` 阻塞，同时严格保留 `fsync=ALWAYS` 语义、`ShutdownManager` 优雅停机全量 drain + 有界 executor join，以及 `ENOSPC` Fail-Closed 锁存与磁盘恢复自愈。
+   - Compaction 采用早期 L0 触发（`sst >= 4`）+ 墓碑占比回收 + 无锁 GCRA AIMD `AdaptiveCompactionRateLimiter`（按 `low/high/critical` 表数水位与前台 `walFsyncP99` 动态退让）。
+
+---
+
+## 经过实测验证的性能与稳定性数据
+
+> **口径与诚实声明**：所有数据均为**阿里云 ECS 真实云盘环境（ESSD / HDD）保守稳态实测值**，严格与历史本机 WSL2 微基准分离。
+> - **8 小时混合长跑 Soak** 实测于 **`develop @ 17b9d0e1`**；
+> - 发版前在 **`develop @ 9c7bc81e`** 合入 4 项边界加固（异步段尾滚动、`tableSlots volatile`、`FsyncPolicy.NO ENOSPC` 自愈、停机超时有界 join）+ `WAL` 池 1:1 匹配 + 前缀精准 `fadvise` + `CVE-2026-118028` 修复，并在该最终提交上完成 **3 轮双云 `cloud-gate`（27/27 全绿）**、ESSD `P16 SET` JFR 复测与远端 **26/26 CI 全绿**。
+
+### 表 1：极低内存容器零调参矩阵 & 分层压测对照（ESSD，`Swap=0`）
+
+| 场景 / 容器规格 (`Swap=0`) | 引擎与配置 | 吞吐（业务 / 扫描） | `P50 / P99` | 内存占用 (`VmRSS` / `Pss_File`) | 磁盘占用 | `OOM / Err` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **零调参 `512Mi` (1C)** · `250 MiB` 不可压缩冷数据 + `8t 90/10` | Tiering-KV Autopilot（自动 `-Xmx215m`, `48M/24M`） | **`7,504.9 ops/s`** | `0.64 / 5.64 ms` | 峰值 `278.0` / 稳态 **`228.2 MiB`** (`24.4M`) | — | **`0 / 0`** |
+| **零调参 `1Gi` (1C)** · `380 MiB` 不可压缩冷数据 + `8t 90/10` | Tiering-KV Autopilot（自动 `-Xmx430m`, `128M/64M`） | **`8,864.8 ops/s`** | `0.56 / 4.15 ms` | 峰值 `388.8` / 稳态 **`342.2 MiB`** (`24.4M`) | — | **`0 / 0`** |
+| **零调参 `2Gi` (1C)** · `700 MiB` 不可压缩冷数据 + `8t 90/10` | Tiering-KV Autopilot（自动 `-Xmx942m`, `276M/136M`） | **`6,848.1 ops/s`** | `0.79 / 9.69 ms` | 稳态 **`586.3 MiB`** (`24.1M`) | — | **`0 / 0`** |
+| **战场 A · `1C1G`**（`380 MiB` `4K` 不可压缩 + `8t 90/10`） | Tiering-KV (`32M BlockCache`, `frag 9.9%`) | **`9,174.9 ops/s`** | **`0.57 / 3.89 ms`** | 稳态 **`335.2 MiB`** (`24.2M`) | **`553.6 MiB`** | **`0 / 0`** |
+| ↳ 同场参照（`1C1G`） | Apache Kvrocks (`latest`, C++ / RocksDB) | `9,525 ops/s` | `0.62 / 4.46 ms` | 稳态 `383.0 MiB` | `~880 MiB` | `0 / 0` |
+| **战场 B2 · `2C2G` 抗冷扫**（`300 MiB` `2K` + `12t 90/10` + `4t` 全盘扫） | Tiering-KV Autopilot (`auto 136M`, `frag 9.6%`) | **`8,114.1/s`** / `2,768.3/s` | `1.11` / **`6.17 ms`** | 稳态 `452.4 MiB` (`24.4M`) | **`256.9 MiB`** | **`0 / 0`** |
+| ↳ 同场参照（`2C2G` 抗冷扫） | Apache Kvrocks (`latest`, C++ / RocksDB) | `9,765/s` / `2,810/s` | `0.95 / 6.20 ms` | 稳态 `~360 MiB` | `~690 MiB` | `0 / 0` |
+| **`cloud-gate` `1C1G` 短限门禁**（`380 MiB` 灌写 + 5s 80R/20W） | Tiering-KV 终版 (`develop @ 9c7bc81e`, ZGC `-Xmx512m`) | **`5,015 ops/s`** | `P99` **`3.21 ms`** | 峰值 **`634 MiB`**（3 轮 `3,762–5,015/s`） | — | **`0 / 0`** |
+
+> 同战场 A 条件下，纯内存 `Valkey 8` 推至 `~770–780 MiB` 数据即触发容器 OOM 强杀；Tiering-KV `BlockCache` 内部碎片率实测稳态 `9.6%–10.0%`，`Pss_File` 恒控在 `~24.4 MiB`。详见 [ADR-0407](docs/adr/ADR-0407-cgroup-autopilot-and-direct-pool-alignment.md)。
+
+### 表 2：`2C2G` 热内存与写入管线实测（ESSD，`EVERY_SEC`）
+
+| 测试项与口径 | Tiering-KV 实测（稳态） | Apache Kvrocks 参照 | Valkey 8 参照 | 实测基线说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`P=16 GET`**（`2C2G`, `c=50, d=256B` 预热稳态） | **`1,038,284 ops/s`**（`P99 1.19 ms`） | `460K–617K/s`（`11–41 ms`） | `739K/s` | `ADR-0406`（`1f0d25ba`） |
+| **`P=1 GET`**（单键 / 10K 键，`2C2G, c=50, d=256B`） | **`79.7K/s`**（`P99 0.76 ms`） / `68.3K–71.4K/s`（`P99 0.87 ms`） | `67.6K/s`（`5.0 ms`） / `70.2K/s`（`4.0 ms`） | `75.9K/s`（`0.94 ms`） / `75.2K/s`（`0.93 ms`） | `ADR-0406`（`1f0d25ba`） |
+| **`P=1 SET`**（`2C2G, c=50, d=256B, EVERY_SEC`） | **`63.6K/s`**（`P50 0.34 / P99 5.00 ms`） | `39.0K/s`（`0.51 / 11.0 ms`） | `73.1K/s`（`0.38 / 0.97 ms`） | `ADR-0406`（`1f0d25ba`） |
+| **`P=16 SET` 持续写（`20c, 256B, standard 8sh/32M`）** | **`159.0K/s`**（`P99 10.74 ms`, `P99.9 48.69 ms`, **前台 `FileForce=0`**） | — | — | 终版加固 `9c7bc81e` JFR 复测 |
+| **`P=16 SET` 持续写（`20c, 256B, compact 4sh/16M`）** | **`157.4K/s`**（`P99 15.16 ms`, `P99.9 52.95 ms`, `max 67.71 ms`） | — | — | 终版加固 `9c7bc81e` JFR 复测 |
+| **`redis-benchmark` `P=16 SET`（`50c, 64B`）** | **`223K–232K req/s`**（`100% <= 70–74 ms`） | — | — | 终版加固 `9c7bc81e` 实测 |
+
+### 表 3：8 小时 `1C1G / Swap=0` 混合读写 + 周期强杀长跑 Soak（`17b9d0e1`）
+
+| 观测维度 | 8 小时实测结果（`--profile=compact`，Autopilot 自动 `-Xms64m -Xmx430m`） |
+| :--- | :--- |
+| **总运行时间与总请求量** | **`8.001h`**（`28,801.9 s`），累计 **`280,187,821 ops`**（读 `221.7M` / 写 `56.1M` / 扫描 `1.85M` / 删 `632K`），均速 **`9,728.1 ops/s`** |
+| **延迟表现** | 中位 **`P50 = 0.28 ms`**，**`P99 = 1.46 ms`**（四个 2 小时窗口吞吐与延迟呈水平直线，无衰减漂移） |
+| **活体 `kill -9` 崩溃校验** | 每 30 分钟强杀一次共 **`15/15` 次**（重启 RTO `3.24–24.87 s`，P50 `9.44 s`），累计 **72 万次**全量键校验：**`0` 丢失、`0` 陈旧、`0` 损坏、`0` 删除复活、`0` 孤儿 `.sst`** |
+| **内存、页缓存与 FD 曲线** | 四个 2 小时窗口 `VmRSS` P50 平直在 **`423–438 MiB`**（终值 `435.7 MiB`，峰值 `544.7 MiB`），`Pss_File` 峰值 **`25.0 MiB`**，`FD` **`25 → 26`**（零泄漏），`oom_kills = 0` |
+| **写放大与磁盘回收** | 8 小时累计约 **`220 GiB`** 覆写流量经 Checkpoint WAL 裁剪与 Compaction 稳定回收至 **`1.22–1.32 GiB`** 磁盘水位 |
+| **错误与日志洁净度** | `unexpected_err = 0`、`fadvise_err = 0`、`wal_err = 0`、`server.log ERROR = 0 / WARN = 0` |
+
+> **可复现入口与完整归档**：
+> - 本机/云端复现指南：[docs/benchmark/reproducible-benchmark-guide.md](docs/benchmark/reproducible-benchmark-guide.md) · 一键长稳浸泡脚本：[scripts/vps-soak-test.sh](scripts/vps-soak-test.sh) · 双云自动化门禁：[scripts/cloud-gate.sh](scripts/cloud-gate.sh)
+> - 阶段完整数据与剖析记录：[Stage 3 报告](docs/benchmark/v7.3.0-stage3-report.md) · [ADR-0405](docs/adr/ADR-0405-low-footprint-cold-io-and-adaptive-compaction.md) · [ADR-0406](docs/adr/ADR-0406-stage35-blockcache-wal-p1-and-cold-index-perf.md) · [ADR-0407](docs/adr/ADR-0407-cgroup-autopilot-and-direct-pool-alignment.md) · [v7.2.1 14 篇云端基线与 74h 浸泡归档](docs/benchmark/v7.2.1/01_v7_2_1_cloud_baseline_and_roadmap.md)
+
+---
+
+## 持久性边界、能力成熟度与工程门禁
+
+### 诚实的持久性边界（进程强杀 vs 硬件断电）
+
+Tiering-KV 对不同故障域下的 RPO 边界不做模糊承诺：
+
+| 故障场景 | `wal.fsync-policy: EVERY_SEC`（默认） | `wal.fsync-policy: ALWAYS` |
+| :--- | :--- | :--- |
+| **进程强杀（`kill -9`） / 容器 OOM 强杀**（OS 页缓存存活） | 已完成 `write()` 到内核页缓存的记录在重启时自动重放；8h Soak 15 次 `kill -9` 覆盖 2.5s 在途窗口 `45,072` 键，实测 **`98.94%`（`44,596`）保留新值、`1.06%`（`476`）原子回退旧值、`0` 撕裂损坏**。 | 每次已确认写入均经 `fdatasync` 落盘，**`RPO = 0`**，已确认写入零丢失。 |
+| **宿主机硬件突然断电 / Kernel Panic**（OS 页缓存丢失） | 存在理论 **`RPO <= 1 s`** 的未刷盘窗口（重启后自动截断尾损坏记录并恢复至最后一个完整 CRC32C 帧，零状态撕裂）。 | 依赖底层块设备 / 云盘落盘语义提供强持久 **`RPO = 0`**（需同步开启宿主机持久化磁盘写穿透）。 |
+
+> **磁盘满（`ENOSPC`）行为**：WAL 写路径采用严格 **Fail-Closed** 策略，落盘失败立即锁存错误并拒绝后续写入（绝不静默丢数）；磁盘空间释放后后台探测自动解封自愈（`tmpfs` 真 `ENOSPC` 实测自愈 `~0.30 s`）。
+
+### 子系统成熟度分级
+
+| 子系统 / 能力 | 当前状态 | 说明 |
+| :--- | :---: | :--- |
+| **单机冷热分层 KV（RESP2/3）** | **推荐可用** | String / Hash / List / Set / ZSet / Stream、TTL、Pub/Sub、ACL、TLS、BGSAVE、S3 PITR、cgroup Autopilot |
+| **Web 运维管理平台（`console-web` + `console-server`）** | **推荐可用** | Vue 3 + Spring Boot 4.2 + MySQL 8，含 OIDC PKCE SSO、API Key、HA 双副本、备份恢复与审计 |
+| **Kubernetes Operator & Helm Chart** | **可用（单机 / HA）** | 经真实 `kind` 多阶段生命周期、备份/恢复与双架构镜像 CI 门禁验证 |
+| **多模型（JSON / TimeSeries / Vector HNSW / SQL）** | **可用（单机）** | 均支持持久化与控制台工作台；HNSW 向量支持 SQ8 量化与检查点落盘 |
+| **Multi-Raft 集群 & 跨 Region 2PC 事务** | **Experimental** | 已具备协议实现、容器事务栈（[deploy/docker-compose.transaction.yml](deploy/docker-compose.transaction.yml)）与 Jepsen/混沌 CI，将于 Stage 4–5 完成生产级线性一致性与故障恢复收口 |
+| **Lua 脚本（`EVAL` / `EVALSHA`）** | **不在规划内** | 明确 Fail-Fast，不引入 Lua 5.1 沙箱 |
+
+### 工程质量护栏（`develop @ 9c7bc81e`）
+
+- **全栈自动化测试**：4 大核心模块（`tiering-protocol / storage / server / cluster`）**`10,957` 项非基准单测 0 失败** + `console-server` **`343` 项单测 0 失败** + `console-web` **`94` 项 Vitest** + **`9` 组 Playwright E2E**（测试口径见 [docs/testing/measurement-conventions.md](docs/testing/measurement-conventions.md)）。
+- **覆盖率与静态分析**：合并 JaCoCo **4/4 模块全部达标**（`protocol 93.54%/84.54%`、`storage 85.89%/72.08%`、`server 85.29%/72.08%`、`cluster 90.56%/75.67%`），**`SpotBugs High = 0`**。
+- **零 CVE 豁免安全基线**：[`.trivyignore`](.trivyignore) 有效例外条目为 **`0`**（已随 `9c7bc81e` 将 `console-server` `tomcat-embed` 升级至 `11.0.29` 消除 `CVE-2026-118028`），源码扫描与 4 套容器镜像扫描均零 `CRITICAL/HIGH`。
+- **双云与远端 CI 门禁**：本地双云 `./scripts/cloud-gate.sh --quick --stage=stage3` 连续 3 轮 **`27/27` 全绿**；GitHub Actions **`26/26` 全绿**（`build 1/1`、`test 16/16` 含三分片单测/`kernel-coverage-gate`/`spotbugs-high`/`security-scan`/`container-image-scan`/`multiarch-build-check`/`docker-compose-{e2e,ha-smoke,oidc-e2e,s3-e2e}`、`transaction-e2e 9/9` 含 `jepsen-e2e`/`block-device-chaos`/`helm-cluster-pitr-kind-e2e`/`operator-kind-e2e`）。
+
+---
+
+## 目录与文档导航
+
+```text
+tiering-protocol/              RESP2 / RESP3 零分配编解码
+tiering-storage/               WAL、MemTable、SSTable、S3-FIFO BlockCache、FFM fadvise、cgroup Autopilot
+tiering-server/                Netty 网络层、MPSC ShardQueue、CommandCatalog、管理 HTTP 与生命周期
+tiering-cluster/               Multi-Raft、Region 路由、Percolator 2PC、跨地域复制与 Gateway
+tiering-operator/              Kubernetes Operator（fabric8 CRD / Reconciler / 备份 Job）
+console-server/                Web 管控台后端（Spring Boot 4.2 + Jackson 3 + Flyway + MySQL 8）
+console-web/                   Web 管控台前端（Vue 3 + Vite + Element Plus + ECharts 6）
+deploy/                        Dockerfile、resolve-jvm-opts.sh、Helm Chart、Operator 与观测包
+scripts/                       启动、构建、云端门禁、基准压测、混沌演练与发布脚本
+docs/adr/                      ADR-0001 ~ ADR-0407 架构决策记录
+docs/benchmark/                全阶段云端与本机基准归档
+```
+
+核心文档入口：
+- 动态事实表：[PROJECT_STATE.md](PROJECT_STATE.md) · 产品定位与路线：[产品定位与错位演进战略](docs/planning/product-positioning-and-evolution-strategy.md) · 路线图：[ROADMAP.md](ROADMAP.md) · 变更日志：[CHANGELOG.md](CHANGELOG.md)
+- 总体架构：[docs/architecture/overview.md](docs/architecture/overview.md) · 需求规范：[docs/requirements/requirements.md](docs/requirements/requirements.md) · 运维手册：[docs/operations/maintenance-runbook.md](docs/operations/maintenance-runbook.md)
+- 控制面文档：[控制面架构](docs/design/console-platform-architecture.md) · [数据模型](docs/design/console-data-model.md) · [REST API](docs/api/console-rest-api.md)
+- 演进历史与收尾：[docs/project-history.md](docs/project-history.md) · [docs/review/final-project-closure.md](docs/review/final-project-closure.md)
 
 ## 开发与贡献
 
-- 流程：需求 → 设计 → ADR → TDD → 全量回归 → 真实 Runner 门禁 → Conventional Commit；
-- 分支：`main`（发布）/ `develop`（集成）/ `feature/*`；
-- 本地全量：`mvn '-Dsurefire.excludedGroups=benchmark' test`；
-- 发布：打 `vX.Y.Z` tag 触发 release workflow（分片测试 + Benchmark + Trivy + GHCR + GitHub Release）。
+- **开发流程**：需求 → 源码实勘与 ADR → `Red → Green` 证伪单测 → 全量门禁（单测 / JaCoCo / SpotBugs / `cloud-gate`）→ Conventional Commit。
+- **分支策略**：`main`（生产发布）/ `develop`（日常集成）/ `release/6.9`（JDK 21 维护分支）。
+- **本地全量测试**：`mvn -Dsurefire.excludedGroups=benchmark test`
 
-参见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [LICENSE](LICENSE)。
+详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [LICENSE](LICENSE)。
