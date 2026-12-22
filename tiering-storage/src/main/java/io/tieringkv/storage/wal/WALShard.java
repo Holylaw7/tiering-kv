@@ -39,9 +39,9 @@ final class WALShard implements AutoCloseable {
     private static final long UNSET_ERROR_LOG_NANOS = Long.MIN_VALUE;
 
     private static final int STAGE_BUF_BYTES = 64 * 1024;
-    /** 复用已排空的 64 KiB 堆外暂存缓冲池上限（Stage 3.5 扩至 8，承接 40ms fdatasync 期间异步摘离）。 */
-    private static final int MAX_POOLED_STAGE_BUFFERS = 8;
-    /** EVERY_SEC/NO 异步待落盘队列有界上限（32 × 64 KiB = 2 MiB/分片），超限自动回落 ioLock 背压。 */
+    /** 复用已排空的 64 KiB 堆外暂存缓冲池上限（与异步队列上限 1:1 匹配且按需惰性分配，稳态零非池化 DirectByteBuffer 垃圾）。 */
+    private static final int MAX_POOLED_STAGE_BUFFERS = 32;
+    /** EVERY_SEC/NO 异步待落盘队列有界上限（32 × 64 KiB = 2 MiB/分片），承接 70ms+ 后台段滚动突刺、100% 复用池缓冲。 */
     private static final int MAX_ASYNC_PENDING_CHUNKS = 32;
     /** 空暂存缓冲触发异步跨段滚动时的只读零字节占位哨兵（capacity=0，绝不进入复用池）。 */
     private static final ByteBuffer EMPTY_ROTATE_BUFFER = ByteBuffer.allocate(0).asReadOnlyBuffer();

@@ -227,6 +227,9 @@ public final class WALWriter implements AutoCloseable {
         if (segments.current().size() >= maxSegmentBytes) {
             invokeIoHook("rotate");
             segments.rotate();
+            // rotate() 已对旧段执行 forceMetadata() 且新段为空，清零 dirty 避免紧随其后的定时 flush 二次冗余 fsync
+            dirty = false;
+            lastForceMillis = System.currentTimeMillis();
         }
     }
 

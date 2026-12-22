@@ -1,7 +1,11 @@
 package io.tieringkv.storage.wal;
 
+import io.tieringkv.memory.CgroupMemoryAutopilot;
+import io.tieringkv.memory.CgroupMemorySnapshot;
+import io.tieringkv.memory.MemoryAutopilotMode;
 import io.tieringkv.storage.WriteOp;
 import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.memory.KeyValueEntry;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.memory.MemoryManager;
 import org.junit.jupiter.api.Test;
@@ -15,7 +19,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -164,6 +170,74 @@ class PreGaHardeningStorageFalsificationTest {
                     .as("FsyncPolicy.NO shard must auto-heal latchedBgError after disk recovery; lastErr=%s", lastErr.get())
                     .isTrue();
             wal.flushAndForce();
+        }
+    }
+
+    @Test
+    void purePageCacheElevatedUsesTargetedReleaseAndWorkingSetUsesFullFadvise() throws Exception {
+        long limit = 1024L << 20;
+        CgroupMemorySnapshot initial = new CgroupMemorySnapshot(
+                CgroupMemorySnapshot.CgroupVersion.V2, limit, -1L, 400L << 20, 350L << 20,
+                300L << 20, 100L << 20, 50L << 20, 0L, 0L, "/sys/fs/cgroup", null);
+        AtomicReference<CgroupMemorySnapshot> probe = new AtomicReference<>(initial);
+        AtomicLong fakeNanos = new AtomicLong(1_000_000_000L);
+        List<Long> fadviseTargets = new ArrayList<>();
+
+        try (CgroupMemoryAutopilot ap = CgroupMemoryAutopilot.withTargetedFadvise(
+                MemoryAutopilotMode.AUTO,
+                initial,
+                probe::get,
+                null,
+                null,
+                () -> 0L,
+                () -> 1L,
+                () -> { },
+                fadviseTargets::add,
+                ignored -> { },
+                fakeNanos::get,
+                1000L,
+                TimeUnit.SECONDS.toNanos(2L),
+                TimeUnit.SECONDS.toNanos(5L))) {
+            // 1) 纯页缓存触顶（ws=58% < 80%, total=97% >= 95%）-> 传递正数目标字节精准卸压，不传 0 全量洗空
+            probe.set(new CgroupMemorySnapshot(
+                    CgroupMemorySnapshot.CgroupVersion.V2, limit, -1L, 990L << 20, 595L << 20,
+                    200L << 20, 790L << 20, 395L << 20, 0L, 0L, "/sys/fs/cgroup", null));
+            assertThat(ap.evaluateOnce().level()).isEqualTo(CgroupMemoryAutopilot.PressureLevel.ELEVATED);
+            assertThat(fadviseTargets).hasSize(1);
+            assertThat(fadviseTargets.get(0)).isGreaterThan(0L).isLessThan(limit / 2L);
+
+            // 2) 10s 后仍在纯页缓存触顶但受 30s 长冷却保护 -> 不重复洗盘
+            fakeNanos.addAndGet(TimeUnit.SECONDS.toNanos(10L));
+            ap.evaluateOnce();
+            assertThat(fadviseTargets).hasSize(1);
+
+            // 3) 真实工作集升至 82%（>= 80%）且已过 5s 常规冷却 -> 立即切回 0L（全量 fadvise）兜底防 OOM
+            probe.set(new CgroupMemorySnapshot(
+                    CgroupMemorySnapshot.CgroupVersion.V2, limit, -1L, 990L << 20, 840L << 20,
+                    640L << 20, 350L << 20, 150L << 20, 0L, 0L, "/sys/fs/cgroup", null));
+            ap.evaluateOnce();
+            assertThat(fadviseTargets).hasSize(2);
+            assertThat(fadviseTargets.get(1)).isZero();
+        }
+
+        // 覆盖 ColdStorageEngine.adviseOldestOpenTablesDontNeedAsync(targetBytes) 正数/零/空表分支
+        Path coldDir = tempDir.resolve("cold-oldest-fadvise");
+        try (ColdStorageEngine cold = new ColdStorageEngine(ColdStorageEngine.Config.defaults(coldDir))) {
+            assertThat(cold.adviseOldestOpenTablesDontNeedAsync(64L << 20)).isGreaterThanOrEqualTo(0);
+            byte[] val = new byte[4096];
+            long now = System.currentTimeMillis();
+            for (int t = 0; t < 2; t++) {
+                List<KeyValueEntry> batch = new ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    byte[] k = ("k-" + t + "-" + i).getBytes(StandardCharsets.UTF_8);
+                    batch.add(new KeyValueEntry(k, val, now, now, -1L, (t * 8L) + i + 1L, false, k.length + val.length));
+                }
+                cold.writeTable(batch);
+            }
+            assertThat(cold.adviseOldestOpenTablesDontNeedAsync(1024L)).isGreaterThanOrEqualTo(0);
+            assertThat(cold.adviseOldestOpenTablesDontNeedAsync(65536L)).isGreaterThanOrEqualTo(0);
+            assertThat(cold.adviseOldestOpenTablesDontNeedAsync(10L << 20)).isGreaterThanOrEqualTo(0);
+            assertThat(cold.adviseOldestOpenTablesDontNeedAsync(0L)).isGreaterThanOrEqualTo(0);
         }
     }
 }

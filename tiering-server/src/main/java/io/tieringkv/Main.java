@@ -354,7 +354,7 @@ public final class Main {
                     arcCfg.pollIntervalMillis(),
                     arcCfg.timeoutSeconds());
         }
-        CgroupMemoryAutopilot memoryAutopilot = new CgroupMemoryAutopilot(
+        CgroupMemoryAutopilot memoryAutopilot = CgroupMemoryAutopilot.withTargetedFadvise(
                 autopilotMode,
                 startupCgroup,
                 cgroupDetector::sample,
@@ -363,7 +363,7 @@ public final class Main {
                 memoryManager::usedBytes,
                 memoryManager::maxBytes,
                 tiering.flushScheduler()::scheduleFlush,
-                cold::adviseAllOpenTablesDontNeedAsync,
+                targetBytes -> cold.adviseOldestOpenTablesDontNeedAsync(targetBytes),
                 tiering::setExternalMemoryCritical);
         memoryAutopilot.start();
         PhysicalSnapshotCoordinator snapshotCoordinator = new PhysicalSnapshotCoordinator(
