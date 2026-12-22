@@ -376,7 +376,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private final TreeMap<ByteBuffer, KeyValueEntry> pending = new TreeMap<>(Keys::compareBuffers);
     private final List<SSTableMeta> tables = new ArrayList<>(); // 旧 → 新
     /** 与 {@code tables} 严格同步的紧凑读槽数组：读路径单次 volatile 读直取 {@code SSTableReader}，零 Map/装箱/Lambda 开销。 */
-    private TableSlot[] tableSlots = new TableSlot[0];
+    private volatile TableSlot[] tableSlots = new TableSlot[0];
     private volatile long totalColdDiskBytes;
     private final Map<Long, SSTableReader> readers = new ConcurrentHashMap<>();
     private final Map<Long, Integer> readerPins = new HashMap<>();

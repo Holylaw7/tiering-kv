@@ -46,6 +46,7 @@ public final class ShardQueue {
     private volatile Node tail;
     private volatile int waiterState = ACTIVE;
     private volatile Thread consumerThread;
+    private volatile boolean closed;
     private final AtomicInteger size = new AtomicInteger();
 
     public ShardQueue() {
@@ -115,9 +116,16 @@ public final class ShardQueue {
                 WAITER_STATE.setVolatile(this, ACTIVE);
                 continue;
             }
+            if (closed) {
+                WAITER_STATE.setVolatile(this, ACTIVE);
+                return null;
+            }
             // C4: 真正空闲进入内核休眠，零 CPU 忙等；若生产者在此前已 unpark 则直接消费 permit 返回
             LockSupport.parkNanos(remaining);
             WAITER_STATE.setVolatile(this, ACTIVE);
+            if (closed) {
+                return pollWaitingForInFlight();
+            }
         }
     }
 
@@ -141,6 +149,16 @@ public final class ShardQueue {
 
     public int size() {
         return Math.max(0, size.get());
+    }
+
+    /** 温和唤醒休眠中的消费者线程（无 interrupt，避免优雅停机提前打断在途 FileChannel 写入）。 */
+    public void close() {
+        closed = true;
+        VarHandle.fullFence();
+        Thread consumer = consumerThread;
+        if (consumer != null) {
+            LockSupport.unpark(consumer);
+        }
     }
 
     private boolean hasPendingOrInFlight() {

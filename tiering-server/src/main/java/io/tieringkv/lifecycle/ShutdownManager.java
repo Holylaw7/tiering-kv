@@ -1,5 +1,6 @@
 package io.tieringkv.lifecycle;
 
+import io.tieringkv.execution.KeyShardExecutor;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.network.tcp.TieringKvServer;
 import io.tieringkv.storage.memory.MemTable;
@@ -46,6 +47,7 @@ public final class ShutdownManager implements AutoCloseable {
         if (!shutdown.compareAndSet(false, true)) {
             return;
         }
+        boolean[] closedExtra = new boolean[extraCloseables.length];
         try {
             metrics.stopAccepting();
             server.stopAccepting();
@@ -63,6 +65,20 @@ public final class ShutdownManager implements AutoCloseable {
             } catch (RuntimeException e) {
                 log.warn("Server shutdown encountered error during graceful stop: {}", e.getMessage());
             }
+            // 在执行 WAL force / checkpoint 前先温和关停并有界 join KeyShardExecutor，防止 drain 超时后工作线程与落盘/关库竞态
+            for (int i = 0; i < extraCloseables.length; i++) {
+                if (extraCloseables[i] instanceof KeyShardExecutor executor) {
+                    closedExtra[i] = true;
+                    try {
+                        executor.close();
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError vme) {
+                            throw vme;
+                        }
+                        log.warn("KeyShardExecutor failed to close cleanly before WAL checkpoint: {}", t.getMessage());
+                    }
+                }
+            }
             try {
                 wal.flushAndForce();
                 wal.checkpoint(memTable);
@@ -72,8 +88,9 @@ public final class ShutdownManager implements AutoCloseable {
                         e.getMessage());
             }
         } finally {
-            for (AutoCloseable resource : extraCloseables) {
-                if (resource != null) {
+            for (int i = 0; i < extraCloseables.length; i++) {
+                AutoCloseable resource = extraCloseables[i];
+                if (resource != null && !closedExtra[i]) {
                     try {
                         resource.close();
                     } catch (Throwable t) {

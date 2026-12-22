@@ -217,6 +217,12 @@ public final class WALWriter implements AutoCloseable {
         lastForceMillis = System.currentTimeMillis();
     }
 
+    /** 故障自愈探测（供 {@code FsyncPolicy.NO} 在慢路径 ENOSPC 后无待排空块时探测磁盘恢复并解除 Fail-Closed）。 */
+    void forceForHealthCheck() throws IOException {
+        invokeIoHook("force");
+        segments.current().force();
+    }
+
     public void rotateIfNeeded(long maxSegmentBytes) throws IOException {
         if (segments.current().size() >= maxSegmentBytes) {
             invokeIoHook("rotate");
