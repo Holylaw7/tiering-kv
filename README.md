@@ -1,6 +1,6 @@
 # Tiering-KV
 
-> **纯 Java 25 LTS（~7.8 MiB 单 JAR、零 JNI）Redis 兼容（RESP2 / RESP3）冷热分层 KV 存储引擎** — 专为 `512Mi–2Gi` 极低内存容器与 `1C1G–2C4G` 轻量云主机打造，开箱即用零调参承载 `5–10×` 于物理内存的磁盘数据量且零 OOM。
+> **纯 Java 25 LTS（~7.8 MiB 单 JAR、零 JNI）Redis 兼容（RESP2 / RESP3）冷热分层 KV 存储引擎** — 专为 `512Mi–2Gi` 极低内存容器与 `1C1G–2C4G` 轻量云主机打造，开箱即用零调参承载数倍于物理内存的冷热混合数据且零 OOM。
 
 [![Java](https://img.shields.io/badge/Java-25_LTS-orange.svg)](https://adoptium.net/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -12,7 +12,7 @@
 | :---: | :---: | :---: | :---: |
 | cgroup v2/v1 Autopilot 自动推导 `-Xmx` 与引擎配额（`Swap=0`） | `1C1G` 混跑 72 万次校验零丢零损零孤儿 `.sst`，`ERROR=0` | `2C2G` 预热稳态 `P99 1.19 ms`；`P=1 SET 63.6K` / `GET 79.7K` | 纯 JDK 25 FFM，无原生编译依赖；配套 Web 管控台与 Operator |
 
-> **版本与基线说明**：当前最新正式发版标签为 **`v7.2.1`**（POM `revision=7.2.1`，见 [v7.2.1 发布说明](docs/release/v7.2.1-release-notes.md)）；`develop` 分支（`@ 9c7bc81e`）已完整合入 `v7.3.0`–`v7.3.2` 全套低内存冷盘架构、内核压榨、cgroup Autopilot 与发版前加固，待独立 Release Commit 统一升级版本号后发布 `v7.3.2`。下文所有性能与长稳数据均严格标注对应实测 commit 与环境口径。
+> **当前正式版本**：**`v7.3.2`**（发布于 2026-12-22，详见 [v7.3.2 发布说明](docs/release/v7.3.2-release-notes.md)），完整整合 `v7.3.0`–`v7.3.2` 低内存冷盘架构、内核深水区压榨、cgroup 零调参 Autopilot 与 8 小时混跑加固。下文所有性能与长稳数据均严格标注实测口径与对应 commit。
 
 ---
 
@@ -32,7 +32,7 @@
 
 | 维度 | 说明 |
 | :--- | :--- |
-| **明确适用** | 1. 预算受限的轻量云主机（`1C1G` / `1C2G` / `2C4G`）或小规格 Pod（`512Mi–2Gi`），需零调参稳定承载 `5–10×` 物理内存的冷热混合数据。<br>2. 希望以纯 Java 25 单 JAR、零 JNI 极简运维，同时开箱获得 RESP2/RESP3 兼容、S3 PITR 灾备、Prometheus 观测与 Web 运维管理平台的中小团队及独立项目。<br>3. 需单机统一承载 KV、TTL、崩溃持久化与轻量向量/多模型状态的边缘服务与 AI Agent 场景。 |
+| **明确适用** | 1. 预算受限的轻量云主机（`1C1G` / `1C2G` / `2C4G`）或小规格 Pod（`512Mi–2Gi`），需零调参稳定承载数倍于物理内存的冷热混合数据。<br>2. 希望以纯 Java 25 单 JAR、零 JNI 极简运维，同时开箱获得 RESP2/RESP3 兼容、S3 PITR 灾备、Prometheus 观测与 Web 运维管理平台的中小团队及独立项目。<br>3. 需单机统一承载 KV、TTL、崩溃持久化与轻量向量/多模型状态的边缘服务与 AI Agent 场景。 |
 | **不适用（坦诚劝退）** | 1. **极致纯内存单机延迟竞速**：若全部数据可轻松装入内存且对亚百微秒单机纯内存写入延迟有极限诉求，请直接使用 Redis / Valkey。<br>2. **完整 300+ 命令 / Lua 5.1 / 百万元素大 Key**：本引擎当前提供核心命令集，**不支持 Lua 脚本**（`EVAL`/`EVALSHA`/`SCRIPT LOAD` 明确 Fail-Fast 返回 `NOT_AVAILABLE`），复合结构采用整键编解码并设防 OOM 单集合上限（`65,536` 元素 / `16 MiB`）；若重度依赖 Lua（如 Redisson 复杂锁脚本、BullMQ）或百万元素 SubKey Big Key，请直接选用成熟的 **Apache Kvrocks**。<br>3. **现阶段大规模生产多节点分布式集群**：Multi-Raft 集群与跨 Region 2PC 虽已具备代码与 E2E 验证，但仍处于 Stage 4–5 混沌与线性一致性强化阶段，**暂不建议直接用于关键核心的多节点生产交易**。 |
 
 ---
@@ -44,10 +44,19 @@
 容器入口 [deploy/Dockerfile](deploy/Dockerfile) 默认以非 root（`10001:10001`）运行，自动启用 `MALLOC_ARENA_MAX=2`、`TIERING_PROFILE=compact` 与 `TIERING_MEMORY_AUTOPILOT=auto`，启动时经 [deploy/resolve-jvm-opts.sh](deploy/resolve-jvm-opts.sh) 读取容器 cgroup v2/v1 限额自动推导 `-Xmx`（**无需手配任何 JVM 内存参数**）：
 
 ```bash
-# 从当前仓库构建镜像（含 develop 最新 Autopilot 与前缀 fadvise 能力）
-docker build -f deploy/Dockerfile -t tiering-kv:local .
+# 仅指定容器硬限 --memory=512m --memory-swap=512m（Swap=0），零手动调参一键启动（linux/amd64 & linux/arm64）
+docker run -d --name tiering-kv \
+  --cpus=1 --memory=512m --memory-swap=512m \
+  -p 6379:6379 -p 9100:9100 \
+  -v "$(pwd)/data:/app/data" \
+  ghcr.io/holylaw7/tiering-kv:v7.3.2
+```
 
-# 仅指定容器硬限 --memory=512m --memory-swap=512m（Swap=0），零手动调参启动
+<details>
+<summary>从源码本地构建 Docker 镜像</summary>
+
+```bash
+docker build -f deploy/Dockerfile -t tiering-kv:local .
 docker run -d --name tiering-kv \
   --cpus=1 --memory=512m --memory-swap=512m \
   -p 6379:6379 -p 9100:9100 \
@@ -55,7 +64,7 @@ docker run -d --name tiering-kv \
   tiering-kv:local
 ```
 
-> 若拉取已发布的 `v7.2.1` 官方双架构镜像，可使用 `ghcr.io/holylaw7/tiering-kv:7.2.1`（`linux/amd64` / `linux/arm64`）；待 `v7.3.2` 正式发版后将同步发布对应标签。
+</details>
 
 ### 方式 2：单 JAR 启动与 `redis-cli` 验证
 
@@ -70,7 +79,7 @@ mvn -pl tiering-server -am -DskipTests package
 
 # 或直接运行单 JAR（启用 Linux FFM posix_fadvise 需传 --enable-native-access=ALL-UNNAMED）
 java --enable-native-access=ALL-UNNAMED \
-  -jar tiering-server/target/tiering-server-7.2.1-shaded.jar \
+  -jar tiering-server/target/tiering-server-7.3.2-shaded.jar \
   --profile=compact --config config/application.yaml
 ```
 
@@ -166,7 +175,8 @@ curl -s http://127.0.0.1:9100/readyz && curl -s http://127.0.0.1:9100/metrics | 
 | ↳ 同场参照（`2C2G` 抗冷扫） | Apache Kvrocks (`latest`, C++ / RocksDB) | `9,765/s` / `2,810/s` | `0.95 / 6.20 ms` | 稳态 `~360 MiB` | `~690 MiB` | `0 / 0` |
 | **`cloud-gate` `1C1G` 短限门禁**（`380 MiB` 灌写 + 5s 80R/20W） | Tiering-KV 终版 (`develop @ 9c7bc81e`, ZGC `-Xmx512m`) | **`5,015 ops/s`** | `P99` **`3.21 ms`** | 峰值 **`634 MiB`**（3 轮 `3,762–5,015/s`） | — | **`0 / 0`** |
 
-> 同战场 A 条件下，纯内存 `Valkey 8` 推至 `~770–780 MiB` 数据即触发容器 OOM 强杀；Tiering-KV `BlockCache` 内部碎片率实测稳态 `9.6%–10.0%`，`Pss_File` 恒控在 `~24.4 MiB`。详见 [ADR-0407](docs/adr/ADR-0407-cgroup-autopilot-and-direct-pool-alignment.md)。
+> 同战场 A 条件下，纯内存 `Valkey 8` 推至 `~770–780 MiB` 数据即触发容器 OOM 强杀；Tiering-KV `BlockCache` 内部碎片率实测稳态 `9.6%–10.0%`，`Pss_File` 恒控在 `~24.4 MiB`。详见 [ADR-0407](docs/adr/ADR-0407-cgroup-autopilot-and-direct-pool-alignment.md)。  
+> *注：表 1 零调参矩阵为不可压缩随机冷数据（最严苛零压缩比场景）下的快速高频压测；在 LZ4 常规可压缩负载与扁平 `BlockIndex` 低元数据占比下，冷盘总容量可随磁盘横向扩展至数倍于容器内存。*
 
 ### 表 2：`2C2G` 热内存与写入管线实测（ESSD，`EVERY_SEC`）
 
@@ -249,7 +259,7 @@ docs/benchmark/                全阶段云端与本机基准归档
 - 动态事实表：[PROJECT_STATE.md](PROJECT_STATE.md) · 产品定位与路线：[产品定位与错位演进战略](docs/planning/product-positioning-and-evolution-strategy.md) · 路线图：[ROADMAP.md](ROADMAP.md) · 变更日志：[CHANGELOG.md](CHANGELOG.md)
 - 总体架构：[docs/architecture/overview.md](docs/architecture/overview.md) · 需求规范：[docs/requirements/requirements.md](docs/requirements/requirements.md) · 运维手册：[docs/operations/maintenance-runbook.md](docs/operations/maintenance-runbook.md)
 - 控制面文档：[控制面架构](docs/design/console-platform-architecture.md) · [数据模型](docs/design/console-data-model.md) · [REST API](docs/api/console-rest-api.md)
-- 演进历史与收尾（含 `v3.7.0` / `v4.1.0` / `v6.x` / `v7.2.1` 等完整里程碑）：[docs/project-history.md](docs/project-history.md) · [docs/review/final-project-closure.md](docs/review/final-project-closure.md)
+- 演进历史与收尾（含 `v3.7.0` / `v4.1.0` / `v6.x` / `v7.3.2` 等完整里程碑）：[docs/project-history.md](docs/project-history.md) · [docs/review/final-project-closure.md](docs/review/final-project-closure.md)
 
 ## 开发与贡献
 

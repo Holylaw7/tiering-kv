@@ -7,9 +7,9 @@
 
 | 项 | 当前状态 |
 | :--- | :--- |
-| **当前正式版本** | **`v7.2.1`**（`7.2.1`，发布于 2026-12-15；详见 [v7.2.1-release-notes.md](docs/release/v7.2.1-release-notes.md)）；`develop @ 9c7bc81e` 已就绪待独立 Release Commit 升级为 `v7.3.2` |
-| **产品定位** | 纯 Java 25 LTS（`~7.8 MiB` 单 JAR、零 JNI）低内存冷热分层 KV（`512Mi–2Gi Pod` / `1C1G–2C4G` 云主机零调参稳扛 `5–10×` 冷数据） |
-| **活跃分支** | `main`（生产发布）、`develop`（日常集成，当前头提交 `9c7bc81e`）、`release/6.9`（JDK 21 长期维护分支） |
+| **当前正式版本** | **`v7.3.2`**（`7.3.2`，发布于 2026-12-22；详见 [v7.3.2-release-notes.md](docs/release/v7.3.2-release-notes.md)） |
+| **产品定位** | 纯 Java 25 LTS（`~7.8 MiB` 单 JAR、零 JNI）低内存冷热分层 KV（`512Mi–2Gi Pod` / `1C1G–2C4G` 云主机零调参稳扛数倍于内存的冷热数据） |
+| **活跃分支** | `main`（生产发布，`v7.3.2`）、`develop`（日常集成）、`release/6.9`（JDK 21 长期维护分支） |
 | **运行时与核心底座** | **JDK 25 LTS**（`maven.compiler.release=25`）· **Spring Boot 4.2.0**（Spring Framework 7.1.0 / Jackson 3.1.8 / `tomcat-embed 11.0.29`）· **Netty 4.1.137.Final**（`io_uring 0.0.26.Final`）· **fabric8 6.13.4** |
 | **最新 ADR 编号** | **`ADR-0407`**（下一顺延编号：`ADR-0408`，目录 [docs/adr/](docs/adr/)） |
 | **兼容与依赖红线** | `tiering-storage` 零新增重型第三方依赖；`.trivyignore = 0`；100% 向前兼容 v1/v2 SSTable、`TKCL v1`、`txn-meta.log` v1/v2、`TKVS v2` 与 S3 PITR |
@@ -44,7 +44,7 @@
 - **`Stage 3.5 (v7.3.1 / ADR-0406 内核深水区压榨)`**：✅ 已完成并合入 `develop @ 1f0d25ba`（远端 CI 26/26 全绿；`MemTable` 旁路索引决策门关闭不实施）
 - **`Innovation A (v7.3.2 / ADR-0407 cgroup Autopilot + 4 KiB 槽位对齐)`**：✅ 已完成并合入 `develop @ 17b9d0e1`（远端 CI 26/26 全绿）
 - **`Pre-GA 稳定性收口 & 边界加固`**：✅ 8h 混合 Soak（`17b9d0e1`）+ 4 项边界加固/前缀精准 `fadvise`/`CVE-2026-118028` 修复已合入 `develop @ 9c7bc81e`（3 轮 `cloud-gate 27/27` + 远端 CI **26/26 全绿**）
-- **`Prompt 4（公开发布级 README 升级）`**：✅ 已完成（公开发布级 [README.md](README.md) 与状态文档已收口，待独立 Release Commit 统一升级 `v7.3.2` 版本号、合入 `main` 并打正式 Release Tag）
+- **`Prompt 4（公开发布级 README 升级）` & `v7.3.2` 正式发版**：✅ 已完成公开发布级 [README.md](README.md)、统一升版至 `7.3.2` 并撰写 [v7.3.2-release-notes.md](docs/release/v7.3.2-release-notes.md)
 - **`Innovation B`**：Route 4（AI Agent / LLM 轻量级统一记忆与状态层适配）
 - **`Stage 4 (v7.4.0)`**：Batch 3 Multi-Raft / 2PC / RPC 加固
 - **`Stage 5 (v7.5.0)`**：分布式混沌线性一致性与 1PC / Async Commit / LeaseRead / Pipeline

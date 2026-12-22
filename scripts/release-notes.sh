@@ -8,7 +8,7 @@ VERSION=${1:-v1.0.0-rc1}
 # v5 起：发布说明统一放在 docs/release/v<version>-release-notes.md，
 # 缺失时从 CHANGELOG 对应版本段落抽取，再退化到最小占位。
 # 这样新增版本无需再往本脚本里追加分支。
-if [[ "${VERSION}" == v5* || "${VERSION}" == v6* ]]; then
+if [[ "${VERSION}" == v5* || "${VERSION}" == v6* || "${VERSION}" == v7* ]]; then
   NOTES_FILE="docs/release/${VERSION}-release-notes.md"
   if [[ -f "${NOTES_FILE}" ]]; then
     cat "${NOTES_FILE}"
