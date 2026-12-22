@@ -37,7 +37,7 @@
 
 ---
 
-## 5 分钟极速上手（Quick Start）
+## 5 分钟快速开始（Quick Start）
 
 ### 方式 1：Docker 一键启动（推荐，`512Mi` 零手动调参）
 
@@ -86,7 +86,7 @@ curl -s http://127.0.0.1:9100/readyz && curl -s http://127.0.0.1:9100/metrics | 
 
 ### Web 运维管理平台、Kubernetes Operator 与 Helm 部署
 
-- **Web 运维管理平台（前后端分离控制面）**：[console-web/README.md](console-web/README.md)（Vue 3 + Element Plus + ECharts 6）+ [console-server/README.md](console-server/README.md)（Spring Boot 4.2 + Jackson 3 + MySQL 8），支持 OIDC PKCE SSO、细粒度 API Key、实时 SSE 仪表盘、键空间诊断、告警 Webhook、逻辑/物理备份与 S3 PITR。Docker Compose 一键拉起见 [deploy/console/README.md](deploy/console/README.md)：
+- **Web 运维管理平台（前后端分离控制面）**：[console-web/README.md](console-web/README.md)（Vue 3 + Element Plus + ECharts 6）+ [console-server/README.md](console-server/README.md)（Spring Boot 4.2 + Jackson 3 + MySQL 8），支持 OIDC PKCE SSO、细粒度 API Key、实时 SSE 仪表盘（`/api/v1/stream/dashboard`）、键空间诊断、告警 Webhook、逻辑/物理备份与 S3 PITR。Docker Compose 一键拉起见 [deploy/console/README.md](deploy/console/README.md)：
   ```bash
   cd deploy/console && docker compose up -d --build --wait
   # 访问 http://localhost:8081
@@ -209,7 +209,7 @@ Tiering-KV 对不同故障域下的 RPO 边界不做模糊承诺：
 
 > **磁盘满（`ENOSPC`）行为**：WAL 写路径采用严格 **Fail-Closed** 策略，落盘失败立即锁存错误并拒绝后续写入（绝不静默丢数）；磁盘空间释放后后台探测自动解封自愈（`tmpfs` 真 `ENOSPC` 实测自愈 `~0.30 s`）。
 
-### 子系统成熟度分级
+### 子系统成熟度与能力矩阵
 
 | 子系统 / 能力 | 当前状态 | 说明 |
 | :--- | :---: | :--- |
@@ -249,7 +249,7 @@ docs/benchmark/                全阶段云端与本机基准归档
 - 动态事实表：[PROJECT_STATE.md](PROJECT_STATE.md) · 产品定位与路线：[产品定位与错位演进战略](docs/planning/product-positioning-and-evolution-strategy.md) · 路线图：[ROADMAP.md](ROADMAP.md) · 变更日志：[CHANGELOG.md](CHANGELOG.md)
 - 总体架构：[docs/architecture/overview.md](docs/architecture/overview.md) · 需求规范：[docs/requirements/requirements.md](docs/requirements/requirements.md) · 运维手册：[docs/operations/maintenance-runbook.md](docs/operations/maintenance-runbook.md)
 - 控制面文档：[控制面架构](docs/design/console-platform-architecture.md) · [数据模型](docs/design/console-data-model.md) · [REST API](docs/api/console-rest-api.md)
-- 演进历史与收尾：[docs/project-history.md](docs/project-history.md) · [docs/review/final-project-closure.md](docs/review/final-project-closure.md)
+- 演进历史与收尾（含 `v3.7.0` / `v4.1.0` / `v6.x` / `v7.2.1` 等完整里程碑）：[docs/project-history.md](docs/project-history.md) · [docs/review/final-project-closure.md](docs/review/final-project-closure.md)
 
 ## 开发与贡献
 
