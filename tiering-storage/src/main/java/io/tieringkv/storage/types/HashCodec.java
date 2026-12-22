@@ -11,6 +11,7 @@ public final class HashCodec {
     }
 
     public static byte[] encode(Map<ByteArrayKey, byte[]> fields) {
+        CodecBounds.checkCollectionWriteLimits(fields.size(), 0);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(TypedValueCodec.encodeInt(fields.size()));
         for (Map.Entry<ByteArrayKey, byte[]> entry
@@ -18,18 +19,20 @@ public final class HashCodec {
             writeBytes(out, entry.getKey().data());
             writeBytes(out, entry.getValue());
         }
-        return out.toByteArray();
+        byte[] encoded = out.toByteArray();
+        CodecBounds.checkCollectionWriteLimits(fields.size(), encoded.length);
+        return encoded;
     }
 
     public static Map<ByteArrayKey, byte[]> decode(byte[] payload) {
-        int count = TypedValueCodec.decodeInt(payload, 0);
+        int count = CodecBounds.readCount(payload, 0, 8);
         int offset = 4;
         Map<ByteArrayKey, byte[]> fields =
-                new LinkedHashMap<>(count);
+                new LinkedHashMap<>(CodecBounds.initialCapacity(count));
         for (int i = 0; i < count; i++) {
-            byte[] field = readBytes(payload, offset);
+            byte[] field = CodecBounds.readLengthPrefixedBytes(payload, offset);
             offset += 4 + field.length;
-            byte[] value = readBytes(payload, offset);
+            byte[] value = CodecBounds.readLengthPrefixedBytes(payload, offset);
             offset += 4 + value.length;
             fields.put(new ByteArrayKey(field), value);
         }
@@ -40,12 +43,5 @@ public final class HashCodec {
                                    byte[] bytes) {
         out.writeBytes(TypedValueCodec.encodeInt(bytes.length));
         out.writeBytes(bytes);
-    }
-
-    private static byte[] readBytes(byte[] payload, int offset) {
-        int length = TypedValueCodec.decodeInt(payload, offset);
-        byte[] bytes = new byte[length];
-        System.arraycopy(payload, offset + 4, bytes, 0, length);
-        return bytes;
     }
 }

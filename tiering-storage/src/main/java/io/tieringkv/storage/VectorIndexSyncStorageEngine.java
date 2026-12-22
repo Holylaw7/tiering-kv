@@ -7,8 +7,14 @@ import io.tieringkv.storage.types.ValueType;
 import io.tieringkv.storage.wal.WALStorageEngine;
 import io.tieringkv.vector.Embedding;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.UnaryOperator;
 
 /**
@@ -23,20 +29,35 @@ import java.util.function.UnaryOperator;
  */
 public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator {
 
+    public static final String COLD_VECTOR_MARKER_FILENAME = ".has-vectors";
+
+    private static final Logger log = LoggerFactory.getLogger(VectorIndexSyncStorageEngine.class);
+    private static final byte[] EMPTY_MARKER_BYTES = new byte[0];
+
     private final VectorIndexStore vectorStore;
     private final VectorWriteMetrics metrics;
     private final WALStorageEngine walStorage;
     private final TieringStorageEngine tieringStorage;
+    private final Path coldVectorMarker;
+    private final AtomicBoolean vectorMarkerPersisted = new AtomicBoolean();
 
     public VectorIndexSyncStorageEngine(StorageEngine delegate,
                                         VectorIndexStore vectorStore) {
-        this(delegate, vectorStore, null);
+        this(delegate, vectorStore, null, null);
     }
 
     /** 可观测性收口（ADR-0344）：可选向量指标注册表（additive）。 */
     public VectorIndexSyncStorageEngine(StorageEngine delegate,
                                         VectorIndexStore vectorStore,
                                         VectorWriteMetrics metrics) {
+        this(delegate, vectorStore, metrics, null);
+    }
+
+    /** Stage 3 / ADR-0405：支持持久化冷层向量存在标记，零向量实例冷启动跳过全冷盘扫描。 */
+    public VectorIndexSyncStorageEngine(StorageEngine delegate,
+                                        VectorIndexStore vectorStore,
+                                        VectorWriteMetrics metrics,
+                                        Path coldVectorMarker) {
         super(delegate);
         if (vectorStore == null) {
             throw new IllegalArgumentException(
@@ -46,6 +67,15 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
         this.metrics = metrics;
         this.walStorage = locateWalStorage(delegate);
         this.tieringStorage = locateTieringStorage(delegate);
+        this.coldVectorMarker = coldVectorMarker;
+    }
+
+    public static Path coldVectorMarkerPath(Path coldDirectory) {
+        return coldDirectory == null ? null : coldDirectory.resolve(COLD_VECTOR_MARKER_FILENAME);
+    }
+
+    public static boolean hasColdVectorMarker(Path markerPath) {
+        return markerPath != null && Files.exists(markerPath);
     }
 
     private static WALStorageEngine locateWalStorage(StorageEngine engine) {
@@ -308,14 +338,91 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
         return updated;
     }
 
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        boolean expiresImmediately = ttlMillis != NO_TTL && ttlMillis != KEEP_TTL && ttlMillis <= 0L;
+        byte[] effectiveNew = expiresImmediately ? null : value;
+        if (walStorage != null && (vectorStore.size() > 0 || isVector(effectiveNew))) {
+            ensureWritableBeforeLock(key);
+            return walStorage.walManager().withKeyLock(key, () -> {
+                SetResult res = atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+                if (res.applied()) {
+                    syncValueChange(key, res.previousValue(), effectiveNew);
+                }
+                return res;
+            });
+        }
+        SetResult res = atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+        if (res.applied()) {
+            syncValueChange(key, res.previousValue(), effectiveNew);
+        }
+        return res;
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        if (walStorage != null && vectorStore.size() > 0) {
+            if (tieringStorage != null
+                    && !walStorage.walManager().isKeyLockHeldByCurrentThread(oldKey)
+                    && !walStorage.walManager().isKeyLockHeldByCurrentThread(newKey)) {
+                tieringStorage.ensureWritable();
+            }
+            return walStorage.walManager().withDualKeyLock(oldKey, newKey, () -> renameInternal(oldKey, newKey));
+        }
+        return renameInternal(oldKey, newKey);
+    }
+
+    private boolean renameInternal(byte[] oldKey, byte[] newKey) {
+        byte[] oldSrc = vectorStore.size() > 0 ? delegate.get(oldKey) : null;
+        byte[] oldDst = vectorStore.size() > 0 ? delegate.get(newKey) : null;
+        boolean renamed = atomic().rename(oldKey, newKey);
+        if (renamed && vectorStore.size() > 0) {
+            syncValueChange(oldKey, oldSrc, null);
+            syncValueChange(newKey, oldDst, oldSrc);
+        }
+        return renamed;
+    }
+
     private void indexIfVector(byte[] key, byte[] value) {
         if (isVector(value)) {
+            float[] decoded;
+            try {
+                decoded = MultiModelCodec.decodeVector(value);
+            } catch (IllegalArgumentException e) {
+                log.warn("Skipping invalid VECTOR payload during index sync: key={} reason={}",
+                        new String(key, StandardCharsets.UTF_8), e.getMessage());
+                return;
+            }
             vectorStore.put(new Embedding(
                     new String(key, StandardCharsets.UTF_8),
-                    MultiModelCodec.decodeVector(value)));
+                    decoded));
+            persistColdVectorMarkerIfNeeded();
             if (metrics != null) {
                 metrics.recordVectorWrite();
             }
+        }
+    }
+
+    private void persistColdVectorMarkerIfNeeded() {
+        Path marker = this.coldVectorMarker;
+        if (marker == null || !vectorMarkerPersisted.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Path parent = marker.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            if (!Files.exists(marker)) {
+                Files.write(marker, EMPTY_MARKER_BYTES);
+            }
+        } catch (IOException ex) {
+            vectorMarkerPersisted.set(false);
+            log.warn("Failed to persist cold vector marker {}: {}", marker, ex.getMessage());
         }
     }
 
@@ -338,15 +445,36 @@ public final class VectorIndexSyncStorageEngine extends AbstractStorageDecorator
      * VECTOR 类型化键重新灌入 {@link VectorIndexStore}。
      */
     public int rehydrateFromStorage() {
+        return rehydrateFrom(delegate);
+    }
+
+    /**
+     * Stage 3 / ADR-0405 热层快扫回填：仅遍历内存热层（如 WAL 恢复出的 MemTable），
+     * 避免零向量实例冷启动全盘扫描数百 MiB~数 GiB 冷 SSTable。
+     */
+    public int rehydrateFromHotOnly(StorageEngine hotEngine) {
+        if (hotEngine == null) {
+            return 0;
+        }
+        return rehydrateFrom(hotEngine);
+    }
+
+    private int rehydrateFrom(StorageEngine source) {
         int count = 0;
-        try (StorageIterator iterator = delegate.iterator()) {
+        try (StorageIterator iterator = source.iterator()) {
             while (iterator.hasNext()) {
                 io.tieringkv.storage.memory.KeyValueEntry entry = iterator.next();
                 if (isVector(entry.value())) {
-                    vectorStore.put(new Embedding(
-                            new String(entry.key(), StandardCharsets.UTF_8),
-                            MultiModelCodec.decodeVector(entry.value())));
-                    count++;
+                    try {
+                        vectorStore.put(new Embedding(
+                                new String(entry.key(), StandardCharsets.UTF_8),
+                                MultiModelCodec.decodeVector(entry.value())));
+                        persistColdVectorMarkerIfNeeded();
+                        count++;
+                    } catch (IllegalArgumentException e) {
+                        log.warn("Skipping invalid VECTOR payload during rehydrate: key={} reason={}",
+                                new String(entry.key(), StandardCharsets.UTF_8), e.getMessage());
+                    }
                 }
             }
         }

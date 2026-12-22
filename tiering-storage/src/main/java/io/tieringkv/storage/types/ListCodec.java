@@ -11,20 +11,23 @@ public final class ListCodec {
     }
 
     public static byte[] encode(List<byte[]> elements) {
+        CodecBounds.checkCollectionWriteLimits(elements.size(), 0);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(TypedValueCodec.encodeInt(elements.size()));
         for (byte[] element : elements) {
             writeBytes(out, element);
         }
-        return out.toByteArray();
+        byte[] encoded = out.toByteArray();
+        CodecBounds.checkCollectionWriteLimits(elements.size(), encoded.length);
+        return encoded;
     }
 
     public static List<byte[]> decode(byte[] payload) {
-        int count = TypedValueCodec.decodeInt(payload, 0);
+        int count = CodecBounds.readCount(payload, 0, 4);
         int offset = 4;
-        List<byte[]> elements = new ArrayList<>(count);
+        List<byte[]> elements = new ArrayList<>(CodecBounds.initialCapacity(count));
         for (int i = 0; i < count; i++) {
-            byte[] element = readBytes(payload, offset);
+            byte[] element = CodecBounds.readLengthPrefixedBytes(payload, offset);
             offset += 4 + element.length;
             elements.add(element);
         }
@@ -35,12 +38,5 @@ public final class ListCodec {
                                    byte[] bytes) {
         out.writeBytes(TypedValueCodec.encodeInt(bytes.length));
         out.writeBytes(bytes);
-    }
-
-    private static byte[] readBytes(byte[] payload, int offset) {
-        int length = TypedValueCodec.decodeInt(payload, offset);
-        byte[] bytes = new byte[length];
-        System.arraycopy(payload, offset + 4, bytes, 0, length);
-        return bytes;
     }
 }

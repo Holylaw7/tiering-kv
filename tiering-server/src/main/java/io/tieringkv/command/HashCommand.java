@@ -17,12 +17,15 @@ import io.tieringkv.protocol.RespVersion;
 import io.tieringkv.session.ConnectionContext;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /** Hash 命令族（ADR-0277）。 */
 public final class HashCommand implements Command {
+
+    private static final ScanCursorTable HSCAN_CURSORS = new ScanCursorTable();
 
     private final String name;
 
@@ -61,52 +64,70 @@ public final class HashCommand implements Command {
         if (args.size() < 2) {
             return RespError.wrongArity(name);
         }
+        final long cursor;
         try {
-            long cursor = CommandUtil.parseLong(args.get(1));
-            String match = null;
-            int count = 10;
-            for (int i = 2; i + 1 < args.size(); i += 2) {
-                String option = CommandUtil.text(args.get(i))
-                        .toLowerCase(java.util.Locale.ROOT);
-                if ("match".equals(option)) {
-                    match = CommandUtil.text(args.get(i + 1));
-                } else if ("count".equals(option)) {
-                    count = (int) CommandUtil.parseLong(
-                            args.get(i + 1));
-                }
-            }
-            if (count <= 0) {
-                count = 10;
-            }
+            cursor = CommandUtil.parseLong(args.get(1));
+        } catch (NumberFormatException e) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        }
+        if (cursor < 0L) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        }
+        final ScanCursorTable.ScanOptions options;
+        try {
+            options = ScanCursorTable.parseOptions(args, 2);
+        } catch (IllegalArgumentException e) {
+            return new RespError(e.getMessage());
+        }
+        try {
             Map<ByteArrayKey, byte[]> fields =
                     loadHash(storage, args.get(0));
+            if (fields.isEmpty()) {
+                return new RespArray(List.of(
+                        new RespBulkString(CommandUtil.bytes(0)),
+                        new RespArray(List.of())));
+            }
+            long now = System.currentTimeMillis();
+            ConnectionContext ctx = ConnectionContext.current();
+            String owner = ctx == null ? null : ctx.authenticatedUser();
+            byte[] lastKey = null;
+            if (cursor > 0L) {
+                ScanCursorTable.CursorState state = HSCAN_CURSORS.take(cursor, owner, now);
+                if (state == null) {
+                    return new RespArray(List.of(
+                            new RespBulkString(CommandUtil.bytes(0)),
+                            new RespArray(List.of())));
+                }
+                lastKey = state.lastKey();
+            }
             List<Map.Entry<ByteArrayKey, byte[]>> sorted =
                     new ArrayList<>(fields.entrySet());
-            sorted.sort((a, b) -> java.util.Arrays.compareUnsigned(
+            sorted.sort((a, b) -> Arrays.compareUnsigned(
                     a.getKey().data(), b.getKey().data()));
-            int from = cursor <= 0 ? 0 : (int) Math.min(cursor, sorted.size());
-            int to = Math.min(sorted.size(), from + count);
-            java.util.regex.Pattern compiled = match == null
-                    ? null : ScanCommand.compileGlob(match);
-            List<RespValue> flat = new ArrayList<>();
-            for (int i = from; i < to; i++) {
-                Map.Entry<ByteArrayKey, byte[]> entry = sorted.get(i);
-                boolean matches = compiled == null
-                        || ScanCommand.globMatches(compiled,
-                        entry.getKey().data());
-                if (matches) {
-                    flat.add(new RespBulkString(
-                            entry.getKey().data()));
-                    flat.add(new RespBulkString(
-                            entry.getValue()));
+            int start = 0;
+            if (lastKey != null) {
+                while (start < sorted.size()
+                        && Arrays.compareUnsigned(sorted.get(start).getKey().data(), lastKey) <= 0) {
+                    start++;
                 }
             }
-            long next = to < sorted.size() ? to : 0L;
+            int end = Math.min(sorted.size(), start + options.count());
+            List<RespValue> flat = new ArrayList<>();
+            for (int i = start; i < end; i++) {
+                Map.Entry<ByteArrayKey, byte[]> entry = sorted.get(i);
+                byte[] fieldBytes = entry.getKey().data();
+                if (options.match() == null || options.match().matches(fieldBytes)) {
+                    flat.add(new RespBulkString(fieldBytes));
+                    flat.add(new RespBulkString(entry.getValue()));
+                }
+            }
+            long next = 0L;
+            if (end < sorted.size()) {
+                next = HSCAN_CURSORS.save(cursor, sorted.get(end - 1).getKey().data(), owner, now);
+            }
             return new RespArray(List.of(
                     new RespBulkString(CommandUtil.bytes(next)),
                     new RespArray(flat)));
-        } catch (NumberFormatException e) {
-            return new RespError(CommandUtil.NOT_INTEGER);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }

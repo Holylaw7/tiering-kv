@@ -20,11 +20,15 @@ public final class CommandCommand implements Command {
             Map.entry("get", new Object[]{2, "readonly", 1, 1, 1}),
             Map.entry("set", new Object[]{-3, "write", 1, 1, 1}),
             Map.entry("del", new Object[]{-2, "write", 1, -1, 1}),
+            Map.entry("unlink", new Object[]{-2, "write", 1, -1, 1}),
+            Map.entry("rename", new Object[]{3, "write", 1, 2, 1}),
+            Map.entry("select", new Object[]{2, "fast", 0, 0, 0}),
             Map.entry("exists", new Object[]{-2, "readonly", 1, -1, 1}),
             Map.entry("incr", new Object[]{2, "write", 1, 1, 1}),
             Map.entry("decr", new Object[]{2, "write", 1, 1, 1}),
             Map.entry("incrby", new Object[]{3, "write", 1, 1, 1}),
             Map.entry("decrby", new Object[]{3, "write", 1, 1, 1}),
+            Map.entry("incrbyfloat", new Object[]{3, "write", 1, 1, 1}),
             Map.entry("append", new Object[]{3, "write", 1, 1, 1}),
             Map.entry("strlen", new Object[]{2, "readonly", 1, 1, 1}),
             Map.entry("getset", new Object[]{3, "write", 1, 1, 1}),
@@ -56,10 +60,10 @@ public final class CommandCommand implements Command {
     private static final java.util.Set<String> READONLY =
             java.util.Set.of("hget", "hexists", "hlen", "hkeys",
                     "hvals", "hgetall", "hmget", "llen", "lrange",
-                    "lindex", "scard", "smembers", "sismember",
+                    "lindex", "scard", "smembers", "sismember", "sscan",
                     "srandmember", "sinter", "sunion", "sdiff",
                     "zscore", "zrange", "zrevrange", "zcard",
-                    "zrangebyscore", "zcount", "zrank", "zrevrank");
+                    "zrangebyscore", "zcount", "zrank", "zrevrank", "zscan");
 
     private final CommandRegistry registry;
 

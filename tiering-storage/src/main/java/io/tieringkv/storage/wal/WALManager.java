@@ -14,11 +14,9 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongSupplier;
@@ -61,16 +59,21 @@ public final class WALManager implements AutoCloseable {
     /** 可选冷层持久化钩子（v7.2.1）：在采集安全低水位之后、写 checkpoint.bin 之前刷盘冷层 pending。 */
     private volatile IoAction beforeCheckpointHook;
     private final long[] archivedSequences;
-    /** 仅在 L2(checkpointLock) 内维护的各分片已落盘 checkpoint 段号下界，防并发旧快照回退覆盖新 checkpoint。 */
-    private final long[] committedCheckpointSequences;
-    /** EVERY_SEC 的后台落盘器（TD-103）：逐分片独立刷盘，互不阻塞。 */
-    private ScheduledExecutorService flusher;
+    /** 仅在 L2(checkpointLock) 内维护的各分片已落盘 checkpoint (sequence, offset) 二元组下界（ADR-0403 B1-P1-6）。 */
+    private final WALPosition[] committedCheckpointPositions;
+    private static final long EVERY_SEC_FLUSH_INTERVAL_NANOS = 500_000_000L;
+    /** 后台可唤醒异步落盘与 EVERY_SEC 定时 fdatasync 线程（Stage 3.5 / ADR-0406）。 */
+    private volatile Thread flusherThread;
+    private final AtomicBoolean flusherWakeRequested = new AtomicBoolean();
 
     public WALManager(WALConfig config) throws IOException {
         this.config = config;
         this.shardCount = config.shardCount();
         this.archivedSequences = new long[this.shardCount];
-        this.committedCheckpointSequences = new long[this.shardCount];
+        this.committedCheckpointPositions = new WALPosition[this.shardCount];
+        for (int i = 0; i < this.shardCount; i++) {
+            this.committedCheckpointPositions[i] = new WALPosition(0L, 0L);
+        }
         this.activeFsyncPolicy = config.fsyncPolicy();
         Files.createDirectories(config.directory());
         if (config.ioMode() == WALConfig.IoMode.IO_URING_DIRECT) {
@@ -91,7 +94,8 @@ public final class WALManager implements AutoCloseable {
             if (!hasPendingMigrationOrReshard()) {
                 openShardsLocked();
             }
-            if (config.fsyncPolicy() == WALConfig.FsyncPolicy.EVERY_SEC) {
+            if (config.fsyncPolicy() == WALConfig.FsyncPolicy.EVERY_SEC
+                    || config.fsyncPolicy() == WALConfig.FsyncPolicy.NO) {
                 ensureFlusherStarted();
             }
         } catch (IOException | RuntimeException ex) {
@@ -138,6 +142,8 @@ public final class WALManager implements AutoCloseable {
         }
     }
 
+    private final WalFsyncLatencyWindow fsyncLatencyWindow = new WalFsyncLatencyWindow();
+
     private void openShardsLocked() throws IOException {
         WALShard[] created = new WALShard[shardCount];
         boolean initFailed = true;
@@ -156,7 +162,8 @@ public final class WALManager implements AutoCloseable {
                     shardCfg = new WALConfig(shardCfg.directory(), shardCfg.maxSegmentBytes(),
                             policy, 1, effectiveIoMode, shardCfg.preallocateSegments());
                 }
-                created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter);
+                created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter, this.fsyncLatencyWindow,
+                        this::wakeupAsyncFlusher);
                 if (archiveGuardEnabled) {
                     created[i].enableArchiveGuard(archivedSequences[i]);
                 }
@@ -208,17 +215,65 @@ public final class WALManager implements AutoCloseable {
 
     private void ensureFlusherStarted() {
         synchronized (flusherLock) {
-            if (flusher != null) {
+            if (closed || flusherThread != null) {
                 return;
             }
-            this.flusher = Executors.newSingleThreadScheduledExecutor(
-                    runnable -> {
-                        Thread thread = new Thread(runnable, "wal-fsync");
-                        thread.setDaemon(true);
-                        return thread;
-                    });
-            this.flusher.scheduleWithFixedDelay(this::flushQuietlyAllShards, 500, 500,
-                    TimeUnit.MILLISECONDS);
+            Thread thread = new Thread(this::runFlusherLoop, "wal-fsync");
+            thread.setDaemon(true);
+            this.flusherThread = thread;
+            thread.start();
+        }
+    }
+
+    private void wakeupAsyncFlusher() {
+        if (closed) {
+            return;
+        }
+        Thread t = this.flusherThread;
+        if (t == null) {
+            ensureFlusherStarted();
+            t = this.flusherThread;
+        }
+        flusherWakeRequested.set(true);
+        if (t != null) {
+            LockSupport.unpark(t);
+        }
+    }
+
+    private void runFlusherLoop() {
+        long lastSyncNanos = System.nanoTime();
+        while (!closed) {
+            flusherWakeRequested.set(false);
+            drainPendingAsyncAllShards();
+            long now = System.nanoTime();
+            if (activeFsyncPolicy == WALConfig.FsyncPolicy.EVERY_SEC
+                    && (now - lastSyncNanos) >= EVERY_SEC_FLUSH_INTERVAL_NANOS) {
+                flushQuietlyAllShards();
+                lastSyncNanos = System.nanoTime();
+            }
+            if (closed || flusherWakeRequested.get()) {
+                continue;
+            }
+            long waitNanos = activeFsyncPolicy == WALConfig.FsyncPolicy.EVERY_SEC
+                    ? Math.max(1_000_000L, EVERY_SEC_FLUSH_INTERVAL_NANOS - (System.nanoTime() - lastSyncNanos))
+                    : EVERY_SEC_FLUSH_INTERVAL_NANOS;
+            LockSupport.parkNanos(waitNanos);
+        }
+    }
+
+    private void drainPendingAsyncAllShards() {
+        if (closed || activeFsyncPolicy == WALConfig.FsyncPolicy.ALWAYS) {
+            return;
+        }
+        WALShard[] current = this.shards;
+        if (current == null) {
+            return;
+        }
+        for (WALShard shard : current) {
+            if (closed) {
+                return;
+            }
+            shard.drainPendingAsyncQuietly();
         }
     }
 
@@ -247,8 +302,9 @@ public final class WALManager implements AutoCloseable {
         for (WALShard shard : current) {
             shard.setFsyncPolicy(policy);
         }
-        if (policy == WALConfig.FsyncPolicy.EVERY_SEC) {
+        if (policy == WALConfig.FsyncPolicy.EVERY_SEC || policy == WALConfig.FsyncPolicy.NO) {
             ensureFlusherStarted();
+            wakeupAsyncFlusher();
         }
     }
 
@@ -339,6 +395,19 @@ public final class WALManager implements AutoCloseable {
         return sum;
     }
 
+    /** 累计 WAL 写/刷盘/滚动 I/O 失败次数（ADR-0404 B2-P1-12，供 Prometheus 监控与告警）。 */
+    public long totalWriteErrors() {
+        WALShard[] current = this.shards;
+        if (current == null) {
+            return 0L;
+        }
+        long sum = 0L;
+        for (WALShard shard : current) {
+            sum += shard.writeErrors();
+        }
+        return sum;
+    }
+
     public long totalFsyncCount() {
         WALShard[] current = this.shards;
         if (current == null) {
@@ -373,6 +442,11 @@ public final class WALManager implements AutoCloseable {
             max = Math.max(max, shard.fsyncMaxNanos());
         }
         return max;
+    }
+
+    /** 最近 5s 滑动窗口聚合 WAL fsync P99 耗时（纳秒），供自适应 Compaction 刹车与 /metrics 观测。 */
+    public long recentFsyncP99Nanos() {
+        return fsyncLatencyWindow.p99Nanos();
     }
 
     public String activeIoBackend() {
@@ -533,6 +607,12 @@ public final class WALManager implements AutoCloseable {
         synchronized (shardsLifecycleLock) {
             return archivedSequences[shardId];
         }
+    }
+
+    /** 返回指定分片当前磁盘上现存最小段号（含已封口段与活跃段，ADR-0403 B1-P1-5）。 */
+    public long minLocalSegmentSequence(int shardId) throws IOException {
+        validateShardId(shardId);
+        return ensureShardsOpen()[shardId].minSegmentSequence();
     }
 
     /** 返回指定分片当前严格早于活跃段号的全部已封口不可变段序号（升序）。 */
@@ -751,9 +831,18 @@ public final class WALManager implements AutoCloseable {
         }
     }
 
+    private static boolean isStrictlyNewer(WALPosition a, WALPosition b) {
+        return a.sequence() > b.sequence()
+                || (a.sequence() == b.sequence() && a.offset() > b.offset());
+    }
+
+    private static WALPosition maxPosition(WALPosition a, WALPosition b) {
+        return isStrictlyNewer(a, b) ? a : b;
+    }
+
     /**
-     * 仅在未发生新 {@code CLEAR_ALL} 且磁盘上尚未落盘更新的 {@code checkpoint.bin} 时执行兼容同步，
-     * 防止并发物理快照收尾把 {@code walDir/checkpoint.bin} 回退覆盖到早于 {@code FlushManager} 的旧位点（v7.2.1）。
+     * 仅在未发生新 {@code CLEAR_ALL} 且磁盘上尚未落盘更新的 {@code (sequence, offset)} {@code checkpoint.bin}
+     * 时执行兼容同步，防止并发物理快照收尾把 {@code walDir/checkpoint.bin} 回退覆盖到较旧位点（v7.2.1 + ADR-0403 B1-P1-6）。
      */
     public boolean syncCompatCheckpointIfNotOlder(
             long expectedClearEpoch,
@@ -765,7 +854,7 @@ public final class WALManager implements AutoCloseable {
             }
             if (snapshotPositions != null && snapshotPositions.size() == shardCount) {
                 for (int i = 0; i < shardCount; i++) {
-                    if (committedCheckpointSequences[i] > snapshotPositions.get(i).sequence()) {
+                    if (isStrictlyNewer(committedCheckpointPositions[i], snapshotPositions.get(i))) {
                         return false;
                     }
                 }
@@ -773,8 +862,8 @@ public final class WALManager implements AutoCloseable {
             syncAction.run();
             if (snapshotPositions != null && snapshotPositions.size() == shardCount) {
                 for (int i = 0; i < shardCount; i++) {
-                    committedCheckpointSequences[i] = Math.max(
-                            committedCheckpointSequences[i], snapshotPositions.get(i).sequence());
+                    committedCheckpointPositions[i] = maxPosition(
+                            committedCheckpointPositions[i], snapshotPositions.get(i));
                 }
             }
             return true;
@@ -801,9 +890,9 @@ public final class WALManager implements AutoCloseable {
             }
             int deleted = 0;
             for (int i = 0; i < current.length; i++) {
-                long seq = committedPositions.get(i).sequence();
-                if (committedCheckpointSequences[i] >= seq) {
-                    deleted += current[i].pruneSegmentsBefore(seq);
+                WALPosition pos = committedPositions.get(i);
+                if (!isStrictlyNewer(pos, committedCheckpointPositions[i])) {
+                    deleted += current[i].pruneSegmentsBefore(pos.sequence());
                 }
             }
             return deleted;
@@ -881,9 +970,11 @@ public final class WALManager implements AutoCloseable {
         WALShard[] current = ensureShardsOpen();
         int ioLockedCount = 0;
         int shardLockedCount = 0;
-        long epoch;
+        long epoch = 0L;
         long[] clearSeqs = new long[current.length];
         List<WALPosition> postPositions = new ArrayList<>(current.length);
+        IOException clearIoErr = null;
+        WALShard failedShard = null;
         try {
             for (int i = 0; i < current.length; i++) {
                 current[i].lockIo();
@@ -898,9 +989,15 @@ public final class WALManager implements AutoCloseable {
             }
             epoch = nextClearEpochFloor.incrementAndGet();
             for (int i = 0; i < current.length; i++) {
-                WALShard.ShardClearPosition pos = current[i].appendClearBarrierLocked(epoch, timestamp);
-                clearSeqs[i] = pos.clearSegmentSequence();
-                postPositions.add(pos.postPosition());
+                try {
+                    WALShard.ShardClearPosition pos = current[i].appendClearBarrierLocked(epoch, timestamp);
+                    clearSeqs[i] = pos.clearSegmentSequence();
+                    postPositions.add(pos.postPosition());
+                } catch (IOException e) {
+                    clearIoErr = e;
+                    failedShard = current[i];
+                    break;
+                }
             }
         } finally {
             for (int i = shardLockedCount - 1; i >= 0; i--) {
@@ -910,10 +1007,17 @@ public final class WALManager implements AutoCloseable {
                 current[i].unlockIo();
             }
         }
+        if (clearIoErr != null) {
+            failedShard.recordWriteError("clear_all barrier", clearIoErr);
+            throw new WalWriteException("WAL clear_all barrier append failed on shard " + failedShard.shardId(), clearIoErr);
+        }
         committedClearEpoch.accumulateAndGet(epoch, Math::max);
         try {
             writeClearEpochFile(config.directory(), epoch);
         } catch (IOException e) {
+            if (current.length > 0) {
+                current[0].recordWriteError("clear.epoch persist", e);
+            }
             throw new WalWriteException("WAL clear.epoch persist failed", e);
         }
         return new ClearBarrierCommit(epoch, clearSeqs, List.copyOf(postPositions));
@@ -942,8 +1046,8 @@ public final class WALManager implements AutoCloseable {
             List<WALPosition> postPos = commit.postPositions();
             for (int i = 0; i < current.length && i < clearSeqs.length; i++) {
                 if (i < postPos.size()) {
-                    committedCheckpointSequences[i] = Math.max(
-                            committedCheckpointSequences[i], postPos.get(i).sequence());
+                    committedCheckpointPositions[i] = maxPosition(
+                            committedCheckpointPositions[i], postPos.get(i));
                 }
                 current[i].pruneSegmentsBefore(clearSeqs[i]);
             }
@@ -1007,21 +1111,25 @@ public final class WALManager implements AutoCloseable {
     /**
      * 从 v1 或 v2 Checkpoint 位点向量并行恢复全部 WAL 分片：
      * 恢复前安全关闭活跃句柄以支持无冲突截断/迁移/重分片，恢复后重开分片句柄；
-     * 若发生了旧版升级或重分片，自动执行一次新布局全量 Checkpoint 固化状态。
+     * 若发生了旧版升级或重分片（ADR-0403 B1-P1-3），严格采用两阶段 Checkpoint-Before-Archive：
+     * 先原子落盘新布局 {@code checkpoint.bin}，确认成功后再搬迁旧日志/旧分片目录并写新 {@code META}。
      */
     public RecoveryManager.RecoveryStats recoverFrom(
             MemTable memTable, CheckpointManager.Checkpoint checkpoint) throws IOException {
-        boolean migratedOrResharded;
         RecoveryManager.RecoveryStats stats;
         synchronized (shardsLifecycleLock) {
-            migratedOrResharded = hasPendingMigrationOrReshard();
+            boolean migratedOrResharded = hasPendingMigrationOrReshard();
             closeShardsLocked();
+            ShardedRecoveryManager.PendingMigrationArchive pendingArchive = null;
             if (shardCount == 1 && ShardedRecoveryManager.listShardDirectories(config.directory()).isEmpty()) {
                 long seq = checkpoint == null ? 0L : checkpoint.segmentSequence();
                 long off = checkpoint == null ? 0L : checkpoint.offset();
                 stats = new RecoveryManager(config).recoverFrom(memTable, seq, off);
             } else {
-                stats = new ShardedRecoveryManager(config).recoverFrom(memTable, checkpoint);
+                ShardedRecoveryManager.DeferredRecoveryResult deferred =
+                        new ShardedRecoveryManager(config).recoverFromDeferred(memTable, checkpoint);
+                stats = deferred.stats();
+                pendingArchive = deferred.pendingArchive();
             }
             long recoveredCommitted = stats.committedClearEpoch();
             long recoveredMaxObserved = stats.maxObservedClearEpoch();
@@ -1040,12 +1148,54 @@ public final class WALManager implements AutoCloseable {
                     // 只读文件系统恢复演练下容忍元文件跳过
                 }
             }
+            if (migratedOrResharded && pendingArchive != null) {
+                // Phase 1 提交点：在移动旧 WAL 或覆写 META 之前，先原子持久化新布局 checkpoint.bin
+                if (!pendingArchive.checkpointAlreadyCommitted() && memTable != null) {
+                    writeMigrationCommitCheckpoint(memTable);
+                }
+                // Phase 2 收尾：checkpoint.bin 已安全落盘，现在归档旧日志/旧目录并写入新 META
+                pendingArchive.commitArchiveAndMeta();
+            } else if (checkpoint != null && checkpoint.shardPositions() != null
+                    && checkpoint.shardPositions().size() == shardCount) {
+                synchronized (checkpointLock) {
+                    for (int i = 0; i < shardCount; i++) {
+                        committedCheckpointPositions[i] = maxPosition(
+                                committedCheckpointPositions[i], checkpoint.shardPositions().get(i));
+                    }
+                }
+            }
             openShardsLocked();
         }
-        if (migratedOrResharded && memTable != null) {
-            checkpoint(memTable);
-        }
         return stats;
+    }
+
+    /** 两阶段升级/重分片提交点：执行前置钩子并将完整 MemTable 写入新 shardCount 的初始位点 checkpoint.bin。 */
+    private void writeMigrationCommitCheckpoint(MemTable memTable) throws IOException {
+        synchronized (checkpointLock) {
+            IoAction hook = this.beforeCheckpointHook;
+            if (hook != null) {
+                hook.run();
+            }
+            List<KeyValueEntry> entries = new ArrayList<>();
+            try (var iterator = memTable.iterator()) {
+                while (iterator.hasNext()) {
+                    entries.add(iterator.next());
+                }
+            }
+            List<WALPosition> initialPositions = new ArrayList<>(shardCount);
+            for (int i = 0; i < shardCount; i++) {
+                initialPositions.add(new WALPosition(1L, 0L));
+            }
+            if (shardCount == 1) {
+                CheckpointManager.write(config.directory(), initialPositions.get(0), entries);
+            } else {
+                CheckpointManager.writeSharded(config.directory(), initialPositions, entries);
+            }
+            for (int i = 0; i < shardCount; i++) {
+                committedCheckpointPositions[i] = maxPosition(
+                        committedCheckpointPositions[i], initialPositions.get(i));
+            }
+        }
     }
 
     /**
@@ -1084,9 +1234,9 @@ public final class WALManager implements AutoCloseable {
                 ShardedRecoveryManager.writeMeta(config.directory(), shardCount);
             }
             for (int i = 0; i < current.length; i++) {
-                long keepFromSeq = safePositions.get(i).sequence();
-                committedCheckpointSequences[i] = Math.max(committedCheckpointSequences[i], keepFromSeq);
-                current[i].pruneSegmentsBefore(keepFromSeq);
+                WALPosition safePos = safePositions.get(i);
+                committedCheckpointPositions[i] = maxPosition(committedCheckpointPositions[i], safePos);
+                current[i].pruneSegmentsBefore(safePos.sequence());
             }
         }
     }
@@ -1118,6 +1268,39 @@ public final class WALManager implements AutoCloseable {
             return false;
         }
         return keyLocks[WalShardRouter.keyStripe(key)].isHeldByCurrentThread();
+    }
+
+    /**
+     * 双键按严格升序 L3 条带（0..255）加锁（ADR-0404 RENAME 跨分片无死锁红线）：
+     * 同条带仅加锁一次，异条带严格先锁低号再锁高号，与 {@link #withBatchKeyLocks} / {@link #runUnderClearBarrier} 锁序完全一致。
+     */
+    public <T> T withDualKeyLock(byte[] key1, byte[] key2, Supplier<T> action) {
+        int s1 = WalShardRouter.keyStripe(key1);
+        int s2 = WalShardRouter.keyStripe(key2);
+        if (s1 == s2) {
+            ReentrantLock lock = keyLocks[s1];
+            lock.lock();
+            try {
+                return action.get();
+            } finally {
+                lock.unlock();
+            }
+        }
+        int first = Math.min(s1, s2);
+        int second = Math.max(s1, s2);
+        ReentrantLock lock1 = keyLocks[first];
+        ReentrantLock lock2 = keyLocks[second];
+        lock1.lock();
+        try {
+            lock2.lock();
+            try {
+                return action.get();
+            } finally {
+                lock2.unlock();
+            }
+        } finally {
+            lock1.unlock();
+        }
     }
 
     /**
@@ -1194,13 +1377,28 @@ public final class WALManager implements AutoCloseable {
     @Override
     public void close() throws IOException {
         closed = true;
-        ScheduledExecutorService executorToStop;
+        Thread threadToStop;
         synchronized (flusherLock) {
-            executorToStop = flusher;
-            flusher = null;
+            threadToStop = flusherThread;
+            flusherThread = null;
         }
-        if (executorToStop != null) {
-            executorToStop.shutdownNow();
+        if (threadToStop != null) {
+            // 仅通过 closed=true + LockSupport.unpark 温和唤醒：严禁在 flusher 可能处于 FileChannel.write/force
+            // 期间提前调用 interrupt()，避免 AbstractInterruptibleChannel 触发 ClosedByInterruptException 关闭段句柄
+            LockSupport.unpark(threadToStop);
+            try {
+                threadToStop.join(2_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (threadToStop.isAlive()) {
+                threadToStop.interrupt();
+                try {
+                    threadToStop.join(500L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
         try {
             synchronized (shardsLifecycleLock) {

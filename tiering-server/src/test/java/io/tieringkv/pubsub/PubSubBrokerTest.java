@@ -117,13 +117,16 @@ class PubSubBrokerTest {
     void subscribeConfirmationArrayShape() {
         TestCommandRunner runner =
                 new TestCommandRunner(MemTable.create());
-        RespValue result = runner.exec("subscribe", "a", "b");
-        RespArray array = (RespArray) result;
-        assertThat(array.values()).hasSize(2);
-        RespArray first = (RespArray) array.values().get(0);
-        assertThat(((RespBulkString) first.values().get(0))
+        RespValue result = runner.exec("subscribe", "a");
+        RespArray frame = (RespArray) result;
+        assertThat(frame.values()).hasSize(3);
+        assertThat(((RespBulkString) frame.values().get(0))
                 .bytes()).isEqualTo("subscribe".getBytes(
                 StandardCharsets.UTF_8));
+        assertThat(((RespBulkString) frame.values().get(1))
+                .bytes()).isEqualTo("a".getBytes(
+                StandardCharsets.UTF_8));
+        assertThat(frame.values().get(2)).isInstanceOf(RespInteger.class);
     }
 
     @Test
@@ -131,11 +134,15 @@ class PubSubBrokerTest {
         TestCommandRunner runner =
                 new TestCommandRunner(MemTable.create());
         RespValue result = runner.exec("psubscribe", "user:*");
-        RespArray array = (RespArray) result;
-        assertThat(((RespBulkString) ((RespArray) array
-                .values().get(0)).values().get(0)).bytes())
+        RespArray frame = (RespArray) result;
+        assertThat(frame.values()).hasSize(3);
+        assertThat(((RespBulkString) frame.values().get(0)).bytes())
                 .isEqualTo("psubscribe".getBytes(
                         StandardCharsets.UTF_8));
+        assertThat(((RespBulkString) frame.values().get(1)).bytes())
+                .isEqualTo("user:*".getBytes(
+                        StandardCharsets.UTF_8));
+        assertThat(frame.values().get(2)).isInstanceOf(RespInteger.class);
     }
 
     @Test

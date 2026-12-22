@@ -170,4 +170,36 @@ public final class TieringStorageEngine extends AbstractStorageDecorator {
         controller.onWriteCompleted();
         return updated;
     }
+
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        awaitWritableForKey(key);
+        SetResult result = atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+        if (result.applied()) {
+            controller.onWriteCompleted();
+        }
+        return result;
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        if (walStorage != null
+                && (walStorage.walManager().isKeyLockHeldByCurrentThread(oldKey)
+                || walStorage.walManager().isKeyLockHeldByCurrentThread(newKey))) {
+            if (controller.currentState() == TierState.CRITICAL) {
+                throw new BackpressureException("memory critical: writes limited");
+            }
+        } else {
+            ensureWritable();
+        }
+        boolean renamed = atomic().rename(oldKey, newKey);
+        if (renamed) {
+            controller.onWriteCompleted();
+        }
+        return renamed;
+    }
 }

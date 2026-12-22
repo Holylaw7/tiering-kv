@@ -23,6 +23,7 @@ public final class RuntimeConfigBridge {
     private final LongConsumer maxMemorySetter;
     private final Supplier<WALConfig.FsyncPolicy> fsyncGetter;
     private final Consumer<WALConfig.FsyncPolicy> fsyncSetter;
+    private final BooleanSupplier appendOnlyGetter;
     private final IntSupplier maxClientsGetter;
     private final IntConsumer maxClientsSetter;
     private final IntSupplier timeoutGetter;
@@ -37,6 +38,7 @@ public final class RuntimeConfigBridge {
         this.maxMemorySetter = builder.maxMemorySetter;
         this.fsyncGetter = builder.fsyncGetter;
         this.fsyncSetter = builder.fsyncSetter;
+        this.appendOnlyGetter = builder.appendOnlyGetter;
         this.maxClientsGetter = builder.maxClientsGetter;
         this.maxClientsSetter = builder.maxClientsSetter;
         this.timeoutGetter = builder.timeoutGetter;
@@ -66,6 +68,7 @@ public final class RuntimeConfigBridge {
     public Map<String, String> snapshot() {
         Map<String, String> map = new TreeMap<>();
         map.put("appendfsync", fsyncGetter.get().name().toLowerCase(Locale.ROOT).replace("_", ""));
+        map.put("appendonly", appendOnlyGetter.getAsBoolean() ? "yes" : "no");
         map.put("maxclients", Integer.toString(maxClientsGetter.getAsInt()));
         map.put("maxmemory", Long.toString(maxMemoryGetter.getAsLong()));
         if (requirePassEnabled) {
@@ -147,6 +150,7 @@ public final class RuntimeConfigBridge {
         private Supplier<WALConfig.FsyncPolicy> fsyncGetter = () -> WALConfig.FsyncPolicy.EVERY_SEC;
         private Consumer<WALConfig.FsyncPolicy> fsyncSetter = p -> {
         };
+        private BooleanSupplier appendOnlyGetter = () -> true;
         private IntSupplier maxClientsGetter = () -> 10000;
         private IntConsumer maxClientsSetter = v -> {
         };
@@ -167,6 +171,11 @@ public final class RuntimeConfigBridge {
         public Builder appendFsync(Supplier<WALConfig.FsyncPolicy> getter, Consumer<WALConfig.FsyncPolicy> setter) {
             this.fsyncGetter = getter;
             this.fsyncSetter = setter;
+            return this;
+        }
+
+        public Builder appendOnly(BooleanSupplier getter) {
+            this.appendOnlyGetter = getter;
             return this;
         }
 

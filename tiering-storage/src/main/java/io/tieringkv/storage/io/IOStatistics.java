@@ -29,6 +29,11 @@ public final class IOStatistics {
         mappedBytes.set(bytes);
     }
 
+    /** 累计冷盘磁盘读次数（零分配 O(1) 快照，供 1C 前台读避让判断）。 */
+    public long readCount() {
+        return readCount.sum();
+    }
+
     public Snapshot snapshot() {
         long reads = readCount.sum();
         return new Snapshot(

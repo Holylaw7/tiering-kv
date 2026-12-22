@@ -4,12 +4,13 @@ import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespValue;
-import io.tieringkv.storage.AtomicStringOps;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.types.TypedValueCodec;
+import io.tieringkv.storage.types.ValueType;
 
 import java.util.List;
 
-/** GETDEL key：返回旧值并删除（ADR-0269）。 */
+/** GETDEL key：原子校验 String 类型后返回旧值并删除，非 String 返回 WRONGTYPE 且不破坏原键（ADR-0269 + ADR-0404）。 */
 public final class GetDelCommand implements Command {
 
     @Override
@@ -23,14 +24,22 @@ public final class GetDelCommand implements Command {
         if (args.size() != 1) {
             return RespError.wrongArity(name());
         }
-        byte[] old;
-        if (storage instanceof AtomicStringOps atomic) {
-            old = atomic.getDelete(args.get(0));
-        } else {
-            old = storage.get(args.get(0));
-            storage.delete(args.get(0));
+        byte[][] prevHolder = new byte[1][];
+        try {
+            TypeSupport.update(storage, args.get(0), current -> {
+                if (current == null) {
+                    return null;
+                }
+                if (TypedValueCodec.typeOf(current) != ValueType.STRING) {
+                    throw TypeSupport.wrongTypeException();
+                }
+                prevHolder[0] = current;
+                return null;
+            });
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
         }
-        return old == null ? RespNull.BULK_STRING
-                : new RespBulkString(old);
+        return prevHolder[0] == null ? RespNull.BULK_STRING
+                : new RespBulkString(TypedValueCodec.decodeString(prevHolder[0]));
     }
 }

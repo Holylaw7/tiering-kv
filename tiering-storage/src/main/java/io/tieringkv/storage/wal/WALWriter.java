@@ -29,10 +29,19 @@ public final class WALWriter implements AutoCloseable {
     private final LongAdder fsyncCount = new LongAdder();
     private final LongAdder fsyncTotalNanos = new LongAdder();
     private final AtomicLong fsyncMaxNanos = new AtomicLong();
+    private final WalFsyncLatencyWindow fsyncLatencyWindow;
 
     public WALWriter(SegmentManager segments, WALConfig.FsyncPolicy fsyncPolicy) {
+        this(segments, fsyncPolicy, new WalFsyncLatencyWindow());
+    }
+
+    public WALWriter(
+            SegmentManager segments,
+            WALConfig.FsyncPolicy fsyncPolicy,
+            WalFsyncLatencyWindow fsyncLatencyWindow) {
         this.segments = segments;
         this.fsyncPolicy = fsyncPolicy;
+        this.fsyncLatencyWindow = fsyncLatencyWindow == null ? new WalFsyncLatencyWindow() : fsyncLatencyWindow;
     }
 
     public WALConfig.FsyncPolicy fsyncPolicy() {
@@ -115,6 +124,15 @@ public final class WALWriter implements AutoCloseable {
      * {@code io_uring_direct + ALWAYS} 下合并为单 SQE {@code IORING_OP_WRITE(RWF_DSYNC)}）。
      */
     void appendBuffer(ByteBuffer encodedBatch) throws IOException {
+        appendBuffer(encodedBatch, true);
+    }
+
+    /**
+     * 支持由调用方（如 {@link WALShard} 后台异步刷盘）关闭内联 {@code EVERY_SEC} 同步 {@code fdatasync}，
+     * 仅执行快速 {@code pwrite64} 落入 OS 页缓存，把 {@code fdatasync} 统一留给后台定时节奏；
+     * {@code ALWAYS} 策略下始终同步 {@code fdatasync}，零语义退化。
+     */
+    void appendBuffer(ByteBuffer encodedBatch, boolean allowInlineEverySecForce) throws IOException {
         int bytes = encodedBatch.remaining();
         if (bytes == 0) {
             return;
@@ -127,7 +145,7 @@ public final class WALWriter implements AutoCloseable {
         }
         segment.append(encodedBatch);
         bytesWritten.add(bytes);
-        applyFsyncAfterAppend(segment);
+        applyFsyncAfterAppend(segment, allowInlineEverySecForce);
     }
 
     private void appendRecord(byte[] record) throws IOException {
@@ -151,15 +169,20 @@ public final class WALWriter implements AutoCloseable {
         fsyncCount.increment();
         fsyncTotalNanos.add(elapsed);
         fsyncMaxNanos.accumulateAndGet(elapsed, Math::max);
+        fsyncLatencyWindow.record(elapsed);
     }
 
     private void applyFsyncAfterAppend(LogSegment segment) throws IOException {
+        applyFsyncAfterAppend(segment, true);
+    }
+
+    private void applyFsyncAfterAppend(LogSegment segment, boolean allowInlineEverySecForce) throws IOException {
         dirty = true;
         WALConfig.FsyncPolicy policy = this.fsyncPolicy;
         if (policy == WALConfig.FsyncPolicy.ALWAYS) {
             forceSegment(segment);
             dirty = false;
-        } else if (policy == WALConfig.FsyncPolicy.EVERY_SEC) {
+        } else if (policy == WALConfig.FsyncPolicy.EVERY_SEC && allowInlineEverySecForce) {
             long now = System.currentTimeMillis();
             if (now - lastForceMillis >= 1000) {
                 forceSegment(segment);
@@ -177,6 +200,7 @@ public final class WALWriter implements AutoCloseable {
         fsyncCount.increment();
         fsyncTotalNanos.add(elapsed);
         fsyncMaxNanos.accumulateAndGet(elapsed, Math::max);
+        fsyncLatencyWindow.record(elapsed);
     }
 
     /** 是否有未落盘的写入（供后台调度判断是否需要 force）。 */
@@ -193,10 +217,19 @@ public final class WALWriter implements AutoCloseable {
         lastForceMillis = System.currentTimeMillis();
     }
 
+    /** 故障自愈探测（供 {@code FsyncPolicy.NO} 在慢路径 ENOSPC 后无待排空块时探测磁盘恢复并解除 Fail-Closed）。 */
+    void forceForHealthCheck() throws IOException {
+        invokeIoHook("force");
+        segments.current().force();
+    }
+
     public void rotateIfNeeded(long maxSegmentBytes) throws IOException {
         if (segments.current().size() >= maxSegmentBytes) {
             invokeIoHook("rotate");
             segments.rotate();
+            // rotate() 已对旧段执行 forceMetadata() 且新段为空，清零 dirty 避免紧随其后的定时 flush 二次冗余 fsync
+            dirty = false;
+            lastForceMillis = System.currentTimeMillis();
         }
     }
 
@@ -222,6 +255,11 @@ public final class WALWriter implements AutoCloseable {
 
     public long fsyncMaxNanos() {
         return fsyncMaxNanos.get();
+    }
+
+    /** 最近 5s 滑动窗口 WAL fsync P99 耗时（纳秒）。 */
+    public long recentFsyncP99Nanos() {
+        return fsyncLatencyWindow.p99Nanos();
     }
 
     @Override

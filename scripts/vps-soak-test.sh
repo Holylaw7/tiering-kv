@@ -1126,16 +1126,18 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 start_server() {
+    local arena_max="${MALLOC_ARENA_MAX:-2}"
     if [[ -n "$DOCKER_IMAGE" ]]; then
         docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
         docker run -d --name "$CONTAINER_NAME" --network host \
             -v "$WORK_DIR:/soak" \
+            -e "MALLOC_ARENA_MAX=${arena_max}" \
             -e "JAVA_OPTS=-XX:+UseZGC -Xms${JVM_XMS} -Xmx${JVM_XMX} -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow" \
             "$DOCKER_IMAGE" --config /soak/soak-server.yaml >> "$SERVER_LOG" 2>&1
         DOCKER_STARTED=1
         SERVER_PID=$(docker inspect -f '{{.State.Pid}}' "$CONTAINER_NAME" 2>/dev/null || echo "")
     else
-        java -XX:+UseZGC -Xms"${JVM_XMS}" -Xmx"${JVM_XMX}" \
+        MALLOC_ARENA_MAX="${arena_max}" java -XX:+UseZGC -Xms"${JVM_XMS}" -Xmx"${JVM_XMX}" \
             -Dio.netty.allocator.type=pooled \
             --enable-native-access=ALL-UNNAMED \
             --sun-misc-unsafe-memory-access=allow \

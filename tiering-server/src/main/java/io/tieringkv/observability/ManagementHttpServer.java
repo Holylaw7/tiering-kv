@@ -2,10 +2,16 @@ package io.tieringkv.observability;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.tieringkv.cache.block.BlockCache;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.memory.AllocationTracker;
+import io.tieringkv.memory.CgroupMemoryAutopilot;
+import io.tieringkv.memory.CgroupMemorySnapshot;
 import io.tieringkv.memory.MemoryPool;
 import io.tieringkv.monitor.MetricsRegistry;
+import io.tieringkv.storage.cold.ColdIoOptions;
+import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.io.PosixFadviseNative;
 import io.tieringkv.storage.tiering.StorageMetrics;
 import io.tieringkv.storage.wal.WALManager;
 
@@ -35,6 +41,9 @@ public final class ManagementHttpServer implements AutoCloseable {
     private final SlowLog slowLog;
     private final WALManager walManager;
     private final MemoryPool memoryPool;
+    private final BlockCache blockCache;
+    private final ColdStorageEngine coldStorage;
+    private final CgroupMemoryAutopilot memoryAutopilot;
 
     public ManagementHttpServer(String host,
                                 int port,
@@ -43,7 +52,7 @@ public final class ManagementHttpServer implements AutoCloseable {
                                 Supplier<CacheStatistics.Snapshot> cacheStats,
                                 ObservabilityRegistry observability,
                                 SlowLog slowLog) throws IOException {
-        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog, null, null);
+        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog, null, null, null, null);
     }
 
     public ManagementHttpServer(String host,
@@ -54,7 +63,7 @@ public final class ManagementHttpServer implements AutoCloseable {
                                 ObservabilityRegistry observability,
                                 SlowLog slowLog,
                                 WALManager walManager) throws IOException {
-        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog, walManager, null);
+        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog, walManager, null, null, null);
     }
 
     public ManagementHttpServer(String host,
@@ -66,6 +75,37 @@ public final class ManagementHttpServer implements AutoCloseable {
                                 SlowLog slowLog,
                                 WALManager walManager,
                                 MemoryPool memoryPool) throws IOException {
+        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog,
+                walManager, memoryPool, null, null);
+    }
+
+    public ManagementHttpServer(String host,
+                                int port,
+                                MetricsRegistry metrics,
+                                StorageMetrics storageMetrics,
+                                Supplier<CacheStatistics.Snapshot> cacheStats,
+                                ObservabilityRegistry observability,
+                                SlowLog slowLog,
+                                WALManager walManager,
+                                MemoryPool memoryPool,
+                                BlockCache blockCache,
+                                ColdStorageEngine coldStorage) throws IOException {
+        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog,
+                walManager, memoryPool, blockCache, coldStorage, null);
+    }
+
+    public ManagementHttpServer(String host,
+                                int port,
+                                MetricsRegistry metrics,
+                                StorageMetrics storageMetrics,
+                                Supplier<CacheStatistics.Snapshot> cacheStats,
+                                ObservabilityRegistry observability,
+                                SlowLog slowLog,
+                                WALManager walManager,
+                                MemoryPool memoryPool,
+                                BlockCache blockCache,
+                                ColdStorageEngine coldStorage,
+                                CgroupMemoryAutopilot memoryAutopilot) throws IOException {
         this.metrics = metrics;
         this.storageMetrics = storageMetrics;
         this.cacheStats = cacheStats;
@@ -73,6 +113,9 @@ public final class ManagementHttpServer implements AutoCloseable {
         this.slowLog = slowLog;
         this.walManager = walManager;
         this.memoryPool = memoryPool;
+        this.blockCache = blockCache;
+        this.coldStorage = coldStorage;
+        this.memoryAutopilot = memoryAutopilot;
         this.server = HttpServer.create(new InetSocketAddress(host, port), 32);
         this.executor = Executors.newFixedThreadPool(2, r -> {
             Thread t = new Thread(r, "tiering-mgmt-http");
@@ -118,6 +161,15 @@ public final class ManagementHttpServer implements AutoCloseable {
             gauge(sb, "tieringkv_active_requests", "Current in-flight RESP commands", s.activeRequests());
             gauge(sb, "tieringkv_qps", "Average commands per second", s.qps());
             counter(sb, "tieringkv_errors_total", "Total RESP errors", s.errors());
+            counter(sb, "tieringkv_slow_client_disconnects_total",
+                    "Total slow client connections disconnected by output buffer limit",
+                    s.slowClientDisconnects());
+            counter(sb, "tieringkv_unexpected_disconnects_total",
+                    "Total unexpected client disconnects",
+                    s.unexpectedDisconnects());
+            counter(sb, "tieringkv_pubsub_dropped_messages_total",
+                    "Total Pub/Sub messages dropped due to subscriber queue budget",
+                    s.pubsubDroppedMessages());
             gauge(sb, "tieringkv_latency_p50_ms", "Command latency p50 in ms", s.p50Millis());
             gauge(sb, "tieringkv_latency_p95_ms", "Command latency p95 in ms", s.p95Millis());
             gauge(sb, "tieringkv_latency_p99_ms", "Command latency p99 in ms", s.p99Millis());
@@ -141,6 +193,30 @@ public final class ManagementHttpServer implements AutoCloseable {
             gauge(sb, "tieringkv_compaction_rate_limit_mbps",
                     "Configured compaction write rate limit in MB/s (0 = unlimited)",
                     st.compactionRateLimitMbps());
+            counter(sb, "tieringkv_compaction_adaptive_brakes_total",
+                    "Total adaptive compaction rate-limiter WAL fsync P99 brake events",
+                    st.compactionAdaptiveBrakes());
+        }
+        if (coldStorage != null) {
+            sb.append("# HELP tieringkv_cold_io_mode Active cold storage I/O backend indicator\n");
+            sb.append("# TYPE tieringkv_cold_io_mode gauge\n");
+            sb.append("tieringkv_cold_io_mode{mode=\"")
+                    .append(coldStorage.activeColdIoMode().configName())
+                    .append("\"} 1\n");
+            boolean fadviseActive = PosixFadviseNative.isActive()
+                    && coldStorage.coldFadviseMode() != ColdIoOptions.ColdFadviseMode.OFF;
+            gauge(sb, "tieringkv_cold_fadvise_active",
+                    "Whether Linux FFM posix_fadvise page-cache eviction is active",
+                    fadviseActive ? 1L : 0L);
+            counter(sb, "tieringkv_cold_fadvise_calls_total",
+                    "Total successful posix_fadvise(POSIX_FADV_DONTNEED) calls",
+                    PosixFadviseNative.adviseCallsTotal());
+            counter(sb, "tieringkv_cold_fadvise_bytes_total",
+                    "Cumulative estimated bytes evicted via posix_fadvise(DONTNEED)",
+                    PosixFadviseNative.adviseBytesTotal());
+            counter(sb, "tieringkv_cold_fadvise_errors_total",
+                    "Total non-ENOENT posix_fadvise invocation errors",
+                    PosixFadviseNative.adviseErrorsTotal());
         }
         if (memoryPool != null) {
             AllocationTracker.Snapshot alloc = memoryPool.tracker().snapshot();
@@ -161,6 +237,61 @@ public final class ManagementHttpServer implements AutoCloseable {
             CacheStatistics.Snapshot c = cacheStats.get();
             counter(sb, "tieringkv_block_cache_hits_total", "BlockCache hits", c.hits());
             counter(sb, "tieringkv_block_cache_misses_total", "BlockCache misses", c.misses());
+        }
+        if (blockCache != null) {
+            gauge(sb, "tieringkv_block_cache_used_bytes",
+                    "Current BlockCache direct buffer slot-allocated footprint in bytes",
+                    blockCache.usedBytes());
+            gauge(sb, "tieringkv_block_cache_payload_bytes",
+                    "Current BlockCache effective block payload bytes (excluding pool slot alignment)",
+                    blockCache.payloadBytes());
+            gauge(sb, "tieringkv_block_cache_max_bytes",
+                    "Configured BlockCache hard max byte budget (0 = entry-count bounded only)",
+                    blockCache.maxBytes());
+            gauge(sb, "tieringkv_block_cache_effective_max_bytes",
+                    "Current dynamic BlockCache soft byte budget adjusted by Memory Autopilot",
+                    blockCache.effectiveMaxBytes());
+            gauge(sb, "tieringkv_block_cache_fragmentation_ratio",
+                    "Internal DirectBufferPool slot fragmentation ratio in BlockCache",
+                    blockCache.fragmentationRatio());
+        }
+        if (memoryAutopilot != null) {
+            CgroupMemoryAutopilot.Snapshot ap = memoryAutopilot.snapshot();
+            CgroupMemorySnapshot cg = ap.cgroup();
+            gauge(sb, "tieringkv_cgroup_memory_limit_bytes",
+                    "Detected effective cgroup v2/v1 memory limit in bytes (-1 if unlimited/unavailable)",
+                    cg.effectiveLimitBytes());
+            gauge(sb, "tieringkv_cgroup_memory_current_bytes",
+                    "Current cgroup charged memory in bytes (-1 if unavailable)",
+                    cg.currentBytes());
+            gauge(sb, "tieringkv_cgroup_memory_working_set_bytes",
+                    "Current cgroup non-reclaimable working set (current - inactive_file) in bytes",
+                    cg.workingSetBytes());
+            gauge(sb, "tieringkv_cgroup_memory_file_bytes",
+                    "Current cgroup page-cache file bytes (-1 if unavailable)",
+                    cg.fileBytes());
+            counter(sb, "tieringkv_cgroup_oom_events_total",
+                    "Observed cgroup memory OOM / oom_kill event count",
+                    cg.oomEvents());
+            gauge(sb, "tieringkv_memory_autopilot_active",
+                    "Whether cgroup Memory Autopilot runtime control loop is active (1=active, 0=inactive)",
+                    ap.active() ? 1L : 0L);
+            gauge(sb, "tieringkv_memory_autopilot_level",
+                    "Current Memory Autopilot pressure level (-1=disabled, 0=normal, 1=elevated, 2=high, 3=critical)",
+                    ap.level().code());
+            gauge(sb, "tieringkv_memory_autopilot_pressure_ratio",
+                    "Current cgroup working-set pressure ratio (working_set / effective_limit)",
+                    ap.pressureRatio());
+            sb.append("# HELP tieringkv_memory_autopilot_actions_total Cumulative Memory Autopilot mitigation actions\n");
+            sb.append("# TYPE tieringkv_memory_autopilot_actions_total counter\n");
+            sb.append("tieringkv_memory_autopilot_actions_total{action=\"flush\"} ")
+                    .append(ap.flushTriggers()).append('\n');
+            sb.append("tieringkv_memory_autopilot_actions_total{action=\"shrink\"} ")
+                    .append(ap.cacheShrinks()).append('\n');
+            sb.append("tieringkv_memory_autopilot_actions_total{action=\"fadvise\"} ")
+                    .append(ap.fadviseTriggers()).append('\n');
+            sb.append("tieringkv_memory_autopilot_actions_total{action=\"backpressure\"} ")
+                    .append(ap.backpressureActivations()).append('\n');
         }
         if (slowLog != null) {
             gauge(sb, "tieringkv_slowlog_entries", "Current slowlog buffered entries", slowLog.len());
@@ -189,9 +320,12 @@ public final class ManagementHttpServer implements AutoCloseable {
             counter(sb, "tieringkv_wal_write_records_total", "Total WAL records written", records);
             gauge(sb, "tieringkv_wal_avg_batch_size", "Average WAL records per write batch", avgBatch);
             counter(sb, "tieringkv_wal_write_bytes_total", "Total WAL bytes written", walManager.totalBytesWritten());
+            counter(sb, "tieringkv_wal_write_errors_total", "Total WAL write/fsync/rotate I/O errors", walManager.totalWriteErrors());
             counter(sb, "tieringkv_wal_fsync_total", "Total WAL fdatasync/fsync invocations", walManager.totalFsyncCount());
             gauge(sb, "tieringkv_wal_fsync_max_ms", "Max WAL fsync duration in ms",
                     walManager.maxFsyncNanos() / 1_000_000.0);
+            gauge(sb, "tieringkv_wal_fsync_p99_ms", "Recent 5s sliding-window WAL fsync P99 duration in ms",
+                    walManager.recentFsyncP99Nanos() / 1_000_000.0);
         }
         if (observability != null) {
             String extra = observability.prometheusText();

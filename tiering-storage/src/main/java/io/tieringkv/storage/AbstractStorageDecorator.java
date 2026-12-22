@@ -172,6 +172,20 @@ public abstract class AbstractStorageDecorator
         return atomic().update(key, transform);
     }
 
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        return atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        return atomic().rename(oldKey, newKey);
+    }
+
     /** 返回底层原子能力；delegate 不支持时显式失败而非静默回退。 */
     protected final AtomicStringOps atomic() {
         if (delegate instanceof AtomicStringOps atomic) {

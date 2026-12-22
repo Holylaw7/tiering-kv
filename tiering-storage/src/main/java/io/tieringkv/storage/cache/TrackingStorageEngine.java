@@ -198,6 +198,31 @@ public final class TrackingStorageEngine extends AbstractStorageDecorator {
         return updated;
     }
 
+    @Override
+    public SetResult setConditional(byte[] key,
+                                    byte[] value,
+                                    long ttlMillis,
+                                    SetCondition condition,
+                                    boolean requireStringPrevious) {
+        SetResult result = atomic().setConditional(key, value, ttlMillis, condition, requireStringPrevious);
+        if (result.applied()) {
+            record(AccessEvent.AccessOperation.PUT, key, KeyValueEntry.sizeOf(key, value));
+            evictionManager.maybeEvict();
+        }
+        return result;
+    }
+
+    @Override
+    public boolean rename(byte[] oldKey, byte[] newKey) {
+        boolean renamed = atomic().rename(oldKey, newKey);
+        if (renamed) {
+            record(AccessEvent.AccessOperation.DELETE, oldKey, 0);
+            record(AccessEvent.AccessOperation.PUT, newKey, 0);
+            evictionManager.maybeEvict();
+        }
+        return renamed;
+    }
+
     private void record(AccessEvent.AccessOperation operation, byte[] key, int sizeBytes) {
         if (!trackAccessEvents) {
             return;

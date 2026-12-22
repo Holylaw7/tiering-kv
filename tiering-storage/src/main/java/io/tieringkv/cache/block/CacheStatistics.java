@@ -21,6 +21,14 @@ public final class CacheStatistics {
         evictions.increment();
     }
 
+    public long hits() {
+        return hits.sum();
+    }
+
+    public long misses() {
+        return misses.sum();
+    }
+
     public Snapshot snapshot() {
         long hit = hits.sum();
         long miss = misses.sum();

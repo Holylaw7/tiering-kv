@@ -1,0 +1,53 @@
+# Tiering-KV Project State（单一动态状态源）
+
+> 本文档为全仓唯一的动态状态事实表（工具无关，受 `scripts/version-check.sh` 自动校验）。
+> 变更流程与权限边界见 [CONTRIBUTING.md](CONTRIBUTING.md)；AI 执行规程见 `.agents/skills/`。
+
+## 1. 版本、分支与定位基线
+
+| 项 | 当前状态 |
+| :--- | :--- |
+| **当前正式版本** | **`v7.3.2`**（`7.3.2`，发布于 2026-12-22；详见 [v7.3.2-release-notes.md](docs/release/v7.3.2-release-notes.md)） |
+| **产品定位** | 纯 Java 25 LTS（`~7.8 MiB` 单 JAR、零 JNI）低内存冷热分层 KV（`512Mi–2Gi Pod` / `1C1G–2C4G` 云主机零调参稳扛数倍于内存的冷热数据） |
+| **活跃分支** | `main`（生产发布，`v7.3.2`）、`develop`（日常集成）、`release/6.9`（JDK 21 长期维护分支） |
+| **运行时与核心底座** | **JDK 25 LTS**（`maven.compiler.release=25`）· **Spring Boot 4.2.0**（Spring Framework 7.1.0 / Jackson 3.1.8 / `tomcat-embed 11.0.29`）· **Netty 4.1.137.Final**（`io_uring 0.0.26.Final`）· **fabric8 6.13.4** |
+| **最新 ADR 编号** | **`ADR-0407`**（下一顺延编号：`ADR-0408`，目录 [docs/adr/](docs/adr/)） |
+| **兼容与依赖红线** | `tiering-storage` 零新增重型第三方依赖；`.trivyignore = 0`；100% 向前兼容 v1/v2 SSTable、`TKCL v1`、`txn-meta.log` v1/v2、`TKVS v2` 与 S3 PITR |
+
+## 2. 最近验证与云端长稳基线
+
+- **远端 Linux CI（`develop @ 9c7bc81e`）**：**26/26 全绿**（`build` 1/1、`test` 16/16 含 `kernel-coverage-gate` / `spotbugs-high` / `security-scan` Trivy 0-CVE 零例外含 `CVE-2026-118028` 修复 / `container-image-scan` / `multiarch-build-check`、`transaction-e2e` 9/9 含 `jepsen-e2e` / `block-device-chaos` / `helm-cluster-pitr-kind-e2e` / `operator-kind-e2e`）。
+- **正式发布门禁（`v7.2.1` `release.yml`）**：**5/5 全绿**（Benchmark + Trivy 零例外 + 4 套 `linux/amd64, linux/arm64` GHCR 镜像 + `oci://ghcr.io/holylaw7/charts/tiering-kv:7.2.1` + CycloneDX 1.5 SBOM）。
+- **发版前稳定性收口与轻量边界加固（`develop @ 9c7bc81e`，基于 `17b9d0e1` 8h Soak）**：
+  - **8 小时 `1C1G / Swap=0` 混合长跑 Soak（实测基线 `17b9d0e1`）**：`SOAK_TEST_PASSED`（`8.001h`、`280,187,821 ops`、均速 `9,728.1/s`、`P50 0.28ms / P99 1.46ms`、`15/15` 活体 `kill -9` 72 万次校验零丢零损零孤儿 `.sst`、四窗口 `VmRSS 423–438 MiB` 峰值 `544.7 MiB`、`Pss_File <= 25.0 MiB`、`FD 25→26`、`220 GiB` 覆写回收至 `1.22–1.32 GiB`、`ERROR=0 / WARN=0`）。
+  - **4 项边界加固 + WAL 池对齐 + 前缀精准 `fadvise` + `CVE-2026-118028` 修复（合入 `develop @ 9c7bc81e`）**：4 核心模块 **`10,957` 项非基准单测 0 失败**（0 处既有单测修改）+ `console-server` `343` 项单测全绿、JaCoCo **4/4 全达标**（`protocol 93.54%/84.54%`、`storage 85.89%/72.08%`、`server 85.29%/72.08%`、`cluster 90.56%/75.67%`）、`SpotBugs High = 0`、`version-check OK`；ESSD `P16 SET` JFR `standard` `159.0K/s`（`P99 17.74→10.74ms`, 前台 `FileForce 24→0`）、`compact` `157.4K/s`（`P99.9 174.72→52.95ms`, `max 67.71ms`）；连续 3 轮双云 `cloud-gate --quick --stage=stage3` **`27/27` 全绿**（终版 `essd_1c1g_short_limit`: **`5,015/s, P99 3.21ms, peak_rss 634MiB, oom=0`**）；双云零残留；远端 CI **26/26 全绿**。
+- **Innovation A（`v7.3.2 / ADR-0407`，已合入 `develop @ 17b9d0e1`，远端 CI 26/26 全绿）**：ESSD 零手动调参三档容器 `Swap=0` 全部 **0-OOM / 0 错误**（`512Mi` `7,504.9/s, P99 5.64ms, steady_rss 228.2M, frag 10.0%`；`1Gi` `8,864.8/s, P99 4.15ms, steady_rss 342.2M, frag 9.9%`；`2Gi` `6,848.1/s, P99 9.69ms, steady_rss 586.3M, frag 9.9%`）；战场 A 跃升至 **`9,174.9/s (+51.4%)`、`P99 3.89 ms (-60.3%)`、`steady_rss 335.2M`（低 Kvrocks `-47.8M`）**；战场 B2 零调参 Autopilot **`biz 8,114.1/s (+38.0%) / scan 2,768.3/s / P99 6.17 ms / disk 256.9M`（省盘 `>60%`）**；3 发 Post-Gate 云端排雷（含 `360Mi` 活体 cgroup v2 `BlockCache` 动态收缩 `128M→96M` + 16t 零 UAF）**3/3 PASS**；详见 [ADR-0407](docs/adr/ADR-0407-cgroup-autopilot-and-direct-pool-alignment.md)。
+- **Stage 3.5（`v7.3.1 / ADR-0406`，已合入 `develop @ 1f0d25ba`，远端 CI 26/26 全绿）**：ESSD 横向复赛 `P=1 SET 63.6K (P99 5.00 ms)`（`1.63×` Kvrocks）、`P=1 GET 79.7K (P99 0.76 ms)`、`P=16 GET 1,038.3K (P99 1.19 ms)`（`MemTable` 旁路 Hash 索引决策门正式关闭不实施），`CacheKey` `109,982 → 0`，活堆对象 `-55.6%`，3 发 Post-Gate 排雷 `3/3 PASS`；详见 [ADR-0406](docs/adr/ADR-0406-stage35-blockcache-wal-p1-and-cold-index-perf.md)。
+- **Stage 3（`v7.3.0 / ADR-0405`，已合入 `develop @ 318ecd95`，远端 CI 26/26 全绿）**：`pread` + FFM `posix_fadvise` + 懒加载 + 有界 `BlockCache` + 早期/STCS/墓碑占比 Compaction + 自适应限速 + `--profile=compact`；`1C1G --profile=compact` 峰值 RSS `330.6–349.5 MiB`（`< 550 MiB` 门控线，免做 Slab `MemTable`），3 发排雷 `3/3 PASS`；详见 [v7.3.0-stage3-report.md](docs/benchmark/v7.3.0-stage3-report.md)。
+- **历史 `v7.2.1` 74h 云端浸泡与 14 篇基线归档（[docs/benchmark/v7.2.1/](docs/benchmark/v7.2.1/) 报告 `01`–`14`）**：4 轮云端长稳压测全部 `SOAK_TEST_PASSED`（合计 74h、54.58 亿 ops、46 次 `kill -9`，0 errors / 0 corruptions / 0 堆外泄漏）。
+
+## 3. 历史本机热路径基线（`v7.2.x` WSL2 `ext4` 3 轮中位，与云端容器实测分离归档）
+
+| 场景 | 中位吞吐 | 关键延迟 / 分配特征 | 依据报告 |
+| :--- | :---: | :--- | :--- |
+| 单机热读 `SA_HOT_GET (c=64, P=16)` | **`6.35M ops/s`** | P50 `0.111 ms`，`P=1` `14 µs`，分配 `-82.2%`/op | [wave11c](docs/benchmark/v7.2.0-wave11c-report.md) |
+| 单机冷读 `SA_COLD_GET_ZIPF (c=64, P=8)` | **`3.44M ops/s`** | P50 `0.090 ms`，冷层分配 `-99.8%`/op，冷盘 `-87.4%` | [wave11c](docs/benchmark/v7.2.0-wave11c-report.md) |
+| 集群读 `CL_GET (c=64, P=8)` | **`344.7K–462.8K ops/s`** | P99 `-75.7%`，网关分配 `-73.6%`，二进制安全 `TXN_GET` | [wave11a](docs/benchmark/v7.2.0-wave11a-report.md) |
+| 集群写 `CL_MSET_2PC` / `CL_SET_1R` | **`4.51K` (`c=16`) / `25.3K` (`c=64`)** | 物理清零预分配 WAL，三节点 `fdatasync` `-59.5%~-69.1%` | [wave11b](docs/benchmark/v7.2.0-wave11b-report.md) |
+| 后台限速 Compaction 期前台冷读 P99 | **`0.006 ms`**（`20 MB/s` 误差 `-3.1%`） | 3 阶段无锁合并，较旧持锁 `66.0 ms` 降 `-99.99%` | [wave11d](docs/benchmark/v7.2.0-wave11d-report.md) |
+
+## 4. 七阶段 + 创新路线排期与双云门禁
+
+- **`Stage 1 (v7.2.2 / ADR-0403)`**：✅ 已完成并合入 `develop`（Batch 1 单机持久化与冷热并发不变量）
+- **`Stage 2 (v7.2.3 / ADR-0404)`**：✅ 已完成并合入 `develop`（Batch 2 抗 OOM 背压、协议/框架兼容与安全边界，远端 CI 26/26 全绿）
+- **`Stage 3 (v7.3.0 / ADR-0405 公开发布线)`**：✅ 已完成并合入 `develop @ 318ecd95`（远端 CI 26/26 全绿；Slab `MemTable` 决策门关闭不实施）
+- **`Stage 3.5 (v7.3.1 / ADR-0406 内核深水区压榨)`**：✅ 已完成并合入 `develop @ 1f0d25ba`（远端 CI 26/26 全绿；`MemTable` 旁路索引决策门关闭不实施）
+- **`Innovation A (v7.3.2 / ADR-0407 cgroup Autopilot + 4 KiB 槽位对齐)`**：✅ 已完成并合入 `develop @ 17b9d0e1`（远端 CI 26/26 全绿）
+- **`Pre-GA 稳定性收口 & 边界加固`**：✅ 8h 混合 Soak（`17b9d0e1`）+ 4 项边界加固/前缀精准 `fadvise`/`CVE-2026-118028` 修复已合入 `develop @ 9c7bc81e`（3 轮 `cloud-gate 27/27` + 远端 CI **26/26 全绿**）
+- **`Prompt 4（公开发布级 README 升级）` & `v7.3.2` 正式发版**：✅ 已完成公开发布级 [README.md](README.md)、统一升版至 `7.3.2` 并撰写 [v7.3.2-release-notes.md](docs/release/v7.3.2-release-notes.md)
+- **`Innovation B`**：Route 4（AI Agent / LLM 轻量级统一记忆与状态层适配）
+- **`Stage 4 (v7.4.0)`**：Batch 3 Multi-Raft / 2PC / RPC 加固
+- **`Stage 5 (v7.5.0)`**：分布式混沌线性一致性与 1PC / Async Commit / LeaseRead / Pipeline
+- **`Stage 6 (v8.0)`**：深度 Leveled Compaction + Blob/KV 分离 + S3 归档 + Route 1
+- **`Stage 7 (v9.0)`**：动态拓扑生产接线
+- **双云自动化门禁**：常规单测在本地 WSL2 运行；每个 Batch / Wave 完成本地 CI 准备合入 `develop` 前，若存在 `.env.cloud-test.local`，必须跑通 `./scripts/cloud-gate.sh --quick` 全绿才允许宣告完成（缺失该文件时安全跳过 `exit 0`，零影响开源用户与 GitHub CI）；发版 / 性能波次加跑 `./scripts/cloud-gate.sh --bench`。

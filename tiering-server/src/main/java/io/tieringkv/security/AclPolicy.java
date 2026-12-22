@@ -1,21 +1,25 @@
 package io.tieringkv.security;
 
+import io.tieringkv.util.GlobMatcher;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * RESP 访问控制策略（ACL）：默认 `default` 用户免密（兼容默认单机研发模式），
- * 一旦设置 requirepass / 非 nopass 规则即强制 AUTH，并执行命令类别与键前缀校验。
+ * RESP 访问控制策略（ACL，ADR-0404 B2-P1-4 / B2-P1-5）：
+ * <ul>
+ *   <li>严格按规则出现顺序求值（后匹配规则覆盖前序规则，{@code +@all}/{@code -@all} 重置基线）；</li>
+ *   <li>默认免密 {@code default} 用户走单布尔 {@code unrestrictedAllowAll} O(1) 零分配快路径；</li>
+ *   <li>完备多键提取（含 {@code rename}/{@code watch}/{@code xread}/{@code xreadgroup}）与二进制安全线性时间 Glob。</li>
+ * </ul>
  */
 public final class AclPolicy {
 
@@ -45,13 +49,13 @@ public final class AclPolicy {
             "shutdown", "script", "eval", "evalsha", "keys");
 
     private static final Set<String> CONNECTION_COMMANDS = Set.of(
-            "auth", "hello", "ping", "echo", "quit", "reset", "client");
+            "auth", "hello", "ping", "echo", "quit", "reset", "client", "select");
 
     private static final Set<String> TRANSACTION_COMMANDS = Set.of(
             "multi", "exec", "discard", "watch", "unwatch");
 
     private static final Set<String> KEYLESS_COMMANDS = Set.of(
-            "ping", "echo", "auth", "hello", "quit", "reset",
+            "ping", "echo", "auth", "hello", "quit", "reset", "select",
             "info", "dbsize", "flushdb", "flushall", "scan", "keys",
             "config", "client", "command", "acl", "slowlog",
             "bgsave", "lastsave", "snapshot.verify", "pitr.window", "pitr.plan",
@@ -61,20 +65,21 @@ public final class AclPolicy {
             "ts.mrange", "vector.list", "vector.checkpoint");
 
     private static final Set<String> MULTI_KEY_ALL = Set.of(
-            "del", "unlink", "exists", "mget", "sinter", "sunion", "sdiff",
+            "del", "unlink", "exists", "mget", "watch",
+            "sinter", "sunion", "sdiff",
             "sinterstore", "sunionstore", "sdiffstore");
 
     private static final Set<String> PAIR_KEY_COMMANDS = Set.of(
             "mset", "msetnx");
 
     private static final Set<String> READONLY_COMMANDS = Set.of(
-            "ping", "echo", "get", "exists", "strlen", "getrange", "ttl", "pttl",
+            "ping", "echo", "select", "get", "exists", "strlen", "getrange", "ttl", "pttl",
             "mget", "dbsize", "scan", "type", "keys", "info", "command", "hello", "auth",
             "hget", "hexists", "hlen", "hkeys", "hvals", "hgetall", "hmget", "hscan",
             "llen", "lrange", "lindex",
-            "scard", "smembers", "sismember", "srandmember", "sinter", "sunion", "sdiff",
+            "scard", "smembers", "sismember", "sscan", "srandmember", "sinter", "sunion", "sdiff",
             "zscore", "zrange", "zrevrange", "zcard", "zrangebyscore", "zcount",
-            "zrank", "zrevrank", "zrangebylex", "zlexcount",
+            "zrank", "zrevrank", "zrangebylex", "zlexcount", "zscan",
             "xlen", "xrange", "xread", "xpending",
             "getbit", "bitcount", "bitpos",
             "geopos", "geodist", "geohash", "geosearch", "georadius", "georadiusbymember",
@@ -127,6 +132,23 @@ public final class AclPolicy {
         return false;
     }
 
+    /** 供 SCAN 过滤无权键：检查指定用户（null 按 default 语义）是否可访问目标键。 */
+    public boolean allowsKey(String authenticatedUser, byte[] key) {
+        UserRule user;
+        if (authenticatedUser == null || authenticatedUser.isBlank()) {
+            user = users.get(DEFAULT_USER);
+            if (user == null || !user.enabled() || !user.nopass()) {
+                return false;
+            }
+        } else {
+            user = users.get(authenticatedUser);
+            if (user == null || !user.enabled()) {
+                return false;
+            }
+        }
+        return user.allowsKey(key);
+    }
+
     /** 返回 null 表示允许；否则返回 RESP 标准错误文本（不含前导 '-'）。 */
     public String authorize(String authenticatedUser, String commandName, List<byte[]> args) {
         String cmd = commandName == null ? "" : commandName.toLowerCase(Locale.ROOT);
@@ -147,9 +169,8 @@ public final class AclPolicy {
     }
 
     /**
-     * 单键热命令零集合分配鉴权（Wave 11C / ADR-0401）：
-     * 与 {@link #authorize(String, String, List)} 语义 100% 逐字节等价，免除 {@code List.of(key)}
-     * 与 {@code toLowerCase} 分配；要求 {@code lowerCmd} 已为小写 ASCII 命令名（如 "get"/"set"/"del"）。
+     * 单键热命令零集合分配鉴权（Wave 11C / ADR-0401 + ADR-0404）：
+     * 默认免密全权用户仅做单布尔 {@code unrestrictedAllowAll} 检查，零额外分配。
      */
     public String authorizeSingleKey(String authenticatedUser, String lowerCmd, byte[] key) {
         UserRule user;
@@ -158,8 +179,7 @@ public final class AclPolicy {
             if (def == null || !def.enabled() || !def.nopass()) {
                 return PUBLIC_PRE_AUTH.contains(lowerCmd) ? null : "NOAUTH Authentication required.";
             }
-            if (def.allCommands() && def.deniedCategories().isEmpty()
-                    && def.deniedCommands().isEmpty() && def.allKeys()) {
+            if (def.unrestrictedAllowAll()) {
                 return null;
             }
             user = def;
@@ -167,6 +187,9 @@ public final class AclPolicy {
             user = users.get(authenticatedUser);
             if (user == null || !user.enabled()) {
                 return "NOAUTH Authentication required.";
+            }
+            if (user.unrestrictedAllowAll()) {
+                return null;
             }
         }
         if (!PUBLIC_PRE_AUTH.contains(lowerCmd) && !user.allowsCommand(lowerCmd)) {
@@ -179,8 +202,7 @@ public final class AclPolicy {
     }
 
     /**
-     * 键值对批量命令（如 MSET）零集合分配鉴权（Wave 11C / ADR-0401）：
-     * 与 {@link #authorize(String, String, List)} 对偶位置键校验语义 100% 逐字节等价。
+     * 键值对批量命令（如 MSET）零集合分配鉴权（Wave 11C / ADR-0401 + ADR-0404）。
      */
     public String authorizeKeyPairs(String authenticatedUser, String lowerCmd, byte[][] kvPairs) {
         UserRule user;
@@ -189,8 +211,7 @@ public final class AclPolicy {
             if (def == null || !def.enabled() || !def.nopass()) {
                 return PUBLIC_PRE_AUTH.contains(lowerCmd) ? null : "NOAUTH Authentication required.";
             }
-            if (def.allCommands() && def.deniedCategories().isEmpty()
-                    && def.deniedCommands().isEmpty() && def.allKeys()) {
+            if (def.unrestrictedAllowAll()) {
                 return null;
             }
             user = def;
@@ -198,6 +219,9 @@ public final class AclPolicy {
             user = users.get(authenticatedUser);
             if (user == null || !user.enabled()) {
                 return "NOAUTH Authentication required.";
+            }
+            if (user.unrestrictedAllowAll()) {
+                return null;
             }
         }
         if (!PUBLIC_PRE_AUTH.contains(lowerCmd) && !user.allowsCommand(lowerCmd)) {
@@ -216,6 +240,9 @@ public final class AclPolicy {
     private String checkUserPermissions(UserRule user, String cmd, List<byte[]> args) {
         if (user == null || !user.enabled()) {
             return "NOPERM user is disabled or missing";
+        }
+        if (user.unrestrictedAllowAll()) {
+            return null;
         }
         if (!PUBLIC_PRE_AUTH.contains(cmd) && !user.allowsCommand(cmd)) {
             return "NOPERM this user has no permissions to run the '" + cmd + "' command";
@@ -332,17 +359,11 @@ public final class AclPolicy {
             }
             case "allcommands", "+@all" -> {
                 m.allCommands = true;
-                m.allowedCategories.clear();
-                m.deniedCategories.clear();
-                m.allowedCommands.clear();
-                m.deniedCommands.clear();
+                m.commandRules.clear();
             }
             case "nocommands", "-@all" -> {
                 m.allCommands = false;
-                m.allowedCategories.clear();
-                m.deniedCategories.clear();
-                m.allowedCommands.clear();
-                m.deniedCommands.clear();
+                m.commandRules.clear();
             }
             case "&*", "resetchannels" -> {
                 // 频道权限兼容占位
@@ -393,8 +414,7 @@ public final class AclPolicy {
             if (!CATEGORIES.contains(cat)) {
                 throw new IllegalArgumentException("ERR Unknown ACL category '" + cat + "'");
             }
-            m.deniedCategories.remove(cat);
-            m.allowedCategories.add(cat);
+            m.commandRules.add(new CommandRule(RuleKind.CATEGORY, cat, true));
             return;
         }
         if (lower.startsWith("-@")) {
@@ -402,20 +422,17 @@ public final class AclPolicy {
             if (!CATEGORIES.contains(cat)) {
                 throw new IllegalArgumentException("ERR Unknown ACL category '" + cat + "'");
             }
-            m.allowedCategories.remove(cat);
-            m.deniedCategories.add(cat);
+            m.commandRules.add(new CommandRule(RuleKind.CATEGORY, cat, false));
             return;
         }
         if (lower.startsWith("+") && lower.length() > 1) {
             String cmd = lower.substring(1);
-            m.deniedCommands.remove(cmd);
-            m.allowedCommands.add(cmd);
+            m.commandRules.add(new CommandRule(RuleKind.COMMAND, cmd, true));
             return;
         }
         if (lower.startsWith("-") && lower.length() > 1) {
             String cmd = lower.substring(1);
-            m.allowedCommands.remove(cmd);
-            m.deniedCommands.add(cmd);
+            m.commandRules.add(new CommandRule(RuleKind.COMMAND, cmd, false));
             return;
         }
         throw new IllegalArgumentException("ERR Syntax error in ACL SETUSER modifier '" + rule + "'");
@@ -443,16 +460,16 @@ public final class AclPolicy {
             case "list" -> Set.of("lpush", "rpush", "lpop", "rpop", "llen", "lrange",
                     "lindex", "lset", "lrem", "ltrim", "linsert", "lmove", "rpoplpush", "blpop", "brpop").contains(cmd);
             case "set" -> Set.of("sadd", "srem", "sismember", "scard", "smembers", "spop",
-                    "srandmember", "sinter", "sunion", "sdiff",
+                    "srandmember", "sscan", "sinter", "sunion", "sdiff",
                     "sinterstore", "sunionstore", "sdiffstore").contains(cmd);
             case "zset" -> cmd.startsWith("z");
             case "stream" -> cmd.startsWith("x");
             case "bit" -> Set.of("setbit", "getbit", "bitcount", "bitpos", "bitop").contains(cmd);
             case "geo" -> cmd.startsWith("geo");
             case "server" -> ADMIN_COMMANDS.contains(cmd) || Set.of("dbsize", "save").contains(cmd);
-            case "generic" -> Set.of("del", "unlink", "exists", "expire", "pexpire",
+            case "generic" -> Set.of("del", "unlink", "rename", "exists", "expire", "pexpire",
                     "expireat", "pexpireat", "persist", "ttl", "pttl", "type", "scan", "keys", "object").contains(cmd);
-            case "string" -> Set.of("set", "get", "incr", "decr", "incrby", "decrby", "append",
+            case "string" -> Set.of("set", "get", "incr", "decr", "incrby", "decrby", "incrbyfloat", "append",
                     "strlen", "getset", "setnx", "setex", "psetex", "getdel", "getrange", "setrange",
                     "mget", "mset", "msetnx").contains(cmd);
             default -> false;
@@ -476,7 +493,7 @@ public final class AclPolicy {
         if ("blpop".equals(cmd) || "brpop".equals(cmd)) {
             return args.size() <= 1 ? List.of() : args.subList(0, args.size() - 1);
         }
-        if ("lmove".equals(cmd) || "rpoplpush".equals(cmd)) {
+        if ("rename".equals(cmd) || "lmove".equals(cmd) || "rpoplpush".equals(cmd)) {
             return args.size() >= 2 ? List.of(args.get(0), args.get(1)) : List.of(args.get(0));
         }
         if ("bitop".equals(cmd)) {
@@ -485,39 +502,35 @@ public final class AclPolicy {
         if ("geosearch".equals(cmd)) {
             return List.of(args.get(0));
         }
-        if ("eval".equals(cmd) || "evalsha".equals(cmd) || "xread".equals(cmd) || "xreadgroup".equals(cmd)) {
-            // 动态多键声明暂不截断，保留命令类别授权边界
+        if ("xread".equals(cmd) || "xreadgroup".equals(cmd)) {
+            return extractStreamReadKeys(args);
+        }
+        if ("eval".equals(cmd) || "evalsha".equals(cmd)) {
             return List.of();
         }
         return List.of(args.get(0));
     }
 
-    static boolean globMatches(String pattern, byte[] keyBytes) {
-        String key = new String(keyBytes, StandardCharsets.UTF_8);
-        return globMatchString(pattern, 0, key, 0);
-    }
-
-    private static boolean globMatchString(String p, int pi, String s, int si) {
-        int starIdx = -1;
-        int matchIdx = 0;
-        while (si < s.length()) {
-            if (pi < p.length() && (p.charAt(pi) == '?' || p.charAt(pi) == s.charAt(si))) {
-                pi++;
-                si++;
-            } else if (pi < p.length() && p.charAt(pi) == '*') {
-                starIdx = pi++;
-                matchIdx = si;
-            } else if (starIdx != -1) {
-                pi = starIdx + 1;
-                si = ++matchIdx;
-            } else {
-                return false;
+    private static List<byte[]> extractStreamReadKeys(List<byte[]> args) {
+        int streamsIdx = -1;
+        for (int i = 0; i < args.size(); i++) {
+            if ("streams".equalsIgnoreCase(new String(args.get(i), StandardCharsets.US_ASCII))) {
+                streamsIdx = i;
+                break;
             }
         }
-        while (pi < p.length() && p.charAt(pi) == '*') {
-            pi++;
+        if (streamsIdx < 0 || streamsIdx + 1 >= args.size()) {
+            return List.of();
         }
-        return pi == p.length();
+        int remaining = args.size() - streamsIdx - 1;
+        if (remaining >= 2 && (remaining & 1) == 0) {
+            return args.subList(streamsIdx + 1, streamsIdx + 1 + (remaining / 2));
+        }
+        return args.subList(streamsIdx + 1, args.size());
+    }
+
+    static boolean globMatches(String pattern, byte[] keyBytes) {
+        return GlobMatcher.matches(pattern, keyBytes);
     }
 
     static String sha256Hex(String raw) {
@@ -535,27 +548,38 @@ public final class AclPolicy {
         }
     }
 
+    private enum RuleKind {
+        CATEGORY,
+        COMMAND
+    }
+
+    private record CommandRule(RuleKind kind, String target, boolean allow) {
+        String format() {
+            String sign = allow ? "+" : "-";
+            return kind == RuleKind.CATEGORY ? sign + "@" + target : sign + target;
+        }
+    }
+
     private record UserRule(
             boolean enabled,
             boolean nopass,
             Set<String> passwordHashes,
             boolean allKeys,
             Set<String> keyPatterns,
+            List<GlobMatcher.Compiled> keyMatchers,
             boolean allCommands,
-            Set<String> allowedCategories,
-            Set<String> deniedCategories,
-            Set<String> allowedCommands,
-            Set<String> deniedCommands) {
+            List<CommandRule> commandRules,
+            boolean unrestrictedAllowAll) {
 
         static UserRule defaultPasswordless() {
-            return new UserRule(true, true, Set.of(), true, Set.of(), true,
-                    Set.of(), Set.of(), Set.of(), Set.of());
+            return new UserRule(true, true, Set.of(), true, Set.of(), List.of(),
+                    true, List.of(), true);
         }
 
         UserRule withNopass(boolean nextNopass, Set<String> nextHashes) {
             return new UserRule(enabled, nextNopass, Set.copyOf(nextHashes),
-                    allKeys, keyPatterns, allCommands,
-                    allowedCategories, deniedCategories, allowedCommands, deniedCommands);
+                    allKeys, keyPatterns, keyMatchers, allCommands, commandRules,
+                    enabled && allCommands && commandRules.isEmpty() && allKeys);
         }
 
         MutableRule toMutable() {
@@ -566,46 +590,34 @@ public final class AclPolicy {
             m.allKeys = allKeys;
             m.keyPatterns.addAll(keyPatterns);
             m.allCommands = allCommands;
-            m.allowedCategories.addAll(allowedCategories);
-            m.deniedCategories.addAll(deniedCategories);
-            m.allowedCommands.addAll(allowedCommands);
-            m.deniedCommands.addAll(deniedCommands);
+            m.commandRules.addAll(commandRules);
             return m;
         }
 
         boolean allowsCommand(String cmd) {
-            if (deniedCommands.contains(cmd)) {
-                return false;
-            }
-            if (allowedCommands.contains(cmd)) {
-                return true;
-            }
             boolean allowed = allCommands;
-            if (!allowed) {
-                for (String cat : allowedCategories) {
-                    if (matchesCategory(cmd, cat)) {
-                        allowed = true;
-                        break;
+            for (int i = 0; i < commandRules.size(); i++) {
+                CommandRule rule = commandRules.get(i);
+                if (rule.kind() == RuleKind.COMMAND) {
+                    if (rule.target().equals(cmd)) {
+                        allowed = rule.allow();
                     }
+                } else if (matchesCategory(cmd, rule.target())) {
+                    allowed = rule.allow();
                 }
             }
-            if (!allowed) {
-                return false;
-            }
-            for (String deniedCat : deniedCategories) {
-                if (matchesCategory(cmd, deniedCat)) {
-                    return false;
-                }
-            }
-            return true;
+            return allowed;
         }
 
         boolean allowsKey(byte[] key) {
             if (allKeys) {
                 return true;
             }
-            for (String pattern : keyPatterns) {
-                if (globMatches(pattern, key)) {
+            if (key == null) {
+                return false;
+            }
+            for (int i = 0; i < keyMatchers.size(); i++) {
+                if (keyMatchers.get(i).matches(key)) {
                     return true;
                 }
             }
@@ -639,22 +651,13 @@ public final class AclPolicy {
         }
 
         private String formatCommandsToken() {
-            if (allCommands && deniedCategories.isEmpty() && deniedCommands.isEmpty()) {
+            if (allCommands && commandRules.isEmpty()) {
                 return "+@all";
             }
-            List<String> parts = new ArrayList<>();
+            List<String> parts = new ArrayList<>(1 + commandRules.size());
             parts.add(allCommands ? "+@all" : "-@all");
-            for (String cat : allowedCategories) {
-                parts.add("+@" + cat);
-            }
-            for (String cmd : allowedCommands) {
-                parts.add("+" + cmd);
-            }
-            for (String cat : deniedCategories) {
-                parts.add("-@" + cat);
-            }
-            for (String cmd : deniedCommands) {
-                parts.add("-" + cmd);
+            for (CommandRule rule : commandRules) {
+                parts.add(rule.format());
             }
             return String.join(" ", parts);
         }
@@ -667,10 +670,7 @@ public final class AclPolicy {
         boolean allKeys;
         final Set<String> keyPatterns = new LinkedHashSet<>();
         boolean allCommands;
-        final Set<String> allowedCategories = new LinkedHashSet<>();
-        final Set<String> deniedCategories = new LinkedHashSet<>();
-        final Set<String> allowedCommands = new LinkedHashSet<>();
-        final Set<String> deniedCommands = new LinkedHashSet<>();
+        final List<CommandRule> commandRules = new ArrayList<>();
 
         static MutableRule emptyDisabled() {
             return new MutableRule();
@@ -683,17 +683,19 @@ public final class AclPolicy {
             allKeys = false;
             keyPatterns.clear();
             allCommands = false;
-            allowedCategories.clear();
-            deniedCategories.clear();
-            allowedCommands.clear();
-            deniedCommands.clear();
+            commandRules.clear();
         }
 
         UserRule freeze() {
+            List<GlobMatcher.Compiled> matchers = new ArrayList<>(keyPatterns.size());
+            for (String p : keyPatterns) {
+                matchers.add(GlobMatcher.compile(p));
+            }
+            List<CommandRule> frozenRules = List.copyOf(commandRules);
+            boolean unrestricted = enabled && allCommands && frozenRules.isEmpty() && allKeys;
             return new UserRule(enabled, nopass, Set.copyOf(passwordHashes),
-                    allKeys, Set.copyOf(keyPatterns), allCommands,
-                    Set.copyOf(allowedCategories), Set.copyOf(deniedCategories),
-                    Set.copyOf(allowedCommands), Set.copyOf(deniedCommands));
+                    allKeys, Set.copyOf(keyPatterns), List.copyOf(matchers),
+                    allCommands, frozenRules, unrestricted);
         }
     }
 }

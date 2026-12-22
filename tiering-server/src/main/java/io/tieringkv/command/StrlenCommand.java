@@ -29,6 +29,6 @@ public final class StrlenCommand implements Command {
                 != ValueType.STRING) {
             return TypeSupport.wrongType();
         }
-        return new RespInteger(value == null ? 0 : value.length);
+        return new RespInteger(value == null ? 0 : TypedValueCodec.decodedStringLength(value));
     }
 }

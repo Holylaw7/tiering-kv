@@ -5,6 +5,29 @@
 
 ## [Unreleased]
 
+## [7.3.2] - 2026-12-22
+
+### Added & Performance
+
+- **cgroup v2/v1 零调参 Autopilot 与 12 档内存池对齐（Innovation A / [ADR-0407](docs/adr/ADR-0407-cgroup-autopilot-and-direct-pool-alignment.md)）**：
+  - 新增纯 Java 零 JNI `CgroupMemoryDetector`、`MemoryBudgetPlanner`（7 级配置优先级）、4 级滞回 `CgroupMemoryAutopilot`（含 `BlockCache` 在线无 UAF 缩容与 `/metrics`/`INFO memory` 可观测）及 POSIX `deploy/resolve-jvm-opts.sh` 自动 `-Xmx`；
+  - `DirectBufferPool` 升级 12 档含 headroom 槽位 + `2 KiB` 配对装箱，将 `BlockCache` 内部碎片率从 `~49.5%` 压降至 **`9.6%–10.0%`**；ESSD `512Mi / 1Gi / 2Gi`（`Swap=0`）零手动调参全部 **`0 OOM / 0 Err`**（`7,505 / 8,865 / 6,848 ops/s`），`1C1G` 战场 A 达 **`9,174.9/s / P99 3.89ms / 稳态 RSS 335.2 MiB`**，`2C2G` 抗扫描战场 B2 达 **`biz 8,114.1/s / P99 6.17ms / disk 256.9 MiB`**。
+- **低内存冷盘 `pread`、Java 25 FFM `posix_fadvise` 与自适应 Compaction（Stage 3 / [ADR-0405](docs/adr/ADR-0405-low-footprint-cold-io-and-adaptive-compaction.md)）**：
+  - 默认冷读切换无状态并发 `pread` + 懒加载启动（仅加载 Footer/Index/Bloom）+ 有界字节 `BlockCache` + `--profile=compact`（默认 `MALLOC_ARENA_MAX=2` + 紧凑 G1GC）；
+  - Java 25 FFM 零 JNI 绑定 `posix_fadvise(POSIX_FADV_DONTNEED)`（严格 `firstVariadicArg(2)` 变参 ABI、非 Linux 安全降级、`ENOENT` 静默），并增补 `ColdFadviseExecutor` 异步去重与纯页缓存触顶前缀区间精准卸压（`32–80 MiB`）；
+  - 落地早期 L0（`sst >= 4`）/ STCS / 墓碑占比 Compaction 与无锁 AIMD `AdaptiveCompactionRateLimiter`（按表数水位与前台 `walFsyncP99` 主动退让）。
+- **抗扫描 S3-FIFO、非阻塞异步 WAL、纯 JDK 无锁 MPSC 与扁平冷索引（Stage 3.5 / [ADR-0406](docs/adr/ADR-0406-stage35-blockcache-wal-p1-and-cold-index-perf.md)）**：
+  - 根治 `BlockCache` `< 15%` 命中率准入死锁，落地 S3-FIFO 精确字节隔离 + `ColdReadDoorkeeper` 2-Hit 准入 + 原生 `(long, long)` Backward-Shift 开放寻址索引（`CacheKey` `109,982 → 0`）+ 4 原始数组扁平 `BlockIndex`；
+  - 纯 JDK 25 `VarHandle` Vyukov MPSC `ShardQueue` + `AccessCounter` 阈值采样 + cgroup 核数对齐 EventLoop；`WALShard` `EVERY_SEC` 解耦为 `32 × 64 KiB`（1:1 池化）异步摘离队列 + 后台异步段尾 `forceRotate`；`2C2G` 预热稳态达成 `P=16 GET 1,038,284/s`、`P=1 GET 79.7K/s`、`P=1 SET 63.6K/s`、`P=16 SET` 前台 `FileForce=0`（`159.0K/s, P99 10.74ms`）。
+- **公开发布级文档与治理基线**：重构 [README.md](README.md) 明确适用/不适用边界、真实云端对照与 RPO 持久性口径；沉淀双云 `scripts/cloud-gate.sh` 自动化门禁与 Post-Gate 云端排雷流程。
+
+### Fixed & Security
+
+- **单机持久化与冷热并发不变量（Stage 1 / [ADR-0403](docs/adr/ADR-0403-standalone-persistence-and-tiering-invariants.md)）**：收口 12 项冷热 RMW、墓碑落盘、两阶段重分片、`clear.epoch` 与归档水位不变量。
+- **背压、协议兼容与安全边界（Stage 2 / [ADR-0404](docs/adr/ADR-0404-server-backpressure-protocol-compat-and-security-boundaries.md)）**：收口慢消费者背压截断、有序 ACL、`HELLO 3`/Pub/Sub/`SET NX PX`/`SCAN` 兼容与限频 WAL 错误指标。
+- **发版前 8h Soak 验收与 4 项轻量边界加固**：8 小时 `1C1G / Swap=0` 混合长跑实测 `2.80 亿 ops / 15× kill -9` 零丢零损（`ERROR=0 / WARN=0`）；补充 `ColdStorageEngine.tableSlots volatile`（ARM64 安全发布）、`FsyncPolicy.NO` 慢路径 `ENOSPC` 自动自愈、`ShutdownManager` 超时有界 `KeyShardExecutor.join(500ms)` 与封口 WAL 段 `fadvise`；连续 3 轮双云 `cloud-gate` **`27/27` 全绿**（终版 `essd_1c1g_short_limit` `5,015/s, P99 3.21ms, peak_rss 634MiB`）。
+- **零 CVE 例外安全更新**：将 `console-server` `tomcat-embed-{core,el,websocket}` 升级至 **`11.0.29`** 消除 **`CVE-2026-118028`**（CRITICAL），锁定基础镜像 `eclipse-temurin:25-jre-noble`，保持 `.trivyignore = 0`。
+
 ## [7.2.1] - 2026-12-15
 
 ### Fixed

@@ -18,20 +18,24 @@ public final class CommandCatalog {
     private CommandCatalog() {
     }
 
-    /** 默认命令表（129 项；注册表 132 = 129 + info + exec + command）。 */
+    /** 默认命令表（135 项；注册表 138 = 135 + info + exec + command）。 */
     public static List<Command> defaults() {
         return List.of(
 
                 new PingCommand(),
                 new EchoCommand(),
+                new SelectCommand(),
                 new SetCommand(),
                 new GetCommand(),
                 new DelCommand(),
+                new DelCommand("unlink"),
+                new RenameCommand(),
                 new ExistsCommand(),
                 new IncrCommand(),
                 new DecrCommand(),
                 new IncrByCommand(),
                 new DecrByCommand(),
+                new IncrByFloatCommand(),
                 new AppendCommand(),
                 new StrlenCommand(),
                 new GetSetCommand(),
@@ -93,6 +97,7 @@ public final class CommandCatalog {
                 new SetFamilyCommand("sinterstore"),
                 new SetFamilyCommand("sunionstore"),
                 new SetFamilyCommand("sdiffstore"),
+                new SetFamilyCommand("sscan"),
                 new ZSetCommand("zadd"),
                 new ZSetCommand("zscore"),
                 new ZSetCommand("zrange"),
@@ -125,6 +130,7 @@ public final class CommandCatalog {
                 new ZSetCommand("zrangebylex"),
                 new ZSetCommand("zlexcount"),
                 new ZSetCommand("zremrangebylex"),
+                new ZSetCommand("zscan"),
                 new StreamCommand("xadd"),
                 new StreamCommand("xlen"),
                 new StreamCommand("xrange"),

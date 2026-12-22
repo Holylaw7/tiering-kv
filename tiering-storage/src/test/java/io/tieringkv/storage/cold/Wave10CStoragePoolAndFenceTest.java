@@ -63,10 +63,10 @@ class Wave10CStoragePoolAndFenceTest {
             assertThat(tracker.snapshot().liveBytes()).isEqualTo(cachedBlocks * 4096L);
         }
 
-        // 存量 4,113 B 旧块命中 8,192 B 桶（省 50%），且非标准小缓冲绝不污染 4K 桶
+        // 存量 4,113 B 旧块经 ADR-0407 细粒度对齐命中 4,608 B 桶（较旧 8,192 B 再省 43.7%），且非标准小缓冲绝不污染池桶
         DirectBufferPool rawPool = new DirectBufferPool(new AllocationTracker());
         ByteBuffer legacy = rawPool.allocate(4113);
-        assertThat(legacy.capacity()).isEqualTo(8192);
+        assertThat(legacy.capacity()).isEqualTo(4608);
         rawPool.release(legacy);
 
         ByteBuffer nonStandard = ByteBuffer.allocateDirect(100);

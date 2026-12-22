@@ -1,6 +1,7 @@
 package io.tieringkv.storage.tiering;
 
 import io.tieringkv.storage.cold.ColdStorageEngine;
+import io.tieringkv.storage.cold.ColdTombstoneReconciler;
 import io.tieringkv.storage.cold.SSTableMeta;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.storage.memory.MemoryManager;
@@ -88,9 +89,23 @@ public final class TieringController implements AutoCloseable {
             this.migrationScheduler = createdMigrationScheduler;
             cold.setCompactionListener(this::onCompaction);
             cold.setCompactionThrottledListener(metrics::recordCompactionThrottled);
+            cold.setCompactionRateChangeListener(metrics::setCompactionRateLimitMbps);
+            cold.setAdaptiveBrakeListener(metrics::recordAdaptiveCompactionBrake);
             cold.setCompactionTrigger(this::scheduleAsyncCompaction);
             if (wal != null) {
-                wal.setBeforeCheckpointHook(cold::flushPending);
+                // ALWAYS 下每次写前台同步等待 fsync，全权重触发 25ms/50ms 刹车保护慢盘前台；
+                // EVERY_SEC/NO 下 fsync 为后台每秒大段异步刷盘（不阻塞前台写），仅在极端盘卡死（>1000ms）时降速，
+                // 避免 1C 突发写入期间单次 250~400ms 的 8 MiB WAL 异步刷盘在 64 样本窗中持续锁死 Compaction 在 8 MB/s。
+                cold.setWalFsyncP99NanosSupplier(() -> {
+                    long p99 = wal.recentFsyncP99Nanos();
+                    return wal.fsyncPolicy() == io.tieringkv.storage.wal.WALConfig.FsyncPolicy.ALWAYS
+                            ? p99
+                            : (p99 / 40L);
+                });
+            }
+            ColdTombstoneReconciler.installColdExpiryReconciler(memTable, wal, cold);
+            if (wal != null) {
+                wal.setBeforeCheckpointHook(() -> ColdTombstoneReconciler.reconcileTombstonesAndFlush(memTable, cold));
             }
             metrics.setCompactionRateLimitMbps(cold.compactionRateLimitMbps());
             createdGaugeRefresher = new StorageGaugeRefresher(
@@ -156,8 +171,9 @@ public final class TieringController implements AutoCloseable {
         }
     }
 
-    /** 启动恢复：重放未完成迁移；水位高时立即调度 Flush。 */
+    /** 启动恢复：同步冷热墓碑对账、重放未完成迁移；水位高时立即调度 Flush。 */
     public void recover() throws IOException {
+        ColdTombstoneReconciler.reconcileAfterRecovery(memTable, cold);
         migrationScheduler.recoverAndResume();
         if (watermark.isFlushNeeded(memory.usedBytes(), memory.maxBytes(), memTable.size())) {
             flushScheduler.scheduleFlush();
@@ -218,6 +234,18 @@ public final class TieringController implements AutoCloseable {
 
     public TierState currentState() {
         return backpressure.currentState();
+    }
+
+    /** 供 cgroup Autopilot 注入/解除容器级内存临界写背压（位于 L3 keyLock 外侧，零死锁）。 */
+    public void setExternalMemoryCritical(boolean critical) {
+        backpressure.setExternalCritical(critical);
+        if (critical) {
+            flushScheduler.scheduleFlush();
+        }
+    }
+
+    public boolean isExternalMemoryCritical() {
+        return backpressure.isExternalCritical();
     }
 
     public StorageMetrics metrics() {

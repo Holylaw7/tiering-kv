@@ -4,6 +4,7 @@ import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.types.TypedValueCodec;
 
 import java.util.List;
 
@@ -33,7 +34,7 @@ public final class SetExCommand implements Command {
             long ttlMillis = Math.multiplyExact(
                     CommandUtil.parseLong(args.get(1)),
                     multiplier);
-            storage.put(args.get(0), args.get(2), ttlMillis);
+            storage.put(args.get(0), TypedValueCodec.encodeString(args.get(2)), ttlMillis);
             return new RespSimpleString("OK");
         } catch (NumberFormatException | ArithmeticException e) {
             return new RespError(CommandUtil.NOT_INTEGER);

@@ -69,23 +69,26 @@ public final class MultiModelCodec {
     public static List<TimePoint> decodeTimeSeries(byte[] value) {
         requireType(value, ValueType.TIME_SERIES);
         byte[] payload = TypedValueCodec.payload(value);
+        if (payload.length < 4) {
+            throw new CodecBounds.CorruptValueException("truncated timeseries payload");
+        }
         try {
             DataInputStream in = new DataInputStream(
                     new ByteArrayInputStream(payload));
             int count = in.readInt();
             if (count < 0 || payload.length != 4 + count * 16L) {
-                throw new IllegalArgumentException(
+                throw new CodecBounds.CorruptValueException(
                         "invalid timeseries payload");
             }
-            List<TimePoint> points = new ArrayList<>(count);
+            List<TimePoint> points = new ArrayList<>(CodecBounds.initialCapacity(count));
             for (int i = 0; i < count; i++) {
                 points.add(new TimePoint(in.readLong(),
                         in.readDouble()));
             }
             return List.copyOf(points);
         } catch (IOException e) {
-            throw new IllegalArgumentException(
-                    "timeseries decode failed", e);
+            throw new CodecBounds.CorruptValueException(
+                    "timeseries decode failed: " + e.getMessage());
         }
     }
 
@@ -115,12 +118,15 @@ public final class MultiModelCodec {
     public static float[] decodeVector(byte[] value) {
         requireType(value, ValueType.VECTOR);
         byte[] payload = TypedValueCodec.payload(value);
+        if (payload.length < 4) {
+            throw new CodecBounds.CorruptValueException("truncated vector payload");
+        }
         try {
             DataInputStream in = new DataInputStream(
                     new ByteArrayInputStream(payload));
             int dim = in.readInt();
             if (dim < 1 || payload.length != 4 + dim * 4L) {
-                throw new IllegalArgumentException(
+                throw new CodecBounds.CorruptValueException(
                         "invalid vector payload");
             }
             float[] values = new float[dim];
@@ -129,8 +135,8 @@ public final class MultiModelCodec {
             }
             return values;
         } catch (IOException e) {
-            throw new IllegalArgumentException(
-                    "vector decode failed", e);
+            throw new CodecBounds.CorruptValueException(
+                    "vector decode failed: " + e.getMessage());
         }
     }
 

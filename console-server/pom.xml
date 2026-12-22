@@ -14,12 +14,14 @@
 
     <groupId>io.tieringkv</groupId>
     <artifactId>tiering-kv-console</artifactId>
-    <version>7.2.1</version>
+    <version>7.3.2</version>
     <name>Tiering-KV Console</name>
     <description>Tiering-KV Web 运维管理平台后端（控制面）</description>
 
     <properties>
         <java.version>25</java.version>
+        <!-- CVE-2026-118028（CRITICAL）：覆盖 Spring Boot 4.2.0 默认传递的 tomcat-embed 11.0.27 -->
+        <tomcat.version>11.0.29</tomcat.version>
         <jjwt.version>0.13.0</jjwt.version>
         <aws.sdk.version>2.59.7</aws.sdk.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -31,6 +33,21 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.apache.tomcat.embed</groupId>
+                <artifactId>tomcat-embed-core</artifactId>
+                <version>${tomcat.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.tomcat.embed</groupId>
+                <artifactId>tomcat-embed-el</artifactId>
+                <version>${tomcat.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.tomcat.embed</groupId>
+                <artifactId>tomcat-embed-websocket</artifactId>
+                <version>${tomcat.version}</version>
+            </dependency>
             <dependency>
                 <groupId>software.amazon.awssdk</groupId>
                 <artifactId>bom</artifactId>

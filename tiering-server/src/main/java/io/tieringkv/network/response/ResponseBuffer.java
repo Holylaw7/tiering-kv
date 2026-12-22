@@ -61,6 +61,10 @@ public final class ResponseBuffer {
         return buffer == null || buffer.readableBytes() == 0;
     }
 
+    public int readableBytes() {
+        return buffer == null ? 0 : buffer.readableBytes();
+    }
+
     /** 取出缓冲（所有权移交写出方），按本批实测字节数自适应调整下批初始容量以消除扩容拷贝。 */
     public ByteBuf takeAndReset() {
         ByteBuf out = buffer;

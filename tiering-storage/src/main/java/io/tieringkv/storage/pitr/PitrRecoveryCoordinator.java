@@ -27,6 +27,8 @@ import io.tieringkv.vector.Embedding;
 import io.tieringkv.vector.collection.VectorCollectionRegistry;
 import io.tieringkv.vector.indexfile.VectorIndexFile;
 import io.tieringkv.vector.indexfile.VectorIndexStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -66,6 +68,7 @@ import java.util.stream.Stream;
  */
 public final class PitrRecoveryCoordinator {
 
+    private static final Logger log = LoggerFactory.getLogger(PitrRecoveryCoordinator.class);
     private static final int COPY_BUFFER_BYTES = 64 * 1024;
     private static final int DEFAULT_VECTOR_MAX_LEVEL = 6;
 
@@ -838,7 +841,12 @@ public final class PitrRecoveryCoordinator {
             defaultVectorStore.delete(keyStr);
         }
         if (isVector(newVal)) {
-            defaultVectorStore.put(new Embedding(keyStr, MultiModelCodec.decodeVector(newVal)));
+            try {
+                defaultVectorStore.put(new Embedding(keyStr, MultiModelCodec.decodeVector(newVal)));
+            } catch (IllegalArgumentException e) {
+                log.warn("Skipping invalid VECTOR payload during PITR recovery: key={} reason={}",
+                        keyStr, e.getMessage());
+            }
         }
     }
 

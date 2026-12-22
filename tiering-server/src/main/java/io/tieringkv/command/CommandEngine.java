@@ -14,13 +14,16 @@ import io.tieringkv.protocol.RespValue;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.security.AclPolicy;
 import io.tieringkv.session.ConnectionContext;
+import io.tieringkv.storage.AbstractStorageDecorator;
 import io.tieringkv.storage.ColdReadOptions;
 import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageEngine;
+import io.tieringkv.storage.VectorIndexSyncStorageEngine;
 import io.tieringkv.storage.WriteOp;
 import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.memory.BatchWriteRequest;
 import io.tieringkv.storage.memory.Mutation;
+import io.tieringkv.storage.tiering.TieringStorageEngine;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
 
@@ -68,6 +71,13 @@ public final class CommandEngine {
         if (TypedValueCodec.isTyped(src, offset, length)) {
             return TypeSupport.wrongType();
         }
+        if (TypedValueCodec.isEscapedString(src, offset, length)) {
+            offset += 3;
+            length -= 3;
+            if (length == 0) {
+                return RespBulkString.EMPTY;
+            }
+        }
         return RespEncodedBuf.encodeBulkStringFromNio(src, offset, length);
     };
     private static final ColdValueCopier<RespValue> COLD_HEAP_RESP_COPIER = (src, offset, length) -> {
@@ -76,6 +86,13 @@ public final class CommandEngine {
         }
         if (TypedValueCodec.isTyped(src, offset, length)) {
             return TypeSupport.wrongType();
+        }
+        if (TypedValueCodec.isEscapedString(src, offset, length)) {
+            offset += 3;
+            length -= 3;
+            if (length == 0) {
+                return RespBulkString.EMPTY;
+            }
         }
         byte[] copy = new byte[length];
         src.get(offset, copy, 0, length);
@@ -112,7 +129,12 @@ public final class CommandEngine {
             } else if (TypedValueCodec.typeOf(hotValue) != ValueType.STRING) {
                 sink.writeWrongType();
             } else {
-                sink.writeStringBytes(hotValue);
+                byte[] decoded = TypedValueCodec.decodeString(hotValue);
+                if (decoded.length == 0) {
+                    sink.writeEmptyString();
+                } else {
+                    sink.writeStringBytes(decoded);
+                }
             }
             return WRITTEN;
         }
@@ -124,7 +146,15 @@ public final class CommandEngine {
             } else if (TypedValueCodec.isTyped(src, offset, length)) {
                 sink.writeWrongType();
             } else {
-                sink.writeStringFromNio(src, offset, length);
+                if (TypedValueCodec.isEscapedString(src, offset, length)) {
+                    offset += 3;
+                    length -= 3;
+                }
+                if (length == 0) {
+                    sink.writeEmptyString();
+                } else {
+                    sink.writeStringFromNio(src, offset, length);
+                }
             }
             return WRITTEN;
         }
@@ -132,6 +162,8 @@ public final class CommandEngine {
 
     private final CommandRegistry registry;
     private final StorageEngine storage;
+    /** 剥离纯写侧透传装饰器（TieringStorageEngine / VectorIndexSyncStorageEngine）后的直读目标，消除递归装饰器内联与虚派发开销。 */
+    private final StorageEngine directReadStorage;
     private final CommandExecutor executor;
     private final java.util.function.BooleanSupplier memoryPressure;
     private final AclPolicy aclPolicy;
@@ -195,6 +227,7 @@ public final class CommandEngine {
                          boolean coldZeroCopyEnabled) {
         this.registry = registry;
         this.storage = storage;
+        this.directReadStorage = unwrapPassThroughReadDecorators(storage);
         this.executor = executor;
         this.memoryPressure = memoryPressure;
         this.aclPolicy = aclPolicy;
@@ -233,13 +266,23 @@ public final class CommandEngine {
             return new RespError(OOM_ERROR);
         }
         if (slowLog == null) {
-            return handler.execute(command.args(), storage);
+            return executeSafe(handler, command.args());
         }
         long startNanos = System.nanoTime();
         try {
-            return handler.execute(command.args(), storage);
+            return executeSafe(handler, command.args());
         } finally {
             slowLog.record(name, command.args(), System.nanoTime() - startNanos);
+        }
+    }
+
+    private RespValue executeSafe(Command handler, List<byte[]> args) {
+        try {
+            return handler.execute(args, storage);
+        } catch (io.tieringkv.storage.types.CodecBounds.CollectionLimitExceededException e) {
+            return new RespError("ERR collection size limit exceeded");
+        } catch (io.tieringkv.storage.types.CodecBounds.CorruptValueException e) {
+            return new RespError("ERR corrupt stored value");
         }
     }
 
@@ -395,7 +438,7 @@ public final class CommandEngine {
             }
         }
         long startNanos = slowLog != null ? System.nanoTime() : 0L;
-        Object result = storage.tryReadCachedDirectOrHot(key, bridge, bridge, InlineGetBridge.NOT_FOUND);
+        Object result = directReadStorage.tryReadCachedDirectOrHot(key, bridge, bridge, InlineGetBridge.NOT_FOUND);
         if (result == ColdStorageEngine.NEEDS_ASYNC_IO) {
             return false;
         }
@@ -433,7 +476,7 @@ public final class CommandEngine {
         ColdValueCopier<RespValue> copier = (allowDirectResponseBuf && coldZeroCopyEnabled)
                 ? COLD_RESP_COPIER
                 : COLD_HEAP_RESP_COPIER;
-        Object result = storage.tryReadCachedDirectOrHot(
+        Object result = directReadStorage.tryReadCachedDirectOrHot(
                 key, CommandEngine::toGetRespValue, copier, RespNull.BULK_STRING);
         if (result == ColdStorageEngine.NEEDS_ASYNC_IO) {
             return null;
@@ -501,7 +544,7 @@ public final class CommandEngine {
                     submitted = executor.submit(
                             fast.key(),
                             new BatchWriteCommandTask(
-                                    WriteOp.putOwned(fast.key(), fast.value()),
+                                    WriteOp.putOwned(fast.key(), TypedValueCodec.encodeString(fast.value())),
                                     null, fast, captured, callback));
                 } else {
                     submitted = executor.submit(
@@ -600,13 +643,21 @@ public final class CommandEngine {
 
     private RespValue executeFastGetValue(byte[] key, boolean allowDirectResponseBuf) {
         if (allowDirectResponseBuf && coldZeroCopyEnabled) {
-            return storage.readColdDirectOrHot(
+            return directReadStorage.readColdDirectOrHot(
                     key,
                     CommandEngine::toGetRespValue,
                     COLD_RESP_COPIER,
                     RespNull.BULK_STRING);
         }
-        return toGetRespValue(storage.get(key));
+        return toGetRespValue(directReadStorage.get(key));
+    }
+
+    private static StorageEngine unwrapPassThroughReadDecorators(StorageEngine engine) {
+        StorageEngine cursor = engine;
+        while (cursor instanceof TieringStorageEngine || cursor instanceof VectorIndexSyncStorageEngine) {
+            cursor = ((AbstractStorageDecorator) cursor).unwrapDelegate();
+        }
+        return cursor;
     }
 
     static RespValue toGetRespValue(byte[] value) {
@@ -619,7 +670,8 @@ public final class CommandEngine {
         if (TypedValueCodec.typeOf(value) != ValueType.STRING) {
             return TypeSupport.wrongType();
         }
-        return new RespBulkString(value);
+        byte[] decoded = TypedValueCodec.decodeString(value);
+        return decoded.length == 0 ? RespBulkString.EMPTY : new RespBulkString(decoded);
     }
 
     private RespValue runFastWriteSingle(FastRespCommand fast, ConnectionContext captured) {
@@ -641,7 +693,7 @@ public final class CommandEngine {
             if (isDel) {
                 return storage.delete(key) ? INT_ONE : INT_ZERO;
             }
-            storage.putOwned(key, fast.value(), StorageEngine.NO_TTL);
+            storage.putOwned(key, TypedValueCodec.encodeString(fast.value()), StorageEngine.NO_TTL);
             return OK;
         } finally {
             if (slowLog != null) {
@@ -670,7 +722,8 @@ public final class CommandEngine {
         try {
             List<Mutation> mutations = new ArrayList<>(kvPairs.length >>> 1);
             for (int i = 0; i < kvPairs.length; i += 2) {
-                mutations.add(Mutation.put(kvPairs[i], kvPairs[i + 1], StorageEngine.NO_TTL));
+                mutations.add(Mutation.put(kvPairs[i], TypedValueCodec.encodeString(kvPairs[i + 1]),
+                        StorageEngine.NO_TTL));
             }
             storage.applyBatch(new BatchWriteRequest(mutations));
             return OK;
@@ -903,7 +956,7 @@ public final class CommandEngine {
         List<byte[]> args = command.args();
         if (standardSet && "set".equals(name)) {
             if (args.size() == 2) {
-                return WriteOp.putOwned(args.get(0), args.get(1));
+                return WriteOp.putOwned(args.get(0), TypedValueCodec.encodeString(args.get(1)));
             }
             if (args.size() == 4) {
                 String option = new String(args.get(2), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
@@ -914,10 +967,11 @@ public final class CommandEngine {
                         return null;
                     }
                     if ("ex".equals(option)) {
-                        return WriteOp.putOwned(args.get(0), args.get(1), Math.multiplyExact(parsed, 1000L));
+                        return WriteOp.putOwned(args.get(0), TypedValueCodec.encodeString(args.get(1)),
+                                Math.multiplyExact(parsed, 1000L));
                     }
                     if ("px".equals(option)) {
-                        return WriteOp.putOwned(args.get(0), args.get(1), parsed);
+                        return WriteOp.putOwned(args.get(0), TypedValueCodec.encodeString(args.get(1)), parsed);
                     }
                 } catch (NumberFormatException | ArithmeticException ignored) {
                     return null;
@@ -1118,12 +1172,20 @@ public final class CommandEngine {
                     callback.accept(new RespError(OOM_ERROR), null);
                     return;
                 }
+                if (captured != null && captured.isClosed()) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
+                }
                 RespValue immediate = listCommand.tryBlockingPopNow(spec, storage);
                 if (immediate != null) {
                     callback.accept(immediate, null);
                     return;
                 }
                 if (spec.timeoutMillis() > 0 && System.currentTimeMillis() >= deadline) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
+                }
+                if (captured != null && captured.isClosed()) {
                     callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
                     return;
                 }
@@ -1148,12 +1210,27 @@ public final class CommandEngine {
                                   BiConsumer<RespValue, Throwable> callback) {
         try {
             while (!Thread.currentThread().isInterrupted()) {
+                if (captured != null && captured.isClosed()) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
+                }
                 long remaining = deadline == Long.MAX_VALUE
                         ? 50L
                         : deadline - System.currentTimeMillis();
                 if (remaining > 0) {
-                    io.tieringkv.operations.BlockingListNotifier.awaitAnyPush(
-                            spec.keys(), Math.min(remaining, 50L));
+                    boolean active = io.tieringkv.operations.BlockingListNotifier.awaitAnyPush(
+                            spec.keys(),
+                            Math.min(remaining, 50L),
+                            captured == null ? null : captured::isClosed,
+                            captured == null ? null : captured::registerDisconnectHook);
+                    if (!active || (captured != null && captured.isClosed())) {
+                        callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                        return;
+                    }
+                }
+                if (captured != null && captured.isClosed()) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
                 }
                 boolean timedOut = deadline != Long.MAX_VALUE
                         && System.currentTimeMillis() >= deadline;
@@ -1162,6 +1239,11 @@ public final class CommandEngine {
                 boolean submitted = executor.submit(routingKey, () -> {
                     ConnectionContext previous = ConnectionContext.current();
                     try {
+                        // 分片 worker 执行 pop 前最终守卫：客户端已断开绝不消费队列元素（ADR-0404 B2-P1-3）
+                        if (captured != null && captured.isClosed()) {
+                            attempt.complete(io.tieringkv.protocol.RespNull.ARRAY);
+                            return;
+                        }
                         if (captured != null) {
                             ConnectionContext.attach(captured);
                         } else {
@@ -1179,6 +1261,10 @@ public final class CommandEngine {
                     return;
                 }
                 RespValue popped = attempt.get();
+                if (captured != null && captured.isClosed()) {
+                    callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
+                    return;
+                }
                 if (popped != null) {
                     callback.accept(popped, null);
                     return;

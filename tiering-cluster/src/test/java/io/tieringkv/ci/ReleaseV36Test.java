@@ -80,7 +80,7 @@ class ReleaseV36Test {
     @Test
     void registryHas115Commands() {
         assertThat(CommandRegistry.createDefault().size())
-                .isEqualTo(132);
+                .isEqualTo(138);
     }
 
     @ParameterizedTest(name = "tag {0}")

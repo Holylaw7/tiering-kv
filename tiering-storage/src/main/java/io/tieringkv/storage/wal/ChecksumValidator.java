@@ -43,11 +43,40 @@ public final class ChecksumValidator {
         return crc.getValue();
     }
 
-    /** 计算 ByteBuffer[offset, offset + length) 区间的 CRC32C（不移动调用方 position/limit）。 */
+    /** 计算 ByteBuffer[offset, offset + length) 区间的 CRC32C（不移动调用方 position/limit，兼容并发共享只读视图）。 */
     public static long crc32c(ByteBuffer data, int offset, int length) {
         CRC32C crc = TL_CRC.get();
         crc.reset();
-        crc.update(data.slice(offset, length));
+        if (data.hasArray()) {
+            crc.update(data.array(), data.arrayOffset() + offset, length);
+        } else {
+            crc.update(data.slice(offset, length));
+        }
         return crc.getValue();
+    }
+
+    /**
+     * 调用方独占 {@link ByteBuffer} 的零分配区间 CRC32C（Stage 3.5 / ADR-0406）：
+     * 对堆外 {@code DirectByteBuffer} 通过暂存/恢复 {@code position}/{@code limit} 直接馈送 {@link CRC32C}，
+     * 消除每次 WAL 编码的 {@code slice()} 包装对象分配；严禁用于多线程共享只读视图。
+     */
+    public static long crc32cExclusive(ByteBuffer data, int offset, int length) {
+        CRC32C crc = TL_CRC.get();
+        crc.reset();
+        if (data.hasArray()) {
+            crc.update(data.array(), data.arrayOffset() + offset, length);
+            return crc.getValue();
+        }
+        int savedPos = data.position();
+        int savedLim = data.limit();
+        try {
+            data.limit(offset + length);
+            data.position(offset);
+            crc.update(data);
+            return crc.getValue();
+        } finally {
+            data.limit(savedLim);
+            data.position(savedPos);
+        }
     }
 }

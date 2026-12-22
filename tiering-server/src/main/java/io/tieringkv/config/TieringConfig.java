@@ -1,12 +1,20 @@
 package io.tieringkv.config;
 
+import io.tieringkv.cache.block.CachePolicy;
+import io.tieringkv.memory.CgroupMemorySnapshot;
+import io.tieringkv.memory.MemoryAutopilotMode;
+import io.tieringkv.memory.MemoryBudgetPlanner;
 import io.tieringkv.protocol.RespDecoder;
 import io.tieringkv.storage.ColdReadOptions;
 import io.tieringkv.storage.archive.WalArchiver;
+import io.tieringkv.storage.cold.ColdIoOptions;
+import io.tieringkv.storage.cold.ColdStorageEngine;
 import io.tieringkv.storage.cold.CompactionRateLimitOptions;
 import io.tieringkv.storage.cold.SstableFormatOptions;
 import io.tieringkv.storage.snapshot.ConsistentSnapshotManager;
 import io.tieringkv.storage.wal.WALConfig;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
@@ -14,6 +22,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Function;
 
 /** 应用配置（ADR-0034 + M3-B1）：YAML 全量配置化 + 严格参数校验，启动打印脱敏生效配置。 */
 public record TieringConfig(
@@ -28,6 +37,21 @@ public record TieringConfig(
         Storage storage,
         Vector vector,
         Observability observability) {
+
+    private static final Logger log = LoggerFactory.getLogger(TieringConfig.class);
+
+    public static final String SYSPROP_MEMORY_LIMIT = "tieringkv.memory.limit";
+    public static final String ENV_MEMORY_LIMIT = "TIERING_MEMORY_LIMIT";
+    public static final String SYSPROP_BLOCK_CACHE_MAX_BYTES = "tieringkv.cache.block-cache-max-bytes";
+    public static final String ENV_BLOCK_CACHE_MAX_BYTES = "TIERING_BLOCK_CACHE_MAX_BYTES";
+    public static final String SYSPROP_COMPACTION_THRESHOLD = "tieringkv.storage.compaction-threshold";
+    public static final String ENV_COMPACTION_THRESHOLD = "TIERING_COMPACTION_THRESHOLD";
+    public static final String SYSPROP_TOMBSTONE_COMPACTION_RATIO = "tieringkv.storage.tombstone-compaction-ratio";
+    public static final String ENV_TOMBSTONE_COMPACTION_RATIO = "TIERING_TOMBSTONE_COMPACTION_RATIO";
+    public static final String SYSPROP_TOMBSTONE_COMPACTION_MIN_COUNT = "tieringkv.storage.tombstone-compaction-min-count";
+    public static final String ENV_TOMBSTONE_COMPACTION_MIN_COUNT = "TIERING_TOMBSTONE_COMPACTION_MIN_COUNT";
+    public static final int MIN_COMPACTION_THRESHOLD = 2;
+    public static final int MAX_COMPACTION_THRESHOLD = 1024;
 
     public TieringConfig(
             Server server,
@@ -93,7 +117,30 @@ public record TieringConfig(
     public record Workers(int shardCount, int flushWorkers, int migrationWorkers) {
     }
 
-    public record Memory(long maxBytes) {
+    public record Memory(long maxBytes, String autopilotMode) {
+        public Memory(long maxBytes) {
+            this(maxBytes, MemoryAutopilotMode.AUTO.configName());
+        }
+    }
+
+    /** 记录各 Autopilot 可调项是否由 -D / ENV / YAML 显式配置，支撑 7 级精确优先级（ADR-0407）。 */
+    public record ExplicitOverrides(
+            boolean memoryLimit,
+            boolean blockCacheMaxBytes,
+            boolean blockCacheCapacity,
+            boolean walShards,
+            boolean walMaxSegmentBytes,
+            boolean workerShardCount,
+            boolean migrationWorkers,
+            boolean coldFadvise,
+            boolean coldPendingThresholdBytes) {
+        public static ExplicitOverrides none() {
+            return new ExplicitOverrides(false, false, false, false, false, false, false, false, false);
+        }
+    }
+
+    /** 配置加载结果及显式覆写元数据（{@link #load} 保持纯函数无 cgroup 副作用）。 */
+    public record LoadedConfig(TieringConfig config, ExplicitOverrides explicit) {
     }
 
     public record Wal(
@@ -177,10 +224,12 @@ public record TieringConfig(
             long evictionDecayIntervalMillis,
             int maxEvictionsPerCycle,
             String evictionPolicy,
-            int evictionSamples) {
+            int evictionSamples,
+            long blockCacheMaxBytes) {
         public Cache(int blockCacheCapacity, long hotKeyWindowMillis, long hotKeyThreshold) {
             this(blockCacheCapacity, hotKeyWindowMillis, hotKeyThreshold,
-                    1024, 500, 60_000, 1024, "sampled-lfu", 16);
+                    1024, 500, 60_000, 1024, "sampled-lfu", 16,
+                    RuntimeProfile.STANDARD.blockCacheMaxBytes());
         }
 
         public Cache(
@@ -193,7 +242,24 @@ public record TieringConfig(
                 int maxEvictionsPerCycle) {
             this(blockCacheCapacity, hotKeyWindowMillis, hotKeyThreshold,
                     maxHotKeys, hotKeyCacheTtlMillis, evictionDecayIntervalMillis,
-                    maxEvictionsPerCycle, "sampled-lfu", 16);
+                    maxEvictionsPerCycle, "sampled-lfu", 16,
+                    RuntimeProfile.STANDARD.blockCacheMaxBytes());
+        }
+
+        public Cache(
+                int blockCacheCapacity,
+                long hotKeyWindowMillis,
+                long hotKeyThreshold,
+                int maxHotKeys,
+                long hotKeyCacheTtlMillis,
+                long evictionDecayIntervalMillis,
+                int maxEvictionsPerCycle,
+                String evictionPolicy,
+                int evictionSamples) {
+            this(blockCacheCapacity, hotKeyWindowMillis, hotKeyThreshold,
+                    maxHotKeys, hotKeyCacheTtlMillis, evictionDecayIntervalMillis,
+                    maxEvictionsPerCycle, evictionPolicy, evictionSamples,
+                    RuntimeProfile.STANDARD.blockCacheMaxBytes());
         }
     }
 
@@ -235,7 +301,14 @@ public record TieringConfig(
             String sstableCompression,
             int sstableRestartInterval,
             boolean coldZeroCopy,
-            double compactionRateLimitMbps) {
+            double compactionRateLimitMbps,
+            String coldIoMode,
+            String coldFadvise,
+            int compactionThreshold,
+            double tombstoneCompactionRatio,
+            long tombstoneCompactionMinCount,
+            String compactionRateMode,
+            long coldPendingThresholdBytes) {
 
         public Storage(String dataDir, String walDir, String coldDir, String migrationDir) {
             this(dataDir, walDir, coldDir, migrationDir,
@@ -246,7 +319,14 @@ public record TieringConfig(
                     SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_LZ4),
                     SstableFormatOptions.DEFAULT_RESTART_INTERVAL,
                     true,
-                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS);
+                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS,
+                    RuntimeProfile.STANDARD.coldIoMode().configName(),
+                    RuntimeProfile.STANDARD.coldFadviseMode().configName(),
+                    RuntimeProfile.STANDARD.compactionThreshold(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionRatio(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionMinCount(),
+                    RuntimeProfile.STANDARD.compactionRateMode().configName(),
+                    RuntimeProfile.STANDARD.coldPendingThresholdBytes());
         }
 
         public Storage(
@@ -261,7 +341,14 @@ public record TieringConfig(
                     SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_LZ4),
                     SstableFormatOptions.DEFAULT_RESTART_INTERVAL,
                     true,
-                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS);
+                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS,
+                    RuntimeProfile.STANDARD.coldIoMode().configName(),
+                    RuntimeProfile.STANDARD.coldFadviseMode().configName(),
+                    RuntimeProfile.STANDARD.compactionThreshold(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionRatio(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionMinCount(),
+                    RuntimeProfile.STANDARD.compactionRateMode().configName(),
+                    RuntimeProfile.STANDARD.coldPendingThresholdBytes());
         }
 
         public Storage(
@@ -276,7 +363,14 @@ public record TieringConfig(
                 int sstableRestartInterval) {
             this(dataDir, walDir, coldDir, migrationDir, snapshotDir, maxRetainedSnapshots,
                     sstableFormatVersion, sstableCompression, sstableRestartInterval, true,
-                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS);
+                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS,
+                    RuntimeProfile.STANDARD.coldIoMode().configName(),
+                    RuntimeProfile.STANDARD.coldFadviseMode().configName(),
+                    RuntimeProfile.STANDARD.compactionThreshold(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionRatio(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionMinCount(),
+                    RuntimeProfile.STANDARD.compactionRateMode().configName(),
+                    RuntimeProfile.STANDARD.coldPendingThresholdBytes());
         }
 
         public Storage(
@@ -292,7 +386,40 @@ public record TieringConfig(
                 boolean coldZeroCopy) {
             this(dataDir, walDir, coldDir, migrationDir, snapshotDir, maxRetainedSnapshots,
                     sstableFormatVersion, sstableCompression, sstableRestartInterval, coldZeroCopy,
-                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS);
+                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS,
+                    RuntimeProfile.STANDARD.coldIoMode().configName(),
+                    RuntimeProfile.STANDARD.coldFadviseMode().configName(),
+                    RuntimeProfile.STANDARD.compactionThreshold(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionRatio(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionMinCount(),
+                    RuntimeProfile.STANDARD.compactionRateMode().configName(),
+                    RuntimeProfile.STANDARD.coldPendingThresholdBytes());
+        }
+
+        public Storage(
+                String dataDir,
+                String walDir,
+                String coldDir,
+                String migrationDir,
+                String snapshotDir,
+                int maxRetainedSnapshots,
+                int sstableFormatVersion,
+                String sstableCompression,
+                int sstableRestartInterval,
+                boolean coldZeroCopy,
+                double compactionRateLimitMbps) {
+            this(dataDir, walDir, coldDir, migrationDir, snapshotDir, maxRetainedSnapshots,
+                    sstableFormatVersion, sstableCompression, sstableRestartInterval, coldZeroCopy,
+                    compactionRateLimitMbps,
+                    RuntimeProfile.STANDARD.coldIoMode().configName(),
+                    RuntimeProfile.STANDARD.coldFadviseMode().configName(),
+                    RuntimeProfile.STANDARD.compactionThreshold(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionRatio(),
+                    RuntimeProfile.STANDARD.tombstoneCompactionMinCount(),
+                    compactionRateLimitMbps > 0.0
+                            ? CompactionRateLimitOptions.CompactionRateMode.STATIC.configName()
+                            : RuntimeProfile.STANDARD.compactionRateMode().configName(),
+                    RuntimeProfile.STANDARD.coldPendingThresholdBytes());
         }
 
         public SstableFormatOptions sstableFormatOptions() {
@@ -302,10 +429,15 @@ public record TieringConfig(
         }
 
         public static Storage defaults() {
-            return ofDataDir("./data");
+            return ofDataDir("./data", RuntimeProfile.STANDARD);
         }
 
         public static Storage ofDataDir(String dataDir) {
+            return ofDataDir(dataDir, RuntimeProfile.STANDARD);
+        }
+
+        public static Storage ofDataDir(String dataDir, RuntimeProfile profile) {
+            RuntimeProfile effective = profile == null ? RuntimeProfile.STANDARD : profile;
             String base = (dataDir == null || dataDir.isBlank()) ? "./data" : dataDir;
             Path root = Path.of(base);
             return new Storage(
@@ -317,7 +449,16 @@ public record TieringConfig(
                     ConsistentSnapshotManager.DEFAULT_MAX_RETAINED_SNAPSHOTS,
                     SstableFormatOptions.FORMAT_V2,
                     SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_LZ4),
-                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL);
+                    SstableFormatOptions.DEFAULT_RESTART_INTERVAL,
+                    true,
+                    CompactionRateLimitOptions.DEFAULT_RATE_LIMIT_MBPS,
+                    effective.coldIoMode().configName(),
+                    effective.coldFadviseMode().configName(),
+                    effective.compactionThreshold(),
+                    effective.tombstoneCompactionRatio(),
+                    effective.tombstoneCompactionMinCount(),
+                    effective.compactionRateMode().configName(),
+                    effective.coldPendingThresholdBytes());
         }
     }
 
@@ -334,16 +475,24 @@ public record TieringConfig(
     }
 
     public static TieringConfig defaults() {
+        return defaults(RuntimeProfile.STANDARD);
+    }
+
+    public static TieringConfig defaults(RuntimeProfile profile) {
+        RuntimeProfile effective = profile == null ? RuntimeProfile.STANDARD : profile;
+        int defaultBlockCacheCapacity = CachePolicy.ofBytes(effective.blockCacheMaxBytes()).capacity();
         return new TieringConfig(
                 new Server("0.0.0.0", 6379),
-                new Workers(16, 1, 2),
-                new Memory(1L << 30),
-                new Wal("EVERY_SEC", 64L << 20),
-                new Cache(1024, 1000, 1000),
+                new Workers(effective.workerShardCount(), 1, 2),
+                new Memory(effective.memoryLimitBytes()),
+                new Wal("EVERY_SEC", effective.walMaxSegmentBytes(), effective.walShards(),
+                        "auto", true, 64, Wal.Archive.disabled()),
+                new Cache(defaultBlockCacheCapacity, 1000, 1000, 1024, 500, 60_000, 1024,
+                        "sampled-lfu", 16, effective.blockCacheMaxBytes()),
                 new Tiering(0.70, 0.85, 0.95, 1000, 5000),
                 new Gc(4096, 4, 64L << 20),
                 new Txn(60, 300),
-                Storage.defaults(),
+                Storage.ofDataDir("./data", effective),
                 Vector.defaults(),
                 Observability.defaults());
     }
@@ -384,6 +533,7 @@ public record TieringConfig(
         if (memory.maxBytes() <= 0) {
             throw new IllegalArgumentException("memory.limit must be positive");
         }
+        MemoryAutopilotMode.parse(memory.autopilotMode());
         if (wal.maxSegmentBytes() <= 0) {
             throw new IllegalArgumentException("wal.max-segment-bytes must be positive");
         }
@@ -447,6 +597,10 @@ public record TieringConfig(
                 || cache.maxEvictionsPerCycle() < 1 || cache.evictionSamples() < 1) {
             throw new IllegalArgumentException("cache capacities must be >= 1");
         }
+        if (cache.blockCacheMaxBytes() < 0L) {
+            throw new IllegalArgumentException(
+                    "cache.block-cache-max-bytes must be >= 0, got: " + cache.blockCacheMaxBytes());
+        }
         String policy = cache.evictionPolicy() == null
                 ? ""
                 : cache.evictionPolicy().trim().toLowerCase(Locale.ROOT);
@@ -457,6 +611,32 @@ public record TieringConfig(
         if (storage != null) {
             storage.sstableFormatOptions();
             CompactionRateLimitOptions.validateMbps(storage.compactionRateLimitMbps());
+            ColdIoOptions.ColdIoMode.parse(storage.coldIoMode());
+            ColdIoOptions.ColdFadviseMode.parse(storage.coldFadvise());
+            if (storage.compactionThreshold() < MIN_COMPACTION_THRESHOLD
+                    || storage.compactionThreshold() > MAX_COMPACTION_THRESHOLD) {
+                throw new IllegalArgumentException(
+                        "storage.compaction-threshold must be in [" + MIN_COMPACTION_THRESHOLD + ", "
+                                + MAX_COMPACTION_THRESHOLD + "], got: " + storage.compactionThreshold());
+            }
+            if (!Double.isFinite(storage.tombstoneCompactionRatio())
+                    || storage.tombstoneCompactionRatio() < 0.0
+                    || storage.tombstoneCompactionRatio() > 1.0) {
+                throw new IllegalArgumentException(
+                        "storage.tombstone-compaction-ratio must be in [0.0, 1.0], got: "
+                                + storage.tombstoneCompactionRatio());
+            }
+            if (storage.tombstoneCompactionMinCount() < 1L) {
+                throw new IllegalArgumentException(
+                        "storage.tombstone-compaction-min-count must be >= 1, got: "
+                                + storage.tombstoneCompactionMinCount());
+            }
+            CompactionRateLimitOptions.CompactionRateMode.parse(storage.compactionRateMode());
+            if (storage.coldPendingThresholdBytes() <= 0L) {
+                throw new IllegalArgumentException(
+                        "storage.cold-pending-threshold-bytes must be positive, got: "
+                                + storage.coldPendingThresholdBytes());
+            }
         }
     }
 
@@ -466,28 +646,90 @@ public record TieringConfig(
      * 一旦文件存在，则走严格 Fail-Closed 加载路径。
      */
     public static TieringConfig loadOptional(Path defaultPath) {
-        if (defaultPath == null || !Files.exists(defaultPath)) {
-            return defaultsWithEnv();
-        }
-        return load(defaultPath);
+        return loadOptional(defaultPath, RuntimeProfile.STANDARD);
     }
 
-    private static TieringConfig defaultsWithEnv() {
-        TieringConfig base = defaults();
+    /** 带 {@link RuntimeProfile} 预设的可选路径加载（Stage 3 / ADR-0405）。 */
+    public static TieringConfig loadOptional(Path defaultPath, RuntimeProfile profile) {
+        return loadOptional(defaultPath, profile, System::getProperty, System::getenv);
+    }
+
+    public static TieringConfig loadOptional(
+            Path defaultPath,
+            RuntimeProfile profile,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        return loadOptionalWithMetadata(defaultPath, profile, propLookup, envLookup).config();
+    }
+
+    /** 可选路径加载并保留字段显式配置元数据（供 Autopilot 严守 7 级优先级，ADR-0407）。 */
+    public static LoadedConfig loadOptionalWithMetadata(
+            Path defaultPath,
+            RuntimeProfile profile,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        if (defaultPath == null || !Files.exists(defaultPath)) {
+            return defaultsWithEnvMetadata(profile, propLookup, envLookup);
+        }
+        return loadWithMetadata(defaultPath, profile, propLookup, envLookup);
+    }
+
+    private static LoadedConfig defaultsWithEnvMetadata(
+            RuntimeProfile profile,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        RuntimeProfile effective = profile == null ? RuntimeProfile.STANDARD : profile;
+        TieringConfig base = defaults(effective);
         Server srv = base.server();
-        String envPass = System.getenv("TIERING_PASSWORD");
+        String envPass = envLookup == null ? null : envLookup.apply("TIERING_PASSWORD");
         boolean fastCmd = RespDecoder.resolveFastCommandEnabled(
-                null, srv.respFastCommand(), System::getProperty, System::getenv);
+                null, srv.respFastCommand(), propLookup, envLookup);
         Server resolvedServer = new Server(
                 srv.host(), srv.port(), srv.maxClients(), srv.timeoutSeconds(),
                 (envPass == null || envPass.isBlank()) ? srv.password() : envPass,
                 srv.tls(), fastCmd);
-        SstableFormatOptions sstOpts = SstableFormatOptions.resolveDefault();
+        SstableFormatOptions sstOpts = resolveSstableFormatFromEnv(propLookup, envLookup);
         Storage st = base.storage();
         boolean coldZeroCopy = ColdReadOptions.resolveColdZeroCopyEnabled(
-                null, st.coldZeroCopy(), System::getProperty, System::getenv);
+                null, st.coldZeroCopy(), propLookup, envLookup);
         double compactionRateLimitMbps = CompactionRateLimitOptions.resolveMbps(
-                null, st.compactionRateLimitMbps(), System::getProperty, System::getenv);
+                null, st.compactionRateLimitMbps(), propLookup, envLookup);
+        ColdIoOptions.ColdIoMode coldIoMode = ColdIoOptions.resolveIoMode(
+                null, null, effective.coldIoMode(), propLookup, envLookup);
+        boolean coldFadviseExplicit = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(ColdIoOptions.SYSPROP_COLD_FADVISE),
+                envLookup == null ? null : envLookup.apply(ColdIoOptions.ENV_COLD_FADVISE)) != null;
+        ColdIoOptions.ColdFadviseMode coldFadviseMode = ColdIoOptions.resolveFadviseMode(
+                null, null, effective.coldFadviseMode(), propLookup, envLookup);
+        int compactionThreshold = resolveCompactionThresholdOverride(
+                null, st.compactionThreshold(), propLookup, envLookup);
+        double tombstoneRatio = resolveTombstoneRatioOverride(
+                null, st.tombstoneCompactionRatio(), propLookup, envLookup);
+        long tombstoneMinCount = resolveTombstoneMinCountOverride(
+                null, st.tombstoneCompactionMinCount(), propLookup, envLookup);
+        CompactionRateLimitOptions.CompactionRateMode compactionRateMode = CompactionRateLimitOptions.resolveMode(
+                null, null, effective.compactionRateMode(), compactionRateLimitMbps, propLookup, envLookup);
+        boolean memoryLimitExplicit = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_MEMORY_LIMIT),
+                envLookup == null ? null : envLookup.apply(ENV_MEMORY_LIMIT)) != null;
+        long resolvedMemoryLimit = resolveMemoryLimitOverride(
+                null, base.memory().maxBytes(), propLookup, envLookup);
+        MemoryAutopilotMode autopilotMode = MemoryAutopilotMode.resolve(
+                null, base.memory().autopilotMode(), propLookup, envLookup);
+        boolean blockCacheMaxExplicit = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_BLOCK_CACHE_MAX_BYTES),
+                envLookup == null ? null : envLookup.apply(ENV_BLOCK_CACHE_MAX_BYTES)) != null;
+        long blockCacheMaxBytes = resolveBlockCacheMaxBytesOverride(
+                null, base.cache().blockCacheMaxBytes(), propLookup, envLookup);
+        Cache c = base.cache();
+        int blockCacheCap = blockCacheMaxExplicit && blockCacheMaxBytes > 0L
+                ? Math.max(c.blockCacheCapacity(), CachePolicy.ofBytes(blockCacheMaxBytes).capacity())
+                : c.blockCacheCapacity();
+        Cache resolvedCache = new Cache(
+                blockCacheCap, c.hotKeyWindowMillis(), c.hotKeyThreshold(),
+                c.maxHotKeys(), c.hotKeyCacheTtlMillis(), c.evictionDecayIntervalMillis(),
+                c.maxEvictionsPerCycle(), c.evictionPolicy(), c.evictionSamples(),
+                blockCacheMaxBytes);
         Storage resolvedStorage = new Storage(
                 st.dataDir(), st.walDir(), st.coldDir(), st.migrationDir(),
                 st.snapshotDir(), st.maxRetainedSnapshots(),
@@ -495,11 +737,23 @@ public record TieringConfig(
                 SstableFormatOptions.compressionName(sstOpts.compression()),
                 sstOpts.restartInterval(),
                 coldZeroCopy,
-                compactionRateLimitMbps);
-        return new TieringConfig(
+                compactionRateLimitMbps,
+                coldIoMode.configName(),
+                coldFadviseMode.configName(),
+                compactionThreshold,
+                tombstoneRatio,
+                tombstoneMinCount,
+                compactionRateMode.configName(),
+                st.coldPendingThresholdBytes());
+        TieringConfig cfg = new TieringConfig(
                 resolvedServer,
-                base.workers(), base.memory(), base.wal(), base.cache(),
+                base.workers(), new Memory(resolvedMemoryLimit, autopilotMode.configName()),
+                base.wal(), resolvedCache,
                 base.tiering(), base.gc(), base.txn(), resolvedStorage, base.vector(), base.observability());
+        ExplicitOverrides explicit = new ExplicitOverrides(
+                memoryLimitExplicit, blockCacheMaxExplicit, false,
+                false, false, false, false, coldFadviseExplicit, false);
+        return new LoadedConfig(cfg, explicit);
     }
 
     /**
@@ -509,10 +763,33 @@ public record TieringConfig(
      *   <li>只要显式传入路径且文件不存在、不可读、非普通文件或 YAML 语法/类型错误，立即抛异常拒绝启动，绝不静默降级为无口令默认配置。</li>
      * </ul>
      */
-    @SuppressWarnings("unchecked")
     public static TieringConfig load(Path path) {
+        return load(path, RuntimeProfile.STANDARD);
+    }
+
+    /** 带 {@link RuntimeProfile} 预设的显式配置文件加载（YAML 显式键压过 Profile，JVM -D / ENV 压过 YAML）。 */
+    public static TieringConfig load(Path path, RuntimeProfile profile) {
+        return load(path, profile, System::getProperty, System::getenv);
+    }
+
+    public static TieringConfig load(
+            Path path,
+            RuntimeProfile profile,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        return loadWithMetadata(path, profile, propLookup, envLookup).config();
+    }
+
+    /** 显式加载 YAML 并返回哪些可调字段被 -D / ENV / YAML 显式声明（纯函数、零 cgroup 读取，ADR-0407）。 */
+    @SuppressWarnings("unchecked")
+    public static LoadedConfig loadWithMetadata(
+            Path path,
+            RuntimeProfile profile,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        RuntimeProfile effectiveProfile = profile == null ? RuntimeProfile.STANDARD : profile;
         if (path == null) {
-            return defaultsWithEnv();
+            return defaultsWithEnvMetadata(effectiveProfile, propLookup, envLookup);
         }
         if (!Files.exists(path) || !Files.isRegularFile(path) || !Files.isReadable(path)) {
             throw new IllegalStateException(
@@ -532,9 +809,9 @@ public record TieringConfig(
             throw new IllegalArgumentException(
                     "failed to parse YAML configuration '" + path + "': " + e.getMessage(), e);
         }
-        TieringConfig base = defaults();
+        TieringConfig base = defaults(effectiveProfile);
         if (parsed == null) {
-            return defaultsWithEnv();
+            return defaultsWithEnvMetadata(effectiveProfile, propLookup, envLookup);
         }
         if (!(parsed instanceof Map<?, ?> rawMap)) {
             throw new IllegalArgumentException(
@@ -556,14 +833,14 @@ public record TieringConfig(
 
         String password = str(server.get("password"), null);
         if (password == null || password.isBlank()) {
-            String envPass = System.getenv("TIERING_PASSWORD");
+            String envPass = envLookup == null ? null : envLookup.apply("TIERING_PASSWORD");
             if (envPass != null && !envPass.isBlank()) {
                 password = envPass;
             }
         }
 
         String dataDir = str(storage.get("data-dir"), base.storage().dataDir());
-        Storage defaultPaths = Storage.ofDataDir(dataDir);
+        Storage defaultPaths = Storage.ofDataDir(dataDir, effectiveProfile);
         Integer yamlFormatVer = parseOptionalFormatVersion(storage.get("sstable-format-version"));
         String yamlComp = str(storage.get("sstable-compression"), null);
         Integer yamlRestart = storage.get("sstable-restart-interval") == null
@@ -572,14 +849,14 @@ public record TieringConfig(
                         "storage.sstable-restart-interval");
         // ADR-0397 红线 1：JVM -D > ENV > YAML > 默认值，保障容器紧急回退开关压过默认 YAML
         String overrideFormat = firstNonBlank(
-                System.getProperty(SstableFormatOptions.SYSPROP_FORMAT),
-                System.getenv(SstableFormatOptions.ENV_FORMAT));
+                propLookup == null ? null : propLookup.apply(SstableFormatOptions.SYSPROP_FORMAT),
+                envLookup == null ? null : envLookup.apply(SstableFormatOptions.ENV_FORMAT));
         int resolvedSstFormat = overrideFormat != null
                 ? SstableFormatOptions.parseFormatVersion(overrideFormat)
                 : (yamlFormatVer != null ? yamlFormatVer : defaultPaths.sstableFormatVersion());
         String overrideComp = firstNonBlank(
-                System.getProperty(SstableFormatOptions.SYSPROP_COMPRESSION),
-                System.getenv(SstableFormatOptions.ENV_COMPRESSION));
+                propLookup == null ? null : propLookup.apply(SstableFormatOptions.SYSPROP_COMPRESSION),
+                envLookup == null ? null : envLookup.apply(SstableFormatOptions.ENV_COMPRESSION));
         String resolvedSstComp = overrideComp != null
                 ? overrideComp.trim().toLowerCase(Locale.ROOT)
                 : (yamlComp != null ? yamlComp.trim().toLowerCase(Locale.ROOT) : defaultPaths.sstableCompression());
@@ -587,8 +864,8 @@ public record TieringConfig(
             resolvedSstComp = SstableFormatOptions.compressionName(SstableFormatOptions.COMPRESSION_NONE);
         }
         String overrideRestart = firstNonBlank(
-                System.getProperty(SstableFormatOptions.SYSPROP_RESTART_INTERVAL),
-                System.getenv(SstableFormatOptions.ENV_RESTART_INTERVAL));
+                propLookup == null ? null : propLookup.apply(SstableFormatOptions.SYSPROP_RESTART_INTERVAL),
+                envLookup == null ? null : envLookup.apply(SstableFormatOptions.ENV_RESTART_INTERVAL));
         int resolvedSstRestart = overrideRestart != null
                 ? SstableFormatOptions.parseRestartInterval(overrideRestart)
                 : (yamlRestart != null ? yamlRestart : defaultPaths.sstableRestartInterval());
@@ -598,13 +875,52 @@ public record TieringConfig(
                 : bool(storage.get("cold-zero-copy"), defaultPaths.coldZeroCopy(),
                         "storage.cold-zero-copy");
         boolean resolvedColdZeroCopy = ColdReadOptions.resolveColdZeroCopyEnabled(
-                null, yamlColdZeroCopy, System::getProperty, System::getenv);
+                null, yamlColdZeroCopy, propLookup, envLookup);
         Double yamlCompactionRate = storage.get("compaction-rate-limit-mbps") == null
                 ? null
                 : dbl(storage.get("compaction-rate-limit-mbps"), defaultPaths.compactionRateLimitMbps(),
                         "storage.compaction-rate-limit-mbps");
         double resolvedCompactionRate = CompactionRateLimitOptions.resolveMbps(
-                null, yamlCompactionRate, System::getProperty, System::getenv);
+                null, yamlCompactionRate, propLookup, envLookup);
+
+        String yamlColdIoMode = str(storage.get("cold-io-mode"), null);
+        ColdIoOptions.ColdIoMode resolvedColdIoMode = ColdIoOptions.resolveIoMode(
+                null, yamlColdIoMode, effectiveProfile.coldIoMode(), propLookup, envLookup);
+        String yamlColdFadvise = str(storage.get("cold-fadvise"), null);
+        ColdIoOptions.ColdFadviseMode resolvedColdFadvise = ColdIoOptions.resolveFadviseMode(
+                null, yamlColdFadvise, effectiveProfile.coldFadviseMode(), propLookup, envLookup);
+
+        Integer yamlCompactionThreshold = storage.get("compaction-threshold") == null
+                ? null
+                : num(storage.get("compaction-threshold"), defaultPaths.compactionThreshold(),
+                        "storage.compaction-threshold");
+        int resolvedCompactionThreshold = resolveCompactionThresholdOverride(
+                yamlCompactionThreshold, defaultPaths.compactionThreshold(), propLookup, envLookup);
+
+        Double yamlTombstoneRatio = storage.get("tombstone-compaction-ratio") == null
+                ? null
+                : dbl(storage.get("tombstone-compaction-ratio"), defaultPaths.tombstoneCompactionRatio(),
+                        "storage.tombstone-compaction-ratio");
+        double resolvedTombstoneRatio = resolveTombstoneRatioOverride(
+                yamlTombstoneRatio, defaultPaths.tombstoneCompactionRatio(), propLookup, envLookup);
+
+        Long yamlTombstoneMinCount = storage.get("tombstone-compaction-min-count") == null
+                ? null
+                : num(storage.get("tombstone-compaction-min-count"), defaultPaths.tombstoneCompactionMinCount(),
+                        "storage.tombstone-compaction-min-count");
+        long resolvedTombstoneMinCount = resolveTombstoneMinCountOverride(
+                yamlTombstoneMinCount, defaultPaths.tombstoneCompactionMinCount(), propLookup, envLookup);
+
+        String yamlCompactionRateMode = str(storage.get("compaction-rate-mode"), null);
+        CompactionRateLimitOptions.CompactionRateMode resolvedCompactionRateMode =
+                CompactionRateLimitOptions.resolveMode(
+                        null, yamlCompactionRateMode, effectiveProfile.compactionRateMode(),
+                        resolvedCompactionRate, propLookup, envLookup);
+
+        long resolvedColdPendingThresholdBytes = num(
+                storage.get("cold-pending-threshold-bytes"),
+                defaultPaths.coldPendingThresholdBytes(),
+                "storage.cold-pending-threshold-bytes");
 
         Storage resolvedStorage = new Storage(
                 dataDir,
@@ -618,7 +934,14 @@ public record TieringConfig(
                 resolvedSstComp,
                 resolvedSstRestart,
                 resolvedColdZeroCopy,
-                resolvedCompactionRate);
+                resolvedCompactionRate,
+                resolvedColdIoMode.configName(),
+                resolvedColdFadvise.configName(),
+                resolvedCompactionThreshold,
+                resolvedTombstoneRatio,
+                resolvedTombstoneMinCount,
+                resolvedCompactionRateMode.configName(),
+                resolvedColdPendingThresholdBytes);
         Vector resolvedVector = new Vector(
                 str(vector.get("index-dir"), Path.of(dataDir, "vector").toString()),
                 num(vector.get("max-level"), base.vector().maxLevel(), "vector.max-level"),
@@ -634,11 +957,11 @@ public record TieringConfig(
         Map<String, Object> archiveS3Map = map(walArchive.get("s3"), "wal.archive.s3");
         String s3AccessKey = str(archiveS3Map.get("access-key"), null);
         if (s3AccessKey == null || s3AccessKey.isBlank()) {
-            s3AccessKey = System.getenv("TIERING_ARCHIVE_S3_ACCESS_KEY");
+            s3AccessKey = envLookup == null ? null : envLookup.apply("TIERING_ARCHIVE_S3_ACCESS_KEY");
         }
         String s3SecretKey = str(archiveS3Map.get("secret-key"), null);
         if (s3SecretKey == null || s3SecretKey.isBlank()) {
-            s3SecretKey = System.getenv("TIERING_ARCHIVE_S3_SECRET_KEY");
+            s3SecretKey = envLookup == null ? null : envLookup.apply("TIERING_ARCHIVE_S3_SECRET_KEY");
         }
         Wal.Archive.S3 resolvedS3 = new Wal.Archive.S3(
                 str(archiveS3Map.get("endpoint"), null),
@@ -668,9 +991,42 @@ public record TieringConfig(
                 : bool(server.get("resp-fast-command"), base.server().respFastCommand(),
                         "server.resp-fast-command");
         boolean resolvedFastCmd = RespDecoder.resolveFastCommandEnabled(
-                null, yamlFastCmd, System::getProperty, System::getenv);
+                null, yamlFastCmd, propLookup, envLookup);
 
-        return new TieringConfig(
+        Long yamlMemoryLimit = memory.get("limit") == null
+                ? null
+                : num(memory.get("limit"), base.memory().maxBytes(), "memory.limit");
+        boolean memoryLimitExplicit = yamlMemoryLimit != null || firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_MEMORY_LIMIT),
+                envLookup == null ? null : envLookup.apply(ENV_MEMORY_LIMIT)) != null;
+        long resolvedMemoryLimit = resolveMemoryLimitOverride(
+                yamlMemoryLimit, base.memory().maxBytes(), propLookup, envLookup);
+        String yamlAutopilot = str(memory.get("autopilot"), null);
+        MemoryAutopilotMode resolvedAutopilotMode = MemoryAutopilotMode.resolve(
+                null, yamlAutopilot, propLookup, envLookup);
+
+        Long yamlBlockCacheMaxBytes = cache.get("block-cache-max-bytes") == null
+                ? null
+                : num(cache.get("block-cache-max-bytes"), base.cache().blockCacheMaxBytes(),
+                        "cache.block-cache-max-bytes");
+        boolean blockCacheMaxExplicit = yamlBlockCacheMaxBytes != null || firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_BLOCK_CACHE_MAX_BYTES),
+                envLookup == null ? null : envLookup.apply(ENV_BLOCK_CACHE_MAX_BYTES)) != null;
+        long resolvedBlockCacheMaxBytes = resolveBlockCacheMaxBytesOverride(
+                yamlBlockCacheMaxBytes, base.cache().blockCacheMaxBytes(), propLookup, envLookup);
+
+        boolean blockCacheCapExplicit = cache.get("block-size") != null;
+        int resolvedBlockCacheCap = blockCacheCapExplicit
+                ? num(cache.get("block-size"), base.cache().blockCacheCapacity(), "cache.block-size")
+                : (blockCacheMaxExplicit && resolvedBlockCacheMaxBytes > 0L
+                        ? CachePolicy.ofBytes(resolvedBlockCacheMaxBytes).capacity()
+                        : base.cache().blockCacheCapacity());
+
+        boolean coldFadviseExplicit = yamlColdFadvise != null || firstNonBlank(
+                propLookup == null ? null : propLookup.apply(ColdIoOptions.SYSPROP_COLD_FADVISE),
+                envLookup == null ? null : envLookup.apply(ColdIoOptions.ENV_COLD_FADVISE)) != null;
+
+        TieringConfig resolvedConfig = new TieringConfig(
                 new Server(
                         str(server.get("host"), base.server().host()),
                         num(server.get("port"), base.server().port(), "server.port"),
@@ -689,7 +1045,7 @@ public record TieringConfig(
                         num(workers.get("flush-workers"), base.workers().flushWorkers(), "worker.flush-workers"),
                         num(workers.get("migration-workers"), base.workers().migrationWorkers(),
                                 "worker.migration-workers")),
-                new Memory(num(memory.get("limit"), base.memory().maxBytes(), "memory.limit")),
+                new Memory(resolvedMemoryLimit, resolvedAutopilotMode.configName()),
                 new Wal(str(wal.get("fsync-policy"), base.wal().fsyncPolicy()),
                         num(wal.get("max-segment-bytes"), base.wal().maxSegmentBytes(), "wal.max-segment-bytes"),
                         num(wal.get("shards"), base.wal().shardCount(), "wal.shards"),
@@ -697,7 +1053,7 @@ public record TieringConfig(
                         bool(wal.get("preallocate"), base.wal().preallocate(), "wal.preallocate"),
                         num(wal.get("batch-max-entries"), base.wal().batchMaxEntries(), "wal.batch-max-entries"),
                         resolvedArchive),
-                new Cache(num(cache.get("block-size"), base.cache().blockCacheCapacity(), "cache.block-size"),
+                new Cache(resolvedBlockCacheCap,
                         num(cache.get("hotkey-window-ms"), base.cache().hotKeyWindowMillis(),
                                 "cache.hotkey-window-ms"),
                         num(cache.get("hotkey-threshold"), base.cache().hotKeyThreshold(),
@@ -711,7 +1067,8 @@ public record TieringConfig(
                                 "cache.max-evictions-per-cycle"),
                         str(cache.get("eviction-policy"), base.cache().evictionPolicy()),
                         num(cache.get("eviction-samples"), base.cache().evictionSamples(),
-                                "cache.eviction-samples")),
+                                "cache.eviction-samples"),
+                        resolvedBlockCacheMaxBytes),
                 new Tiering(dbl(tiering.get("low-watermark"), base.tiering().lowWatermark(),
                                 "tiering.low-watermark"),
                         dbl(tiering.get("high-watermark"), base.tiering().highWatermark(),
@@ -743,6 +1100,119 @@ public record TieringConfig(
                                 "observability.slowlog-threshold-micros"),
                         num(obs.get("slowlog-max-len"), base.observability().slowLogMaxLen(),
                                 "observability.slowlog-max-len")));
+        ExplicitOverrides explicit = new ExplicitOverrides(
+                memoryLimitExplicit,
+                blockCacheMaxExplicit,
+                blockCacheCapExplicit,
+                wal.get("shards") != null,
+                wal.get("max-segment-bytes") != null,
+                workers.get("shard-count") != null,
+                workers.get("migration-workers") != null,
+                coldFadviseExplicit,
+                storage.get("cold-pending-threshold-bytes") != null);
+        return new LoadedConfig(resolvedConfig, explicit);
+    }
+
+    /**
+     * 按严格 7 级优先级合并 Autopilot 启动期自动配额（ADR-0407）：
+     * {@code CLI 显式参数 > -D > ENV > YAML 显式项 > Autopilot > Profile 默认 > 内置默认值}。
+     */
+    public static TieringConfig applyAutopilot(
+            LoadedConfig loaded,
+            CgroupMemorySnapshot cgroup,
+            MemoryAutopilotMode effectiveMode,
+            long jvmMaxHeapBytes,
+            Map<String, String> cli) {
+        TieringConfig cfg = loaded.config();
+        ExplicitOverrides exp = loaded.explicit() == null ? ExplicitOverrides.none() : loaded.explicit();
+        Map<String, String> cliMap = cli == null ? Map.of() : cli;
+
+        String cliMemMb = cliMap.get("memory-limit-mb");
+        boolean cliMemExplicit = cliMemMb != null && !cliMemMb.isBlank();
+        long memoryLimit = cliMemExplicit ? parsePositiveMb(cliMemMb, "--memory-limit-mb") : cfg.memory().maxBytes();
+
+        boolean cliBlockCacheExplicit = cliMap.get("block-cache-mb") != null && !cliMap.get("block-cache-mb").isBlank();
+        boolean cliFadviseExplicit = cliMap.get("cold-fadvise") != null && !cliMap.get("cold-fadvise").isBlank();
+
+        long blockCacheMaxBytes = cfg.cache().blockCacheMaxBytes();
+        int blockCacheCap = cfg.cache().blockCacheCapacity();
+        int walShards = cfg.wal().shardCount();
+        long walMaxSeg = cfg.wal().maxSegmentBytes();
+        int workerShards = cfg.workers().shardCount();
+        int migrationWorkers = cfg.workers().migrationWorkers();
+        String coldFadvise = cfg.storage().coldFadvise();
+        long coldPending = cfg.storage().coldPendingThresholdBytes();
+
+        MemoryAutopilotMode mode = effectiveMode == null ? MemoryAutopilotMode.AUTO : effectiveMode;
+        if (mode != MemoryAutopilotMode.OFF && cgroup != null && cgroup.hasFiniteLimit()) {
+            long cgroupLimit = cgroup.effectiveLimitBytes();
+            MemoryBudgetPlanner.BudgetPlan plan = MemoryBudgetPlanner.plan(cgroupLimit, jvmMaxHeapBytes);
+            if (!cliMemExplicit && !exp.memoryLimit()) {
+                memoryLimit = plan.memTableLimitBytes();
+            } else if (memoryLimit > cgroupLimit) {
+                log.warn("Explicit memory.limit ({} MiB) exceeds detected cgroup limit ({} MiB); "
+                                + "runtime Autopilot will still enforce cgroup safety backpressure",
+                        memoryLimit >> 20, cgroupLimit >> 20);
+            }
+            if (!cliBlockCacheExplicit && !exp.blockCacheMaxBytes()) {
+                blockCacheMaxBytes = plan.blockCacheMaxBytes();
+                if (!exp.blockCacheCapacity()) {
+                    blockCacheCap = CachePolicy.ofBytes(blockCacheMaxBytes).capacity();
+                }
+            }
+            if (!exp.walShards()) {
+                walShards = plan.walShards();
+            }
+            if (!exp.walMaxSegmentBytes()) {
+                walMaxSeg = plan.walMaxSegmentBytes();
+            }
+            if (!exp.workerShardCount()) {
+                workerShards = plan.workerShardCount();
+            }
+            if (!exp.migrationWorkers()) {
+                migrationWorkers = plan.migrationWorkers();
+            }
+            if (!cliFadviseExplicit && !exp.coldFadvise() && plan.coldFadviseMode() != null) {
+                coldFadvise = plan.coldFadviseMode().configName();
+            }
+            if (!exp.coldPendingThresholdBytes()) {
+                coldPending = plan.coldPendingThresholdBytes();
+            }
+        }
+
+        Workers w = cfg.workers();
+        Wal walCfg = cfg.wal();
+        Cache c = cfg.cache();
+        Storage s = cfg.storage();
+        return new TieringConfig(
+                cfg.server(),
+                new Workers(workerShards, w.flushWorkers(), migrationWorkers),
+                new Memory(memoryLimit, mode.configName()),
+                new Wal(walCfg.fsyncPolicy(), walMaxSeg, walShards, walCfg.ioMode(),
+                        walCfg.preallocate(), walCfg.batchMaxEntries(), walCfg.archive()),
+                new Cache(blockCacheCap, c.hotKeyWindowMillis(), c.hotKeyThreshold(),
+                        c.maxHotKeys(), c.hotKeyCacheTtlMillis(), c.evictionDecayIntervalMillis(),
+                        c.maxEvictionsPerCycle(), c.evictionPolicy(), c.evictionSamples(),
+                        blockCacheMaxBytes),
+                cfg.tiering(),
+                cfg.gc(),
+                cfg.txn(),
+                new Storage(s.dataDir(), s.walDir(), s.coldDir(), s.migrationDir(),
+                        s.snapshotDir(), s.maxRetainedSnapshots(), s.sstableFormatVersion(),
+                        s.sstableCompression(), s.sstableRestartInterval(), s.coldZeroCopy(),
+                        s.compactionRateLimitMbps(), s.coldIoMode(), coldFadvise,
+                        s.compactionThreshold(), s.tombstoneCompactionRatio(),
+                        s.tombstoneCompactionMinCount(), s.compactionRateMode(), coldPending),
+                cfg.vector(),
+                cfg.observability());
+    }
+
+    private static long parsePositiveMb(String raw, String field) {
+        long mb = parseLongStrict(raw, field);
+        if (mb <= 0L || mb > (Long.MAX_VALUE >> 20)) {
+            throw new IllegalArgumentException(field + " must be positive MiB, got: " + raw);
+        }
+        return mb << 20;
     }
 
     public String describe() {
@@ -751,10 +1221,13 @@ public record TieringConfig(
                         + "server.auth=%s server.tls=%s server.resp-fast-command=%s storage.data-dir=%s "
                         + "storage.sstable-format=v%d storage.sstable-compression=%s "
                         + "storage.sstable-restart-interval=%d storage.cold-zero-copy=%s "
+                        + "storage.cold-io-mode=%s storage.cold-fadvise=%s "
+                        + "storage.compaction-threshold=%d storage.tombstone-compaction-ratio=%.2f "
+                        + "storage.compaction-rate-mode=%s "
                         + "storage.compaction-rate-limit-mbps=%.2f vector.index-dir=%s "
                         + "shard-count=%d flush-workers=%d migration-workers=%d "
-                        + "memory.limit=%d wal.fsync=%s wal.shards=%d wal.io-mode=%s wal.preallocate=%s "
-                        + "wal.batch-max=%d cache.block-size=%d "
+                        + "memory.limit=%d memory.autopilot=%s wal.fsync=%s wal.shards=%d wal.io-mode=%s wal.preallocate=%s "
+                        + "wal.batch-max=%d cache.block-size=%d cache.block-cache-max-bytes=%d "
                         + "cache.eviction-policy=%s cache.eviction-samples=%d "
                         + "hotkey-window=%d hotkey-threshold=%d watermarks=%.2f/%.2f/%.2f "
                         + "backpressure-timeout=%d drain-timeout=%d gc.batch-size=%d "
@@ -765,16 +1238,144 @@ public record TieringConfig(
                 server().tls().enabled(), server().respFastCommand(), storage().dataDir(),
                 storage().sstableFormatVersion(), storage().sstableCompression(),
                 storage().sstableRestartInterval(), storage().coldZeroCopy(),
+                storage().coldIoMode(), storage().coldFadvise(),
+                storage().compactionThreshold(), storage().tombstoneCompactionRatio(),
+                storage().compactionRateMode(),
                 storage().compactionRateLimitMbps(), vector().indexDir(),
                 workers().shardCount(), workers().flushWorkers(), workers().migrationWorkers(),
-                memory().maxBytes(), wal().fsyncPolicy(), wal().shardCount(), wal().ioMode(),
+                memory().maxBytes(), memory().autopilotMode(), wal().fsyncPolicy(), wal().shardCount(), wal().ioMode(),
                 wal().preallocate(), wal().batchMaxEntries(), cache().blockCacheCapacity(),
+                cache().blockCacheMaxBytes(),
                 cache().evictionPolicy(), cache().evictionSamples(),
                 cache().hotKeyWindowMillis(), cache().hotKeyThreshold(),
                 tiering().lowWatermark(), tiering().highWatermark(), tiering().criticalWatermark(),
                 tiering().backpressureTimeoutMillis(), tiering().drainTimeoutMillis(),
                 gc().batchSize(), gc().workerCount(), gc().maxMemoryBytes(),
                 txn().ttlSeconds(), txn().maxDurationSeconds());
+    }
+
+    private static SstableFormatOptions resolveSstableFormatFromEnv(
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        String rawFormat = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SstableFormatOptions.SYSPROP_FORMAT),
+                envLookup == null ? null : envLookup.apply(SstableFormatOptions.ENV_FORMAT));
+        int formatVersion = rawFormat == null
+                ? SstableFormatOptions.FORMAT_V2
+                : SstableFormatOptions.parseFormatVersion(rawFormat);
+        String rawComp = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SstableFormatOptions.SYSPROP_COMPRESSION),
+                envLookup == null ? null : envLookup.apply(SstableFormatOptions.ENV_COMPRESSION));
+        byte compression = rawComp == null
+                ? (formatVersion == SstableFormatOptions.FORMAT_V1
+                        ? SstableFormatOptions.COMPRESSION_NONE
+                        : SstableFormatOptions.COMPRESSION_LZ4)
+                : SstableFormatOptions.parseCompression(rawComp);
+        String rawRestart = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SstableFormatOptions.SYSPROP_RESTART_INTERVAL),
+                envLookup == null ? null : envLookup.apply(SstableFormatOptions.ENV_RESTART_INTERVAL));
+        int restart = rawRestart == null
+                ? SstableFormatOptions.DEFAULT_RESTART_INTERVAL
+                : SstableFormatOptions.parseRestartInterval(rawRestart);
+        return SstableFormatOptions.of(formatVersion, compression, restart);
+    }
+
+    private static long resolveMemoryLimitOverride(
+            Long yamlValue,
+            long fallback,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        String raw = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_MEMORY_LIMIT),
+                envLookup == null ? null : envLookup.apply(ENV_MEMORY_LIMIT));
+        if (raw != null) {
+            return parseLongStrict(raw, "memory.limit");
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static long resolveBlockCacheMaxBytesOverride(
+            Long yamlValue,
+            long fallback,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        String raw = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_BLOCK_CACHE_MAX_BYTES),
+                envLookup == null ? null : envLookup.apply(ENV_BLOCK_CACHE_MAX_BYTES));
+        if (raw != null) {
+            return parseLongStrict(raw, "cache.block-cache-max-bytes");
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static int resolveCompactionThresholdOverride(
+            Integer yamlValue,
+            int fallback,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        String raw = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_COMPACTION_THRESHOLD),
+                envLookup == null ? null : envLookup.apply(ENV_COMPACTION_THRESHOLD));
+        if (raw != null) {
+            return parseIntStrict(raw, "storage.compaction-threshold");
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static double resolveTombstoneRatioOverride(
+            Double yamlValue,
+            double fallback,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        String raw = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_TOMBSTONE_COMPACTION_RATIO),
+                envLookup == null ? null : envLookup.apply(ENV_TOMBSTONE_COMPACTION_RATIO));
+        if (raw != null) {
+            return parseDoubleStrict(raw, "storage.tombstone-compaction-ratio");
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static long resolveTombstoneMinCountOverride(
+            Long yamlValue,
+            long fallback,
+            Function<String, String> propLookup,
+            Function<String, String> envLookup) {
+        String raw = firstNonBlank(
+                propLookup == null ? null : propLookup.apply(SYSPROP_TOMBSTONE_COMPACTION_MIN_COUNT),
+                envLookup == null ? null : envLookup.apply(ENV_TOMBSTONE_COMPACTION_MIN_COUNT));
+        if (raw != null) {
+            return parseLongStrict(raw, "storage.tombstone-compaction-min-count");
+        }
+        return yamlValue != null ? yamlValue : fallback;
+    }
+
+    private static int parseIntStrict(String raw, String field) {
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("invalid integer for '" + field + "': " + raw, ex);
+        }
+    }
+
+    private static long parseLongStrict(String raw, String field) {
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("invalid long for '" + field + "': " + raw, ex);
+        }
+    }
+
+    private static double parseDoubleStrict(String raw, String field) {
+        try {
+            double v = Double.parseDouble(raw.trim());
+            if (!Double.isFinite(v)) {
+                throw new IllegalArgumentException("non-finite number for '" + field + "': " + raw);
+            }
+            return v;
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("invalid number for '" + field + "': " + raw, ex);
+        }
     }
 
     @SuppressWarnings("unchecked")

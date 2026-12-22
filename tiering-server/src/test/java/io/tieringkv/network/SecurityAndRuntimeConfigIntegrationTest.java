@@ -82,11 +82,18 @@ class SecurityAndRuntimeConfigIntegrationTest {
             }
 
             try (RespConn roSocket = RespConn.plain(server.boundPort())) {
-                assertThat(roSocket.cmdLine("HELLO", "3", "AUTH", "rouser", "ro123")).isEqualTo("%4");
-                for (int i = 0; i < 8; i++) {
-                    roSocket.readLine();
-                    roSocket.readLine();
+                assertThat(roSocket.cmdLine("HELLO", "3", "AUTH", "rouser", "ro123")).isEqualTo("%6");
+                // 解析 6 对 RESP3 Map（其中 proto 与 id 为整数单行 :N，其余为 Bulk String 两行）
+                java.util.Map<String, String> helloMap = new java.util.HashMap<>();
+                for (int i = 0; i < 6; i++) {
+                    String k = roSocket.readRespScalar();
+                    String v = roSocket.readRespScalar();
+                    helloMap.put(k, v);
                 }
+                assertThat(helloMap.get("proto")).isEqualTo(":3");
+                assertThat(helloMap.get("version")).isEqualTo(io.tieringkv.ServerVersion.current());
+                assertThat(helloMap.get("role")).isEqualTo("master");
+                assertThat(helloMap.get("id")).startsWith(":");
 
                 assertThat(roSocket.cmdLine("GET", "ro:1")).isEqualTo("_");
                 assertThat(roSocket.cmdLine("SET", "ro:1", "forbidden")).startsWith("-NOPERM");
@@ -280,6 +287,18 @@ class SecurityAndRuntimeConfigIntegrationTest {
 
         int readRawByte() throws IOException {
             return in.read();
+        }
+
+        String readRespScalar() throws IOException {
+            String header = readLine();
+            if (header.startsWith("$")) {
+                int len = Integer.parseInt(header.substring(1));
+                if (len < 0) {
+                    return null;
+                }
+                return readLine();
+            }
+            return header;
         }
 
         String readLine() throws IOException {

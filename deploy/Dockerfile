@@ -22,9 +22,9 @@ RUN set -e; \
     test -n "$jar"; \
     cp "$jar" /tmp/tiering-kv.jar
 
-FROM eclipse-temurin:25-jre
+FROM eclipse-temurin:25-jre-noble
 WORKDIR /app
-# tc netem 混沌注入（ADR-0343）：真实网络故障演练需要 iproute2；eclipse-temurin:25-jre 不再预装 curl，显式安装供容器健康检查与运维探测；默认以非 root（10001:10001）运行。
+# tc netem 混沌注入（ADR-0343）：真实网络故障演练需要 iproute2；eclipse-temurin:25-jre-noble 锁定 Ubuntu 24.04 LTS（避免浮动 tag 漂移至含 pebble Go 二进制的 26.04 基础层），显式安装 curl 供健康检查与运维探测；默认以非 root（10001:10001）运行。
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends iproute2 curl \
@@ -34,8 +34,14 @@ RUN apt-get update \
     && mkdir -p /app/data/wal /app/config /data \
     && chown -R 10001:10001 /app /data
 COPY --from=build --chown=10001:10001 /tmp/tiering-kv.jar /app/tiering-kv.jar
+COPY --chown=10001:10001 deploy/resolve-jvm-opts.sh /app/resolve-jvm-opts.sh
+RUN sed -i 's/\r$//' /app/resolve-jvm-opts.sh && chmod 0755 /app/resolve-jvm-opts.sh
 USER 10001:10001
-ENV JAVA_OPTS="-XX:+UseZGC -Dio.netty.allocator.type=pooled --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow -Xmx1g"
+# Stage 3 / ADR-0405 + Innovation A / ADR-0407：默认导出 MALLOC_ARENA_MAX=2、紧凑 Profile 与 cgroup v2/v1 自动 -Xmx，不篡改/重复拼接 "$@"
+ENV MALLOC_ARENA_MAX="2"
+ENV TIERING_PROFILE="compact"
+ENV TIERING_MEMORY_AUTOPILOT="auto"
+ENV JAVA_OPTS=""
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
   CMD /bin/bash -c 'if (exec 3<>/dev/tcp/127.0.0.1/9100) 2>/dev/null; then exec 3>&-; curl -fsS http://127.0.0.1:9100/healthz >/dev/null; exit $?; fi; for p in 6379 7000 7100 7200 7201 7300; do if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then exec 3>&-; exit 0; fi; done; exit 1'
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/tiering-kv.jar \"$@\"", "--"]
+ENTRYPOINT ["sh", "-c", ". /app/resolve-jvm-opts.sh; exec java $JAVA_OPTS -jar /app/tiering-kv.jar \"$@\"", "--"]
