@@ -1,5 +1,7 @@
 package io.tieringkv.storage.wal;
 
+import io.tieringkv.storage.io.ColdFadviseExecutor;
+
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -65,10 +67,13 @@ public final class SegmentManager implements AutoCloseable {
         return current;
     }
 
-    /** 强制刷盘关闭当前段并创建下一序号段。 */
+    /** 强制刷盘关闭当前段并创建下一序号段；异步释放已封口只写段的 OS 页缓存，防止小容器页缓存虚胖挤压热冷数据。 */
     public void rotate() throws IOException {
+        Path sealedPath = segmentPath(current.sequence());
+        long sealedSize = current.size();
         current.forceMetadata();
         current.close();
+        ColdFadviseExecutor.enqueueDontNeedFile(sealedPath, sealedSize);
         current = LogSegment.openOrCreate(directory, nextSequence++, ioMode, preallocateBytes, ioUringSubmitter);
     }
 

@@ -9,6 +9,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -31,11 +32,15 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
     public static final long DEFAULT_RECOVERY_STEP_NANOS = TimeUnit.SECONDS.toNanos(5L);
     public static final long DEFAULT_HIGH_FLUSH_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(5L);
     public static final long DEFAULT_FADVISE_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    public static final long PURE_PAGECACHE_FADVISE_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(30L);
 
     static final double ELEVATED_ENTER_WS = 0.80;
     static final double ELEVATED_ENTER_TOTAL = 0.95;
     static final double ELEVATED_EXIT_WS = 0.72;
     static final double ELEVATED_EXIT_TOTAL = 0.88;
+    static final double PURE_PAGECACHE_TARGET_TOTAL = 0.87;
+    static final long PURE_PAGECACHE_MIN_RELEASE_BYTES = 32L << 20;
+    static final long PURE_PAGECACHE_MAX_RELEASE_BYTES = 80L << 20;
 
     static final double HIGH_ENTER_WS = 0.87;
     static final double HIGH_EXIT_WS = 0.80;
@@ -93,7 +98,7 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
     private final LongSupplier memTableUsedSupplier;
     private final LongSupplier memTableMaxSupplier;
     private final Runnable flushTrigger;
-    private final Runnable fadviseTrigger;
+    private final LongConsumer fadviseTrigger;
     private final Consumer<Boolean> backpressureSetter;
     private final LongSupplier nanoTimeSource;
     private final long sampleIntervalMillis;
@@ -134,9 +139,12 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
             Runnable fadviseTrigger,
             Consumer<Boolean> backpressureSetter) {
         this(mode, initialSample, sampler, blockCache, memoryPool,
-                memTableUsedSupplier, memTableMaxSupplier, flushTrigger, fadviseTrigger, backpressureSetter,
+                memTableUsedSupplier, memTableMaxSupplier, flushTrigger,
+                fadviseTrigger == null ? ignored -> { } : ignored -> fadviseTrigger.run(),
+                backpressureSetter,
                 System::nanoTime, DEFAULT_SAMPLE_INTERVAL_MILLIS,
-                DEFAULT_DOWNGRADE_COOLDOWN_NANOS, DEFAULT_RECOVERY_STEP_NANOS);
+                DEFAULT_DOWNGRADE_COOLDOWN_NANOS, DEFAULT_RECOVERY_STEP_NANOS,
+                true);
     }
 
     public CgroupMemoryAutopilot(
@@ -154,6 +162,75 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
             long sampleIntervalMillis,
             long downgradeCooldownNanos,
             long recoveryStepNanos) {
+        this(mode, initialSample, sampler, blockCache, memoryPool,
+                memTableUsedSupplier, memTableMaxSupplier, flushTrigger,
+                fadviseTrigger == null ? ignored -> { } : ignored -> fadviseTrigger.run(),
+                backpressureSetter, nanoTimeSource, sampleIntervalMillis,
+                downgradeCooldownNanos, recoveryStepNanos,
+                true);
+    }
+
+    /** 构造支持按目标字节精准页缓存卸压（{@code targetBytes <= 0} 表示全量）的 Autopilot 实例。 */
+    public static CgroupMemoryAutopilot withTargetedFadvise(
+            MemoryAutopilotMode mode,
+            CgroupMemorySnapshot initialSample,
+            Supplier<CgroupMemorySnapshot> sampler,
+            BlockCache blockCache,
+            MemoryPool memoryPool,
+            LongSupplier memTableUsedSupplier,
+            LongSupplier memTableMaxSupplier,
+            Runnable flushTrigger,
+            LongConsumer fadviseTargetTrigger,
+            Consumer<Boolean> backpressureSetter) {
+        return new CgroupMemoryAutopilot(
+                mode, initialSample, sampler, blockCache, memoryPool,
+                memTableUsedSupplier, memTableMaxSupplier, flushTrigger,
+                fadviseTargetTrigger, backpressureSetter,
+                System::nanoTime, DEFAULT_SAMPLE_INTERVAL_MILLIS,
+                DEFAULT_DOWNGRADE_COOLDOWN_NANOS, DEFAULT_RECOVERY_STEP_NANOS,
+                true);
+    }
+
+    /** 可注入时钟与冷却参数的精准页缓存卸压工厂（供确定性单测）。 */
+    public static CgroupMemoryAutopilot withTargetedFadvise(
+            MemoryAutopilotMode mode,
+            CgroupMemorySnapshot initialSample,
+            Supplier<CgroupMemorySnapshot> sampler,
+            BlockCache blockCache,
+            MemoryPool memoryPool,
+            LongSupplier memTableUsedSupplier,
+            LongSupplier memTableMaxSupplier,
+            Runnable flushTrigger,
+            LongConsumer fadviseTargetTrigger,
+            Consumer<Boolean> backpressureSetter,
+            LongSupplier nanoTimeSource,
+            long sampleIntervalMillis,
+            long downgradeCooldownNanos,
+            long recoveryStepNanos) {
+        return new CgroupMemoryAutopilot(
+                mode, initialSample, sampler, blockCache, memoryPool,
+                memTableUsedSupplier, memTableMaxSupplier, flushTrigger,
+                fadviseTargetTrigger, backpressureSetter, nanoTimeSource,
+                sampleIntervalMillis, downgradeCooldownNanos, recoveryStepNanos,
+                true);
+    }
+
+    private CgroupMemoryAutopilot(
+            MemoryAutopilotMode mode,
+            CgroupMemorySnapshot initialSample,
+            Supplier<CgroupMemorySnapshot> sampler,
+            BlockCache blockCache,
+            MemoryPool memoryPool,
+            LongSupplier memTableUsedSupplier,
+            LongSupplier memTableMaxSupplier,
+            Runnable flushTrigger,
+            LongConsumer fadviseTargetTrigger,
+            Consumer<Boolean> backpressureSetter,
+            LongSupplier nanoTimeSource,
+            long sampleIntervalMillis,
+            long downgradeCooldownNanos,
+            long recoveryStepNanos,
+            boolean internalMarker) {
         this.mode = mode == null ? MemoryAutopilotMode.AUTO : mode;
         this.sampler = sampler;
         this.blockCache = blockCache;
@@ -161,7 +238,7 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
         this.memTableUsedSupplier = memTableUsedSupplier == null ? () -> 0L : memTableUsedSupplier;
         this.memTableMaxSupplier = memTableMaxSupplier == null ? () -> 0L : memTableMaxSupplier;
         this.flushTrigger = flushTrigger == null ? () -> { } : flushTrigger;
-        this.fadviseTrigger = fadviseTrigger == null ? () -> { } : fadviseTrigger;
+        this.fadviseTrigger = fadviseTargetTrigger == null ? ignored -> { } : fadviseTargetTrigger;
         this.backpressureSetter = backpressureSetter == null ? ignored -> { } : backpressureSetter;
         this.nanoTimeSource = nanoTimeSource == null ? System::nanoTime : nanoTimeSource;
         this.sampleIntervalMillis = Math.max(50L, sampleIntervalMillis);
@@ -334,9 +411,17 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
             }
             case ELEVATED -> {
                 releaseBackpressureIfNeeded();
-                if (totalRatio >= ELEVATED_ENTER_TOTAL
-                        || (wsRatio >= ELEVATED_ENTER_WS && reclaimableFileBytes >= FILE_CACHE_FADVISE_THRESHOLD_BYTES)) {
-                    maybeTriggerFadvise(now, false);
+                if (wsRatio >= ELEVATED_ENTER_WS && reclaimableFileBytes >= FILE_CACHE_FADVISE_THRESHOLD_BYTES) {
+                    maybeTriggerFadvise(now, false, DEFAULT_FADVISE_COOLDOWN_NANOS, 0L);
+                } else if (totalRatio >= ELEVATED_ENTER_TOTAL) {
+                    // 纯 OS 页缓存触顶且真实工作集安全（< 80%）时：仅精准卸压 32~80 MiB 超额页缓存（目标压回 87% < 88% 退出线）
+                    // 并采用 30s 长冷却，避免整表洗空活跃压缩 .sst 页缓存造成小容器冷读尖刺
+                    long targetRelease = Math.min(
+                            PURE_PAGECACHE_MAX_RELEASE_BYTES,
+                            Math.max(
+                                    PURE_PAGECACHE_MIN_RELEASE_BYTES,
+                                    cg.currentBytes() - (long) (cg.effectiveLimitBytes() * PURE_PAGECACHE_TARGET_TOTAL)));
+                    maybeTriggerFadvise(now, false, PURE_PAGECACHE_FADVISE_COOLDOWN_NANOS, targetRelease);
                 }
                 // ELEVATED 阶段仅做无感卸压（限频异步 fadvise + BlockCache 75% 软收缩），不打断正常 MemTable 刷盘节拍防 1C 写放大风暴
                 if (wsRatio >= ELEVATED_ENTER_WS) {
@@ -346,7 +431,7 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
             case HIGH -> {
                 releaseBackpressureIfNeeded();
                 if (reclaimableFileBytes >= (16L << 20) || totalRatio >= ELEVATED_EXIT_TOTAL) {
-                    maybeTriggerFadvise(now, false);
+                    maybeTriggerFadvise(now, false, DEFAULT_FADVISE_COOLDOWN_NANOS, 0L);
                 }
                 if (memUsed > 0L && memRatio >= 0.50
                         && (lastHighFlushNanos == 0L || (now - lastHighFlushNanos) >= DEFAULT_HIGH_FLUSH_COOLDOWN_NANOS)) {
@@ -356,7 +441,7 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
                 shrinkBlockCache(scaledBudget(0.50, HIGH_CACHE_FLOOR_BYTES));
             }
             case CRITICAL -> {
-                maybeTriggerFadvise(now, true);
+                maybeTriggerFadvise(now, true, DEFAULT_FADVISE_COOLDOWN_NANOS, 0L);
                 if (memUsed > 0L) {
                     triggerFlush();
                 }
@@ -411,13 +496,13 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
         flushTrigger.run();
     }
 
-    private void maybeTriggerFadvise(long now, boolean immediate) {
-        if (!immediate && lastFadviseNanos != 0L && (now - lastFadviseNanos) < DEFAULT_FADVISE_COOLDOWN_NANOS) {
+    private void maybeTriggerFadvise(long now, boolean immediate, long cooldownNanos, long targetReleaseBytes) {
+        if (!immediate && lastFadviseNanos != 0L && (now - lastFadviseNanos) < cooldownNanos) {
             return;
         }
         lastFadviseNanos = now;
         fadviseTriggers++;
-        fadviseTrigger.run();
+        fadviseTrigger.accept(targetReleaseBytes);
     }
 
     private void activateBackpressureIfNeeded() {

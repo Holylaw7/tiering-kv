@@ -376,7 +376,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private final TreeMap<ByteBuffer, KeyValueEntry> pending = new TreeMap<>(Keys::compareBuffers);
     private final List<SSTableMeta> tables = new ArrayList<>(); // 旧 → 新
     /** 与 {@code tables} 严格同步的紧凑读槽数组：读路径单次 volatile 读直取 {@code SSTableReader}，零 Map/装箱/Lambda 开销。 */
-    private TableSlot[] tableSlots = new TableSlot[0];
+    private volatile TableSlot[] tableSlots = new TableSlot[0];
     private volatile long totalColdDiskBytes;
     private final Map<Long, SSTableReader> readers = new ConcurrentHashMap<>();
     private final Map<Long, Integer> readerPins = new HashMap<>();
@@ -557,6 +557,53 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 if (io.tieringkv.storage.io.ColdFadviseExecutor.enqueueDontNeedFile(
                         dir.resolve(slot.meta.fileName()), slot.meta.fileSize())) {
                     enqueued++;
+                }
+            }
+        }
+        return enqueued;
+    }
+
+    /**
+     * 按需将最老的若干 SSTable（{@code tableSlots} 由旧到新）异步加入
+     * {@code posix_fadvise(POSIX_FADV_DONTNEED)} 队列，直至累计释放字节达到 {@code targetBytes}；
+     * {@code targetBytes <= 0} 时等价于 {@link #adviseAllOpenTablesDontNeedAsync()} 全量清理。
+     * 用于 Autopilot 纯 OS 页缓存触顶（真实工作集安全）时的精准卸压，避免一次洗空全部热冷表页缓存。
+     *
+     * @param targetBytes 目标释放字节数（{@code <= 0} 表示全量）
+     * @return 成功入队的文件数量（非 Linux / FFM 未激活返回 0）
+     */
+    public int adviseOldestOpenTablesDontNeedAsync(long targetBytes) {
+        if (targetBytes <= 0L) {
+            return adviseAllOpenTablesDontNeedAsync();
+        }
+        TableSlot[] slots = this.tableSlots;
+        if (slots == null || slots.length == 0) {
+            return 0;
+        }
+        int enqueued = 0;
+        long bytesEnqueued = 0L;
+        Path dir = config.directory();
+        for (TableSlot slot : slots) {
+            if (slot != null && slot.meta != null) {
+                long remaining = targetBytes - bytesEnqueued;
+                if (remaining <= 0L) {
+                    break;
+                }
+                long fileSize = Math.max(0L, slot.meta.fileSize());
+                Path path = dir.resolve(slot.meta.fileName());
+                if (fileSize <= remaining) {
+                    if (io.tieringkv.storage.io.ColdFadviseExecutor.enqueueDontNeedFile(path, fileSize)) {
+                        enqueued++;
+                    }
+                    bytesEnqueued += fileSize;
+                } else {
+                    long aligned = remaining & io.tieringkv.storage.io.PosixFadviseNative.PAGE_ALIGN_MASK;
+                    long prefixLen = aligned > 0L ? aligned : remaining;
+                    if (io.tieringkv.storage.io.ColdFadviseExecutor.enqueueDontNeedPrefix(path, prefixLen)) {
+                        enqueued++;
+                    }
+                    bytesEnqueued += prefixLen;
+                    break;
                 }
             }
         }

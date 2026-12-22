@@ -39,10 +39,12 @@ final class WALShard implements AutoCloseable {
     private static final long UNSET_ERROR_LOG_NANOS = Long.MIN_VALUE;
 
     private static final int STAGE_BUF_BYTES = 64 * 1024;
-    /** 复用已排空的 64 KiB 堆外暂存缓冲池上限（Stage 3.5 扩至 8，承接 40ms fdatasync 期间异步摘离）。 */
-    private static final int MAX_POOLED_STAGE_BUFFERS = 8;
-    /** EVERY_SEC/NO 异步待落盘队列有界上限（32 × 64 KiB = 2 MiB/分片），超限自动回落 ioLock 背压。 */
+    /** 复用已排空的 64 KiB 堆外暂存缓冲池上限（与异步队列上限 1:1 匹配且按需惰性分配，稳态零非池化 DirectByteBuffer 垃圾）。 */
+    private static final int MAX_POOLED_STAGE_BUFFERS = 32;
+    /** EVERY_SEC/NO 异步待落盘队列有界上限（32 × 64 KiB = 2 MiB/分片），承接 70ms+ 后台段滚动突刺、100% 复用池缓冲。 */
     private static final int MAX_ASYNC_PENDING_CHUNKS = 32;
+    /** 空暂存缓冲触发异步跨段滚动时的只读零字节占位哨兵（capacity=0，绝不进入复用池）。 */
+    private static final ByteBuffer EMPTY_ROTATE_BUFFER = ByteBuffer.allocate(0).asReadOnlyBuffer();
     private static final int INITIAL_LARGE_BUF_BYTES = 256 * 1024;
     private static final int MAX_RETAINED_LARGE_BUF_BYTES = 2 * 1024 * 1024;
     private static final int MAX_GROUP_BATCH_ENTRIES = 64;
@@ -271,12 +273,19 @@ final class WALShard implements AutoCloseable {
                 latchedErr = bgErr;
             } else {
                 WALConfig.FsyncPolicy policy = writer.fsyncPolicy();
-                if (policy != WALConfig.FsyncPolicy.ALWAYS && needed <= stageBuffer.capacity()) {
-                    boolean needDetach = needed > stageBuffer.remaining()
-                            || (stageBaseOff + stageBuffer.position() + needed) > config.maxSegmentBytes();
-                    if (needDetach && stageBuffer.position() > 0 && pendingFlushes.size() < MAX_ASYNC_PENDING_CHUNKS) {
-                        detachStageBufferLocked(true);
-                        wakeAsync = true;
+                if (policy != WALConfig.FsyncPolicy.ALWAYS
+                        && needed <= stageBuffer.capacity()
+                        && needed <= config.maxSegmentBytes()) {
+                    boolean exceedsSegment = (stageBaseOff + stageBuffer.position() + needed) > config.maxSegmentBytes();
+                    boolean needDetach = needed > stageBuffer.remaining() || exceedsSegment;
+                    if (needDetach && pendingFlushes.size() < MAX_ASYNC_PENDING_CHUNKS) {
+                        if (stageBuffer.position() > 0) {
+                            detachStageBufferLocked(true, exceedsSegment);
+                            wakeAsync = true;
+                        } else if (exceedsSegment && stageBaseOff > 0L) {
+                            enqueueEmptyRotateLocked();
+                            wakeAsync = true;
+                        }
                     }
                     if (needed <= stageBuffer.remaining()
                             && (stageBaseOff + stageBuffer.position() + needed) <= config.maxSegmentBytes()) {
@@ -484,12 +493,19 @@ final class WALShard implements AutoCloseable {
                 latchedErr = bgErr;
             } else {
                 WALConfig.FsyncPolicy policy = writer.fsyncPolicy();
-                if (policy != WALConfig.FsyncPolicy.ALWAYS && totalBytes <= stageBuffer.capacity()) {
-                    boolean needDetach = totalBytes > stageBuffer.remaining()
-                            || (stageBaseOff + stageBuffer.position() + totalBytes) > config.maxSegmentBytes();
-                    if (needDetach && stageBuffer.position() > 0 && pendingFlushes.size() < MAX_ASYNC_PENDING_CHUNKS) {
-                        detachStageBufferLocked(true);
-                        wakeAsync = true;
+                if (policy != WALConfig.FsyncPolicy.ALWAYS
+                        && totalBytes <= stageBuffer.capacity()
+                        && totalBytes <= config.maxSegmentBytes()) {
+                    boolean exceedsSegment = (stageBaseOff + stageBuffer.position() + totalBytes) > config.maxSegmentBytes();
+                    boolean needDetach = totalBytes > stageBuffer.remaining() || exceedsSegment;
+                    if (needDetach && pendingFlushes.size() < MAX_ASYNC_PENDING_CHUNKS) {
+                        if (stageBuffer.position() > 0) {
+                            detachStageBufferLocked(true, exceedsSegment);
+                            wakeAsync = true;
+                        } else if (exceedsSegment && stageBaseOff > 0L) {
+                            enqueueEmptyRotateLocked();
+                            wakeAsync = true;
+                        }
                     }
                     if (totalBytes <= stageBuffer.remaining()
                             && (stageBaseOff + stageBuffer.position() + totalBytes) <= config.maxSegmentBytes()) {
@@ -642,6 +658,10 @@ final class WALShard implements AutoCloseable {
      * 摘离并压入严格 FIFO {@code pendingFlushes} 队列，同时精确推进逻辑游标（含跨段滚动预测）。
      */
     private boolean detachStageBufferLocked(boolean allowRotate) {
+        return detachStageBufferLocked(allowRotate, false);
+    }
+
+    private boolean detachStageBufferLocked(boolean allowRotate, boolean forceRotate) {
         int bytes = stageBuffer.position();
         if (bytes == 0) {
             stagePending = false;
@@ -650,7 +670,7 @@ final class WALShard implements AutoCloseable {
         long expectedSeq = stageBaseSeq;
         long expectedStartOff = stageBaseOff;
         long endOff = expectedStartOff + bytes;
-        boolean rotateAfter = allowRotate && endOff >= config.maxSegmentBytes();
+        boolean rotateAfter = allowRotate && (forceRotate || endOff >= config.maxSegmentBytes());
 
         ByteBuffer detached = stageBuffer;
         detached.flip();
@@ -668,6 +688,16 @@ final class WALShard implements AutoCloseable {
             stageBaseOff = endOff;
         }
         return true;
+    }
+
+    /** 暂存缓冲已空但当前段剩余空间不足以容纳下一记录时，压入零字节异步滚动标记，避免前台同步 forceMetadata()。 */
+    private void enqueueEmptyRotateLocked() {
+        long expectedSeq = stageBaseSeq;
+        long expectedStartOff = stageBaseOff;
+        pendingFlushes.addLast(new PendingStageChunk(EMPTY_ROTATE_BUFFER, expectedSeq, expectedStartOff, 0, true));
+        pendingCutFlushes = true;
+        stageBaseSeq = expectedSeq + 1L;
+        stageBaseOff = 0L;
     }
 
     private ByteBuffer borrowStageBufferLocked() {
@@ -888,17 +918,28 @@ final class WALShard implements AutoCloseable {
      * 及时回收 {@code stageBuffer} 池并把异步落盘 I/O 故障（如 ENOSPC）立即锁存至 {@link #latchedBgError}。
      */
     void drainPendingAsyncQuietly() {
-        if (closed || !pendingCutFlushes) {
+        boolean retryNoLatch = writer.fsyncPolicy() == WALConfig.FsyncPolicy.NO && latchedBgError != null;
+        if (closed || (!pendingCutFlushes && !retryNoLatch)) {
             return;
         }
         IOException ioErr = null;
         ioLock.lock();
         try {
-            if (closed || !pendingCutFlushes) {
+            if (closed) {
                 return;
             }
-            drainPendingFlushesUnderIoLock();
+            boolean hasPending = pendingCutFlushes;
+            boolean noLatch = writer.fsyncPolicy() == WALConfig.FsyncPolicy.NO && latchedBgError != null;
+            if (!hasPending && !noLatch) {
+                return;
+            }
+            if (hasPending) {
+                drainPendingFlushesUnderIoLock();
+            }
             if (writer.fsyncPolicy() == WALConfig.FsyncPolicy.NO) {
+                if (!hasPending && noLatch) {
+                    writer.forceForHealthCheck();
+                }
                 latchedBgError = null;
             }
         } catch (IOException e) {

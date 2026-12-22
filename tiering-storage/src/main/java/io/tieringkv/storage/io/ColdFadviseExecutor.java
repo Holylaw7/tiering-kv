@@ -34,7 +34,7 @@ public final class ColdFadviseExecutor {
     }
 
     /**
-     * 非阻塞投递整表页缓存清理任务；同文件并发投递自动合并去重（保留最新文件大小）。
+     * 非阻塞投递整表页缓存清理任务；同文件并发投递自动合并去重（保留最新文件大小，且整表优先于前缀区间）。
      *
      * @return 成功接收任务返回 {@code true}；FFM 未激活、参数无效或队列已达有界上限返回 {@code false}
      */
@@ -45,15 +45,34 @@ public final class ColdFadviseExecutor {
         return enqueueInternal(path, Math.max(0L, estimatedBytes), true);
     }
 
+    /**
+     * 非阻塞投递文件前缀区间 {@code [0, prefixBytes)} 页缓存清理任务（以负值编码存入同一有界去重表，零额外对象分配）。
+     * 用于 Autopilot 纯页缓存触顶时的精准卸压，避免误清大表全部热页缓存。
+     */
+    public static boolean enqueueDontNeedPrefix(Path path, long prefixBytes) {
+        if (!PosixFadviseNative.isActive() || path == null || prefixBytes <= 0L) {
+            return false;
+        }
+        return enqueueInternal(path, -prefixBytes, true);
+    }
+
     /** 包内可见入口：允许在非 Linux 单测环境验证合并去重与异步唤醒状态机。 */
-    static boolean enqueueInternal(Path path, long estimatedBytes, boolean startWorker) {
+    static boolean enqueueInternal(Path path, long encodedBytes, boolean startWorker) {
         if (path == null) {
             return false;
         }
         if (PENDING.size() >= MAX_PENDING_FILES && !PENDING.containsKey(path)) {
             return false;
         }
-        PENDING.put(path, estimatedBytes);
+        PENDING.merge(path, encodedBytes, (prev, next) -> {
+            if (next >= 0L) {
+                return next; // 整表清理覆盖任何既有前缀或旧整表
+            }
+            if (prev >= 0L) {
+                return prev; // 已有整表清理任务时不降级为前缀清理
+            }
+            return Math.min(prev, next); // 两个负值前缀取更大覆盖长度
+        });
         ENQUEUED_COUNT.increment();
         if (startWorker) {
             ensureWorkerStarted();
@@ -124,7 +143,11 @@ public final class ColdFadviseExecutor {
             if (bytes != null) {
                 processed++;
                 try {
-                    PosixFadviseNative.adviseDontNeedFile(path, bytes);
+                    if (bytes < 0L) {
+                        PosixFadviseNative.adviseDontNeedRange(path, 0L, -bytes);
+                    } else {
+                        PosixFadviseNative.adviseDontNeedFile(path, bytes);
+                    }
                 } catch (Throwable ignored) {
                     LAST_ERROR_COUNT.incrementAndGet();
                 } finally {
