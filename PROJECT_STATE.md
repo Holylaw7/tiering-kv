@@ -7,16 +7,17 @@
 
 | 项 | 当前状态 |
 | :--- | :--- |
-| **当前正式版本** | **`v7.3.2`**（`7.3.2`，发布于 2026-12-22；详见 [v7.3.2-release-notes.md](docs/release/v7.3.2-release-notes.md)） |
-| **产品定位** | 纯 Java 25 LTS（`~7.8 MiB` 单 JAR、零 JNI）低内存冷热分层 KV（`512Mi–2Gi Pod` / `1C1G–2C4G` 云主机零调参稳扛数倍于内存的冷热数据） |
-| **活跃分支** | `main`（生产发布，`v7.3.2`）、`develop`（日常集成）、`release/6.9`（JDK 21 长期维护分支） |
+| **当前正式版本** | **`v7.3.3`**（`7.3.3`，发布于 2026-12-25；详见 [v7.3.3-release-notes.md](docs/release/v7.3.3-release-notes.md)） |
+| **产品定位** | 纯 Java 25 LTS（`~7.9 MiB` 单 JAR、零 JNI）低内存冷热分层 KV（`512Mi–2Gi Pod` / `1C1G–2C4G` 云主机零调参稳扛数倍于内存的冷热数据）；`tiering-cluster` 明确维持 `Experimental`（非生产就绪） |
+| **活跃分支** | `main`（生产发布，`v7.3.3`）、`develop`（日常集成）、`release/6.9`（JDK 21 长期维护分支） |
 | **运行时与核心底座** | **JDK 25 LTS**（`maven.compiler.release=25`）· **Spring Boot 4.2.0**（Spring Framework 7.1.0 / Jackson 3.1.8 / `tomcat-embed 11.0.29`）· **Netty 4.1.137.Final**（`io_uring 0.0.26.Final`）· **fabric8 6.13.4** |
 | **最新 ADR 编号** | **`ADR-0407`**（下一顺延编号：`ADR-0408`，目录 [docs/adr/](docs/adr/)） |
 | **兼容与依赖红线** | `tiering-storage` 零新增重型第三方依赖；`.trivyignore = 0`；100% 向前兼容 v1/v2 SSTable、`TKCL v1`、`txn-meta.log` v1/v2、`TKVS v2` 与 S3 PITR |
 
 ## 2. 最近验证与云端长稳基线
 
-- **远端 Linux CI（`develop @ 9c7bc81e`）**：**26/26 全绿**（`build` 1/1、`test` 16/16 含 `kernel-coverage-gate` / `spotbugs-high` / `security-scan` Trivy 0-CVE 零例外含 `CVE-2026-118028` 修复 / `container-image-scan` / `multiarch-build-check`、`transaction-e2e` 9/9 含 `jepsen-e2e` / `block-device-chaos` / `helm-cluster-pitr-kind-e2e` / `operator-kind-e2e`）。
+- **全仓安全与可靠性审计清零（`v7.3.3`，Wave 1–3 已合入 `develop @ 9799539f`，远端 CI 26/26 全绿）**：清零全部 **86 项**非集群审计发现（5 大收口面：单连接全链路字节预算、`CommandMetadata` 173 命令单一事实源与 64 条带 `PaddedStampedLock` `TxnBarrier`、存储/Manifest v3/Checkpoint v2/停机静默门、控制台认证/SSE/CSV/PITR/Nginx/SSRF 纵深防护、Operator `OperatorWriteGuard` fencing/单射命名/Helm/脚本严格门禁）；全仓 6 模块 **15,917 项 Java 单测 + 94 项前端 Vitest 全绿**、`6/6` JaCoCo 与 `SpotBugs High = 0`、`.trivyignore = 0`；双 VPS 热路径对比 `v7.3.2` 达成 **13/13 吞吐正提升（`+0.06%` 至 `+23.84%`）**；双云 `cloud-gate --quick` **9/9 全绿**（`essd_1c1g_short_limit` `5,644/s, P99 3.00ms, peak_rss 628MiB, oom=0`）；**`tiering-cluster` 核心协议代码零改动，维持 `Experimental`**（留作 Stage 4–5 专项清零）。
+- **远端 Linux CI（`develop @ 9799539f`）**：**26/26 全绿**（`build` 1/1、`test` 16/16 含 `kernel-coverage-gate` / `spotbugs-high` / `security-scan` Trivy 0-CVE 零例外 / `container-image-scan` / `multiarch-build-check`、`transaction-e2e` 9/9 含 `jepsen-e2e` / `block-device-chaos` / `helm-cluster-pitr-kind-e2e` / `operator-kind-e2e`）。
 - **正式发布门禁（`v7.2.1` `release.yml`）**：**5/5 全绿**（Benchmark + Trivy 零例外 + 4 套 `linux/amd64, linux/arm64` GHCR 镜像 + `oci://ghcr.io/holylaw7/charts/tiering-kv:7.2.1` + CycloneDX 1.5 SBOM）。
 - **发版前稳定性收口与轻量边界加固（`develop @ 9c7bc81e`，基于 `17b9d0e1` 8h Soak）**：
   - **8 小时 `1C1G / Swap=0` 混合长跑 Soak（实测基线 `17b9d0e1`）**：`SOAK_TEST_PASSED`（`8.001h`、`280,187,821 ops`、均速 `9,728.1/s`、`P50 0.28ms / P99 1.46ms`、`15/15` 活体 `kill -9` 72 万次校验零丢零损零孤儿 `.sst`、四窗口 `VmRSS 423–438 MiB` 峰值 `544.7 MiB`、`Pss_File <= 25.0 MiB`、`FD 25→26`、`220 GiB` 覆写回收至 `1.22–1.32 GiB`、`ERROR=0 / WARN=0`）。
@@ -45,6 +46,7 @@
 - **`Innovation A (v7.3.2 / ADR-0407 cgroup Autopilot + 4 KiB 槽位对齐)`**：✅ 已完成并合入 `develop @ 17b9d0e1`（远端 CI 26/26 全绿）
 - **`Pre-GA 稳定性收口 & 边界加固`**：✅ 8h 混合 Soak（`17b9d0e1`）+ 4 项边界加固/前缀精准 `fadvise`/`CVE-2026-118028` 修复已合入 `develop @ 9c7bc81e`（3 轮 `cloud-gate 27/27` + 远端 CI **26/26 全绿**）
 - **`Prompt 4（公开发布级 README 升级）` & `v7.3.2` 正式发版**：✅ 已完成公开发布级 [README.md](README.md)、统一升版至 `7.3.2` 并撰写 [v7.3.2-release-notes.md](docs/release/v7.3.2-release-notes.md)
+- **`v7.3.3` 全仓非集群安全与可靠性专项清零（Wave 1–3）**：✅ 已清零全部 86 项非集群审计缺陷（5 大收口面 + `CommandMetadata` 不变量 + 对抗回归套件 + 双 VPS 13/13 吞吐正提升，15,917 Java 单测 + 94 前端单测 + 6/6 JaCoCo/SpotBugs + 远端 CI 26/26 全绿），`tiering-cluster` 维持 `Experimental` 留作 Stage 4–5 专项清零
 - **`Innovation B`**：Route 4（AI Agent / LLM 轻量级统一记忆与状态层适配）
 - **`Stage 4 (v7.4.0)`**：Batch 3 Multi-Raft / 2PC / RPC 加固
 - **`Stage 5 (v7.5.0)`**：分布式混沌线性一致性与 1PC / Async Commit / LeaseRead / Pipeline

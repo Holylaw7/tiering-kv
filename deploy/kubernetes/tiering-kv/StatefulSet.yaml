@@ -27,7 +27,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: metadata
-          image: ghcr.io/holylaw7/tiering-kv:v7.3.2
+          image: ghcr.io/holylaw7/tiering-kv:v7.3.3
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -118,7 +118,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: storage
-          image: ghcr.io/holylaw7/tiering-kv:v7.3.2
+          image: ghcr.io/holylaw7/tiering-kv:v7.3.3
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

@@ -177,7 +177,7 @@ async function submit() {
         </div>
       </section>
 
-      <footer class="version-foot">Tiering-KV Console · v7.3.2</footer>
+      <footer class="version-foot">Tiering-KV Console · v7.3.3</footer>
     </main>
   </div>
 </template>
