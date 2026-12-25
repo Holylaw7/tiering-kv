@@ -222,6 +222,12 @@ jobs:
             mvn -q -Dtest=RealBlockDeviceExerciseTest#readonlyAppendFailsWithoutLoss \
             -DfailIfNoTests=false test
           sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readwrite
+          # 归还 sudo mvn 生成的 target 目录属主，避免后续非 root mvn 步骤无法写入编译状态文件
+          for d in target */target; do
+            if [ -e "$d" ]; then
+              sudo chown -R "$(id -u):$(id -g)" "$d"
+            fi
+          done
       - name: Container stack up (bind block device)
         run: |
           docker compose -f deploy/docker-compose.transaction.yml build
