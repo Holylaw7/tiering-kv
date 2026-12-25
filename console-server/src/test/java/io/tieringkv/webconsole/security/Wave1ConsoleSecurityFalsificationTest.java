@@ -334,8 +334,7 @@ class Wave1ConsoleSecurityFalsificationTest {
         weakAdmin.setStatus(1);
         weakAdmin.setAuthSource(AuthSource.LOCAL);
         userRepository.save(weakAdmin);
-        String originalBootstrapAdminHash = userRepository.findByUsername("admin")
-                .map(User::getPassword).orElse(null);
+        java.util.Map<Long, String> originalWeakAdminHashes = new java.util.LinkedHashMap<>();
         try {
             ProductionDatabaseCredentialGuard dbGuard =
                     new ProductionDatabaseCredentialGuard(userRepository, passwordEncoder);
@@ -343,21 +342,24 @@ class Wave1ConsoleSecurityFalsificationTest {
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("默认口令");
 
-            // 修正密码为强口令后应放行（确保非弱口令管理员正常启动）
-            weakAdmin.setPassword(passwordEncoder.encode("RotatedStrongAdmin!2026"));
-            userRepository.save(weakAdmin);
-            userRepository.findByUsername("admin").ifPresent(u -> {
-                if (passwordEncoder.matches("admin123", u.getPassword())) {
-                    u.setPassword(passwordEncoder.encode("RotatedBootstrapAdmin!2026"));
-                    userRepository.save(u);
+            // 修正所有存量启用 ADMIN 弱口令后应放行（与测试执行顺序解耦，finally 还原）
+            String rotatedHash = passwordEncoder.encode("RotatedStrongAdmin!2026");
+            for (User activeAdmin : userRepository.findByRoleAndStatus(Role.ADMIN, 1)) {
+                String stored = activeAdmin.getPassword();
+                if (stored != null && !stored.isBlank() && passwordEncoder.matches("admin123", stored)) {
+                    if (!"wave1_weak_admin".equals(activeAdmin.getUsername())) {
+                        originalWeakAdminHashes.put(activeAdmin.getId(), stored);
+                    }
+                    activeAdmin.setPassword(rotatedHash);
+                    userRepository.save(activeAdmin);
                 }
-            });
+            }
             dbGuard.verifyNoDefaultAdminPassword();
         } finally {
             userRepository.findByUsername("wave1_weak_admin").ifPresent(userRepository::delete);
-            if (originalBootstrapAdminHash != null) {
-                userRepository.findByUsername("admin").ifPresent(u -> {
-                    u.setPassword(originalBootstrapAdminHash);
+            for (java.util.Map.Entry<Long, String> entry : originalWeakAdminHashes.entrySet()) {
+                userRepository.findById(entry.getKey()).ifPresent(u -> {
+                    u.setPassword(entry.getValue());
                     userRepository.save(u);
                 });
             }
