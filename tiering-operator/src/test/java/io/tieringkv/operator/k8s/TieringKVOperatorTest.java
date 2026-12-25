@@ -22,6 +22,7 @@ class TieringKVOperatorTest {
         ObjectMeta meta = new ObjectMeta();
         meta.setName("test-cluster");
         meta.setNamespace("tiering-kv");
+        meta.setUid("uid-test-cluster");
         meta.setGeneration(1L);
         cluster.setMetadata(meta);
         K8sTieringKVClusterSpec spec = new K8sTieringKVClusterSpec();

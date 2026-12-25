@@ -5,14 +5,13 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 
-/** O3-B：创建/更新告警通知渠道请求。 */
+/** O3-B + v7.3.3 M4-P1-02：创建/更新告警通知渠道请求（更新时 url 留空表示保留原 URL）。 */
 public record AlertChannelRequest(
         @NotBlank(message = "渠道名称不能为空")
         @Size(max = 64, message = "渠道名称过长")
         String name,
         @Size(max = 16, message = "渠道类型过长")
         String type,
-        @NotBlank(message = "Webhook URL 不能为空")
         @Size(max = 512, message = "Webhook URL 过长")
         String url,
         @Size(max = 256, message = "签名密钥过长")

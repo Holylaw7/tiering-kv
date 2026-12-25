@@ -50,6 +50,7 @@ public final class ClusterMain {
     }
 
     public static void main(String[] args) throws Exception {
+        log.warn("Tiering-KV distributed cluster mode (ClusterMain) is Experimental and NOT production-ready; use standalone mode for production workloads.");
         RunningClusterNode node = startNode(parse(args));
         CountDownLatch latch = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

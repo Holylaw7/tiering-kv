@@ -47,6 +47,7 @@ public class UserService {
     }
 
     public PageResult<UserView> page(String keyword, int page, int size) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许管理或查询用户账号");
         PageRequest request = PageRequest.of(Math.max(0, page - 1), Math.min(200, Math.max(1, size)));
         Page<User> result = keyword == null || keyword.isBlank()
                 ? userRepository.findAll(request)
@@ -57,6 +58,7 @@ public class UserService {
 
     @Transactional
     public UserView create(UserCreateRequest request) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许创建用户账号");
         String username = request.username().trim();
         if (userRepository.existsByUsername(username)) {
             throw BusinessException.conflict("用户名已存在：" + username);
@@ -75,6 +77,7 @@ public class UserService {
 
     @Transactional
     public UserView update(Long id, UserUpdateRequest request) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许修改用户账号");
         User user = find(id);
         if (request.nickname() != null) {
             user.setNickname(request.nickname());
@@ -121,6 +124,7 @@ public class UserService {
 
     @Transactional
     public void resetPassword(Long id, String rawPassword) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许重置用户口令");
         User user = find(id);
         user.setPassword(passwordEncoder.encode(rawPassword));
         user.bumpTokenVersion();
@@ -132,6 +136,7 @@ public class UserService {
 
     @Transactional
     public void delete(Long id) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许删除用户账号");
         User user = find(id);
         if (user.getId().equals(SecurityUtils.currentUser().id())) {
             throw BusinessException.badRequest("不能删除当前登录账号");

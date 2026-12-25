@@ -10,8 +10,8 @@ import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -31,7 +31,15 @@ public class ProductionConfigGuard implements InitializingBean {
             "tiering-kv-console-dev-secret-key-change-me-please-0123456789";
 
     private static final Set<String> WEAK_DB_PASSWORDS = Set.of(
-            "root", "password", "changeme", "change-me", "admin123", "123456", "12345678");
+            "root", "password", "changeme", "change-me", "admin123", "123456", "12345678", "tk_root_pwd");
+
+    private static final Set<String> WEAK_S3_CREDENTIALS = Set.of(
+            "minioadmin", "rustfsadmin", "admin", "root", "password", "changeme", "change-me", "12345678");
+
+    /** 示例/模板占位词：命中即视为未替换 .env.example 占位凭据（v7.3.3 M5-P1-06）。 */
+    private static final List<String> PLACEHOLDER_MARKERS = List.of(
+            "replace_with", "replace-with", "replace_", "change-me", "change_me",
+            "changeme", "please-change", "please_change", "placeholder", "example");
 
     private final ConsoleProperties properties;
     private final Environment environment;
@@ -103,8 +111,7 @@ public class ProductionConfigGuard implements InitializingBean {
             out.add(new Finding("FATAL", key, "字符多样性不足（疑似重复字符构造的弱密钥）"));
             return;
         }
-        String lower = secret.toLowerCase();
-        if (lower.contains("change-me") || lower.contains("please-change") || lower.contains("example")) {
+        if (isPlaceholderValue(secret)) {
             out.add(new Finding("FATAL", key, "包含示例占位文本"));
             return;
         }
@@ -117,8 +124,8 @@ public class ProductionConfigGuard implements InitializingBean {
         String url = environment.getProperty("spring.datasource.url", "");
         if (password == null || password.isBlank()) {
             out.add(new Finding("FATAL", "spring.datasource.password", "数据库口令为空"));
-        } else if (WEAK_DB_PASSWORDS.contains(password.toLowerCase())) {
-            out.add(new Finding("FATAL", "spring.datasource.password", "使用了示例/弱口令"));
+        } else if (WEAK_DB_PASSWORDS.contains(password.toLowerCase(Locale.ROOT)) || isPlaceholderValue(password)) {
+            out.add(new Finding("FATAL", "spring.datasource.password", "使用了示例占位值或弱口令"));
         } else {
             out.add(new Finding("INFO", "spring.datasource.password", "已配置"));
         }
@@ -145,6 +152,10 @@ public class ProductionConfigGuard implements InitializingBean {
             out.add(new Finding("FATAL", key, "长度不足 12 位"));
             return;
         }
+        if (isPlaceholderValue(password)) {
+            out.add(new Finding("FATAL", key, "使用了示例占位值"));
+            return;
+        }
         out.add(new Finding("INFO", key, "已配置"));
     }
 
@@ -162,6 +173,10 @@ public class ProductionConfigGuard implements InitializingBean {
         }
         if (encKey.getBytes(StandardCharsets.UTF_8).length < 16) {
             out.add(new Finding("FATAL", key, "静态加密主密钥长度不足 16 字节"));
+            return;
+        }
+        if (isPlaceholderValue(encKey)) {
+            out.add(new Finding("FATAL", key, "静态加密主密钥包含示例占位文本"));
             return;
         }
         out.add(new Finding("INFO", key, "已配置"));
@@ -262,12 +277,39 @@ public class ProductionConfigGuard implements InitializingBean {
             out.add(new Finding("FATAL", "console.backup.s3.bucket", "启用 storage-type=s3 时必须配置存储桶"));
         }
         if (s3 != null) {
-            boolean hasAccess = s3.getAccessKey() != null && !s3.getAccessKey().isBlank();
-            boolean hasSecret = s3.getSecretKey() != null && !s3.getSecretKey().isBlank();
+            String accessKey = s3.getAccessKey();
+            String secretKey = s3.getSecretKey();
+            boolean hasAccess = accessKey != null && !accessKey.isBlank();
+            boolean hasSecret = secretKey != null && !secretKey.isBlank();
             if (hasAccess != hasSecret) {
                 out.add(new Finding("FATAL", "console.backup.s3.credentials",
                         "access-key 与 secret-key 必须成对配置"));
+            } else if (hasAccess && (isWeakOrPlaceholderS3Credential(accessKey)
+                    || isWeakOrPlaceholderS3Credential(secretKey))) {
+                out.add(new Finding("FATAL", "console.backup.s3.credentials",
+                        "S3 对象存储凭据使用了示例占位值或默认弱口令"));
             }
         }
+    }
+
+    static boolean isPlaceholderValue(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        for (String marker : PLACEHOLDER_MARKERS) {
+            if (lower.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isWeakOrPlaceholderS3Credential(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        return WEAK_S3_CREDENTIALS.contains(lower) || isPlaceholderValue(raw);
     }
 }

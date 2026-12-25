@@ -3,6 +3,7 @@ package io.tieringkv.storage.tiering;
 import io.tieringkv.storage.AbstractStorageDecorator;
 import io.tieringkv.storage.ColdReadOptions;
 import io.tieringkv.storage.ColdValueCopier;
+import io.tieringkv.storage.ExpirationMath;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.cold.ColdStorageEngine;
@@ -617,9 +618,9 @@ public final class TieringReadStorageEngine extends AbstractStorageDecorator {
         if (entry == null || cold.clearEpoch() != epochBefore) {
             return false;
         }
-        long ttl = expireAtMillis - System.currentTimeMillis();
+        long ttl = ExpirationMath.remainingMillis(expireAtMillis, System.currentTimeMillis());
         if (ttl <= 0L) {
-            // v6.5.1 P0-07 + ADR-0403 B1-P1-1：仅冷键 EXPIRE<=0 须在 WAL 在途令牌内同步写冷层墓碑
+            // v6.5.1 P0-07 + ADR-0403 B1-P1-1 + v7.3.3 M2-P0-04：仅冷键 EXPIRE<=0 或过去/负时间戳须在 WAL 在途令牌内同步写冷层墓碑
             deleteWithColdDelete(key, epochBefore);
             return true;
         }

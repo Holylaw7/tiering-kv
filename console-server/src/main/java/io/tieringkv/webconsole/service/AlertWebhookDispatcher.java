@@ -9,6 +9,7 @@ import io.tieringkv.webconsole.repository.AlertChannelRepository;
 import io.tieringkv.webconsole.security.InstanceCredentialCipher;
 import io.tieringkv.webconsole.security.OutboundUrlGuard;
 import io.tieringkv.webconsole.security.PinnedWebhookHttpClient;
+import io.tieringkv.webconsole.security.SensitiveValueRedactor;
 import io.tieringkv.webconsole.web.dto.WebhookTestResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -155,24 +156,9 @@ public class AlertWebhookDispatcher {
         }
     }
 
-    /** 日志脱敏：仅保留 scheme://host[:port]，剥离路径令牌、查询参数与凭据段，避免泄露 Webhook 密钥。 */
+    /** 日志脱敏：委托统一 {@link SensitiveValueRedactor#redactUrl(String)}，避免泄露 Webhook 密钥。 */
     static String redactUrl(String rawUrl) {
-        if (rawUrl == null || rawUrl.isBlank()) {
-            return "<empty>";
-        }
-        try {
-            java.net.URI uri = java.net.URI.create(rawUrl.trim());
-            String scheme = uri.getScheme();
-            String host = uri.getHost();
-            if (scheme == null || host == null) {
-                return "<redacted>";
-            }
-            return uri.getPort() > 0
-                    ? scheme + "://" + host + ":" + uri.getPort()
-                    : scheme + "://" + host;
-        } catch (IllegalArgumentException ex) {
-            return "<redacted>";
-        }
+        return SensitiveValueRedactor.redactUrl(rawUrl);
     }
 
     private WebhookTestResult deliverOnceWithRetry(AlertChannel channel, Map<String, Object> payload) {

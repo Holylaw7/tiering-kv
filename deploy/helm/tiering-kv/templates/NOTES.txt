@@ -10,6 +10,7 @@ Tiering-KV ({{ .Chart.AppVersion }}) has been deployed to namespace {{ .Release.
 2. Connect to the Tiering-KV RESP data plane:
 {{- if eq .Values.tieringKv.mode "cluster" }}
    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "tiering-kv.fullname" . }}-gateway 6379:{{ .Values.tieringKv.ports.resp }}
+   [WARNING] tieringKv.mode=cluster is Experimental and NOT production-ready (evaluation/dev only; use tieringKv.mode=standalone for production).
 {{- else }}
    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "tiering-kv.fullname" . }}-core 6379:{{ .Values.tieringKv.ports.resp }}
 {{- end }}

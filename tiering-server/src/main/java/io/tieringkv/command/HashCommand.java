@@ -296,12 +296,25 @@ public final class HashCommand implements Command {
         try {
             Map<ByteArrayKey, byte[]> fields =
                     loadHash(storage, args.get(0));
-            List<RespValue> values = new ArrayList<>();
+            long maxResponseBytes = CommandLimits.maxMultiBulkResponseBytes();
+            long accumulatedBytes = 16L;
+            List<RespValue> values = new ArrayList<>(args.size() - 1);
             for (int i = 1; i < args.size(); i++) {
                 byte[] value = fields.get(
                         new ByteArrayKey(args.get(i)));
-                values.add(value == null ? RespNull.BULK_STRING
-                        : new RespBulkString(value));
+                if (value == null) {
+                    accumulatedBytes += 5L;
+                    if (accumulatedBytes > maxResponseBytes) {
+                        return new RespError(CommandLimits.MULTI_BULK_RESPONSE_LIMIT_ERROR);
+                    }
+                    values.add(RespNull.BULK_STRING);
+                } else {
+                    accumulatedBytes += (long) value.length + 16L;
+                    if (accumulatedBytes > maxResponseBytes) {
+                        return new RespError(CommandLimits.MULTI_BULK_RESPONSE_LIMIT_ERROR);
+                    }
+                    values.add(new RespBulkString(value));
+                }
             }
             return new RespArray(values);
         } catch (TypeSupport.WrongTypeException e) {

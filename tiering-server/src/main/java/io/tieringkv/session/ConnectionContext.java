@@ -52,6 +52,7 @@ public final class ConnectionContext {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Set<Runnable> disconnectHooks = ConcurrentHashMap.newKeySet();
     private volatile boolean inMulti;
+    private volatile boolean executingTransaction;
     private final List<RespCommand> txnQueue = new ArrayList<>();
     private final Map<ByteArrayKey, Long> watched = new HashMap<>();
 
@@ -265,6 +266,14 @@ public final class ConnectionContext {
         this.inMulti = inMulti;
     }
 
+    public boolean isExecutingTransaction() {
+        return executingTransaction;
+    }
+
+    public void setExecutingTransaction(boolean executingTransaction) {
+        this.executingTransaction = executingTransaction;
+    }
+
     public synchronized void enqueue(RespCommand command) {
         if (command == null) {
             throw new IllegalArgumentException(
@@ -325,6 +334,7 @@ public final class ConnectionContext {
         subscribedPatterns.clear();
         extraFrames.clear();
         clearTxnQueue();
+        executingTransaction = false;
         unwatchAll();
         version = RespVersion.RESP2;
         authenticatedUser = null;

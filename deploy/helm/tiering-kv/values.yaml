@@ -10,7 +10,8 @@ global:
 
 tieringKv:
   enabled: true
-  # 数据面运行模式：standalone（默认，单机分层存储 io.tieringkv.Main）| cluster（分布式元数据+存储+网关 TxnRuntimeMain）
+  # 数据面运行模式：standalone（默认，生产推荐，单机分层存储 io.tieringkv.Main）
+  # | cluster（Experimental / NOT production-ready：分布式元数据+存储+网关 TxnRuntimeMain，仅限开发与演练评估，生产请使用 standalone）
   mode: standalone
   replicaCount: 1
   image:
@@ -94,7 +95,7 @@ tieringKv:
     evictionPolicy: sampled-lfu
     slowlogThresholdMicros: 10000
     slowlogMaxLen: 128
-  # 仅在 mode=cluster 时生效
+  # 仅在 mode=cluster 时生效（Experimental / NOT production-ready：分布式集群栈留待 Stage 4-5 专项加固，生产环境请保持 mode=standalone）
   cluster:
     metadataReplicas: 3
     storageReplicas: 3

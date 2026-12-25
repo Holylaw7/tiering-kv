@@ -5,6 +5,7 @@ import io.tieringkv.webconsole.domain.AlertChannel;
 import io.tieringkv.webconsole.repository.AlertChannelRepository;
 import io.tieringkv.webconsole.security.InstanceCredentialCipher;
 import io.tieringkv.webconsole.security.OutboundUrlGuard;
+import io.tieringkv.webconsole.security.SensitiveValueRedactor;
 import io.tieringkv.webconsole.web.dto.AlertChannelRequest;
 import io.tieringkv.webconsole.web.dto.AlertChannelView;
 import io.tieringkv.webconsole.web.dto.WebhookTestResult;
@@ -63,6 +64,9 @@ public class AlertChannelService {
         if (repository.findByName(name).isPresent()) {
             throw BusinessException.conflict("通知渠道名称已存在：" + name);
         }
+        if (request.url() == null || request.url().isBlank()) {
+            throw BusinessException.badRequest("Webhook URL 不能为空");
+        }
         String url = urlGuard.validateForRegistration(request.url());
         AlertChannel channel = new AlertChannel();
         channel.setName(name);
@@ -74,7 +78,8 @@ public class AlertChannelService {
         channel.setSilenceSeconds(request.silenceSeconds() == null ? 300 : request.silenceSeconds());
         channel.setEnabled(request.enabled() == null || request.enabled());
         repository.save(channel);
-        auditService.record("ALERT_CHANNEL_CREATE", channel.getName(), channel.getUrl(), true);
+        auditService.record("ALERT_CHANNEL_CREATE", channel.getName(),
+                SensitiveValueRedactor.redactUrl(channel.getUrl()), true);
         return AlertChannelView.of(channel);
     }
 
@@ -90,7 +95,10 @@ public class AlertChannelService {
                 });
         channel.setName(name);
         channel.setType(normalizeType(request.type()));
-        channel.setUrl(urlGuard.validateForRegistration(request.url()));
+        // v7.3.3 M4-P1-02：编辑态 url 留空时保留库内原完整 URL，避免脱敏值回写破坏告警推送
+        if (request.url() != null && !request.url().isBlank()) {
+            channel.setUrl(urlGuard.validateForRegistration(request.url()));
+        }
         if (request.secret() != null && !request.secret().isBlank()) {
             channel.setSecret(cipher.encrypt(request.secret().trim()));
         }
@@ -101,7 +109,8 @@ public class AlertChannelService {
             channel.setEnabled(request.enabled());
         }
         repository.save(channel);
-        auditService.record("ALERT_CHANNEL_UPDATE", channel.getName(), channel.getUrl(), true);
+        auditService.record("ALERT_CHANNEL_UPDATE", channel.getName(),
+                SensitiveValueRedactor.redactUrl(channel.getUrl()), true);
         return AlertChannelView.of(channel);
     }
 

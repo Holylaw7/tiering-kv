@@ -6,6 +6,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 
+import java.util.List;
 import java.util.Optional;
 
 /** 用户仓储。 */
@@ -18,6 +19,8 @@ public interface UserRepository extends JpaRepository<User, Long> {
     boolean existsByUsername(String username);
 
     long countByRoleAndStatus(Role role, int status);
+
+    List<User> findByRoleAndStatus(Role role, int status);
 
     Page<User> findByUsernameContainingOrderByIdAsc(String keyword, Pageable pageable);
 }

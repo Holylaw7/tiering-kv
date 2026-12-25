@@ -168,10 +168,18 @@ jobs:
           MYSQL_ROOT_PASSWORD=ci-test-root-pass \
           CONSOLE_JWT_SECRET=ci-test-jwt-secret-must-be-32-chars-min \
           CONSOLE_ADMIN_PASSWORD=ci-admin-pass-123 \
+          CONSOLE_ENCRYPTION_KEY=ci-test-encryption-key-16bytes \
+          CONSOLE_BACKUP_S3_ACCESS_KEY=ci-s3-access-key \
+          CONSOLE_BACKUP_S3_SECRET_KEY=ci-s3-secret-key \
+          TIERING_PASSWORD=ci-tiering-dp-pass \
           docker compose -f deploy/console/docker-compose.yml -f deploy/console/docker-compose.prod.yml config --quiet
           MYSQL_ROOT_PASSWORD=ci-test-root-pass \
           CONSOLE_JWT_SECRET=ci-test-jwt-secret-must-be-32-chars-min \
           CONSOLE_ADMIN_PASSWORD=ci-admin-pass-123 \
+          CONSOLE_ENCRYPTION_KEY=ci-test-encryption-key-16bytes \
+          CONSOLE_BACKUP_S3_ACCESS_KEY=ci-s3-access-key \
+          CONSOLE_BACKUP_S3_SECRET_KEY=ci-s3-secret-key \
+          TIERING_PASSWORD=ci-tiering-dp-pass \
           docker compose -f deploy/console/docker-compose.yml -f deploy/console/docker-compose.ha.yml -f deploy/console/docker-compose.prod.yml --profile ha --profile s3 config --quiet
 
   helm-and-observability-lint:

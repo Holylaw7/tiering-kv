@@ -76,13 +76,18 @@ public final class ExecCommand implements Command {
         List<RespValue> results = new ArrayList<>();
         Map<ByteArrayKey, SnapshotEntry> oldValues = snapshot(queue, storage);
         boolean failed = false;
-        for (RespCommand command : queue) {
-            RespValue result = engine.execute(command);
-            results.add(result);
-            if (result instanceof RespError) {
-                failed = true;
-                break;
+        context.setExecutingTransaction(true);
+        try {
+            for (RespCommand command : queue) {
+                RespValue result = engine.execute(command);
+                results.add(result);
+                if (result instanceof RespError) {
+                    failed = true;
+                    break;
+                }
             }
+        } finally {
+            context.setExecutingTransaction(false);
         }
         if (failed) {
             rollback(oldValues, storage);

@@ -58,6 +58,7 @@ import io.fabric8.kubernetes.api.model.batch.v1.JobTemplateSpecBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.tieringkv.operator.OperatorAction;
+import io.tieringkv.operator.OperatorPlanner;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -118,17 +119,26 @@ public final class K8sActionApplier implements ActionApplier {
 
     @Override
     public void apply(K8sTieringKVCluster resource, OperatorAction action) {
-        validateResource(resource);
         if (action == null) {
             throw new IllegalArgumentException("action required");
         }
+        // v7.3.3 M5-P1-03 / M5-P1-04：DELETE 仅依赖 metadata.name + metadata.uid（允许无 spec 清理），
+        // 其他写操作同时要求 spec 合法且携带非空 metadata.uid。
+        if (action.type() == OperatorAction.ActionType.DELETE) {
+            validateResourceForDelete(resource);
+            deleteCluster(resource);
+            return;
+        }
+        validateResource(resource);
         switch (action.type()) {
             case CREATE, REPLACE_NODE, SCALE_UP, SCALE_DOWN, UPGRADE ->
                     ensureCluster(resource);
             case TRIGGER_BACKUP -> reconcileBackups(resource);
-            case DELETE -> deleteCluster(resource);
             case NOOP -> {
                 // A NOOP deliberately avoids an API write.
+            }
+            default -> {
+                // DELETE 已在上方提前处理
             }
         }
     }
@@ -140,15 +150,21 @@ public final class K8sActionApplier implements ActionApplier {
         K8sTieringKVClusterStatus current = resource.getStatus();
         K8sTieringKVClusterStatus observed =
                 new K8sTieringKVClusterStatus();
-        observed.setReadyMetadata(ready(client.apps().statefulSets()
+        StatefulSet metaSts = client.apps().statefulSets()
                 .inNamespace(namespace).withName(metadataName(resource))
-                .get()));
-        observed.setReadyStorage(ready(client.apps().statefulSets()
+                .get();
+        StatefulSet storageSts = client.apps().statefulSets()
                 .inNamespace(namespace).withName(storageName(resource))
-                .get()));
-        observed.setReadyGateway(ready(client.apps().deployments()
+                .get();
+        Deployment gatewayDep = client.apps().deployments()
                 .inNamespace(namespace).withName(gatewayName(resource))
-                .get()));
+                .get();
+        observed.setReadyMetadata(
+                OperatorOwnershipGuard.isOwnedByCluster(metaSts, resource) ? ready(metaSts) : 0);
+        observed.setReadyStorage(
+                OperatorOwnershipGuard.isOwnedByCluster(storageSts, resource) ? ready(storageSts) : 0);
+        observed.setReadyGateway(
+                OperatorOwnershipGuard.isOwnedByCluster(gatewayDep, resource) ? ready(gatewayDep) : 0);
         if (current != null) {
             observed.setObservedGeneration(current.getObservedGeneration());
             observed.setLastAction(current.getLastAction());
@@ -163,15 +179,16 @@ public final class K8sActionApplier implements ActionApplier {
     }
 
     private void ensureCluster(K8sTieringKVCluster resource) {
+        validateSpecBounds(resource);
         ConfigMap configMap = configMap(resource);
         String configHash = configHash(configMap.getData());
-        upsertConfigMap(configMap);
-        upsertStatefulSet(statefulSet(resource, true, configHash));
-        upsertStatefulSet(statefulSet(resource, false, configHash));
-        upsertService(service(resource, true, true));
-        upsertService(service(resource, false, true));
-        upsertService(service(resource, false, false));
-        upsertDeployment(deployment(resource, configHash));
+        upsertConfigMap(resource, configMap);
+        upsertStatefulSet(resource, statefulSet(resource, true, configHash));
+        upsertStatefulSet(resource, statefulSet(resource, false, configHash));
+        upsertService(resource, service(resource, true, true));
+        upsertService(resource, service(resource, false, true));
+        upsertService(resource, service(resource, false, false));
+        upsertDeployment(resource, deployment(resource, configHash));
         reconcileBackups(resource);
     }
 
@@ -187,7 +204,7 @@ public final class K8sActionApplier implements ActionApplier {
         }
     }
 
-    private void upsertConfigMap(ConfigMap desired) {
+    private void upsertConfigMap(K8sTieringKVCluster owner, ConfigMap desired) {
         String namespace = desired.getMetadata().getNamespace();
         String name = desired.getMetadata().getName();
         retry(() -> {
@@ -198,6 +215,7 @@ public final class K8sActionApplier implements ActionApplier {
                         .create();
                 return;
             }
+            OperatorOwnershipGuard.assertOwnedForMutation(existing, owner, "ConfigMap");
             client.configMaps().inNamespace(namespace).withName(name)
                     .edit(cm -> {
                         cm.setData(desired.getData());
@@ -214,9 +232,9 @@ public final class K8sActionApplier implements ActionApplier {
 
     /**
      * 安全更新 StatefulSet：首次创建写入完整 volumeClaimTemplates，
-     * 已存在时仅 Patch K8s 允许修改的 replicas/template/metadata，避免不可变字段 422。
+     * 已存在时校验 controller ownerReference UID 后仅 Patch 可变字段，避免不可变字段 422 与异主接管。
      */
-    private void upsertStatefulSet(StatefulSet desired) {
+    private void upsertStatefulSet(K8sTieringKVCluster owner, StatefulSet desired) {
         String namespace = desired.getMetadata().getNamespace();
         String name = desired.getMetadata().getName();
         retry(() -> {
@@ -227,6 +245,7 @@ public final class K8sActionApplier implements ActionApplier {
                         .resource(desired).create();
                 return;
             }
+            OperatorOwnershipGuard.assertOwnedForMutation(existing, owner, "StatefulSet");
             client.apps().statefulSets().inNamespace(namespace).withName(name)
                     .edit(sts -> {
                         sts.getSpec().setReplicas(
@@ -244,7 +263,7 @@ public final class K8sActionApplier implements ActionApplier {
         });
     }
 
-    private void upsertDeployment(Deployment desired) {
+    private void upsertDeployment(K8sTieringKVCluster owner, Deployment desired) {
         String namespace = desired.getMetadata().getNamespace();
         String name = desired.getMetadata().getName();
         retry(() -> {
@@ -255,6 +274,7 @@ public final class K8sActionApplier implements ActionApplier {
                         .resource(desired).create();
                 return;
             }
+            OperatorOwnershipGuard.assertOwnedForMutation(existing, owner, "Deployment");
             client.apps().deployments().inNamespace(namespace).withName(name)
                     .edit(dep -> {
                         dep.getSpec().setReplicas(
@@ -272,8 +292,8 @@ public final class K8sActionApplier implements ActionApplier {
         });
     }
 
-    /** 安全更新 Service：保留集群已分配的不可变 clusterIP。 */
-    private void upsertService(Service desired) {
+    /** 安全更新 Service：先校验属主，再保留集群已分配的不可变 clusterIP。 */
+    private void upsertService(K8sTieringKVCluster owner, Service desired) {
         String namespace = desired.getMetadata().getNamespace();
         String name = desired.getMetadata().getName();
         retry(() -> {
@@ -284,6 +304,7 @@ public final class K8sActionApplier implements ActionApplier {
                         .create();
                 return;
             }
+            OperatorOwnershipGuard.assertOwnedForMutation(existing, owner, "Service");
             client.services().inNamespace(namespace).withName(name)
                     .edit(svc -> {
                         svc.getSpec().setSelector(
@@ -312,6 +333,7 @@ public final class K8sActionApplier implements ActionApplier {
                         .resource(desired).create();
                 return;
             }
+            OperatorOwnershipGuard.assertOwnedForMutation(existing, resource, "CronJob");
             if (isCronJobInSync(existing, desired)) {
                 return;
             }
@@ -402,6 +424,7 @@ public final class K8sActionApplier implements ActionApplier {
             Job existing = client.batch().v1().jobs().inNamespace(namespace)
                     .withName(jobName).get();
             if (existing != null) {
+                OperatorOwnershipGuard.assertOwnedForMutation(existing, resource, "Job");
                 return;
             }
             client.batch().v1().jobs().inNamespace(namespace)
@@ -421,7 +444,7 @@ public final class K8sActionApplier implements ActionApplier {
         }
         Job job = client.batch().v1().jobs().inNamespace(namespace(resource))
                 .withName(jobName).get();
-        if (job == null) {
+        if (job == null || !OperatorOwnershipGuard.isOwnedByCluster(job, resource)) {
             return;
         }
         observed.setLastBackupJob(jobName);
@@ -444,16 +467,15 @@ public final class K8sActionApplier implements ActionApplier {
 
     private void deleteCluster(K8sTieringKVCluster resource) {
         String namespace = namespace(resource);
-        deleteIfPresent(() -> client.batch().v1().cronjobs()
-                .inNamespace(namespace)
-                .withName(backupName(resource)).delete());
+        deleteBackupCronJob(resource);
         var backupJobs = client.batch().v1().jobs()
                 .inNamespace(namespace)
                 .withLabel("tieringkv.io/cluster", clusterName(resource))
                 .list();
         if (backupJobs != null && backupJobs.getItems() != null) {
             for (Job job : backupJobs.getItems()) {
-                if (job.getMetadata() != null
+                if (OperatorOwnershipGuard.isOwnedByCluster(job, resource)
+                        && job.getMetadata() != null
                         && job.getMetadata().getName() != null) {
                     String jobName = job.getMetadata().getName();
                     deleteIfPresent(() -> client.batch().v1().jobs()
@@ -465,26 +487,44 @@ public final class K8sActionApplier implements ActionApplier {
                 }
             }
         }
-        deleteIfPresent(() -> client.apps().deployments().inNamespace(namespace)
-                .withName(gatewayName(resource)).delete());
-        deleteIfPresent(() -> client.services().inNamespace(namespace)
-                .withName(gatewayName(resource)).delete());
-        deleteIfPresent(() -> client.services().inNamespace(namespace)
-                .withName(metadataName(resource)).delete());
-        deleteIfPresent(() -> client.services().inNamespace(namespace)
-                .withName(storageName(resource)).delete());
-        deleteIfPresent(() -> client.apps().statefulSets().inNamespace(
-                namespace).withName(metadataName(resource)).delete());
-        deleteIfPresent(() -> client.apps().statefulSets().inNamespace(
-                namespace).withName(storageName(resource)).delete());
-        deleteIfPresent(() -> client.configMaps().inNamespace(namespace)
-                .withName(configMapName(resource)).delete());
+        Deployment gatewayDep = client.apps().deployments().inNamespace(namespace)
+                .withName(gatewayName(resource)).get();
+        if (OperatorOwnershipGuard.isOwnedByCluster(gatewayDep, resource)) {
+            deleteIfPresent(() -> client.apps().deployments().inNamespace(namespace)
+                    .withName(gatewayName(resource)).delete());
+        }
+        for (String svcName : List.of(gatewayName(resource), metadataName(resource), storageName(resource))) {
+            Service existingSvc = client.services().inNamespace(namespace).withName(svcName).get();
+            if (OperatorOwnershipGuard.isOwnedByCluster(existingSvc, resource)) {
+                deleteIfPresent(() -> client.services().inNamespace(namespace)
+                        .withName(svcName).delete());
+            }
+        }
+        for (String stsName : List.of(metadataName(resource), storageName(resource))) {
+            StatefulSet existingSts = client.apps().statefulSets().inNamespace(namespace).withName(stsName).get();
+            if (OperatorOwnershipGuard.isOwnedByCluster(existingSts, resource)) {
+                deleteIfPresent(() -> client.apps().statefulSets().inNamespace(namespace)
+                        .withName(stsName).delete());
+            }
+        }
+        ConfigMap existingCm = client.configMaps().inNamespace(namespace)
+                .withName(configMapName(resource)).get();
+        if (OperatorOwnershipGuard.isOwnedByCluster(existingCm, resource)) {
+            deleteIfPresent(() -> client.configMaps().inNamespace(namespace)
+                    .withName(configMapName(resource)).delete());
+        }
         // PVCs are intentionally retained; deleting a CR must not destroy data.
     }
 
     private void deleteBackupCronJob(K8sTieringKVCluster resource) {
-        deleteIfPresent(() -> client.batch().v1().cronjobs().inNamespace(
-                namespace(resource)).withName(backupName(resource)).delete());
+        String namespace = namespace(resource);
+        String name = backupName(resource);
+        CronJob existing = client.batch().v1().cronjobs()
+                .inNamespace(namespace).withName(name).get();
+        if (OperatorOwnershipGuard.isOwnedByCluster(existing, resource)) {
+            deleteIfPresent(() -> client.batch().v1().cronjobs().inNamespace(
+                    namespace).withName(name).delete());
+        }
     }
 
     private ConfigMap configMap(K8sTieringKVCluster resource) {
@@ -928,8 +968,9 @@ public final class K8sActionApplier implements ActionApplier {
     }
 
     private List<String> effectiveRegionIds(K8sTieringKVCluster resource) {
+        validateSpecBounds(resource);
         List<String> declared = resource.getSpec().getRegionIds();
-        int storageReplicas = Math.max(1, resource.getSpec().getStorageReplicas());
+        int storageReplicas = resource.getSpec().getStorageReplicas();
         List<String> result = new ArrayList<>();
         Set<String> used = new HashSet<>();
         if (declared != null) {
@@ -947,6 +988,39 @@ public final class K8sActionApplier implements ActionApplier {
             }
         }
         return result;
+    }
+
+    private static void validateSpecBounds(K8sTieringKVCluster resource) {
+        K8sTieringKVClusterSpec spec = resource.getSpec();
+        if (spec == null) {
+            throw new IllegalArgumentException("resource spec required");
+        }
+        if (spec.getMetadataReplicas() < 1
+                || spec.getMetadataReplicas() > OperatorPlanner.MAX_METADATA_REPLICAS) {
+            throw new IllegalArgumentException(
+                    "metadataReplicas out of allowed range [1, "
+                            + OperatorPlanner.MAX_METADATA_REPLICAS + "]: "
+                            + spec.getMetadataReplicas());
+        }
+        if (spec.getStorageReplicas() < 1
+                || spec.getStorageReplicas() > OperatorPlanner.MAX_STORAGE_REPLICAS) {
+            throw new IllegalArgumentException(
+                    "storageReplicas out of allowed range [1, "
+                            + OperatorPlanner.MAX_STORAGE_REPLICAS + "]: "
+                            + spec.getStorageReplicas());
+        }
+        int gatewayReplicas = spec.effectiveGatewayReplicas();
+        if (gatewayReplicas > OperatorPlanner.MAX_GATEWAY_REPLICAS) {
+            throw new IllegalArgumentException(
+                    "gatewayReplicas exceeds maximum allowed bound "
+                            + OperatorPlanner.MAX_GATEWAY_REPLICAS + ": " + gatewayReplicas);
+        }
+        List<String> declared = spec.getRegionIds();
+        if (declared != null && declared.size() > OperatorPlanner.MAX_REGION_IDS) {
+            throw new IllegalArgumentException(
+                    "regionIds size exceeds maximum allowed bound "
+                            + OperatorPlanner.MAX_REGION_IDS + ": " + declared.size());
+        }
     }
 
     private String regionsConfig(K8sTieringKVCluster resource) {
@@ -1078,6 +1152,17 @@ public final class K8sActionApplier implements ActionApplier {
         return ready;
     }
 
+    private static void validateResourceForDelete(K8sTieringKVCluster resource) {
+        if (resource == null || resource.getMetadata() == null) {
+            throw new IllegalArgumentException("resource metadata required");
+        }
+        if (resource.getMetadata().getName() == null
+                || resource.getMetadata().getName().isBlank()) {
+            throw new IllegalArgumentException("resource name required");
+        }
+        OperatorOwnershipGuard.requireClusterUid(resource);
+    }
+
     private static void validateResource(K8sTieringKVCluster resource) {
         if (resource == null || resource.getMetadata() == null
                 || resource.getSpec() == null) {
@@ -1088,6 +1173,7 @@ public final class K8sActionApplier implements ActionApplier {
                 || resource.getMetadata().getName().isBlank()) {
             throw new IllegalArgumentException("resource name required");
         }
+        OperatorOwnershipGuard.requireClusterUid(resource);
     }
 
     private static String namespace(K8sTieringKVCluster resource) {
