@@ -160,14 +160,18 @@ PY
 
     echo "[operator-e2e] 5/6 Trigger on-demand backup Job via CR annotation"
     kubectl -n "$NS" annotate tkc "$CR_NAME" tieringkv.io/backup-request-id=e2e-1 --overwrite
-    wait_cr_condition "On-demand backup job demo-backup-e2e-1 SUCCEEDED" 120 '
-      succ=$(kubectl -n "$NS" get job "${CR_NAME}-backup-e2e-1" -o jsonpath="{.status.succeeded}" 2>/dev/null || true)
+    wait_cr_condition "On-demand backup job ${CR_NAME}-backup-e2e-1-* SUCCEEDED" 120 '
       bstat=$(kubectl -n "$NS" get tkc "$CR_NAME" -o jsonpath="{.status.lastBackupStatus}" 2>/dev/null || true)
       bjob=$(kubectl -n "$NS" get tkc "$CR_NAME" -o jsonpath="{.status.lastBackupJob}" 2>/dev/null || true)
+      succ=""
+      if [ -n "${bjob:-}" ]; then
+        succ=$(kubectl -n "$NS" get job "$bjob" -o jsonpath="{.status.succeeded}" 2>/dev/null || true)
+      fi
       echo "  backup poll: job_succeeded=${succ:-0} status=${bstat:-} job=${bjob:-}"
-      [ "${succ:-0}" = "1" ] && [ "$bstat" = "SUCCEEDED" ] && [ "$bjob" = "${CR_NAME}-backup-e2e-1" ]
+      [ "${succ:-0}" = "1" ] && [ "$bstat" = "SUCCEEDED" ] && case "$bjob" in "${CR_NAME}-backup-e2e-1-"*) true ;; *) false ;; esac
     '
-    backup_log=$(kubectl -n "$NS" logs "job/${CR_NAME}-backup-e2e-1")
+    bjob=$(kubectl -n "$NS" get tkc "$CR_NAME" -o jsonpath="{.status.lastBackupJob}")
+    backup_log=$(kubectl -n "$NS" logs "job/${bjob}")
     echo "$backup_log"
     echo "$backup_log" | grep -q "ping=+PONG"
     echo "$backup_log" | grep -Eq "dbsize=:[1-9][0-9]*"

@@ -919,7 +919,7 @@ jobs:
             -d '{"username":"ha_lock_probe","password":"wrong-password"}')
           echo "Login probe #6 (cross-replica lockout) -> HTTP $locked_code"
           test "$locked_code" = "429"
-          fail_count=$($MYSQL_CMD "SELECT fail_count FROM login_attempt WHERE bucket_key='u:ha_lock_probe';")
+          fail_count=$($MYSQL_CMD "SELECT COALESCE(MAX(fail_count), 0) FROM login_attempt WHERE bucket_key LIKE 'u:ha_lock_probe|ip:%' OR bucket_key='u:ha_lock_probe';")
           echo "DB login_attempt fail_count=$fail_count"
           test "${fail_count:-0}" -ge 5
 

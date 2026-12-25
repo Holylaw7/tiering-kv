@@ -143,11 +143,15 @@ wait_resp_ready() {
     if SMOKE_AUTH_PWD="${SMOKE_AUTH_PWD}" python3 - "$port" <<'PY' >/dev/null 2>&1
 import os, socket, sys
 pwd = os.environ["SMOKE_AUTH_PWD"].encode("utf-8")
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1)
-s.sendall(b"*2\r\n$4\r\nAUTH\r\n$" + str(len(pwd)).encode() + b"\r\n" + pwd + b"\r\n*1\r\n$4\r\nPING\r\n")
-data = s.recv(64)
-s.close()
-assert b"PONG" in data
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=2)
+try:
+    f = s.makefile("rb")
+    s.sendall(b"*2\r\n$4\r\nAUTH\r\n$" + str(len(pwd)).encode() + b"\r\n" + pwd + b"\r\n")
+    assert f.readline().startswith(b"+OK")
+    s.sendall(b"*1\r\n$4\r\nPING\r\n")
+    assert f.readline().startswith(b"+PONG")
+finally:
+    s.close()
 PY
     then
       return 0
