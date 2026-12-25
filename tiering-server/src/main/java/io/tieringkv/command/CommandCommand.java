@@ -10,65 +10,22 @@ import io.tieringkv.storage.StorageEngine;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
+import java.util.function.Supplier;
 
-/** COMMAND COUNT/INFO：注册表命令元数据（ADR-0272）。 */
+/** COMMAND COUNT/INFO：注册表命令元数据（ADR-0272 + v7.3.3 单一事实源收口）。 */
 public final class CommandCommand implements Command {
 
-    /** 命令元数据：arity（含命令名）、flags、firstKey、lastKey、step。 */
-    private static final Map<String, Object[]> METADATA = Map.ofEntries(
-            Map.entry("get", new Object[]{2, "readonly", 1, 1, 1}),
-            Map.entry("set", new Object[]{-3, "write", 1, 1, 1}),
-            Map.entry("del", new Object[]{-2, "write", 1, -1, 1}),
-            Map.entry("unlink", new Object[]{-2, "write", 1, -1, 1}),
-            Map.entry("rename", new Object[]{3, "write", 1, 2, 1}),
-            Map.entry("select", new Object[]{2, "fast", 0, 0, 0}),
-            Map.entry("exists", new Object[]{-2, "readonly", 1, -1, 1}),
-            Map.entry("incr", new Object[]{2, "write", 1, 1, 1}),
-            Map.entry("decr", new Object[]{2, "write", 1, 1, 1}),
-            Map.entry("incrby", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("decrby", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("incrbyfloat", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("append", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("strlen", new Object[]{2, "readonly", 1, 1, 1}),
-            Map.entry("getset", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("setnx", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("setex", new Object[]{4, "write", 1, 1, 1}),
-            Map.entry("psetex", new Object[]{4, "write", 1, 1, 1}),
-            Map.entry("getdel", new Object[]{2, "write", 1, 1, 1}),
-            Map.entry("getrange", new Object[]{4, "readonly", 1, 1, 1}),
-            Map.entry("setrange", new Object[]{4, "write", 1, 1, 1}),
-            Map.entry("ttl", new Object[]{2, "readonly", 1, 1, 1}),
-            Map.entry("pttl", new Object[]{2, "readonly", 1, 1, 1}),
-            Map.entry("expire", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("pexpire", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("expireat", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("pexpireat", new Object[]{3, "write", 1, 1, 1}),
-            Map.entry("persist", new Object[]{2, "write", 1, 1, 1}),
-            Map.entry("mget", new Object[]{-2, "readonly", 1, -1, 1}),
-            Map.entry("mset", new Object[]{-3, "write", 1, -1, 2}),
-            Map.entry("msetnx", new Object[]{-3, "write", 1, -1, 2}),
-            Map.entry("dbsize", new Object[]{1, "readonly", 0, 0, 0}),
-            Map.entry("flushdb", new Object[]{1, "write", 0, 0, 0}),
-            Map.entry("flushall", new Object[]{1, "write", 0, 0, 0}),
-            Map.entry("scan", new Object[]{-2, "readonly", 0, 0, 0}),
-            Map.entry("type", new Object[]{2, "readonly", 1, 1, 1}),
-            Map.entry("config", new Object[]{-2, "admin", 0, 0, 0}),
-            Map.entry("client", new Object[]{-2, "admin", 0, 0, 0}),
-            Map.entry("command", new Object[]{-1, "readonly", 0, 0, 0}));
-
-    private static final java.util.Set<String> READONLY =
-            java.util.Set.of("hget", "hexists", "hlen", "hkeys",
-                    "hvals", "hgetall", "hmget", "llen", "lrange",
-                    "lindex", "scard", "smembers", "sismember", "sscan",
-                    "srandmember", "sinter", "sunion", "sdiff",
-                    "zscore", "zrange", "zrevrange", "zcard",
-                    "zrangebyscore", "zcount", "zrank", "zrevrank", "zscan");
-
-    private final CommandRegistry registry;
+    private final Supplier<CommandRegistry> registrySupplier;
 
     public CommandCommand(CommandRegistry registry) {
-        this.registry = registry;
+        this(() -> registry);
+    }
+
+    public CommandCommand(Supplier<CommandRegistry> registrySupplier) {
+        if (registrySupplier == null) {
+            throw new IllegalArgumentException("registrySupplier required");
+        }
+        this.registrySupplier = registrySupplier;
     }
 
     @Override
@@ -82,6 +39,7 @@ public final class CommandCommand implements Command {
         if (args.isEmpty()) {
             return RespError.wrongArity(name());
         }
+        CommandRegistry registry = registrySupplier.get();
         String sub = CommandUtil.text(args.get(0))
                 .toLowerCase(java.util.Locale.ROOT);
         switch (sub) {
@@ -93,7 +51,7 @@ public final class CommandCommand implements Command {
                 for (int i = 1; i < args.size(); i++) {
                     String commandName = CommandUtil.text(args.get(i))
                             .toLowerCase(java.util.Locale.ROOT);
-                    Object[] meta = metadataFor(commandName);
+                    Object[] meta = metadataFor(registry, commandName);
                     if (meta == null) {
                         result.add(RespNull.ARRAY);
                     } else {
@@ -119,16 +77,20 @@ public final class CommandCommand implements Command {
         }
     }
 
-    private Object[] metadataFor(String commandName) {
-        Object[] explicit = METADATA.get(commandName);
-        if (explicit != null) {
-            return explicit;
-        }
-        if (registry.find(commandName) == null) {
+    private static Object[] metadataFor(CommandRegistry registry, String commandName) {
+        if (registry == null || registry.find(commandName) == null) {
             return null;
         }
-        String flags = READONLY.contains(commandName)
-                ? "readonly" : "write";
-        return new Object[]{-2, flags, 1, 1, 1};
+        CommandMetadata meta = CommandMetadataRegistry.find(commandName);
+        if (meta != null) {
+            return new Object[]{
+                    meta.commandInfoArity(),
+                    meta.commandInfoFlag(),
+                    meta.commandInfoFirstKey(),
+                    meta.commandInfoLastKey(),
+                    meta.commandInfoKeyStep()
+            };
+        }
+        return new Object[]{-2, "write", 1, 1, 1};
     }
 }

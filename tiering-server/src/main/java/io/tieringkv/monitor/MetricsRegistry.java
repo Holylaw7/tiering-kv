@@ -7,6 +7,7 @@ public final class MetricsRegistry {
 
     private final LongAdder connections = new LongAdder();
     private final LongAdder activeRequests = new LongAdder();
+    private final LongAdder deferredRequests = new LongAdder();
     private final LongAdder completedCommands = new LongAdder();
     private final LongAdder latencyNanos = new LongAdder();
     private final LongAdder errors = new LongAdder();
@@ -27,6 +28,24 @@ public final class MetricsRegistry {
 
     public void requestStarted() {
         activeRequests.increment();
+    }
+
+    public void deferredAdded() {
+        deferredRequests.increment();
+    }
+
+    public void deferredRemoved() {
+        deferredRequests.decrement();
+    }
+
+    public void deferredRemoved(long count) {
+        if (count > 0L) {
+            deferredRequests.add(-count);
+        }
+    }
+
+    public long deferredRequests() {
+        return Math.max(0L, deferredRequests.sum());
     }
 
     public void requestCompleted(long latencyNanos) {

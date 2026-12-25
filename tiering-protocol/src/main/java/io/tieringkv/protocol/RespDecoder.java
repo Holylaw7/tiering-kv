@@ -31,11 +31,18 @@ public final class RespDecoder extends ByteToMessageDecoder {
     public static final String ENV_MAX_ARRAY_LENGTH = "TIERING_PROTOCOL_MAX_ARRAY_LENGTH";
     public static final String SYSPROP_MAX_DECODE_BATCH = "tieringkv.protocol.max-decode-batch";
     public static final String ENV_MAX_DECODE_BATCH = "TIERING_PROTOCOL_MAX_DECODE_BATCH";
+    public static final String SYSPROP_MAX_FRAME_ELEMENTS = "tieringkv.protocol.max-frame-elements";
+    public static final String ENV_MAX_FRAME_ELEMENTS = "TIERING_PROTOCOL_MAX_FRAME_ELEMENTS";
+    public static final String SYSPROP_MAX_FRAME_ALLOC_BYTES = "tieringkv.protocol.max-frame-alloc-bytes";
+    public static final String ENV_MAX_FRAME_ALLOC_BYTES = "TIERING_PROTOCOL_MAX_FRAME_ALLOC_BYTES";
 
     public static final int DEFAULT_MAX_QUERY_BUFFER_BYTES = 32 * 1024 * 1024;
     public static final int DEFAULT_MAX_BULK_LENGTH = 16 * 1024 * 1024;
     public static final int DEFAULT_MAX_ARRAY_LENGTH = 65_536;
     public static final int DEFAULT_MAX_DECODE_BATCH = 64;
+    public static final int DEFAULT_MAX_FRAME_ELEMENTS = 131_072;
+    public static final int DEFAULT_MAX_FRAME_ALLOC_BYTES = 32 * 1024 * 1024;
+    private static final long PER_ELEMENT_ALLOC_OVERHEAD_BYTES = 32L;
 
     /**
      * 当下游恢复 {@code autoRead=true} 时通过 pipeline 触发此用户事件，
@@ -50,16 +57,29 @@ public final class RespDecoder extends ByteToMessageDecoder {
     private static final long MIN_ANY_RESP_ELEMENT_WIRE_BYTES = 3L;
     static final int MAX_NESTING_DEPTH = 32;
 
-    /** RESP 入站安全上限配置（ADR-0404 B2-P0-1，JVM -D > ENV > 默认值）。 */
+    /** RESP 入站安全上限配置（ADR-0404 B2-P0-1 + v7.3.3 M2-P1-01 帧级元素/分配硬预算，JVM -D > ENV > 默认值）。 */
     public record ProtocolLimits(
             int maxQueryBufferBytes,
             int maxBulkLength,
             int maxArrayLength,
-            int maxDecodeBatch) {
+            int maxDecodeBatch,
+            int maxFrameElements,
+            int maxFrameAllocBytes) {
+
+        public ProtocolLimits(
+                int maxQueryBufferBytes,
+                int maxBulkLength,
+                int maxArrayLength,
+                int maxDecodeBatch) {
+            this(maxQueryBufferBytes, maxBulkLength, maxArrayLength, maxDecodeBatch,
+                    Math.max(maxArrayLength, DEFAULT_MAX_FRAME_ELEMENTS),
+                    Math.max(maxQueryBufferBytes, DEFAULT_MAX_FRAME_ALLOC_BYTES));
+        }
 
         public ProtocolLimits {
             if (maxQueryBufferBytes <= 0 || maxBulkLength <= 0
-                    || maxArrayLength <= 0 || maxDecodeBatch <= 0) {
+                    || maxArrayLength <= 0 || maxDecodeBatch <= 0
+                    || maxFrameElements <= 0 || maxFrameAllocBytes <= 0) {
                 throw new IllegalArgumentException("protocol limits must be positive");
             }
         }
@@ -69,7 +89,9 @@ public final class RespDecoder extends ByteToMessageDecoder {
                     DEFAULT_MAX_QUERY_BUFFER_BYTES,
                     DEFAULT_MAX_BULK_LENGTH,
                     DEFAULT_MAX_ARRAY_LENGTH,
-                    DEFAULT_MAX_DECODE_BATCH);
+                    DEFAULT_MAX_DECODE_BATCH,
+                    DEFAULT_MAX_FRAME_ELEMENTS,
+                    DEFAULT_MAX_FRAME_ALLOC_BYTES);
         }
 
         public static ProtocolLimits resolve() {
@@ -87,7 +109,11 @@ public final class RespDecoder extends ByteToMessageDecoder {
                     DEFAULT_MAX_ARRAY_LENGTH, 16, 16 * 1024 * 1024, propLookup, envLookup);
             int maxBatch = resolveInt(SYSPROP_MAX_DECODE_BATCH, ENV_MAX_DECODE_BATCH,
                     DEFAULT_MAX_DECODE_BATCH, 1, 4096, propLookup, envLookup);
-            return new ProtocolLimits(maxQuery, maxBulk, maxArray, maxBatch);
+            int maxFrameElems = resolveInt(SYSPROP_MAX_FRAME_ELEMENTS, ENV_MAX_FRAME_ELEMENTS,
+                    Math.max(maxArray, DEFAULT_MAX_FRAME_ELEMENTS), 16, 16 * 1024 * 1024, propLookup, envLookup);
+            int maxFrameAlloc = resolveInt(SYSPROP_MAX_FRAME_ALLOC_BYTES, ENV_MAX_FRAME_ALLOC_BYTES,
+                    Math.max(maxQuery, DEFAULT_MAX_FRAME_ALLOC_BYTES), 1024, Integer.MAX_VALUE, propLookup, envLookup);
+            return new ProtocolLimits(maxQuery, maxBulk, maxArray, maxBatch, maxFrameElems, maxFrameAlloc);
         }
 
         private static int resolveInt(String propKey,
@@ -117,8 +143,24 @@ public final class RespDecoder extends ByteToMessageDecoder {
 
     private final boolean emitFastCommands;
     private final ProtocolLimits limits;
+    private final boolean strictRequestMode;
     private long currentFrameDeclaredBytes;
+    private long currentFrameElements;
+    private long currentFrameAllocBytes;
+    private long currentFrameConsumedWireBytes;
+    private boolean currentFrameStartedWithArray;
+    private final java.util.ArrayDeque<ArrayFrame> frameStack = new java.util.ArrayDeque<>();
     private boolean protocolFailed;
+
+    private static final class ArrayFrame {
+        final int expectedCount;
+        final List<RespValue> items;
+
+        ArrayFrame(int expectedCount) {
+            this.expectedCount = expectedCount;
+            this.items = new ArrayList<>(Math.min(expectedCount, 64));
+        }
+    }
 
     /** 默认无参构造：始终输出标准 {@link RespValue}（100% 兼容存量单测与旧版网关管道）。 */
     public RespDecoder() {
@@ -134,8 +176,22 @@ public final class RespDecoder extends ByteToMessageDecoder {
     }
 
     public RespDecoder(boolean emitFastCommands, ProtocolLimits limits) {
+        this(emitFastCommands, limits, false);
+    }
+
+    private RespDecoder(boolean emitFastCommands, ProtocolLimits limits, boolean strictRequestMode) {
         this.emitFastCommands = emitFastCommands;
         this.limits = limits == null ? ProtocolLimits.resolve() : limits;
+        this.strictRequestMode = strictRequestMode;
+    }
+
+    /** 服务端请求专用构造：遵循 Redis RESP2 请求约定，非数组/空数组/非 Bulk 元素在首个字节即 Fail-Fast。 */
+    public static RespDecoder forServerRequests(boolean emitFastCommands) {
+        return new RespDecoder(emitFastCommands, ProtocolLimits.resolve(), true);
+    }
+
+    public static RespDecoder forServerRequests(boolean emitFastCommands, ProtocolLimits limits) {
+        return new RespDecoder(emitFastCommands, limits, true);
     }
 
     public boolean isEmitFastCommands() {
@@ -212,7 +268,7 @@ public final class RespDecoder extends ByteToMessageDecoder {
             return;
         }
         try {
-            if (in.readableBytes() > limits.maxQueryBufferBytes()) {
+            if (currentFrameConsumedWireBytes + in.readableBytes() > limits.maxQueryBufferBytes()) {
                 throw new RespProtocolException("max query buffer length exceeded");
             }
             if (ctx != null && !ctx.channel().config().isAutoRead()) {
@@ -223,29 +279,51 @@ public final class RespDecoder extends ByteToMessageDecoder {
                 if (ctx != null && out.size() >= maxBatch) {
                     return;
                 }
-                int start = in.readerIndex();
-                currentFrameDeclaredBytes = 0L;
-                try {
+                if (frameStack.isEmpty()) {
+                    int start = in.readerIndex();
+                    resetFrameCounters();
                     if (emitFastCommands && in.getByte(start) == (byte) '*') {
-                        FastRespCommand fast = tryParseFastCommand(in);
-                        if (fast != null) {
-                            out.add(fast);
-                            continue;
+                        try {
+                            FastRespCommand fast = tryParseFastCommand(in);
+                            if (fast != null) {
+                                out.add(fast);
+                                continue;
+                            }
+                            in.readerIndex(start);
+                            resetFrameCounters();
+                        } catch (IncompleteInputException e) {
+                            in.readerIndex(start);
+                            resetFrameCounters();
+                            return;
                         }
-                        in.readerIndex(start);
-                        currentFrameDeclaredBytes = 0L;
                     }
-                    out.add(parseValue(in, 0));
-                } catch (IncompleteInputException e) {
-                    in.readerIndex(start);
+                }
+                RespValue completed = parseIncremental(in);
+                if (completed == null) {
                     return;
                 }
+                if (emitFastCommands && currentFrameStartedWithArray && completed instanceof RespArray array) {
+                    out.add(maybePromoteFastMset(array));
+                } else {
+                    out.add(completed);
+                }
+                resetFrameCounters();
             }
         } catch (RespProtocolException e) {
             protocolFailed = true;
+            frameStack.clear();
+            resetFrameCounters();
             in.skipBytes(in.readableBytes());
             throw e;
         }
+    }
+
+    private void resetFrameCounters() {
+        currentFrameDeclaredBytes = 0L;
+        currentFrameElements = 0L;
+        currentFrameAllocBytes = 0L;
+        currentFrameConsumedWireBytes = 0L;
+        currentFrameStartedWithArray = false;
     }
 
     private void trackFrameBytes(long bytes) {
@@ -255,6 +333,171 @@ public final class RespDecoder extends ByteToMessageDecoder {
                 throw new RespProtocolException("max query buffer length exceeded");
             }
         }
+    }
+
+    private void trackFrameElements(long count) {
+        if (count > 0L) {
+            currentFrameElements += count;
+            if (currentFrameElements > limits.maxFrameElements()) {
+                throw new RespProtocolException("max frame element count exceeded");
+            }
+        }
+    }
+
+    private void trackFrameAllocBytes(long bytes) {
+        if (bytes > 0L) {
+            currentFrameAllocBytes += bytes;
+            if (currentFrameAllocBytes > limits.maxFrameAllocBytes()) {
+                throw new RespProtocolException("max frame allocation budget exceeded");
+            }
+        }
+    }
+
+    /**
+     * 增量可恢复 RESP2 帧解析器（v7.3.3 M2-P1-01）：
+     * 每次消费完单个原子元素或数组头即推进 {@code readerIndex} 并累计线长/元素数/估算分配字节；
+     * 遇到 TCP 半包仅回退至当前未完结子元素起点，保留已解析数组栈，消除 O(N²) 重解析放大与嵌套数组爆炸。
+     */
+    private RespValue parseIncremental(ByteBuf in) {
+        while (in.isReadable()) {
+            int elemStart = in.readerIndex();
+            try {
+                boolean isRoot = frameStack.isEmpty();
+                int depth = frameStack.size();
+                if (depth >= MAX_NESTING_DEPTH) {
+                    throw new RespProtocolException("max nesting depth exceeded");
+                }
+                byte type = in.readByte();
+                if (strictRequestMode) {
+                    if (isRoot) {
+                        if (type == '+' || type == '-') {
+                            throw new RespProtocolException("expected array");
+                        }
+                    } else if (type != '$') {
+                        throw new RespProtocolException(strictBulkErrorMessage());
+                    }
+                }
+                RespValue leaf;
+                switch (type) {
+                    case '+': {
+                        String line = readLine(in);
+                        if (isRoot) {
+                            trackFrameElements(1L);
+                        }
+                        trackFrameAllocBytes(PER_ELEMENT_ALLOC_OVERHEAD_BYTES + (long) line.length() * 2L);
+                        leaf = new RespSimpleString(line);
+                        break;
+                    }
+                    case '-': {
+                        String line = readLine(in);
+                        if (isRoot) {
+                            trackFrameElements(1L);
+                        }
+                        trackFrameAllocBytes(PER_ELEMENT_ALLOC_OVERHEAD_BYTES + (long) line.length() * 2L);
+                        leaf = new RespError(line);
+                        break;
+                    }
+                    case ':': {
+                        long num = readAsciiLong(in, "invalid integer");
+                        if (strictRequestMode && isRoot) {
+                            throw new RespProtocolException("expected array");
+                        }
+                        if (isRoot) {
+                            trackFrameElements(1L);
+                        }
+                        trackFrameAllocBytes(PER_ELEMENT_ALLOC_OVERHEAD_BYTES);
+                        leaf = new RespInteger(num);
+                        break;
+                    }
+                    case '$': {
+                        if (isRoot) {
+                            trackFrameElements(1L);
+                        }
+                        leaf = parseBulkString(in);
+                        break;
+                    }
+                    case '*': {
+                        if (depth + 1 >= MAX_NESTING_DEPTH) {
+                            throw new RespProtocolException("max nesting depth exceeded");
+                        }
+                        long length = readAsciiLong(in, "invalid multibulk length");
+                        if (length == -1L) {
+                            if (strictRequestMode) {
+                                throw new RespProtocolException("expected array");
+                            }
+                            if (isRoot) {
+                                trackFrameElements(1L);
+                            }
+                            trackFrameAllocBytes(PER_ELEMENT_ALLOC_OVERHEAD_BYTES);
+                            leaf = RespNull.ARRAY;
+                            break;
+                        }
+                        if (length < -1L || length > limits.maxArrayLength()) {
+                            throw new RespProtocolException("invalid multibulk length");
+                        }
+                        if (strictRequestMode && length == 0L) {
+                            throw new RespProtocolException("empty command");
+                        }
+                        if (length * MIN_ANY_RESP_ELEMENT_WIRE_BYTES > limits.maxQueryBufferBytes()) {
+                            throw new RespProtocolException("max query buffer length exceeded");
+                        }
+                        // 在分配 ArrayList 前即计入声明元素数与最小槽位内存，毫秒级阻断 160 × *65536 嵌套放大
+                        trackFrameElements(isRoot ? length + 1L : length);
+                        trackFrameAllocBytes(PER_ELEMENT_ALLOC_OVERHEAD_BYTES + length * 8L);
+                        consumeWireBytes(in.readerIndex() - elemStart, in.readableBytes());
+                        if (isRoot) {
+                            currentFrameStartedWithArray = true;
+                        }
+                        if (length == 0L) {
+                            RespValue completed = attachCompletedValue(new RespArray(List.of()));
+                            if (completed != null) {
+                                return completed;
+                            }
+                            continue;
+                        }
+                        frameStack.push(new ArrayFrame((int) length));
+                        continue;
+                    }
+                    default: {
+                        in.readerIndex(elemStart);
+                        leaf = parseInline(in);
+                        break;
+                    }
+                }
+                consumeWireBytes(in.readerIndex() - elemStart, in.readableBytes());
+                RespValue completed = attachCompletedValue(leaf);
+                if (completed != null) {
+                    return completed;
+                }
+            } catch (IncompleteInputException e) {
+                in.readerIndex(elemStart);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private void consumeWireBytes(int consumed, int remainingReadable) {
+        if (consumed > 0) {
+            currentFrameConsumedWireBytes += consumed;
+        }
+        if (currentFrameConsumedWireBytes + remainingReadable > limits.maxQueryBufferBytes()) {
+            throw new RespProtocolException("max query buffer length exceeded");
+        }
+    }
+
+    private RespValue attachCompletedValue(RespValue value) {
+        RespValue current = value;
+        while (!frameStack.isEmpty()) {
+            ArrayFrame top = frameStack.peek();
+            top.items.add(current);
+            if (top.items.size() < top.expectedCount) {
+                return null;
+            }
+            frameStack.pop();
+            current = new RespArray(top.items);
+        }
+        return current;
     }
 
     /**
@@ -324,15 +567,21 @@ public final class RespDecoder extends ByteToMessageDecoder {
         if (argc >= 3L && (argc & 1L) == 1L && eqAscii4(in, cmdStart, 'm', 's', 'e', 't')) {
             int argCount = (int) (argc - 1L);
             if (in.readableBytes() < argCount * MIN_ANY_RESP_ELEMENT_WIRE_BYTES) {
-                throw IncompleteInputException.INSTANCE;
+                // 大 MSET 半包无损回落增量解析器，避免反复重解析
+                return null;
             }
+            trackFrameElements(argc);
             byte[][] kvPairs = new byte[argCount][];
             for (int i = 0; i < argCount; i++) {
-                byte[] arg = readFastBulkBytes(in);
-                if (arg == null) {
+                try {
+                    byte[] arg = readFastBulkBytes(in);
+                    if (arg == null) {
+                        return null;
+                    }
+                    kvPairs[i] = arg;
+                } catch (IncompleteInputException e) {
                     return null;
                 }
-                kvPairs[i] = arg;
             }
             return FastRespCommand.mset(kvPairs);
         }
@@ -364,6 +613,36 @@ public final class RespDecoder extends ByteToMessageDecoder {
         return data;
     }
 
+    private static Object maybePromoteFastMset(RespArray array) {
+        List<RespValue> values = array.values();
+        int argc = values.size();
+        if (argc < 3 || argc > MAX_FAST_MSET_ARGC || (argc & 1) == 0) {
+            return array;
+        }
+        if (!(values.get(0) instanceof RespBulkString cmdBulk)) {
+            return array;
+        }
+        byte[] cmd = cmdBulk.bytes();
+        if (cmd.length != 4 || !eqAscii4(cmd, 'm', 's', 'e', 't')) {
+            return array;
+        }
+        byte[][] kvPairs = new byte[argc - 1][];
+        for (int i = 1; i < argc; i++) {
+            if (!(values.get(i) instanceof RespBulkString arg)) {
+                return array;
+            }
+            kvPairs[i - 1] = arg.bytes();
+        }
+        return FastRespCommand.mset(kvPairs);
+    }
+
+    private static boolean eqAscii4(byte[] bytes, char c0, char c1, char c2, char c3) {
+        return lowerAscii(bytes[0]) == c0
+                && lowerAscii(bytes[1]) == c1
+                && lowerAscii(bytes[2]) == c2
+                && lowerAscii(bytes[3]) == c3;
+    }
+
     private static boolean eqAscii3(ByteBuf in, int off, char c0, char c1, char c2) {
         return lowerAscii(in.getByte(off)) == c0
                 && lowerAscii(in.getByte(off + 1)) == c1
@@ -382,71 +661,43 @@ public final class RespDecoder extends ByteToMessageDecoder {
         return (c >= 'A' && c <= 'Z') ? (c + 32) : c;
     }
 
-    private RespValue parseValue(ByteBuf in, int depth) throws IncompleteInputException {
-        if (depth >= MAX_NESTING_DEPTH) {
-            throw new RespProtocolException("max nesting depth exceeded");
-        }
-        if (!in.isReadable()) {
-            throw IncompleteInputException.INSTANCE;
-        }
-        int start = in.readerIndex();
-        byte type = in.readByte();
-        switch (type) {
-            case '+':
-                return new RespSimpleString(readLine(in));
-            case '-':
-                return new RespError(readLine(in));
-            case ':':
-                return new RespInteger(readAsciiLong(in, "invalid integer"));
-            case '$':
-                return parseBulkString(in);
-            case '*':
-                return parseArray(in, depth);
-            default:
-                // 非 RESP 类型前缀按 inline 命令处理（如 PING\r\n）
-                in.readerIndex(start);
-                return parseInline(in);
-        }
+    private String strictBulkErrorMessage() {
+        ArrayFrame top = frameStack.peek();
+        return (top == null || top.items.isEmpty())
+                ? "command name must be a bulk string"
+                : "command arguments must be bulk strings";
     }
 
     private RespValue parseBulkString(ByteBuf in) throws IncompleteInputException {
         long length = readAsciiLong(in, "invalid bulk length");
         if (length == -1) {
+            if (strictRequestMode) {
+                throw new RespProtocolException(frameStack.isEmpty() ? "expected array" : strictBulkErrorMessage());
+            }
+            trackFrameAllocBytes(PER_ELEMENT_ALLOC_OVERHEAD_BYTES);
             return RespNull.BULK_STRING;
         }
         if (length < -1 || length > limits.maxBulkLength()) {
             throw new RespProtocolException("invalid bulk length");
         }
-        trackFrameBytes(length + 2L);
+        if (strictRequestMode && frameStack.isEmpty()) {
+            throw new RespProtocolException("expected array");
+        }
+        if (currentFrameDeclaredBytes + length + 2L > limits.maxQueryBufferBytes()) {
+            throw new RespProtocolException("max query buffer length exceeded");
+        }
+        if (currentFrameAllocBytes + PER_ELEMENT_ALLOC_OVERHEAD_BYTES + length > limits.maxFrameAllocBytes()) {
+            throw new RespProtocolException("max frame allocation budget exceeded");
+        }
         if (in.readableBytes() < length + 2) {
             throw IncompleteInputException.INSTANCE;
         }
+        trackFrameBytes(length + 2L);
+        trackFrameAllocBytes(PER_ELEMENT_ALLOC_OVERHEAD_BYTES + length);
         byte[] data = new byte[(int) length];
         in.readBytes(data);
         expectCrLf(in);
         return new RespBulkString(data);
-    }
-
-    private RespValue parseArray(ByteBuf in, int depth) throws IncompleteInputException {
-        if (depth + 1 >= MAX_NESTING_DEPTH) {
-            throw new RespProtocolException("max nesting depth exceeded");
-        }
-        long length = readAsciiLong(in, "invalid multibulk length");
-        if (length == -1) {
-            return RespNull.ARRAY;
-        }
-        if (length < -1 || length > limits.maxArrayLength()) {
-            throw new RespProtocolException("invalid multibulk length");
-        }
-        if (length * MIN_ANY_RESP_ELEMENT_WIRE_BYTES > limits.maxQueryBufferBytes()) {
-            throw new RespProtocolException("max query buffer length exceeded");
-        }
-        int capacity = (int) Math.min(length, 64);
-        List<RespValue> values = new ArrayList<>(capacity);
-        for (int i = 0; i < length; i++) {
-            values.add(parseValue(in, depth + 1));
-        }
-        return new RespArray(values);
     }
 
     private RespValue parseInline(ByteBuf in) throws IncompleteInputException {
@@ -455,9 +706,12 @@ public final class RespDecoder extends ByteToMessageDecoder {
             throw new RespProtocolException("empty request");
         }
         String[] tokens = line.trim().split("\\s+");
+        trackFrameElements(tokens.length + 1L);
         List<RespValue> values = new ArrayList<>(tokens.length);
         for (String token : tokens) {
-            values.add(new RespBulkString(token.getBytes(StandardCharsets.UTF_8)));
+            byte[] bytes = token.getBytes(StandardCharsets.UTF_8);
+            trackFrameAllocBytes(PER_ELEMENT_ALLOC_OVERHEAD_BYTES + bytes.length);
+            values.add(new RespBulkString(bytes));
         }
         return new RespArray(values);
     }

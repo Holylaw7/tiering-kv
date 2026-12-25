@@ -201,34 +201,49 @@ jobs:
         run: mkdir -p ~/.m2 && cp .github/maven-ci-settings.xml ~/.m2/settings.xml
       - name: Block device setup
         run: |
-          sudo scripts/block-device-chaos.sh setup
+          # 容器非 root 用户为 UID 10001，将挂载点所有权授予 10001:${runner_gid}（0770，无 0777）
+          RUNNER_GID="$(id -g)"
+          SETUP_OUT=$(sudo TIERINGKV_BLOCK_MOUNT_OWNER="10001:${RUNNER_GID}" scripts/block-device-chaos.sh setup)
+          echo "$SETUP_OUT"
+          echo "$SETUP_OUT" | grep -E '^TIERINGKV_BLOCK_(WORKDIR|MOUNT|DEVICE_READY)=' >> "$GITHUB_ENV"
       - name: Gated block device smoke + exercise (baseline, disk-full)
         run: |
-          TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_DEVICE_READY=true \
-            mvn -q -Dtest=RealBlockDeviceChaosTest,RealBlockDeviceExerciseTest \
+          sudo -E env "PATH=$PATH" "HOME=$HOME" \
+            TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_DEVICE_READY=true \
+            TIERINGKV_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
+            mvn -q -Djacoco.skip=true -Dtest=RealBlockDeviceChaosTest,RealBlockDeviceExerciseTest \
             -DfailIfNoTests=false test
       - name: Readonly block device exercise
         run: |
-          sudo scripts/block-device-chaos.sh readonly
-          TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_READONLY=true \
-            mvn -q -Dtest=RealBlockDeviceExerciseTest#readonlyAppendFailsWithoutLoss \
+          sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readonly
+          sudo -E env "PATH=$PATH" "HOME=$HOME" \
+            TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_READONLY=true \
+            TIERINGKV_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
+            mvn -q -Djacoco.skip=true -Dtest=RealBlockDeviceExerciseTest#readonlyAppendFailsWithoutLoss \
             -DfailIfNoTests=false test
-          sudo mount -o remount,rw /mnt/tiering-kv-block
+          sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readwrite
+          # 归还 sudo mvn 生成的 target 目录属主，并清理可能残留的 root jacoco exec
+          sudo rm -f /tmp/tiering-kv-jacoco.exec
+          for d in target */target; do
+            if [ -e "$d" ]; then
+              sudo chown -R "$(id -u):$(id -g)" "$d"
+            fi
+          done
       - name: Container stack up (bind block device)
         run: |
           docker compose -f deploy/docker-compose.transaction.yml build
-          TIERINGKV_BLOCK_MOUNT=/mnt/tiering-kv-block \
+          TIERINGKV_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
             docker compose -f deploy/docker-compose.transaction.yml up -d --wait
       - name: Container smoke precheck
         run: timeout 45 scripts/container-smoke.sh
       - name: Container disk-full injection
         run: |
-          sudo scripts/block-device-chaos.sh disk-full
+          sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh disk-full
           # 容器内以 root 视角补一轮填充，确保 /data 真正 0 可用（主进程仍以非 root 运行）
           docker exec -u 0 txn-meta sh -c \
             'dd if=/dev/zero of=/data/fill.bin bs=1K 2>/dev/null || true' \
             || true
-          sudo df -h /mnt/tiering-kv-block
+          sudo df -h "$TIERINGKV_BLOCK_MOUNT"
           docker exec txn-meta df -h /data || true
           # disk-full 语义：已有块内小追加（元数据 ~300B）可合法成功，
           # 关键不变量是“新块分配必须失败”；严格断言 probe 失败。
@@ -241,7 +256,7 @@ jobs:
           echo "CONTAINER_DISK_FULL_NEW_ALLOCATION_BLOCKED=true"
           docker exec -u 0 txn-meta sh -c \
             'rm -f /data/probe.bin /data/fill.bin' 2>/dev/null || true
-          sudo rm -f /mnt/tiering-kv-block/fill.bin
+          sudo rm -f "$TIERINGKV_BLOCK_MOUNT/fill.bin"
       - name: Container recovery after disk-full
         run: |
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=recovered \
@@ -253,7 +268,7 @@ jobs:
           # 容器占用挂载点时 remount 报 busy；先 stop 再 remount ro，
           # 再 start（只读挂载上 txn-meta 不可用，单键 SET 与跨 Region 2PC MSET 均必须失败）。
           docker compose -f deploy/docker-compose.transaction.yml stop metadata
-          sudo scripts/block-device-chaos.sh readonly
+          sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readonly
           docker compose -f deploy/docker-compose.transaction.yml start metadata \
             || true
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=failure \
@@ -263,7 +278,7 @@ jobs:
         run: |
           docker compose -f deploy/docker-compose.transaction.yml stop metadata \
             || true
-          sudo mount -o remount,rw /mnt/tiering-kv-block
+          sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readwrite
           docker compose -f deploy/docker-compose.transaction.yml start metadata
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=recovered \
             mvn -q -Dtest=RealContainerDiskChaosTest#setGetSucceedsAfterRecovery \
@@ -273,22 +288,28 @@ jobs:
         run: |
           # 切换块设备挂载至 participant-a:/data（txn-meta 保持健康 rw），验证单 Region 1PC 落盘 EROFS 严格 Fail-Closed
           docker compose -f deploy/docker-compose.transaction.yml down -v
-          sudo find /mnt/tiering-kv-block -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec rm -rf {} +
-          sudo chmod 0777 /mnt/tiering-kv-block
-          TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT=/mnt/tiering-kv-block \
+          sudo find "$TIERINGKV_BLOCK_MOUNT" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec rm -rf {} +
+          RUNNER_GID="$(id -g)"
+          sudo chown "10001:${RUNNER_GID}" "$TIERINGKV_BLOCK_MOUNT"
+          sudo chmod 0770 "$TIERINGKV_BLOCK_MOUNT"
+          env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
             docker compose -f deploy/docker-compose.transaction.yml up -d --wait
           timeout 45 scripts/container-smoke.sh
-          docker compose -f deploy/docker-compose.transaction.yml stop participant-a
-          sudo scripts/block-device-chaos.sh readonly
-          docker compose -f deploy/docker-compose.transaction.yml start participant-a \
+          env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
+            docker compose -f deploy/docker-compose.transaction.yml stop participant-a
+          sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readonly
+          env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
+            docker compose -f deploy/docker-compose.transaction.yml start participant-a \
             || true
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=failure \
             mvn -q -Dtest='RealContainerDiskChaosTest#singleRegion1pcSetMustFailUnderParticipantDiskFault+crossRegionMsetMustFailUnderParticipantDiskFault' \
             -DfailIfNoTests=false test
-          docker compose -f deploy/docker-compose.transaction.yml stop participant-a \
+          env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
+            docker compose -f deploy/docker-compose.transaction.yml stop participant-a \
             || true
-          sudo mount -o remount,rw /mnt/tiering-kv-block
-          docker compose -f deploy/docker-compose.transaction.yml start participant-a
+          sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readwrite
+          env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
+            docker compose -f deploy/docker-compose.transaction.yml start participant-a
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=recovered \
             mvn -q -Dtest=RealContainerDiskChaosTest#setGetSucceedsAfterRecovery \
             -DfailIfNoTests=false test
@@ -297,7 +318,9 @@ jobs:
         if: always()
         run: |
           docker compose -f deploy/docker-compose.transaction.yml down -v || true
-          sudo scripts/block-device-chaos.sh cleanup
+          if [ -n "${TIERINGKV_BLOCK_WORKDIR:-}" ]; then
+            sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh cleanup
+          fi
 
   jepsen-e2e:
     runs-on: ubuntu-latest

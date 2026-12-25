@@ -1,5 +1,7 @@
 package io.tieringkv.security;
 
+import io.tieringkv.command.CommandMetadata;
+import io.tieringkv.command.CommandMetadataRegistry;
 import io.tieringkv.util.GlobMatcher;
 
 import java.nio.charset.StandardCharsets;
@@ -34,59 +36,6 @@ public final class AclPolicy {
     private static final Set<String> PUBLIC_PRE_AUTH = Set.of(
             "auth", "hello", "quit", "reset");
 
-    private static final Set<String> PUBSUB_COMMANDS = Set.of(
-            "publish", "subscribe", "unsubscribe", "psubscribe", "punsubscribe");
-
-    private static final Set<String> ADMIN_COMMANDS = Set.of(
-            "acl", "config", "client", "command", "info", "slowlog",
-            "bgsave", "lastsave", "snapshot.verify", "pitr.window", "pitr.plan",
-            "cluster.tso", "cluster.pitr.flush",
-            "flushdb", "flushall", "shutdown",
-            "script", "eval", "evalsha", "vector.checkpoint");
-
-    private static final Set<String> DANGEROUS_COMMANDS = Set.of(
-            "acl", "config", "client", "flushdb", "flushall",
-            "shutdown", "script", "eval", "evalsha", "keys");
-
-    private static final Set<String> CONNECTION_COMMANDS = Set.of(
-            "auth", "hello", "ping", "echo", "quit", "reset", "client", "select");
-
-    private static final Set<String> TRANSACTION_COMMANDS = Set.of(
-            "multi", "exec", "discard", "watch", "unwatch");
-
-    private static final Set<String> KEYLESS_COMMANDS = Set.of(
-            "ping", "echo", "auth", "hello", "quit", "reset", "select",
-            "info", "dbsize", "flushdb", "flushall", "scan", "keys",
-            "config", "client", "command", "acl", "slowlog",
-            "bgsave", "lastsave", "snapshot.verify", "pitr.window", "pitr.plan",
-            "cluster.tso", "cluster.pitr.flush", "script",
-            "eval", "evalsha", "multi", "exec", "discard", "unwatch",
-            "publish", "subscribe", "unsubscribe", "psubscribe", "punsubscribe",
-            "ts.mrange", "vector.list", "vector.checkpoint");
-
-    private static final Set<String> MULTI_KEY_ALL = Set.of(
-            "del", "unlink", "exists", "mget", "watch",
-            "sinter", "sunion", "sdiff",
-            "sinterstore", "sunionstore", "sdiffstore");
-
-    private static final Set<String> PAIR_KEY_COMMANDS = Set.of(
-            "mset", "msetnx");
-
-    private static final Set<String> READONLY_COMMANDS = Set.of(
-            "ping", "echo", "select", "get", "exists", "strlen", "getrange", "ttl", "pttl",
-            "mget", "dbsize", "scan", "type", "keys", "info", "command", "hello", "auth",
-            "hget", "hexists", "hlen", "hkeys", "hvals", "hgetall", "hmget", "hscan",
-            "llen", "lrange", "lindex",
-            "scard", "smembers", "sismember", "sscan", "srandmember", "sinter", "sunion", "sdiff",
-            "zscore", "zrange", "zrevrange", "zcard", "zrangebyscore", "zcount",
-            "zrank", "zrevrank", "zrangebylex", "zlexcount", "zscan",
-            "xlen", "xrange", "xread", "xpending",
-            "getbit", "bitcount", "bitpos",
-            "geopos", "geodist", "geohash", "geosearch", "georadius", "georadiusbymember",
-            "object", "json.get", "json.type", "json.arrlen", "json.objkeys", "json.objlen",
-            "json.strlen", "ts.get", "ts.len", "ts.range", "ts.mrange", "ts.reduce",
-            "vector.search", "vector.len", "vector.list", "vector.get");
-
     private final ConcurrentHashMap<String, UserRule> users = new ConcurrentHashMap<>();
     private final Object mutationLock = new Object();
 
@@ -99,11 +48,14 @@ public final class AclPolicy {
         return def == null || !def.enabled() || !def.nopass();
     }
 
-    /** 配置兼容 requirepass：非空时取消 default 的 nopass 并启用强口令校验。 */
+    /** 配置兼容 requirepass（D7-1 / M2-P2-06）：空串关闭鉴权，纯空白串拒绝并保持原口令，非空强口令启用校验。 */
     public void configureRequirePass(String password) {
+        if (password != null && !password.isEmpty() && password.isBlank()) {
+            throw new IllegalArgumentException("Invalid requirepass: whitespace-only password is not allowed");
+        }
         synchronized (mutationLock) {
             UserRule current = users.getOrDefault(DEFAULT_USER, UserRule.defaultPasswordless());
-            if (password == null || password.isBlank()) {
+            if (password == null || password.isEmpty()) {
                 users.put(DEFAULT_USER, current.withNopass(true, Set.of()));
             } else {
                 users.put(DEFAULT_USER, current.withNopass(false, Set.of(sha256Hex(password))));
@@ -195,7 +147,7 @@ public final class AclPolicy {
         if (!PUBLIC_PRE_AUTH.contains(lowerCmd) && !user.allowsCommand(lowerCmd)) {
             return "NOPERM this user has no permissions to run the '" + lowerCmd + "' command";
         }
-        if (!user.allKeys() && !KEYLESS_COMMANDS.contains(lowerCmd) && key != null && !user.allowsKey(key)) {
+        if (!user.allKeys() && !isKeylessForEntryAcl(lowerCmd) && key != null && !user.allowsKey(key)) {
             return "NOPERM this user has no permissions to access one of the keys used as arguments";
         }
         return null;
@@ -227,7 +179,7 @@ public final class AclPolicy {
         if (!PUBLIC_PRE_AUTH.contains(lowerCmd) && !user.allowsCommand(lowerCmd)) {
             return "NOPERM this user has no permissions to run the '" + lowerCmd + "' command";
         }
-        if (!user.allKeys() && !KEYLESS_COMMANDS.contains(lowerCmd) && kvPairs != null) {
+        if (!user.allKeys() && !isKeylessForEntryAcl(lowerCmd) && kvPairs != null) {
             for (int i = 0; i < kvPairs.length; i += 2) {
                 if (!user.allowsKey(kvPairs[i])) {
                     return "NOPERM this user has no permissions to access one of the keys used as arguments";
@@ -247,7 +199,7 @@ public final class AclPolicy {
         if (!PUBLIC_PRE_AUTH.contains(cmd) && !user.allowsCommand(cmd)) {
             return "NOPERM this user has no permissions to run the '" + cmd + "' command";
         }
-        if (!user.allKeys() && !KEYLESS_COMMANDS.contains(cmd)) {
+        if (!user.allKeys() && !isKeylessForEntryAcl(cmd)) {
             for (byte[] key : extractKeys(cmd, args)) {
                 if (!user.allowsKey(key)) {
                     return "NOPERM this user has no permissions to access one of the keys used as arguments";
@@ -438,95 +390,24 @@ public final class AclPolicy {
         throw new IllegalArgumentException("ERR Syntax error in ACL SETUSER modifier '" + rule + "'");
     }
 
+    private static boolean isKeylessForEntryAcl(String cmd) {
+        CommandMetadata meta = CommandMetadataRegistry.find(cmd);
+        return meta != null && meta.isKeylessForEntryAcl();
+    }
+
     static boolean matchesCategory(String cmd, String category) {
-        return switch (category) {
-            case "all" -> true;
-            case "read" -> READONLY_COMMANDS.contains(cmd);
-            case "write" -> !READONLY_COMMANDS.contains(cmd)
-                    && !ADMIN_COMMANDS.contains(cmd)
-                    && !TRANSACTION_COMMANDS.contains(cmd)
-                    && !CONNECTION_COMMANDS.contains(cmd)
-                    && !PUBSUB_COMMANDS.contains(cmd);
-            case "admin" -> ADMIN_COMMANDS.contains(cmd);
-            case "dangerous" -> DANGEROUS_COMMANDS.contains(cmd);
-            case "connection" -> CONNECTION_COMMANDS.contains(cmd);
-            case "transaction" -> TRANSACTION_COMMANDS.contains(cmd);
-            case "pubsub" -> PUBSUB_COMMANDS.contains(cmd);
-            case "scripting" -> Set.of("script", "eval", "evalsha").contains(cmd);
-            case "json" -> cmd.startsWith("json.");
-            case "timeseries" -> cmd.startsWith("ts.");
-            case "vector" -> cmd.startsWith("vector.");
-            case "hash" -> cmd.startsWith("h") && !"hello".equals(cmd);
-            case "list" -> Set.of("lpush", "rpush", "lpop", "rpop", "llen", "lrange",
-                    "lindex", "lset", "lrem", "ltrim", "linsert", "lmove", "rpoplpush", "blpop", "brpop").contains(cmd);
-            case "set" -> Set.of("sadd", "srem", "sismember", "scard", "smembers", "spop",
-                    "srandmember", "sscan", "sinter", "sunion", "sdiff",
-                    "sinterstore", "sunionstore", "sdiffstore").contains(cmd);
-            case "zset" -> cmd.startsWith("z");
-            case "stream" -> cmd.startsWith("x");
-            case "bit" -> Set.of("setbit", "getbit", "bitcount", "bitpos", "bitop").contains(cmd);
-            case "geo" -> cmd.startsWith("geo");
-            case "server" -> ADMIN_COMMANDS.contains(cmd) || Set.of("dbsize", "save").contains(cmd);
-            case "generic" -> Set.of("del", "unlink", "rename", "exists", "expire", "pexpire",
-                    "expireat", "pexpireat", "persist", "ttl", "pttl", "type", "scan", "keys", "object").contains(cmd);
-            case "string" -> Set.of("set", "get", "incr", "decr", "incrby", "decrby", "incrbyfloat", "append",
-                    "strlen", "getset", "setnx", "setex", "psetex", "getdel", "getrange", "setrange",
-                    "mget", "mset", "msetnx").contains(cmd);
-            default -> false;
-        };
+        if ("all".equals(category)) {
+            return true;
+        }
+        CommandMetadata meta = CommandMetadataRegistry.find(cmd);
+        if (meta != null) {
+            return meta.hasAclCategory(category);
+        }
+        return false;
     }
 
     private static List<byte[]> extractKeys(String cmd, List<byte[]> args) {
-        if (args == null || args.isEmpty()) {
-            return List.of();
-        }
-        if (MULTI_KEY_ALL.contains(cmd)) {
-            return args;
-        }
-        if (PAIR_KEY_COMMANDS.contains(cmd)) {
-            List<byte[]> keys = new ArrayList<>((args.size() + 1) / 2);
-            for (int i = 0; i < args.size(); i += 2) {
-                keys.add(args.get(i));
-            }
-            return keys;
-        }
-        if ("blpop".equals(cmd) || "brpop".equals(cmd)) {
-            return args.size() <= 1 ? List.of() : args.subList(0, args.size() - 1);
-        }
-        if ("rename".equals(cmd) || "lmove".equals(cmd) || "rpoplpush".equals(cmd)) {
-            return args.size() >= 2 ? List.of(args.get(0), args.get(1)) : List.of(args.get(0));
-        }
-        if ("bitop".equals(cmd)) {
-            return args.size() <= 1 ? List.of() : args.subList(1, args.size());
-        }
-        if ("geosearch".equals(cmd)) {
-            return List.of(args.get(0));
-        }
-        if ("xread".equals(cmd) || "xreadgroup".equals(cmd)) {
-            return extractStreamReadKeys(args);
-        }
-        if ("eval".equals(cmd) || "evalsha".equals(cmd)) {
-            return List.of();
-        }
-        return List.of(args.get(0));
-    }
-
-    private static List<byte[]> extractStreamReadKeys(List<byte[]> args) {
-        int streamsIdx = -1;
-        for (int i = 0; i < args.size(); i++) {
-            if ("streams".equalsIgnoreCase(new String(args.get(i), StandardCharsets.US_ASCII))) {
-                streamsIdx = i;
-                break;
-            }
-        }
-        if (streamsIdx < 0 || streamsIdx + 1 >= args.size()) {
-            return List.of();
-        }
-        int remaining = args.size() - streamsIdx - 1;
-        if (remaining >= 2 && (remaining & 1) == 0) {
-            return args.subList(streamsIdx + 1, streamsIdx + 1 + (remaining / 2));
-        }
-        return args.subList(streamsIdx + 1, args.size());
+        return CommandMetadataRegistry.extractKeys(cmd, args);
     }
 
     static boolean globMatches(String pattern, byte[] keyBytes) {

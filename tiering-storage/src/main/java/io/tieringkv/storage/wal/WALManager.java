@@ -37,6 +37,8 @@ import java.util.function.Supplier;
  */
 public final class WALManager implements AutoCloseable {
 
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger(WALManager.class);
     static final String CLEAR_EPOCH_FILE = "clear.epoch";
 
     private final WALConfig config;
@@ -172,6 +174,10 @@ public final class WALManager implements AutoCloseable {
                     created[i].setDiskIoHook(hook);
                 }
             }
+            if (shardCount > 1) {
+                // v7.3.3 M1-P1-05：在全部 shard-XX 子目录创建完毕后 fsync WAL 根目录以持久化子目录项
+                CheckpointManager.fsyncDirectory(config.directory());
+            }
             this.shards = created;
             initFailed = false;
         } finally {
@@ -215,7 +221,7 @@ public final class WALManager implements AutoCloseable {
 
     private void ensureFlusherStarted() {
         synchronized (flusherLock) {
-            if (closed || flusherThread != null) {
+            if (closed || (flusherThread != null && flusherThread.isAlive())) {
                 return;
             }
             Thread thread = new Thread(this::runFlusherLoop, "wal-fsync");
@@ -273,7 +279,14 @@ public final class WALManager implements AutoCloseable {
             if (closed) {
                 return;
             }
-            shard.drainPendingAsyncQuietly();
+            try {
+                shard.drainPendingAsyncQuietly();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) {
+                    throw vme;
+                }
+                LOG.error("Unexpected failure in background WAL async drain on shard {}", shard.shardId(), t);
+            }
         }
     }
 
@@ -321,7 +334,14 @@ public final class WALManager implements AutoCloseable {
             if (closed) {
                 return;
             }
-            shard.flushQuietly();
+            try {
+                shard.flushQuietly();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) {
+                    throw vme;
+                }
+                LOG.error("Unexpected failure in background WAL EVERY_SEC flush on shard {}", shard.shardId(), t);
+            }
         }
     }
 
@@ -1383,21 +1403,17 @@ public final class WALManager implements AutoCloseable {
             flusherThread = null;
         }
         if (threadToStop != null) {
-            // 仅通过 closed=true + LockSupport.unpark 温和唤醒：严禁在 flusher 可能处于 FileChannel.write/force
-            // 期间提前调用 interrupt()，避免 AbstractInterruptibleChannel 触发 ClosedByInterruptException 关闭段句柄
+            // M2-P1-11：仅通过 closed=true + LockSupport.unpark 温和唤醒，严禁调用 interrupt()，
+            // 避免正在执行 FileChannel.write/force 的 wal-fsync 触发 ClosedByInterruptException 关闭段句柄
             LockSupport.unpark(threadToStop);
             try {
-                threadToStop.join(2_000L);
+                threadToStop.join(5_000L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
             if (threadToStop.isAlive()) {
-                threadToStop.interrupt();
-                try {
-                    threadToStop.join(500L);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
+                LOG.warn("WAL flusher thread {} still active after 5s graceful wait; proceeding to synchronized shard close without interrupt",
+                        threadToStop.getName());
             }
         }
         try {

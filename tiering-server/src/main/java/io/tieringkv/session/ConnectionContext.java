@@ -48,12 +48,21 @@ public final class ConnectionContext {
             new ConnectionSubscriber();
     private final Set<String> subscribedChannels = ConcurrentHashMap.newKeySet();
     private final Set<String> subscribedPatterns = ConcurrentHashMap.newKeySet();
+    private final Set<PubSubBroker> attachedBrokers = ConcurrentHashMap.newKeySet();
+    private final Object pubsubLifecycleLock = new Object();
     private final Queue<RespValue> extraFrames = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Set<Runnable> disconnectHooks = ConcurrentHashMap.newKeySet();
+    public static final int DEFAULT_MAX_TXN_QUEUE_ENTRIES = 1_024;
+    public static final long DEFAULT_MAX_TXN_QUEUE_BYTES = 8L * 1024L * 1024L;
+    private static final String SYSPROP_MAX_TXN_QUEUE_ENTRIES = "tieringkv.txn.max-queue-entries";
+    private static final String SYSPROP_MAX_TXN_QUEUE_BYTES = "tieringkv.txn.max-queue-bytes";
+
     private volatile boolean inMulti;
     private volatile boolean executingTransaction;
     private final List<RespCommand> txnQueue = new ArrayList<>();
+    private long txnQueueBytes;
+    private boolean txnDirty;
     private final Map<ByteArrayKey, Long> watched = new HashMap<>();
 
     public static ConnectionContext enter() {
@@ -160,6 +169,56 @@ public final class ConnectionContext {
 
     public boolean isSubscribed() {
         return !subscribedChannels.isEmpty() || !subscribedPatterns.isEmpty();
+    }
+
+    /**
+     * 原子检查连接未关闭后再注册频道订阅（v7.3.3 M2-P1-12），与 {@link #cleanup()} 互斥消除断连竞态泄漏。
+     *
+     * @return 更新后当前连接总订阅数；若连接已关闭返回 {@code -1}
+     */
+    public int subscribeChannel(PubSubBroker broker, String channel) {
+        synchronized (pubsubLifecycleLock) {
+            if (closed.get()) {
+                return -1;
+            }
+            broker.subscribe(channel, subscriber);
+            attachedBrokers.add(broker);
+            subscribedChannels.add(channel);
+            return subscriptionCount();
+        }
+    }
+
+    public int unsubscribeChannel(PubSubBroker broker, String channel) {
+        synchronized (pubsubLifecycleLock) {
+            broker.unsubscribe(channel, subscriber);
+            subscribedChannels.remove(channel);
+            return subscriptionCount();
+        }
+    }
+
+    /**
+     * 原子检查连接未关闭后再注册模式订阅（v7.3.3 M2-P1-12），与 {@link #cleanup()} 互斥消除断连竞态泄漏。
+     *
+     * @return 更新后当前连接总订阅数；若连接已关闭返回 {@code -1}
+     */
+    public int subscribePattern(PubSubBroker broker, String pattern) {
+        synchronized (pubsubLifecycleLock) {
+            if (closed.get()) {
+                return -1;
+            }
+            broker.psubscribe(pattern, subscriber);
+            attachedBrokers.add(broker);
+            subscribedPatterns.add(pattern);
+            return subscriptionCount();
+        }
+    }
+
+    public int unsubscribePattern(PubSubBroker broker, String pattern) {
+        synchronized (pubsubLifecycleLock) {
+            broker.punsubscribe(pattern, subscriber);
+            subscribedPatterns.remove(pattern);
+            return subscriptionCount();
+        }
     }
 
     public int addSubscribedChannel(String channel) {
@@ -280,6 +339,38 @@ public final class ConnectionContext {
                     "command required");
         }
         txnQueue.add(command);
+        txnQueueBytes += estimateCommandBytes(command);
+    }
+
+    /**
+     * 带上限校验的 MULTI 事务入队（v7.3.3 M2-P1-06）：超出条数或字节硬顶时标记事务 dirty 并拒绝入队。
+     */
+    public synchronized boolean tryEnqueue(RespCommand command) {
+        if (command == null) {
+            throw new IllegalArgumentException("command required");
+        }
+        long cmdBytes = estimateCommandBytes(command);
+        int maxEntries = maxTxnQueueEntries();
+        long maxBytes = maxTxnQueueBytes();
+        if (txnQueue.size() >= maxEntries || (txnQueueBytes + cmdBytes) > maxBytes) {
+            txnDirty = true;
+            return false;
+        }
+        txnQueue.add(command);
+        txnQueueBytes += cmdBytes;
+        return true;
+    }
+
+    public synchronized void markTxnDirty() {
+        txnDirty = true;
+    }
+
+    public synchronized boolean isTxnDirty() {
+        return txnDirty;
+    }
+
+    public synchronized long txnQueueBytes() {
+        return txnQueueBytes;
     }
 
     public synchronized List<RespCommand> txnQueue() {
@@ -288,7 +379,47 @@ public final class ConnectionContext {
 
     public synchronized void clearTxnQueue() {
         txnQueue.clear();
+        txnQueueBytes = 0L;
+        txnDirty = false;
         inMulti = false;
+    }
+
+    private static long estimateCommandBytes(RespCommand command) {
+        long total = 64L + (long) command.name().length() * 2L;
+        for (byte[] arg : command.args()) {
+            total += 24L + (arg == null ? 0L : arg.length);
+        }
+        return total;
+    }
+
+    private static int maxTxnQueueEntries() {
+        String raw = System.getProperty(SYSPROP_MAX_TXN_QUEUE_ENTRIES);
+        if (raw != null && !raw.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(raw.trim());
+                if (parsed >= 1 && parsed <= 1_000_000) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // 回退默认
+            }
+        }
+        return DEFAULT_MAX_TXN_QUEUE_ENTRIES;
+    }
+
+    private static long maxTxnQueueBytes() {
+        String raw = System.getProperty(SYSPROP_MAX_TXN_QUEUE_BYTES);
+        if (raw != null && !raw.isBlank()) {
+            try {
+                long parsed = Long.parseLong(raw.trim());
+                if (parsed >= 1024L && parsed <= (256L << 20)) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // 回退默认
+            }
+        }
+        return DEFAULT_MAX_TXN_QUEUE_BYTES;
     }
 
     public synchronized void watch(ByteArrayKey key, long version) {
@@ -316,9 +447,22 @@ public final class ConnectionContext {
         return true;
     }
 
-    /** 连接关闭清理：标记关闭并触发取消钩子 + 注销会话 + 退订 + 清空事务 + 重置协议版本。 */
+    /** 连接关闭清理：标记关闭并触发取消钩子 + 注销会话 + 互斥退订 + 清空事务 + 重置协议版本。 */
     public void cleanup() {
-        closed.set(true);
+        synchronized (pubsubLifecycleLock) {
+            closed.set(true);
+            SHARED_BROKER.unsubscribeAll(subscriber);
+            for (PubSubBroker attached : attachedBrokers) {
+                if (attached != SHARED_BROKER) {
+                    attached.unsubscribeAll(subscriber);
+                }
+            }
+            attachedBrokers.clear();
+            subscribedChannels.clear();
+            subscribedPatterns.clear();
+            extraFrames.clear();
+            subscriber.clear();
+        }
         for (Runnable hook : List.copyOf(disconnectHooks)) {
             if (disconnectHooks.remove(hook)) {
                 try {
@@ -329,16 +473,11 @@ public final class ConnectionContext {
             }
         }
         unregisterActive();
-        SHARED_BROKER.unsubscribeAll(subscriber);
-        subscribedChannels.clear();
-        subscribedPatterns.clear();
-        extraFrames.clear();
         clearTxnQueue();
         executingTransaction = false;
         unwatchAll();
         version = RespVersion.RESP2;
         authenticatedUser = null;
         clientName = null;
-        subscriber.clear();
     }
 }
