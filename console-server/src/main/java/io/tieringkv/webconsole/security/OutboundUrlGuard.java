@@ -95,7 +95,8 @@ public class OutboundUrlGuard {
     /** 云元数据高危地址段：绝不允许被“主机名白名单”隐式放行，仅允许显式 IP/CIDR 命中。 */
     private static final String[] CLOUD_METADATA_CIDRS = {
             "169.254.0.0/16",     // AWS / GCP / Azure / OpenStack IMDS (169.254.169.254)
-            "100.100.100.200/32"  // Alibaba Cloud IMDS
+            "100.100.100.200/32", // Alibaba Cloud IMDS
+            "168.63.129.16/32"    // Azure WireServer metadata / host agent endpoint (v7.3.3 M4-P2-16)
     };
 
     private static final String[] BLOCKED_IPV4_CIDRS = {
@@ -103,6 +104,7 @@ public class OutboundUrlGuard {
             "10.0.0.0/8",         // RFC 1918 private
             "100.64.0.0/10",      // RFC 6598 CGNAT（含阿里云元数据 100.100.100.200）
             "127.0.0.0/8",        // Loopback
+            "168.63.129.16/32",   // Azure WireServer metadata / host agent endpoint (v7.3.3 M4-P2-16)
             "169.254.0.0/16",     // Link-local / AWS, GCP, Azure IMDS
             "172.16.0.0/12",      // RFC 1918 private
             "192.0.0.0/24",       // IETF protocol assignments

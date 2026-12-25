@@ -145,6 +145,7 @@ public final class WALManager implements AutoCloseable {
     }
 
     private final WalFsyncLatencyWindow fsyncLatencyWindow = new WalFsyncLatencyWindow();
+    private final AtomicLong recoveredVersionFloor = new AtomicLong();
 
     private void openShardsLocked() throws IOException {
         WALShard[] created = new WALShard[shardCount];
@@ -158,6 +159,7 @@ public final class WALManager implements AutoCloseable {
                     config.ioMode() == WALConfig.IoMode.IO_URING_DIRECT && this.ioUringSubmitter == null
                             ? WALConfig.IoMode.NIO
                             : config.ioMode();
+            long floor = recoveredVersionFloor.get();
             for (int i = 0; i < shardCount; i++) {
                 WALConfig shardCfg = config.forShard(i);
                 if (shardCfg.fsyncPolicy() != policy || shardCfg.ioMode() != effectiveIoMode) {
@@ -166,6 +168,9 @@ public final class WALManager implements AutoCloseable {
                 }
                 created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter, this.fsyncLatencyWindow,
                         this::wakeupAsyncFlusher);
+                if (floor > 0L) {
+                    created[i].advanceSequenceAtLeast(floor);
+                }
                 if (archiveGuardEnabled) {
                     created[i].enableArchiveGuard(archivedSequences[i]);
                 }
@@ -349,6 +354,12 @@ public final class WALManager implements AutoCloseable {
     public void append(WALEntry entry) {
         if (closed) {
             throw new WalWriteException("WAL is closed", null);
+        }
+        // v7.3.3 M1-P2-08：多分片模式下严禁单分片裸写 CLEAR_ALL（空 key 恒落单分片且不更新 clear.epoch，恢复时会被忽略）
+        if (entry != null && entry.operation() == WALEntry.Operation.CLEAR_ALL && shardCount > 1) {
+            throw new IllegalArgumentException(
+                    "CLEAR_ALL cannot be appended to a single shard when shardCount=" + shardCount
+                            + "; use WALStorageEngine.clear() or appendClearBarrierAllShards()");
         }
         int shardId = WalShardRouter.route(entry.key(), shardCount);
         ensureShardsOpen()[shardId].append(entry);
@@ -1182,6 +1193,17 @@ public final class WALManager implements AutoCloseable {
                         committedCheckpointPositions[i] = maxPosition(
                                 committedCheckpointPositions[i], checkpoint.shardPositions().get(i));
                     }
+                }
+            }
+            if (checkpoint != null && checkpoint.entries() != null) {
+                long cpMaxVer = 0L;
+                for (KeyValueEntry entry : checkpoint.entries()) {
+                    if (entry != null && entry.version() > cpMaxVer) {
+                        cpMaxVer = entry.version();
+                    }
+                }
+                if (cpMaxVer > 0L) {
+                    recoveredVersionFloor.accumulateAndGet(cpMaxVer, Math::max);
                 }
             }
             openShardsLocked();

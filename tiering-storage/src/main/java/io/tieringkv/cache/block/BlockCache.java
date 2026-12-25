@@ -58,7 +58,7 @@ public final class BlockCache {
             int cap = base + (i < remainder ? 1 : 0);
             long shardMaxBytes = totalMaxBytes == 0L
                     ? 0L
-                    : Math.max(4096L, bytesBase + (i < bytesRem ? 1L : 0L));
+                    : Math.min(totalMaxBytes, Math.max(4096L, bytesBase + (i < bytesRem ? 1L : 0L)));
             this.shards[i] = new S3FifoShard(cap, shardMaxBytes, totalMaxBytes > 0L, memoryPool, statistics);
         }
     }
@@ -576,27 +576,44 @@ public final class BlockCache {
             }
             ByteBuffer copy = memoryPool.allocateRaw(dataLen);
             boolean installed = false;
+            Node node = null;
+            boolean addedToMain = false;
+            boolean addedToSmall = false;
+            boolean putInIndex = false;
+            int allocatedBytes = copy.capacity();
             try {
                 copy.put(data.duplicate());
                 copy.flip();
-                Node node = new Node(tableId, blockOffset, copy, dataLen);
-                int allocatedBytes = copy.capacity();
-                if (mainCapacity > 0 && ghostSet.remove(tableId, blockOffset)) {
-                    node.inMain = true;
+                node = new Node(tableId, blockOffset, copy, dataLen);
+                boolean toMain = mainCapacity > 0 && ghostSet.contains(tableId, blockOffset);
+                node.inMain = toMain;
+                index.put(tableId, blockOffset, node);
+                putInIndex = true;
+                if (toMain) {
                     mainQueue.addLast(node);
+                    addedToMain = true;
+                    ghostSet.remove(tableId, blockOffset);
                     mainBytes += allocatedBytes;
                 } else {
-                    node.inMain = false;
                     smallQueue.addLast(node);
+                    addedToSmall = true;
                     smallBytes += allocatedBytes;
                 }
-                index.put(tableId, blockOffset, node);
                 usedBytes = smallBytes + mainBytes;
                 payloadBytes += dataLen;
                 publishByteGauges();
                 installed = true;
             } finally {
                 if (!installed) {
+                    if (addedToMain) {
+                        mainQueue.removeLastOccurrence(node);
+                    }
+                    if (addedToSmall) {
+                        smallQueue.removeLastOccurrence(node);
+                    }
+                    if (putInIndex) {
+                        index.remove(tableId, blockOffset);
+                    }
                     memoryPool.release(copy);
                 }
             }
@@ -1117,7 +1134,7 @@ public final class BlockCache {
         }
 
         private void enqueueFifo(long tableId, long blockOffset) {
-            if (fifoSize == fifoTableIds.length) {
+            if (fifoSize >= fifoTableIds.length) {
                 compactOrGrowFifo();
             }
             fifoTableIds[fifoTail] = tableId;
@@ -1127,6 +1144,21 @@ public final class BlockCache {
                 fifoTail = 0;
             }
             fifoSize++;
+        }
+
+        private int findSlot(long tableId, long blockOffset) {
+            if (size == 0) {
+                return -1;
+            }
+            int m = mask;
+            int slot = CacheKey.hash(tableId, blockOffset) & m;
+            while (occupied[slot] != 0) {
+                if (tableIds[slot] == tableId && offsets[slot] == blockOffset) {
+                    return slot;
+                }
+                slot = (slot + 1) & m;
+            }
+            return -1;
         }
 
         private boolean evictOldest() {
@@ -1146,12 +1178,13 @@ public final class BlockCache {
         }
 
         private void compactOrGrowFifo() {
-            int liveBound = Math.max(16, Math.min(maxEntries * 2, Math.max(fifoTableIds.length, size * 2)));
-            int targetCap = (size * 2 <= fifoTableIds.length)
-                    ? fifoTableIds.length
-                    : Math.min(Math.max(liveBound, maxEntries + 16), fifoTableIds.length * 2);
+            int minCapForNextInsert = Math.max(16, size + 1);
+            int targetCap = (size * 2 < fifoTableIds.length)
+                    ? Math.max(minCapForNextInsert, fifoTableIds.length)
+                    : Math.max(minCapForNextInsert, Math.max(maxEntries + 16, fifoTableIds.length * 2));
             long[] newT = new long[targetCap];
             long[] newO = new long[targetCap];
+            boolean[] seen = new boolean[occupied.length];
             int idx = 0;
             int pos = fifoHead;
             for (int i = 0; i < fifoSize; i++) {
@@ -1160,16 +1193,28 @@ public final class BlockCache {
                 if (++pos == fifoTableIds.length) {
                     pos = 0;
                 }
-                if (contains(tid, off) && idx < targetCap) {
+                int slot = findSlot(tid, off);
+                if (slot >= 0 && !seen[slot]) {
+                    seen[slot] = true;
+                    if (idx >= targetCap) {
+                        targetCap = Math.max(targetCap * 2, idx + 16);
+                        newT = Arrays.copyOf(newT, targetCap);
+                        newO = Arrays.copyOf(newO, targetCap);
+                    }
                     newT[idx] = tid;
                     newO[idx] = off;
                     idx++;
                 }
             }
+            if (idx >= targetCap) {
+                targetCap = Math.max(targetCap * 2, idx + 16);
+                newT = Arrays.copyOf(newT, targetCap);
+                newO = Arrays.copyOf(newO, targetCap);
+            }
             this.fifoTableIds = newT;
             this.fifoOffsets = newO;
             this.fifoHead = 0;
-            this.fifoTail = idx == targetCap ? 0 : idx;
+            this.fifoTail = idx;
             this.fifoSize = idx;
         }
 

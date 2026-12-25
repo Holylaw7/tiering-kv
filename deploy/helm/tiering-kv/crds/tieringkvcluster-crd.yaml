@@ -75,6 +75,14 @@ spec:
                   type: string
                 backupRetentionHours:
                   type: integer
+                authSecretName:
+                  type: string
+                authSecretKey:
+                  type: string
+                tlsSecretName:
+                  type: string
+                networkPolicyEnabled:
+                  type: boolean
             status:
               type: object
               properties:

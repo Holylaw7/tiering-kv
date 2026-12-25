@@ -2,14 +2,18 @@ package io.tieringkv.webconsole.service;
 
 import io.tieringkv.webconsole.common.BusinessException;
 import io.tieringkv.webconsole.config.ConsoleProperties;
+import io.tieringkv.webconsole.domain.ApiKey;
+import io.tieringkv.webconsole.domain.ApiKeyScope;
 import io.tieringkv.webconsole.domain.DbInstance;
 import io.tieringkv.webconsole.domain.InstanceStatus;
 import io.tieringkv.webconsole.domain.MetricPoint;
 import io.tieringkv.webconsole.domain.User;
 import io.tieringkv.webconsole.observability.ConsoleMetricsBinder;
+import io.tieringkv.webconsole.repository.ApiKeyRepository;
 import io.tieringkv.webconsole.repository.DbInstanceRepository;
 import io.tieringkv.webconsole.repository.MetricPointRepository;
 import io.tieringkv.webconsole.repository.UserRepository;
+import io.tieringkv.webconsole.security.UserPrincipal;
 import io.tieringkv.webconsole.web.dto.TrendPoint;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -23,6 +27,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -74,6 +79,7 @@ public class DashboardSseHub {
     private final AtomicInteger globalConnections = new AtomicInteger(0);
     private volatile ConsoleMetricsBinder metricsBinder;
     private volatile UserRepository userRepository;
+    private volatile ApiKeyRepository apiKeyRepository;
 
     @Autowired
     public DashboardSseHub(ConsoleProperties properties,
@@ -108,13 +114,27 @@ public class DashboardSseHub {
         this.userRepository = userRepository;
     }
 
+    @Autowired(required = false)
+    void setApiKeyRepository(ApiKeyRepository apiKeyRepository) {
+        this.apiKeyRepository = apiKeyRepository;
+    }
+
     /** 为已认证用户建立仪表盘 SSE 订阅，超配额时立即抛出 429 异常。 */
     public SseEmitter subscribe(Long userId, Long instanceId) {
-        return subscribe(userId, instanceId, -1L);
+        return subscribe(userId, instanceId, -1L, UserPrincipal.AuthMethod.JWT, null);
     }
 
     /** 为已认证用户建立带 {@code tokenVersion} 绑定的仪表盘 SSE 订阅（v6.5.2 P1-17）。 */
     public SseEmitter subscribe(Long userId, Long instanceId, long tokenVersion) {
+        return subscribe(userId, instanceId, tokenVersion, UserPrincipal.AuthMethod.JWT, null);
+    }
+
+    /** 为已认证用户或 API Key 建立仪表盘 SSE 订阅（v7.3.3 M4-P2-07 区分认证方式与 apiKeyId）。 */
+    public SseEmitter subscribe(Long userId,
+                                Long instanceId,
+                                long tokenVersion,
+                                UserPrincipal.AuthMethod authMethod,
+                                Long apiKeyId) {
         ConsoleProperties.Stream cfg = streamConfig();
         if (!cfg.isEnabled()) {
             throw BusinessException.serviceUnavailable("实时推送流已关闭，请使用轮询模式");
@@ -130,8 +150,10 @@ public class DashboardSseHub {
         long initialPointId = latestPointIdQuietly(instanceId);
         String initialStatus = latestInstanceStatusQuietly(instanceId);
 
+        UserPrincipal.AuthMethod effectiveMethod = authMethod == null ? UserPrincipal.AuthMethod.JWT : authMethod;
         Subscription sub = new Subscription(
-                subId, userId, tokenVersion, instanceId, emitter, initialPointId, initialAlerts, initialStatus);
+                subId, userId, tokenVersion, effectiveMethod, apiKeyId,
+                instanceId, emitter, initialPointId, initialAlerts, initialStatus);
         subscriptions.put(subId, sub);
 
         emitter.onCompletion(() -> release(sub, "completed"));
@@ -182,6 +204,42 @@ public class DashboardSseHub {
             });
         } else {
             disconnectUser(userId, reason);
+        }
+    }
+
+    /** v7.3.3 M4-P2-07：立即断开指定已吊销 API Key 在本副本上的全部活跃 SSE 长连接。 */
+    public int disconnectApiKey(Long apiKeyId, String reason) {
+        if (apiKeyId == null || subscriptions.isEmpty()) {
+            return 0;
+        }
+        int closed = 0;
+        String safeReason = (reason == null || reason.isBlank()) ? "api_key_revoked" : reason;
+        for (Subscription sub : List.copyOf(subscriptions.values())) {
+            if (!sub.released.get()
+                    && sub.authMethod == UserPrincipal.AuthMethod.API_KEY
+                    && apiKeyId.equals(sub.apiKeyId)) {
+                release(sub, safeReason);
+                safeComplete(sub.emitter);
+                closed++;
+            }
+        }
+        return closed;
+    }
+
+    /** 事务提交后立即断开指定已吊销 API Key 的活跃 SSE 连接（M4-P2-07）。 */
+    public void disconnectApiKeyAfterCommit(Long apiKeyId, String reason) {
+        if (apiKeyId == null) {
+            return;
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    disconnectApiKey(apiKeyId, reason);
+                }
+            });
+        } else {
+            disconnectApiKey(apiKeyId, reason);
         }
     }
 
@@ -319,12 +377,14 @@ public class DashboardSseHub {
         }
         List<Subscription> snapshot = List.copyOf(subscriptions.values());
         Map<Long, User> liveUsers = loadActiveUsersQuietly(snapshot);
+        Map<Long, ApiKey> liveApiKeys = loadActiveApiKeysQuietly(snapshot);
         for (Subscription sub : snapshot) {
             if (sub.released.get()) {
                 continue;
             }
-            if (liveUsers != null && isRevoked(sub, liveUsers.get(sub.userId))) {
-                log.debug("SSE 订阅会话已吊销或禁用，立即断开 userId={}", sub.userId);
+            if (isRevoked(sub, liveUsers, liveApiKeys)) {
+                log.debug("SSE 订阅会话已吊销或禁用，立即断开 userId={} authMethod={} apiKeyId={}",
+                        sub.userId, sub.authMethod, sub.apiKeyId);
                 release(sub, "revoked");
                 safeComplete(sub.emitter);
                 continue;
@@ -373,9 +433,65 @@ public class DashboardSseHub {
         }
     }
 
-    private static boolean isRevoked(Subscription sub, User dbUser) {
+    private Map<Long, ApiKey> loadActiveApiKeysQuietly(List<Subscription> snapshot) {
+        ApiKeyRepository repo = this.apiKeyRepository;
+        if (repo == null) {
+            return null;
+        }
+        Set<Long> keyIds = new HashSet<>();
+        for (Subscription sub : snapshot) {
+            if (!sub.released.get()
+                    && sub.authMethod == UserPrincipal.AuthMethod.API_KEY
+                    && sub.apiKeyId != null) {
+                keyIds.add(sub.apiKeyId);
+            }
+        }
+        if (keyIds.isEmpty()) {
+            return null;
+        }
+        try {
+            Map<Long, ApiKey> map = new HashMap<>();
+            for (ApiKey k : repo.findAllById(keyIds)) {
+                if (k != null && k.getId() != null) {
+                    map.put(k.getId(), k);
+                }
+            }
+            return map;
+        } catch (RuntimeException ex) {
+            log.debug("SSE 心跳校验 API Key 状态失败，保留连接等待下轮复核：{}", ex.getMessage());
+            return null;
+        }
+    }
+
+    private static boolean isRevoked(Subscription sub,
+                                     Map<Long, User> liveUsers,
+                                     Map<Long, ApiKey> liveApiKeys) {
+        if (liveUsers == null) {
+            return false;
+        }
+        User dbUser = liveUsers.get(sub.userId);
         if (dbUser == null || dbUser.getStatus() != 1) {
             return true;
+        }
+        if (sub.authMethod == UserPrincipal.AuthMethod.API_KEY) {
+            // v7.3.3 M4-P2-07：API Key 订阅跳过 JWT tokenVersion 哨兵校验（避免属主改密/登出误踢有效 Key），
+            // 改为核验 API Key 自身活跃状态、有效期与属主角色是否仍满足 Scope 门槛
+            if (liveApiKeys == null || sub.apiKeyId == null) {
+                return false;
+            }
+            ApiKey dbKey = liveApiKeys.get(sub.apiKeyId);
+            if (dbKey == null || dbKey.getStatus() != ApiKey.STATUS_ACTIVE) {
+                return true;
+            }
+            if (dbKey.getExpiresAt() != null && !dbKey.getExpiresAt().isAfter(LocalDateTime.now())) {
+                return true;
+            }
+            for (ApiKeyScope scope : ApiKeyScope.parseCsv(dbKey.getScopes())) {
+                if (!scope.isAllowedForRole(dbUser.getRole())) {
+                    return true;
+                }
+            }
+            return false;
         }
         return sub.tokenVersion >= 0L && dbUser.getTokenVersion() != sub.tokenVersion;
     }
@@ -529,6 +645,8 @@ public class DashboardSseHub {
         private final String id;
         private final Long userId;
         private final long tokenVersion;
+        private final UserPrincipal.AuthMethod authMethod;
+        private final Long apiKeyId;
         private final Long instanceId;
         private final SseEmitter emitter;
         private final Object sendLock = new Object();
@@ -537,11 +655,15 @@ public class DashboardSseHub {
         private final AtomicLong lastFiringAlerts;
         private final AtomicReference<String> lastInstanceStatus;
 
-        private Subscription(String id, Long userId, long tokenVersion, Long instanceId, SseEmitter emitter,
+        private Subscription(String id, Long userId, long tokenVersion,
+                             UserPrincipal.AuthMethod authMethod, Long apiKeyId,
+                             Long instanceId, SseEmitter emitter,
                              long initialPointId, long initialFiringAlerts, String initialStatus) {
             this.id = id;
             this.userId = userId;
             this.tokenVersion = tokenVersion;
+            this.authMethod = authMethod == null ? UserPrincipal.AuthMethod.JWT : authMethod;
+            this.apiKeyId = apiKeyId;
             this.instanceId = instanceId;
             this.emitter = emitter;
             this.lastPointId = new AtomicLong(initialPointId);

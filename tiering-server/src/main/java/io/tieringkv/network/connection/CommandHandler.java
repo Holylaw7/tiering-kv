@@ -109,6 +109,9 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     private boolean readPaused;
     private boolean resumeDecodeScheduled;
     private boolean slowDisconnectTriggered;
+    private boolean closing;
+    /** v7.3.3 M2-P2-05 (D1)：仅当出站零积压且非订阅态发送单条合法大响应时授予临时硬限宽免，下一条积压或恢复可写立即清零。 */
+    private long singleResponseHardLimitAllowance;
     private ScheduledFuture<?> softLimitTimer;
     private int inflight;
     private boolean accepted;
@@ -131,10 +134,15 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             if (hardLimit > 0L) {
                 long incomingBytes = Math.max(0L, ready.estimatedEncodedBytes());
                 long pending = pendingOutboundBytes(ctx);
-                if (pending + incomingBytes >= hardLimit) {
-                    RespEncodedBuf.releaseIfEncoded(ready);
-                    disconnectSlowClient(ctx, "hard-limit", pending + incomingBytes, hardLimit);
-                    return;
+                if (canGrantSingleResponseAllowance(ctx, pending, incomingBytes, hardLimit)) {
+                    singleResponseHardLimitAllowance = incomingBytes + 65_536L;
+                } else {
+                    singleResponseHardLimitAllowance = 0L;
+                    if (pending + incomingBytes >= hardLimit) {
+                        RespEncodedBuf.releaseIfEncoded(ready);
+                        disconnectSlowClient(ctx, "hard-limit", pending + incomingBytes, hardLimit);
+                        return;
+                    }
                 }
             }
         }
@@ -304,6 +312,8 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         sequencerBytesPaused = false;
         readPaused = false;
         resumeDecodeScheduled = false;
+        closing = false;
+        singleResponseHardLimitAllowance = 0L;
         activeCtx = null;
         cancelSoftLimitTimer();
         if (activeConnections != null) {
@@ -332,6 +342,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         }
         if (ctx.channel().isWritable()) {
             writePaused = false;
+            singleResponseHardLimitAllowance = 0L;
             cancelSoftLimitTimer();
             drainDeferred(ctx);
             updateInflightPauseState();
@@ -365,7 +376,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
-        if (!accepted || slowDisconnectTriggered) {
+        if (!accepted || closing || slowDisconnectTriggered) {
             return;
         }
         if (msg instanceof FastRespCommand fast) {
@@ -480,14 +491,15 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void channelReadComplete(ChannelHandlerContext ctx) {
         reading = false;
-        if (accepted && !slowDisconnectTriggered && inflight == 0 && batcher != null) {
+        if (accepted && !closing && !slowDisconnectTriggered && inflight == 0 && batcher != null) {
             batcher.flush();
         }
-        if (accepted && !slowDisconnectTriggered && ctx.channel().isActive()) {
+        if (accepted && !closing && !slowDisconnectTriggered && ctx.channel().isActive()) {
             if (!ctx.channel().isWritable()) {
                 onChannelUnwritable(ctx);
             } else if (writePaused) {
                 writePaused = false;
+                singleResponseHardLimitAllowance = 0L;
                 cancelSoftLimitTimer();
                 drainDeferred(ctx);
                 updateInflightPauseState();
@@ -514,6 +526,10 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     private boolean tryHandleInlineGet(ChannelHandlerContext ctx, long sequence, byte[] key) {
         long t0 = System.nanoTime();
         if (inflight == 0 && sequencer.canDirectFlush(sequence)) {
+            boolean idleBefore = !writePaused
+                    && ctx.channel().isWritable()
+                    && pendingOutboundBytes(ctx) == 0L
+                    && (context == null || !context.isSubscribed());
             batcher.setVersion(context.version());
             drainPubSub(batcher);
             boolean handled;
@@ -527,6 +543,15 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             }
             if (!handled) {
                 return false;
+            }
+            long hardLimit = effectiveHardLimit();
+            if (hardLimit > 0L) {
+                long written = batcher.buffer().readableBytes();
+                if (idleBefore && written > hardLimit && written <= maxSingleResponseAllowance(hardLimit)) {
+                    singleResponseHardLimitAllowance = written + 65_536L;
+                } else {
+                    singleResponseHardLimitAllowance = 0L;
+                }
             }
             sequencer.advanceSingle(sequence);
             batcher.onAppended();
@@ -671,7 +696,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             return;
         }
         while (!deferred.isEmpty() && !barrierRunning && !writePaused
-                && !sequencerBytesPaused && !slowDisconnectTriggered && ctx.channel().isWritable()
+                && !sequencerBytesPaused && !closing && !slowDisconnectTriggered && ctx.channel().isWritable()
                 && (inflight + sequencer.pendingCount()) < maxInflightPerConnection) {
             PendingCommand next = deferred.peekFirst();
             Object cmd = next.command();
@@ -700,9 +725,9 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         metrics.requestCompleted(latencyNanos);
         barrierRunning = false;
         boolean flushNow = --inflight == 0 && !reading;
-        if (!ctx.channel().isActive() || slowDisconnectTriggered) {
+        if (!ctx.channel().isActive() || closing || slowDisconnectTriggered) {
             RespEncodedBuf.releaseIfEncoded(response);
-            deferred.clear();
+            clearDeferred();
             sequencer.releaseAll();
             return;
         }
@@ -716,10 +741,15 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 if (hardLimit > 0L) {
                     long pending = pendingOutboundBytes(ctx);
                     long incoming = encoded.encodedBytes();
-                    if (pending + incoming >= hardLimit) {
-                        encoded.release();
-                        disconnectSlowClient(ctx, "hard-limit", pending + incoming, hardLimit);
-                        return;
+                    if (canGrantSingleResponseAllowance(ctx, pending, incoming, hardLimit)) {
+                        singleResponseHardLimitAllowance = incoming + 65_536L;
+                    } else {
+                        singleResponseHardLimitAllowance = 0L;
+                        if (pending + incoming >= hardLimit) {
+                            encoded.release();
+                            disconnectSlowClient(ctx, "hard-limit", pending + incoming, hardLimit);
+                            return;
+                        }
                     }
                 }
                 sequencer.advanceSingle(sequence);
@@ -927,6 +957,25 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         return nettyPending + queued;
     }
 
+    private long maxSingleResponseAllowance(long hardLimit) {
+        long legalMax = Math.max(
+                io.tieringkv.command.CommandLimits.maxStringBytes() + 65_536L,
+                io.tieringkv.command.CommandLimits.maxMultiBulkResponseBytes() + 65_536L);
+        return Math.max(hardLimit, legalMax);
+    }
+
+    private boolean canGrantSingleResponseAllowance(ChannelHandlerContext ctx,
+                                                    long pending,
+                                                    long incomingBytes,
+                                                    long hardLimit) {
+        return pending == 0L
+                && !writePaused
+                && ctx.channel().isWritable()
+                && (context == null || !context.isSubscribed())
+                && incomingBytes > hardLimit
+                && incomingBytes <= maxSingleResponseAllowance(hardLimit);
+    }
+
     private boolean checkSlowClientLimits(ChannelHandlerContext ctx) {
         if (!accepted || slowDisconnectTriggered) {
             return true;
@@ -935,9 +984,10 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         if (hardLimit <= 0L) {
             return false;
         }
+        long effectiveLimit = Math.max(hardLimit, singleResponseHardLimitAllowance);
         long pending = pendingOutboundBytes(ctx);
-        if (pending >= hardLimit) {
-            disconnectSlowClient(ctx, "hard-limit", pending, hardLimit);
+        if (pending >= effectiveLimit) {
+            disconnectSlowClient(ctx, "hard-limit", pending, effectiveLimit);
             return true;
         }
         if (!ctx.channel().isWritable()
@@ -986,6 +1036,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         }
         slowDisconnectTriggered = true;
         reading = false;
+        singleResponseHardLimitAllowance = 0L;
         cancelSoftLimitTimer();
         metrics.slowClientDisconnected();
         logRateLimited(LAST_SLOW_LOG_NANOS, SUPPRESSED_SLOW_LOGS, suppressed ->
@@ -1200,6 +1251,13 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void writeProtocolErrorAndClose(ChannelHandlerContext ctx, String message) {
+        if (closing) {
+            return;
+        }
+        closing = true;
+        reading = false;
+        clearDeferred();
+        sequencer.releaseAll();
         if (batcher != null) {
             batcher.flush();
         }

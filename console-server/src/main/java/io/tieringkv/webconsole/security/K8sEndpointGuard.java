@@ -70,7 +70,8 @@ public class K8sEndpointGuard {
     /** 云元数据及链路本地高危段（永不放行）。 */
     private static final String[] HARD_BLOCKED_METADATA_IPV4 = {
             "169.254.0.0/16",
-            "100.100.100.200/32"
+            "100.100.100.200/32",
+            "168.63.129.16/32"     // Azure WireServer metadata / host agent endpoint (v7.3.3 M4-P2-16)
     };
 
     private static final String[] HARD_BLOCKED_METADATA_IPV6 = {

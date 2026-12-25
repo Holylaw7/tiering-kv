@@ -178,16 +178,40 @@ public class AuditService {
         return time == null ? "" : TIME_FORMAT.format(time);
     }
 
-    private static String csvCell(String value) {
+    static String csvCell(String value) {
         if (value == null) {
             return "";
         }
-        String escaped = value.replace("\"", "\"\"");
-        boolean needsQuotes = value.indexOf(',') >= 0
-                || value.indexOf('"') >= 0
-                || value.indexOf('\n') >= 0
-                || value.indexOf('\r') >= 0;
+        String sanitized = neutralizeFormula(value);
+        String escaped = sanitized.replace("\"", "\"\"");
+        boolean needsQuotes = sanitized.indexOf(',') >= 0
+                || sanitized.indexOf('"') >= 0
+                || sanitized.indexOf('\n') >= 0
+                || sanitized.indexOf('\r') >= 0;
         return needsQuotes ? "\"" + escaped + "\"" : escaped;
+    }
+
+    /** 中和 Excel / LibreOffice CSV 公式注入前缀（v7.3.3 M4-P2-08）。 */
+    private static String neutralizeFormula(String value) {
+        if (value.isEmpty()) {
+            return value;
+        }
+        char first = value.charAt(0);
+        if (first == '=' || first == '+' || first == '-' || first == '@'
+                || first == '\t' || first == '\r') {
+            return "'" + value;
+        }
+        int idx = 0;
+        while (idx < value.length() && Character.isWhitespace(value.charAt(idx))) {
+            idx++;
+        }
+        if (idx < value.length()) {
+            char firstNonWs = value.charAt(idx);
+            if (firstNonWs == '=' || firstNonWs == '+' || firstNonWs == '-' || firstNonWs == '@') {
+                return "'" + value;
+            }
+        }
+        return value;
     }
 
     private static String escapeLike(String raw) {

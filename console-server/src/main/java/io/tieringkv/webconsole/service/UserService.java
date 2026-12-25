@@ -165,14 +165,20 @@ public class UserService {
                 .orElseThrow(() -> BusinessException.notFound("用户不存在：" + id));
     }
 
-    /** 保护最后一个 ADMIN 不被降级/禁用/删除。 */
+    /** 保护最后一个 ADMIN 不被降级/禁用/删除（v7.3.3 M4-P2-06：先悲观锁全量启用 ADMIN 行再计数，杜绝并发 TOCTOU）。 */
     private void guardLastAdmin(User target, Role newRole) {
         if (target.getRole() != Role.ADMIN) {
             return;
         }
         boolean stillAdmin = newRole == Role.ADMIN;
-        long admins = userRepository.countByRoleAndStatus(Role.ADMIN, 1);
-        if (!stillAdmin && admins <= 1) {
+        if (stillAdmin) {
+            return;
+        }
+        List<User> lockedAdmins = userRepository.findAllByRoleAndStatusForUpdate(Role.ADMIN, 1);
+        long admins = (lockedAdmins != null && !lockedAdmins.isEmpty())
+                ? lockedAdmins.size()
+                : userRepository.countByRoleAndStatus(Role.ADMIN, 1);
+        if (admins <= 1) {
             throw BusinessException.badRequest("系统必须保留至少一个启用的管理员");
         }
     }

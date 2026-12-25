@@ -133,6 +133,10 @@ class Batch2NetworkBackpressureFalsificationTest {
         byte[] val = new byte[65_536];
         java.util.Arrays.fill(val, (byte) 'H');
         mem.put(key, val);
+        byte[] smallKey = "small32k".getBytes(StandardCharsets.US_ASCII);
+        byte[] smallVal = new byte[32_768];
+        java.util.Arrays.fill(smallVal, (byte) 'S');
+        mem.put(smallKey, smallVal);
 
         ChannelOutboundHandlerAdapter stalledSocket = new ChannelOutboundHandlerAdapter() {
             @Override
@@ -143,14 +147,18 @@ class Batch2NetworkBackpressureFalsificationTest {
 
         MetricsRegistry metrics = new MetricsRegistry();
         CommandEngine engine = new CommandEngine(CommandRegistry.createDefault(), mem);
-        // 设定 512 KiB 硬限，触发即刻熔断
+        // 设定 512 KiB 硬限，触发多帧积压即刻熔断（v7.3.3 D1 / M2-P2-05：单条合法大响应解耦，多帧积压仍立断）
         CommandHandler handler = new CommandHandler(
                 engine, metrics, null, null, 4096,
                 512L << 10, 256L << 10, 64L << 10, 60_000L);
         EmbeddedChannel ch = new EmbeddedChannel(stalledSocket, handler);
         try {
             ch.config().setWriteBufferWaterMark(new WriteBufferWaterMark(16 * 1024, 64 * 1024));
-            // 构造一次 10 x 64KiB = 640KiB MGET 响应，超过 512KiB 硬限
+            // 1) 首帧 32 KiB 滞留出站队列形成真实积压（pending > 0）
+            ch.writeInbound(new RespArray(List.of(
+                    new RespBulkString("GET".getBytes(StandardCharsets.US_ASCII)),
+                    new RespBulkString(smallKey))));
+            // 2) 后续 10 x 64KiB = 640KiB MGET 响应叠加积压超过 512KiB 硬限 -> 即刻熔断
             List<RespValue> args = new ArrayList<>();
             args.add(new RespBulkString("MGET".getBytes(StandardCharsets.US_ASCII)));
             for (int i = 0; i < 10; i++) {
@@ -160,7 +168,7 @@ class Batch2NetworkBackpressureFalsificationTest {
             ch.runPendingTasks();
 
             assertThat(ch.isActive())
-                    .as("slow client exceeding hard output buffer limit must be disconnected")
+                    .as("slow client exceeding hard output buffer limit with multi-frame backlog must be disconnected")
                     .isFalse();
             assertThat(metrics.slowClientDisconnects()).isEqualTo(1L);
         } finally {

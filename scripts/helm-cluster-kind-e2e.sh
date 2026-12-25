@@ -90,15 +90,16 @@ smoke_cluster() {
   PF_PIDS+=("$!")
   sleep 3
 
-  python3 - "${CLUSTER_PWD}" "${TLS_DIR}/ca.crt" "${mode}" <<'PY'
+  CLUSTER_PWD="${CLUSTER_PWD}" python3 - "${TLS_DIR}/ca.crt" "${mode}" <<'PY'
+import os
 import socket
 import ssl
 import sys
 import time
 
-password = sys.argv[1]
-ca_file = sys.argv[2]
-mode = sys.argv[3]
+password = os.environ["CLUSTER_PWD"]
+ca_file = sys.argv[1]
+mode = sys.argv[2]
 
 def send_cmd(sock, *parts):
     buf = f"*{len(parts)}\r\n".encode()
@@ -200,9 +201,20 @@ case "${1:-run}" in
     generate_tls_secret
 
     echo "[helm-cluster-e2e] 2/5 Installing Helm chart (${RELEASE}) in distributed mode=cluster (3 meta / 2 storage / 1 gateway)"
+    SECRETS_VALUES="${TLS_DIR}/helm-cluster-secrets.yaml"
+    umask 077
+    cat > "${SECRETS_VALUES}" <<SECEOF
+tieringKv:
+  auth:
+    password: "${CLUSTER_PWD}"
+SECEOF
+    chmod 600 "${SECRETS_VALUES}"
+    umask 022
+
     helm install "${RELEASE}" deploy/helm/tiering-kv \
       -n "${NS}" \
       --wait --timeout 5m \
+      -f "${SECRETS_VALUES}" \
       --set global.imagePullPolicy=Never \
       --set "tieringKv.image.tag=${TAG}" \
       --set "tieringKv.mode=cluster" \
@@ -219,7 +231,6 @@ case "${1:-run}" in
       --set "tieringKv.tls.enabled=true" \
       --set "tieringKv.tls.existingSecret=${TLS_SECRET}" \
       --set "tieringKv.auth.enabled=true" \
-      --set "tieringKv.auth.password=${CLUSTER_PWD}" \
       --set "consoleServer.enabled=false" \
       --set "consoleWeb.enabled=false"
 

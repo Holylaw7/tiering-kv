@@ -572,39 +572,91 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
      * @param targetBytes 目标释放字节数（{@code <= 0} 表示全量）
      * @return 成功入队的文件数量（非 Linux / FFM 未激活返回 0）
      */
+    @FunctionalInterface
+    interface FadviseSubmitter {
+        boolean enqueue(Path path, boolean wholeFile, long offset, long length);
+    }
+
+    private static final FadviseSubmitter DEFAULT_FADVISE_SUBMITTER = (path, wholeFile, offset, length) ->
+            wholeFile
+                    ? io.tieringkv.storage.io.ColdFadviseExecutor.enqueueDontNeedFile(path, length)
+                    : io.tieringkv.storage.io.ColdFadviseExecutor.enqueueDontNeedRange(path, offset, length);
+
     public int adviseOldestOpenTablesDontNeedAsync(long targetBytes) {
         if (targetBytes <= 0L) {
             return adviseAllOpenTablesDontNeedAsync();
+        }
+        return adviseOldestOpenTablesDontNeedAsync(targetBytes, DEFAULT_FADVISE_SUBMITTER);
+    }
+
+    /**
+     * v7.3.3 M1-P2-04：仅在入队成功时累加 {@code bytesEnqueued} 并推进单表 {@code advisedPrefixBytes} 游标；
+     * 入队失败立即中止不虚计字节，避免大表多次增量卸压时永远卡在 offset=0 重复重试同一前缀。
+     */
+    int adviseOldestOpenTablesDontNeedAsync(long targetBytes, FadviseSubmitter submitter) {
+        if (targetBytes <= 0L || submitter == null) {
+            return 0;
         }
         TableSlot[] slots = this.tableSlots;
         if (slots == null || slots.length == 0) {
             return 0;
         }
+        int enqueued = adviseOldestPass(slots, targetBytes, submitter);
+        if (enqueued == 0) {
+            boolean anyReset = false;
+            for (TableSlot slot : slots) {
+                if (slot != null && slot.meta != null && slot.advisedPrefixBytes > 0L) {
+                    slot.advisedPrefixBytes = 0L;
+                    anyReset = true;
+                }
+            }
+            if (anyReset) {
+                enqueued = adviseOldestPass(slots, targetBytes, submitter);
+            }
+        }
+        return enqueued;
+    }
+
+    private int adviseOldestPass(TableSlot[] slots, long targetBytes, FadviseSubmitter submitter) {
         int enqueued = 0;
         long bytesEnqueued = 0L;
         Path dir = config.directory();
         for (TableSlot slot : slots) {
-            if (slot != null && slot.meta != null) {
-                long remaining = targetBytes - bytesEnqueued;
-                if (remaining <= 0L) {
+            if (slot == null || slot.meta == null) {
+                continue;
+            }
+            long remaining = targetBytes - bytesEnqueued;
+            if (remaining <= 0L) {
+                break;
+            }
+            long fileSize = Math.max(0L, slot.meta.fileSize());
+            long alreadyAdvised = Math.min(fileSize, Math.max(0L, slot.advisedPrefixBytes));
+            long unadvised = fileSize - alreadyAdvised;
+            if (unadvised <= 0L) {
+                continue;
+            }
+            Path path = dir.resolve(slot.meta.fileName());
+            if (unadvised <= remaining) {
+                boolean ok = alreadyAdvised == 0L
+                        ? submitter.enqueue(path, true, 0L, fileSize)
+                        : submitter.enqueue(path, false, alreadyAdvised, unadvised);
+                if (!ok) {
                     break;
                 }
-                long fileSize = Math.max(0L, slot.meta.fileSize());
-                Path path = dir.resolve(slot.meta.fileName());
-                if (fileSize <= remaining) {
-                    if (io.tieringkv.storage.io.ColdFadviseExecutor.enqueueDontNeedFile(path, fileSize)) {
-                        enqueued++;
-                    }
-                    bytesEnqueued += fileSize;
-                } else {
-                    long aligned = remaining & io.tieringkv.storage.io.PosixFadviseNative.PAGE_ALIGN_MASK;
-                    long prefixLen = aligned > 0L ? aligned : remaining;
-                    if (io.tieringkv.storage.io.ColdFadviseExecutor.enqueueDontNeedPrefix(path, prefixLen)) {
-                        enqueued++;
-                    }
-                    bytesEnqueued += prefixLen;
-                    break;
+                enqueued++;
+                bytesEnqueued += unadvised;
+                slot.advisedPrefixBytes = fileSize;
+            } else {
+                long aligned = remaining & io.tieringkv.storage.io.PosixFadviseNative.PAGE_ALIGN_MASK;
+                long chunkLen = aligned > 0L ? aligned : remaining;
+                chunkLen = Math.min(chunkLen, unadvised);
+                boolean ok = submitter.enqueue(path, false, alreadyAdvised, chunkLen);
+                if (ok) {
+                    enqueued++;
+                    bytesEnqueued += chunkLen;
+                    slot.advisedPrefixBytes = alreadyAdvised + chunkLen;
                 }
+                break;
             }
         }
         return enqueued;
@@ -674,6 +726,10 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         this.clearEpoch = manifestState.clearEpoch();
         List<SSTableMeta> loaded = manifestState.tables();
         tables.addAll(loaded);
+        // v7.3.3 M1-P2-05：从 Manifest v3 回填每表墓碑计数，重启后保留墓碑回收触发与精确元数据活键估算
+        for (SSTableMeta meta : loaded) {
+            tableTombstoneCounts.put(meta.id(), Math.max(0L, meta.tombstoneCount()));
+        }
         syncTableSlotsLocked();
         nextTableId = loaded.stream().mapToLong(SSTableMeta::id).max().orElse(0) + 1;
         this.startupOrphansCleaned = sweepOrphanFilesOnStartup(config.directory(), loaded);
@@ -683,10 +739,12 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
         // Stage 3 / ADR-0405 懒加载启动：严禁构造期全扫所有 .sst Data Block，仅按 O(tables) 元数据估算初始活键数
         long approxEntries = 0L;
+        long approxTombstones = 0L;
         for (SSTableMeta meta : loaded) {
             approxEntries += meta.entryCount();
+            approxTombstones += Math.max(0L, meta.tombstoneCount());
         }
-        this.liveCountCache = approxEntries;
+        this.liveCountCache = Math.max(0L, approxEntries - approxTombstones);
         this.liveCountKnown = true;
         this.liveCountDirty = !loaded.isEmpty();
         startLiveCountRefresher();
@@ -1264,10 +1322,15 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     void installCompaction(SSTableMeta output, List<SSTableMeta> inputs) throws IOException {
-        installCompaction(output, inputs, 0L);
+        java.util.Objects.requireNonNull(output, "output");
+        installCompaction(output, inputs, output.tombstoneCount());
     }
 
     void installCompaction(SSTableMeta output, List<SSTableMeta> inputs, long outputTombstoneCount) throws IOException {
+        long effectiveTombstones = Math.max(Math.max(0L, outputTombstoneCount), output.tombstoneCount());
+        SSTableMeta effectiveOutput = output.tombstoneCount() == effectiveTombstones
+                ? output
+                : output.withTombstoneCount(effectiveTombstones);
         java.util.Set<Long> inputIds = new java.util.HashSet<>(inputs.size());
         for (SSTableMeta input : inputs) {
             inputIds.add(input.id());
@@ -1284,14 +1347,14 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             SSTableMeta existing = tables.get(i);
             if (!inputIds.contains(existing.id())) {
                 if (!inserted && i > maxInputIndex) {
-                    nextTables.add(output);
+                    nextTables.add(effectiveOutput);
                     inserted = true;
                 }
                 nextTables.add(existing);
             }
         }
         if (!inserted) {
-            nextTables.add(output);
+            nextTables.add(effectiveOutput);
         }
         // v7.3.3 M1-P1-07：先持久化新 Manifest，再原子切换内存表与清理旧输入 .sst，失败时内存与旧文件零损坏
         Manifest.write(config.directory(), clearEpoch, nextTables);
@@ -1300,8 +1363,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         for (SSTableMeta input : inputs) {
             tableTombstoneCounts.remove(input.id());
         }
-        tableTombstoneCounts.put(output.id(), Math.max(0L, outputTombstoneCount));
-        nextTableId = Math.max(nextTableId, output.id() + 1);
+        tableTombstoneCounts.put(effectiveOutput.id(), effectiveTombstones);
+        nextTableId = Math.max(nextTableId, effectiveOutput.id() + 1);
         syncTableSlotsLocked();
         for (SSTableMeta input : inputs) {
             if (blockCache != null) {
@@ -1810,12 +1873,29 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     private void syncTableSlotsLocked() {
+        TableSlot[] prev = this.tableSlots;
+        Map<Long, Long> prevAdvised = null;
+        if (prev != null && prev.length > 0) {
+            prevAdvised = new HashMap<>(prev.length * 2);
+            for (TableSlot slot : prev) {
+                if (slot != null && slot.meta != null && slot.advisedPrefixBytes > 0L) {
+                    prevAdvised.put(slot.meta.id(), slot.advisedPrefixBytes);
+                }
+            }
+        }
         int n = tables.size();
         TableSlot[] next = new TableSlot[n];
         long diskBytes = 0L;
         for (int i = 0; i < n; i++) {
             SSTableMeta meta = tables.get(i);
-            next[i] = new TableSlot(meta, readers.get(meta.id()));
+            TableSlot slot = new TableSlot(meta, readers.get(meta.id()));
+            if (prevAdvised != null) {
+                Long prior = prevAdvised.get(meta.id());
+                if (prior != null) {
+                    slot.advisedPrefixBytes = prior;
+                }
+            }
+            next[i] = slot;
             diskBytes += meta.fileSize();
         }
         this.tableSlots = next;
@@ -1825,6 +1905,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     private static final class TableSlot {
         final SSTableMeta meta;
         volatile SSTableReader reader;
+        volatile long advisedPrefixBytes;
 
         TableSlot(SSTableMeta meta, SSTableReader reader) {
             this.meta = meta;

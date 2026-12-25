@@ -34,6 +34,17 @@ fi
 WORK_DIR="$(mktemp -d)"
 chmod 700 "${WORK_DIR}"
 mkdir -p "${WORK_DIR}/src-data" "${WORK_DIR}/restore" "${WORK_DIR}/cfg"
+# v7.3.3 M5-P2-09：生成随机临时口令并通过 0600 env-file 传入容器，严禁 -e 凭据暴露于 argv 及 0.0.0.0 无认证暴露
+SMOKE_AUTH_PWD="pitr-smoke-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+S3_ENV_FILE="${WORK_DIR}/s3-secrets.env"
+umask 077
+cat > "${S3_ENV_FILE}" <<ENVEOF
+TIERING_ARCHIVE_S3_ACCESS_KEY=${S3_ACCESS_KEY}
+TIERING_ARCHIVE_S3_SECRET_KEY=${S3_SECRET_KEY}
+TIERING_PASSWORD=${SMOKE_AUTH_PWD}
+ENVEOF
+chmod 600 "${S3_ENV_FILE}"
+umask 022
 
 cleanup() {
   local rc=$?
@@ -118,9 +129,8 @@ docker run -d --name "${SRC_CONTAINER}" \
   -u "${HOST_UID_GID}" \
   -w /tmp \
   --network "${NETWORK_NAME}" \
-  -p 16379:6379 \
-  -e "TIERING_ARCHIVE_S3_ACCESS_KEY=${S3_ACCESS_KEY}" \
-  -e "TIERING_ARCHIVE_S3_SECRET_KEY=${S3_SECRET_KEY}" \
+  -p 127.0.0.1:16379:6379 \
+  --env-file "${S3_ENV_FILE}" \
   -v "${WORK_DIR}:/work" \
   --entrypoint java \
   "${CORE_IMAGE}" \
@@ -130,13 +140,18 @@ wait_resp_ready() {
   local port="$1"
   local cname="$2"
   for _ in $(seq 1 40); do
-    if python3 - "$port" <<'PY' >/dev/null 2>&1
-import socket, sys
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1)
-s.sendall(b"*1\r\n$4\r\nPING\r\n")
-data = s.recv(64)
-s.close()
-assert b"PONG" in data
+    if SMOKE_AUTH_PWD="${SMOKE_AUTH_PWD}" python3 - "$port" <<'PY' >/dev/null 2>&1
+import os, socket, sys
+pwd = os.environ["SMOKE_AUTH_PWD"].encode("utf-8")
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=2)
+try:
+    f = s.makefile("rb")
+    s.sendall(b"*2\r\n$4\r\nAUTH\r\n$" + str(len(pwd)).encode() + b"\r\n" + pwd + b"\r\n")
+    assert f.readline().startswith(b"+OK")
+    s.sendall(b"*1\r\n$4\r\nPING\r\n")
+    assert f.readline().startswith(b"+PONG")
+finally:
+    s.close()
 PY
     then
       return 0
@@ -151,8 +166,8 @@ PY
 wait_resp_ready 16379 "${SRC_CONTAINER}"
 
 echo "=== [2/6] Running BGSAVE + SnapshotArchiver + WalArchiver + SNAPSHOT.VERIFY / PITR.WINDOW / PITR.PLAN against real RustFS ==="
-T1_MS="$(python3 - <<'PY'
-import json, socket, sys, time
+T1_MS="$(SMOKE_AUTH_PWD="${SMOKE_AUTH_PWD}" python3 - <<'PY'
+import json, os, socket, sys, time
 
 def resp_cmd(sock, *args):
     buf = f"*{len(args)}\r\n".encode()
@@ -196,6 +211,7 @@ def parse_info(text):
 
 s = socket.create_connection(("127.0.0.1", 16379), timeout=10)
 try:
+    assert resp_cmd(s, "AUTH", os.environ["SMOKE_AUTH_PWD"]) == "OK"
     # Write baseline keys across both WAL shards
     for i in range(6):
         assert resp_cmd(s, "SET", f"pitr:base:{i}", f"base-val-{i}") == "OK"
@@ -296,8 +312,7 @@ run_pitr_cli() {
     -u "${HOST_UID_GID}" \
     -w /tmp \
     --network "${NETWORK_NAME}" \
-    -e "TIERING_ARCHIVE_S3_ACCESS_KEY=${S3_ACCESS_KEY}" \
-    -e "TIERING_ARCHIVE_S3_SECRET_KEY=${S3_SECRET_KEY}" \
+    --env-file "${S3_ENV_FILE}" \
     -v "${WORK_DIR}:/work" \
     --entrypoint java \
     "${CORE_IMAGE}" \
@@ -344,7 +359,8 @@ docker run -d --name "${T1_CONTAINER}" \
   -u "${HOST_UID_GID}" \
   -w /tmp \
   --network "${NETWORK_NAME}" \
-  -p 16380:6379 \
+  -p 127.0.0.1:16380:6379 \
+  --env-file "${S3_ENV_FILE}" \
   -v "${WORK_DIR}:/work" \
   --entrypoint java \
   "${CORE_IMAGE}" \
@@ -354,7 +370,8 @@ docker run -d --name "${LATEST_CONTAINER}" \
   -u "${HOST_UID_GID}" \
   -w /tmp \
   --network "${NETWORK_NAME}" \
-  -p 16381:6379 \
+  -p 127.0.0.1:16381:6379 \
+  --env-file "${S3_ENV_FILE}" \
   -v "${WORK_DIR}:/work" \
   --entrypoint java \
   "${CORE_IMAGE}" \
@@ -364,15 +381,18 @@ wait_resp_ready 16380 "${T1_CONTAINER}"
 wait_resp_ready 16381 "${LATEST_CONTAINER}"
 
 echo "=== [6/6] Verifying live RESP data on both RustFS-restored instances ==="
-python3 - <<'PY'
-import socket
+SMOKE_AUTH_PWD="${SMOKE_AUTH_PWD}" python3 - <<'PY'
+import os, socket
 
 def get_key(port, key):
     s = socket.create_connection(("127.0.0.1", port), timeout=5)
     try:
+        pwd = os.environ["SMOKE_AUTH_PWD"].encode("utf-8")
+        s.sendall(b"*2\r\n$4\r\nAUTH\r\n$" + str(len(pwd)).encode() + b"\r\n" + pwd + b"\r\n")
+        f = s.makefile("rb")
+        assert f.readline().startswith(b"+OK")
         kb = key.encode("utf-8")
         s.sendall(b"*2\r\n$3\r\nGET\r\n$" + str(len(kb)).encode() + b"\r\n" + kb + b"\r\n")
-        f = s.makefile("rb")
         prefix = f.read(1)
         assert prefix == b"$", f"unexpected prefix {prefix!r}"
         n = int(f.readline()[:-2])

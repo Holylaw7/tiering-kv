@@ -8,12 +8,24 @@ metadata:
     app.kubernetes.io/component: console-web
 data:
   default.conf: |
+    # v7.3.3 M4-P2-12：前置 TLS 终止反代时优先保留上游 X-Forwarded-Proto，并在 HTTPS 下自动下发 HSTS
+    map $http_x_forwarded_proto $proxy_x_forwarded_proto {
+        default $http_x_forwarded_proto;
+        ""      $scheme;
+    }
+
+    map $proxy_x_forwarded_proto $sts_header {
+        https "max-age=31536000; includeSubDomains";
+        default "";
+    }
+
     server {
         listen 8080;
         server_name _;
         root /usr/share/nginx/html;
         index index.html;
 
+        add_header Strict-Transport-Security $sts_header always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
@@ -37,7 +49,7 @@ data:
             proxy_set_header Origin "";
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
             proxy_buffering off;
             proxy_cache off;
             proxy_pass_header X-Accel-Buffering;
@@ -53,7 +65,7 @@ data:
             proxy_set_header Origin "";
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
             proxy_read_timeout 60s;
         }
 

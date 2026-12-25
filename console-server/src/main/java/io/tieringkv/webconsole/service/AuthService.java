@@ -30,6 +30,8 @@ public class AuthService {
     private final JwtService jwtService;
     private final AuditService auditService;
     private final LoginAttemptGuard attemptGuard;
+    /** v7.3.3 M4-P2-03：同成本哑散列，消除不存在/禁用/OIDC 账号分支与真实口令校验间的耗时侧信道。 */
+    private final String dummyPasswordHash;
     private UserAuthStateCache authStateCache;
     private DashboardSseHub sseHub;
     private ConsoleProperties properties;
@@ -42,6 +44,8 @@ public class AuthService {
         this.jwtService = jwtService;
         this.auditService = auditService;
         this.attemptGuard = attemptGuard;
+        String encoded = passwordEncoder == null ? null : passwordEncoder.encode("tieringkv-dummy-timing-guard");
+        this.dummyPasswordHash = encoded != null ? encoded : "$2a$10$dummyhashfortimingguard000000000000000000000000000000";
     }
 
     @Autowired(required = false)
@@ -72,37 +76,40 @@ public class AuthService {
             throw BusinessException.forbidden("已禁用本地口令登录，请使用企业单点登录（SSO）");
         }
         String username = request.username().trim();
-        if (attemptGuard.blockedIp(clientIp)) {
+        // v7.3.3 M4-P2-02/04：先原子预占来源 IP 与「用户名+IP」组合配额，消除并发放大与跨 IP 锁号 DoS
+        if (!attemptGuard.tryAcquireIpAttempt(clientIp)) {
             auditService.record("LOGIN", username, "来源 IP(" + clientIp + ") 失败次数过多，已限流", false);
             throw BusinessException.tooManyRequests(
                     "当前来源失败尝试过多，请 " + attemptGuard.remainingIpSeconds(clientIp) + " 秒后再试");
         }
-        if (attemptGuard.blocked(username)) {
+        if (!attemptGuard.tryAcquireUserAttempt(username, clientIp)) {
+            attemptGuard.releaseIpAttempt(clientIp);
             auditService.record("LOGIN", username, "失败次数过多，已限流", false);
             throw BusinessException.tooManyRequests(
-                    "登录失败次数过多，请 " + attemptGuard.remainingSeconds(username) + " 秒后再试");
+                    "登录失败次数过多，请 " + attemptGuard.remainingSeconds(username, clientIp) + " 秒后再试");
         }
-        User user = userRepository.findByUsername(username)
-                .orElseThrow(() -> {
-                    attemptGuard.recordFailure(username);
-                    attemptGuard.recordIpFailure(clientIp);
-                    return BusinessException.unauthorized("用户名或密码错误");
-                });
+        // v7.3.3 M4-P2-03：未知用户、禁用用户、OIDC 账号均执行等成本 BCrypt 比对并返回统一 401 文案防枚举
+        User user = userRepository.findByUsername(username).orElse(null);
+        if (user == null) {
+            passwordEncoder.matches(request.password(), dummyPasswordHash);
+            throw BusinessException.unauthorized("用户名或密码错误");
+        }
         if (user.getStatus() != 1) {
+            passwordEncoder.matches(request.password(), dummyPasswordHash);
             auditService.record("LOGIN", user.getUsername(), "账号已禁用", false);
-            throw BusinessException.unauthorized("账号已被禁用，请联系管理员");
+            throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (user.getAuthSource() == AuthSource.OIDC) {
+            passwordEncoder.matches(request.password(), dummyPasswordHash);
             auditService.record("LOGIN", user.getUsername(), "OIDC 账号禁止本地口令登录", false);
             throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (!passwordEncoder.matches(request.password(), user.getPassword())) {
-            attemptGuard.recordFailure(username);
-            attemptGuard.recordIpFailure(clientIp);
             auditService.record("LOGIN", user.getUsername(), "口令错误", false);
             throw BusinessException.unauthorized("用户名或密码错误");
         }
-        attemptGuard.recordSuccess(username);
+        attemptGuard.recordSuccess(username, clientIp);
+        attemptGuard.releaseIpAttempt(clientIp);
         user.setLastLoginAt(LocalDateTime.now());
         userRepository.save(user);
         evictAuthCache(user.getId());

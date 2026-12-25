@@ -117,7 +117,7 @@ async function copyCli() {
   if (!cmd) return
   try {
     await navigator.clipboard.writeText(cmd)
-    ElMessage.success('已复制脱敏离线恢复 CLI 命令')
+    ElMessage.success('已复制脱敏离线恢复 CLI 命令，执行前请人工核对目标目录与归档参数')
   } catch {
     ElMessage.warning('剪贴板不可用，请手动选中命令复制')
   }

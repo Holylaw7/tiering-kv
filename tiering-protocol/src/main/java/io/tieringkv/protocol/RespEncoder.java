@@ -22,6 +22,12 @@ public final class RespEncoder extends MessageToByteEncoder<RespValue> {
     private static final byte[] NULL_BULK_BYTES = "$-1\r\n".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] NULL_ARRAY_BYTES = "*-1\r\n".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] NULL_RESP3_BYTES = "_\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP3_NAN_BYTES = ",nan\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP3_INF_BYTES = ",inf\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP3_NEG_INF_BYTES = ",-inf\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP2_NAN_BULK_BYTES = "$3\r\nnan\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP2_INF_BULK_BYTES = "$3\r\ninf\r\n".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESP2_NEG_INF_BULK_BYTES = "$4\r\n-inf\r\n".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] MIN_LONG_BYTES = Long.toString(Long.MIN_VALUE).getBytes(StandardCharsets.US_ASCII);
 
     private static final int SMALL_INT_CACHE_MAX = 1024;
@@ -94,9 +100,18 @@ public final class RespEncoder extends MessageToByteEncoder<RespValue> {
                 write(out, element);
             }
         } else if (value instanceof RespDouble number) {
-            out.writeByte(':');
-            out.writeCharSequence(Double.toString(number.value()), StandardCharsets.US_ASCII);
-            out.writeBytes(CRLF);
+            double v = number.value();
+            if (Double.isNaN(v)) {
+                out.writeBytes(RESP2_NAN_BULK_BYTES);
+            } else if (v == Double.POSITIVE_INFINITY) {
+                out.writeBytes(RESP2_INF_BULK_BYTES);
+            } else if (v == Double.NEGATIVE_INFINITY) {
+                out.writeBytes(RESP2_NEG_INF_BULK_BYTES);
+            } else {
+                out.writeByte(':');
+                out.writeCharSequence(Double.toString(v), StandardCharsets.US_ASCII);
+                out.writeBytes(CRLF);
+            }
         } else if (value instanceof RespBigNumber big) {
             writeBulkString(out, big.value().getBytes(StandardCharsets.UTF_8));
         } else if (value instanceof RespPush push) {
@@ -145,9 +160,18 @@ public final class RespEncoder extends MessageToByteEncoder<RespValue> {
                 writeV3(out, element);
             }
         } else if (value instanceof RespDouble number) {
-            out.writeByte(',');
-            out.writeCharSequence(Double.toString(number.value()), StandardCharsets.US_ASCII);
-            out.writeBytes(CRLF);
+            double v = number.value();
+            if (Double.isNaN(v)) {
+                out.writeBytes(RESP3_NAN_BYTES);
+            } else if (v == Double.POSITIVE_INFINITY) {
+                out.writeBytes(RESP3_INF_BYTES);
+            } else if (v == Double.NEGATIVE_INFINITY) {
+                out.writeBytes(RESP3_NEG_INF_BYTES);
+            } else {
+                out.writeByte(',');
+                out.writeCharSequence(Double.toString(v), StandardCharsets.US_ASCII);
+                out.writeBytes(CRLF);
+            }
         } else if (value instanceof RespBigNumber big) {
             out.writeByte('(');
             out.writeCharSequence(big.value(), StandardCharsets.US_ASCII);

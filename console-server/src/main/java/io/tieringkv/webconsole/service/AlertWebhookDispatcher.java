@@ -109,7 +109,11 @@ public class AlertWebhookDispatcher {
         this.stateStore = stateStore == null ? AlertStateStore.inMemoryOnly(null) : stateStore;
     }
 
-    /** 异步派发告警触发/恢复事件至所有启用中的 Webhook 渠道。 */
+    /**
+     * 异步派发告警触发/恢复事件至所有启用中的 Webhook 渠道（v7.3.3 M4-P2-15）：
+     * 将 {@link #shouldDeliver} 占位延迟至工作线程实际执行发送前，彻底杜绝线程池队列满丢弃/拒绝后
+     * 静默吞掉已占位告警事件且永不重发。
+     */
     public void dispatchAsync(AlertEvent event) {
         if (event == null) {
             return;
@@ -118,11 +122,19 @@ public class AlertWebhookDispatcher {
         if (channels.isEmpty()) {
             return;
         }
+        Map<String, Object> payload = buildEventPayload(event);
         for (AlertChannel channel : channels) {
-            if (!shouldDeliver(channel, event)) {
-                continue;
+            try {
+                executor.execute(() -> {
+                    if (!shouldDeliver(channel, event)) {
+                        return;
+                    }
+                    deliverSafely(channel, payload);
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ex) {
+                log.warn("告警 Webhook 异步队列已满，暂缓派发（未占位静默键，下周期可重试）channel={} eventId={}",
+                        channel.getName(), event.getId());
             }
-            executor.execute(() -> deliverSafely(channel, buildEventPayload(event)));
         }
     }
 

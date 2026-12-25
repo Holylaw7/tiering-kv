@@ -13,8 +13,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-/** 控制台 REST 服务（ADR-0139 + v6.5.2 P1-32）：JDK HttpServer + 令牌 RBAC + 托管线程池关闭。 */
+/** 控制台 REST 服务（ADR-0139 + v6.5.2 P1-32 + v7.3.3 M5-P2-10）：默认仅绑回环、鉴权先于有界读 body。 */
 public final class ConsoleRestServer implements AutoCloseable {
+
+    static final int MAX_REQUEST_BODY_BYTES = 64 * 1024;
 
     private final HttpServer server;
     private final ExecutorService executor;
@@ -24,11 +26,18 @@ public final class ConsoleRestServer implements AutoCloseable {
         this(port, api, null);
     }
 
-    /** 可观测性收口（ADR-0344）：可选 Prometheus 文本提供者。 */
+    /** 可观测性收口（ADR-0344）：可选 Prometheus 文本提供者，默认仅绑定 127.0.0.1 防未加密通配监听。 */
     public ConsoleRestServer(int port, ConsoleApi api,
                              Supplier<String> prometheusProvider)
             throws IOException {
-        this.server = HttpServer.create(new InetSocketAddress(port), 0);
+        this("127.0.0.1", port, api, prometheusProvider);
+    }
+
+    public ConsoleRestServer(String bindHost, int port, ConsoleApi api,
+                             Supplier<String> prometheusProvider)
+            throws IOException {
+        String effectiveHost = (bindHost == null || bindHost.isBlank()) ? "127.0.0.1" : bindHost.trim();
+        this.server = HttpServer.create(new InetSocketAddress(effectiveHost, port), 0);
         AtomicInteger threadSeq = new AtomicInteger(1);
         this.executor = Executors.newFixedThreadPool(4, r -> {
             Thread t = new Thread(r, "console-rest-" + threadSeq.getAndIncrement());
@@ -61,8 +70,14 @@ public final class ConsoleRestServer implements AutoCloseable {
             if ("GET".equals(exchange.getRequestMethod())) {
                 respond(exchange, 200, api.listTenants(token).toString());
             } else if ("POST".equals(exchange.getRequestMethod())) {
-                String body = new String(exchange.getRequestBody()
-                        .readAllBytes(), StandardCharsets.UTF_8);
+                // v7.3.3 M5-P2-10：先校验令牌权限，再有界读取请求体，严禁未认证读无界 body 导致 OOM
+                api.listTenants(token);
+                byte[] rawBody = readBoundedBody(exchange, MAX_REQUEST_BODY_BYTES);
+                if (rawBody == null) {
+                    respond(exchange, 413, "payload too large");
+                    return;
+                }
+                String body = new String(rawBody, StandardCharsets.UTF_8);
                 String tenantId = body.replaceAll("\\D", "");
                 api.createTenant(token, new ClusterTenant(
                         "t" + tenantId, "c" + tenantId, 3, 100));
@@ -73,6 +88,24 @@ public final class ConsoleRestServer implements AutoCloseable {
         } catch (Exception e) {
             respond(exchange, 403, "forbidden");
         }
+    }
+
+    private static byte[] readBoundedBody(HttpExchange exchange, int maxBytes) throws IOException {
+        String contentLength = exchange.getRequestHeaders().getFirst("Content-Length");
+        if (contentLength != null && !contentLength.isBlank()) {
+            try {
+                if (Long.parseLong(contentLength.trim()) > maxBytes) {
+                    return null;
+                }
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        byte[] probe = exchange.getRequestBody().readNBytes(maxBytes + 1);
+        if (probe.length > maxBytes) {
+            return null;
+        }
+        return probe;
     }
 
     private static void handleMetrics(HttpExchange exchange,

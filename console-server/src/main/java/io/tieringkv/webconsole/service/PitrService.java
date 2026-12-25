@@ -28,6 +28,11 @@ public class PitrService {
     private static final String DEFAULT_VECTOR_SCOPE = "PITR_TYPED_KV_AND_BASE_SNAPSHOT_COLLECTIONS";
     private static final Pattern SAFE_SNAPSHOT_ID = Pattern.compile("^[A-Za-z0-9._-]{1,128}$");
     private static final Pattern SAFE_TARGET_DIR = Pattern.compile("^[A-Za-z0-9_./:\\\\-]{2,512}$");
+    private static final Pattern SAFE_S3_ENDPOINT = Pattern.compile(
+            "^https?://[A-Za-z0-9._:\\[\\]-]{1,253}(/[A-Za-z0-9._~/-]{0,256})?$");
+    private static final Pattern SAFE_S3_BUCKET = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$");
+    private static final Pattern SAFE_S3_PREFIX = Pattern.compile("^[A-Za-z0-9._/-]{1,256}$");
+    private static final Pattern SAFE_LOCAL_ARCHIVE_DIR = Pattern.compile("^[A-Za-z0-9_./:-]{1,512}$");
 
     private final InstanceService instanceService;
     private final RespGateway gateway;
@@ -80,11 +85,13 @@ public class PitrService {
                             n.path("archivedInStore").asBoolean(false)));
                 }
             }
+            boolean canViewSensitiveInfra = canViewSensitivePitrDetails();
+            String rawArchiveLocation = root.path("archiveLocation").asText("");
             return new PitrDtos.PitrWindowView(
                     root.path("supported").asBoolean(true),
                     root.path("archiveEnabled").asBoolean(false),
                     root.path("archiveBackend").asText("disabled"),
-                    root.path("archiveLocation").asText(""),
+                    canViewSensitiveInfra ? rawArchiveLocation : "",
                     root.path("earliestTimestampMillis").asLong(0L),
                     root.path("latestTimestampMillis").asLong(0L),
                     root.path("vectorScope").asText(DEFAULT_VECTOR_SCOPE),
@@ -225,7 +232,8 @@ public class PitrService {
         List<PitrRecoveryPlan> rows = instanceId == null
                 ? planRepository.findTop50ByOrderByCreatedAtDesc()
                 : planRepository.findByInstanceIdOrderByCreatedAtDesc(instanceId);
-        return rows.stream().map(PitrService::toView).toList();
+        boolean includeSensitive = canViewSensitivePitrDetails();
+        return rows.stream().map(row -> toView(row, includeSensitive)).toList();
     }
 
     private PitrDtos.PitrPreviewView executeDryRunPlan(DbInstance instance, ValidatedTarget validated) {
@@ -309,12 +317,15 @@ public class PitrService {
             String targetMode,
             long targetTimestampMillis,
             String targetDataDir) {
-        String snapArg = (selectedSnapshotId == null || selectedSnapshotId.isBlank()) ? "LATEST" : selectedSnapshotId;
+        String snapArg = (selectedSnapshotId == null || selectedSnapshotId.isBlank())
+                ? "LATEST"
+                : requireSafeResponseSnapshotId(selectedSnapshotId);
         String tsArg = "LATEST".equalsIgnoreCase(targetMode) ? "LATEST" : Long.toString(targetTimestampMillis);
+        String safeTargetDir = validateIsolatedTargetDir(targetDataDir);
         String backend = archiveBackend == null ? "local" : archiveBackend.trim().toLowerCase(Locale.ROOT);
 
         if ("s3".equals(backend)) {
-            S3ParsedLocation s3 = parseSanitizedS3Location(archiveLocation);
+            S3ParsedLocation s3 = parseAndValidateS3Location(archiveLocation);
             StringBuilder cmd = new StringBuilder();
             cmd.append("TIERING_ARCHIVE_S3_ACCESS_KEY=\"<YOUR_ACCESS_KEY>\" ")
                     .append("TIERING_ARCHIVE_S3_SECRET_KEY=\"<YOUR_SECRET_KEY>\" ")
@@ -326,21 +337,36 @@ public class PitrService {
             }
             cmd.append("--snapshot-id ").append(snapArg).append(' ')
                     .append("--target-ts ").append(tsArg).append(' ')
-                    .append("--target-dir ").append(targetDataDir);
+                    .append("--target-dir ").append(safeTargetDir);
             return cmd.toString();
         }
 
         String localArchiveDir = (archiveLocation == null || archiveLocation.isBlank())
                 ? "/path/to/archive"
-                : archiveLocation.trim();
+                : requireSafeLocalArchiveDir(archiveLocation.trim());
         return "scripts/pitr-restore.sh --archive-type local"
                 + " --archive-dir " + localArchiveDir
                 + " --snapshot-id " + snapArg
                 + " --target-ts " + tsArg
-                + " --target-dir " + targetDataDir;
+                + " --target-dir " + safeTargetDir;
     }
 
-    private static S3ParsedLocation parseSanitizedS3Location(String location) {
+    private static String requireSafeResponseSnapshotId(String raw) {
+        String trimmed = raw.trim();
+        if (trimmed.contains("..") || trimmed.startsWith("-") || !SAFE_SNAPSHOT_ID.matcher(trimmed).matches()) {
+            throw BusinessException.upstream("PITR.PLAN 返回非法 snapshotId，已拒绝生成恢复命令");
+        }
+        return trimmed;
+    }
+
+    private static String requireSafeLocalArchiveDir(String raw) {
+        if (raw.contains("..") || raw.startsWith("-") || !SAFE_LOCAL_ARCHIVE_DIR.matcher(raw).matches()) {
+            throw BusinessException.upstream("PITR.PLAN 返回非法本地归档路径，已拒绝生成恢复命令");
+        }
+        return raw;
+    }
+
+    private static S3ParsedLocation parseAndValidateS3Location(String location) {
         String endpoint = "http://rustfs:9000";
         String bucket = "<S3_BUCKET>";
         String prefix = "";
@@ -352,6 +378,9 @@ public class PitrService {
         int closeParen = trimmed.lastIndexOf(')');
         String s3Part = trimmed;
         if (openParen > 0 && closeParen > openParen) {
+            if (closeParen != trimmed.length() - 1) {
+                throw BusinessException.upstream("PITR.PLAN 返回非法 S3 归档地址格式");
+            }
             endpoint = trimmed.substring(openParen + 1, closeParen).trim();
             s3Part = trimmed.substring(0, openParen).trim();
         }
@@ -364,6 +393,18 @@ public class PitrService {
                 bucket = rest.substring(0, slash);
                 prefix = rest.substring(slash + 1);
             }
+        } else {
+            throw BusinessException.upstream("PITR.PLAN 返回非法 S3 归档地址前缀");
+        }
+        if (!SAFE_S3_ENDPOINT.matcher(endpoint).matches() || endpoint.contains("..")) {
+            throw BusinessException.upstream("PITR.PLAN 返回非法 S3 endpoint，已拒绝生成恢复命令");
+        }
+        if (!"<S3_BUCKET>".equals(bucket) && !SAFE_S3_BUCKET.matcher(bucket).matches()) {
+            throw BusinessException.upstream("PITR.PLAN 返回非法 S3 bucket，已拒绝生成恢复命令");
+        }
+        if (!prefix.isEmpty() && (prefix.contains("..") || prefix.startsWith("-")
+                || !SAFE_S3_PREFIX.matcher(prefix).matches())) {
+            throw BusinessException.upstream("PITR.PLAN 返回非法 S3 prefix，已拒绝生成恢复命令");
         }
         return new S3ParsedLocation(endpoint, bucket, prefix);
     }
@@ -415,7 +456,36 @@ public class PitrService {
         return trimmed;
     }
 
+    /**
+     * v7.3.3 M4-P2-09：仅 ADMIN / OPS（且若为 API Key 须持有 backup:write 或 cluster:admin）
+     * 可查看内部 S3 endpoint/bucket、宿主机目标路径与离线 CLI；VIEWER / backup:read 仅获知只读时间窗与审批状态。
+     */
+    private static boolean canViewSensitivePitrDetails() {
+        try {
+            var principal = SecurityUtils.currentUser();
+            if (principal == null || principal.role() == null) {
+                return false;
+            }
+            boolean opsOrAdmin = principal.role() == io.tieringkv.webconsole.domain.Role.ADMIN
+                    || principal.role() == io.tieringkv.webconsole.domain.Role.OPS;
+            if (!opsOrAdmin) {
+                return false;
+            }
+            if (principal.isApiKey()) {
+                return principal.apiKeyScopes().contains(io.tieringkv.webconsole.domain.ApiKeyScope.BACKUP_WRITE)
+                        || principal.apiKeyScopes().contains(io.tieringkv.webconsole.domain.ApiKeyScope.CLUSTER_ADMIN);
+            }
+            return true;
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
     private static PitrDtos.PitrPlanView toView(PitrRecoveryPlan p) {
+        return toView(p, true);
+    }
+
+    private static PitrDtos.PitrPlanView toView(PitrRecoveryPlan p, boolean includeSensitive) {
         return new PitrDtos.PitrPlanView(
                 p.getId(),
                 p.getInstanceId(),
@@ -423,13 +493,13 @@ public class PitrService {
                 p.getBaseSnapshotId(),
                 p.getTargetMode(),
                 p.getTargetTimestampMs(),
-                p.getTargetDataDir(),
+                includeSensitive ? p.getTargetDataDir() : "",
                 p.getArchiveBackend(),
-                p.getArchiveLocation(),
+                includeSensitive ? p.getArchiveLocation() : "",
                 p.getSegmentsToReplay(),
                 p.getClearBarriersCrossed(),
                 p.getVectorScope(),
-                p.getCliCommand(),
+                includeSensitive ? p.getCliCommand() : "",
                 p.getStatus(),
                 p.getApprovedBy(),
                 p.getNote(),

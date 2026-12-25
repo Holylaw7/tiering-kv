@@ -266,6 +266,8 @@ public final class JsonCommand implements Command {
             });
         } catch (JsonPath.JsonPathException e) {
             return new RespError(e.getMessage());
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
         }
         return new RespInteger(removedHolder[0]);
     }
@@ -482,6 +484,8 @@ public final class JsonCommand implements Command {
             });
         } catch (JsonPath.JsonPathException e) {
             return new RespError(e.getMessage());
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
         }
         return resultHolder[0] == null
                 ? RespNull.BULK_STRING
@@ -496,8 +500,7 @@ public final class JsonCommand implements Command {
             }
             return node;
         } catch (Exception e) {
-            throw new IllegalStateException(
-                    "stored json is invalid", e);
+            throw new JsonPath.JsonPathException("ERR stored JSON is invalid");
         }
     }
 
@@ -505,8 +508,7 @@ public final class JsonCommand implements Command {
         try {
             return MAPPER.writeValueAsString(node);
         } catch (Exception e) {
-            throw new IllegalStateException(
-                    "json serialize failed", e);
+            throw new JsonPath.JsonPathException("ERR JSON serialize failed");
         }
     }
 
@@ -521,7 +523,7 @@ public final class JsonCommand implements Command {
             if (e.getCause() instanceof JsonPath.JsonPathException jpe) {
                 throw jpe;
             }
-            throw new IllegalStateException("json serialize failed", e);
+            throw new JsonPath.JsonPathException("ERR JSON serialize failed");
         }
     }
 

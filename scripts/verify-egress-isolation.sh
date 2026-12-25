@@ -206,35 +206,54 @@ verify_k8s_egress() {
   test -n "$K8S_POD"
   echo "[egress-k8s] Probing CNI NetworkPolicy egress from pod ${K8S_NAMESPACE}/${K8S_POD}"
 
-  # 1. Public HTTPS allowed
+  # v7.3.3 M5-P2-06：先确认 kubectl exec 与容器内 curl 均可用，避免把工具缺失误判为“出站已被策略阻断”
+  if ! kubectl -n "$K8S_NAMESPACE" exec "$K8S_POD" -- sh -c 'command -v curl >/dev/null 2>&1'; then
+    echo "FAIL: kubectl exec or curl unavailable in pod ${K8S_NAMESPACE}/${K8S_POD}" >&2
+    exit 1
+  fi
+
+  # 辅助函数：仅接受真实网络阻断/解析失败退出码（curl 6/7/28/35/52/56），拒绝 exec/命令缺失类退出码（126/127等）
+  assert_curl_blocked() {
+    local desc="$1"
+    local url="$2"
+    local rc=0
+    kubectl -n "$K8S_NAMESPACE" exec "$K8S_POD" -- curl -fsS --max-time 3 -o /dev/null "$url" >/dev/null 2>&1 || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      echo "FAIL: ${desc} (${url}) was unexpectedly reachable from ${K8S_POD}" >&2
+      exit 1
+    fi
+    case "$rc" in
+      6|7|28|35|52|56)
+        echo "  [OK] ${desc} blocked (curl exit=${rc})"
+        ;;
+      *)
+        echo "FAIL: ${desc} probe failed with non-network tool error (exit=${rc})" >&2
+        exit 1
+        ;;
+    esac
+  }
+
+  # 1. Positive reachability check (public HTTPS, or local health check when --skip-public)
   if [[ "$SKIP_PUBLIC" != "true" ]]; then
     kubectl -n "$K8S_NAMESPACE" exec "$K8S_POD" -- curl -fsS --max-time 5 -o /dev/null "$PUBLIC_URL" \
       || { echo "FAIL: public HTTPS target unreachable from ${K8S_POD}" >&2; exit 1; }
     echo "  [OK] public target reachable"
+  else
+    kubectl -n "$K8S_NAMESPACE" exec "$K8S_POD" -- curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:8080/actuator/health" \
+      || { echo "FAIL: local health positive check failed in ${K8S_POD} under --skip-public" >&2; exit 1; }
+    echo "  [OK] local health positive check succeeded (--skip-public)"
   fi
 
-  # 2. Cloud metadata blocked at network layer
-  for meta_ip in "169.254.169.254" "100.100.100.200"; do
-    if kubectl -n "$K8S_NAMESPACE" exec "$K8S_POD" -- curl -fsS --max-time 3 "http://${meta_ip}/latest/meta-data/" >/dev/null 2>&1; then
-      echo "FAIL: cloud metadata ${meta_ip} was reachable from ${K8S_POD}" >&2
-      exit 1
-    fi
-    echo "  [OK] cloud metadata ${meta_ip} blocked"
+  # 2. Cloud metadata blocked at network layer (AWS/GCP/Azure IMDS, Alibaba IMDS, Azure WireServer)
+  for meta_ip in "169.254.169.254" "100.100.100.200" "168.63.129.16"; do
+    assert_curl_blocked "cloud metadata ${meta_ip}" "http://${meta_ip}/latest/meta-data/"
   done
 
   # 3. Private non-whitelisted RFC1918 blocked
-  if kubectl -n "$K8S_NAMESPACE" exec "$K8S_POD" -- curl -fsS --max-time 3 "http://10.255.255.1:80/" >/dev/null 2>&1; then
-    echo "FAIL: non-whitelisted private IP 10.255.255.1 was reachable from ${K8S_POD}" >&2
-    exit 1
-  fi
-  echo "  [OK] non-whitelisted private RFC1918 blocked"
+  assert_curl_blocked "non-whitelisted private RFC1918" "http://10.255.255.1:80/"
 
   # 4. DNS NXDOMAIN fails closed
-  if kubectl -n "$K8S_NAMESPACE" exec "$K8S_POD" -- curl -fsS --max-time 3 "https://nonexistent.invalid/" >/dev/null 2>&1; then
-    echo "FAIL: nonexistent.invalid unexpectedly succeeded from ${K8S_POD}" >&2
-    exit 1
-  fi
-  echo "  [OK] DNS NXDOMAIN fail-closed"
+  assert_curl_blocked "DNS NXDOMAIN" "https://nonexistent.invalid/"
 }
 
 case "$MODE" in

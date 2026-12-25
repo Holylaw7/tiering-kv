@@ -77,42 +77,45 @@ public final class RemoteMaterializationManager {
                 policy);
     }
 
-    /** 定义远端物化：先做主权校验（跨驻留拒绝）。 */
+    /** 定义远端物化：先做主权校验（跨驻留拒绝），再先建状态后发布定义（v7.3.3 M5-P2-10 防竞态 NPE）。 */
     public void define(RemoteDefinition definition) {
         if (definition == null) {
             throw new IllegalArgumentException(
                     "definition required");
         }
         requireSingleResidency(definition);
+        RemoteViewState state = new RemoteViewState();
+        states.putIfAbsent(definition.viewId(), state);
         if (definitions.putIfAbsent(definition.viewId(),
                 definition) != null) {
             throw new IllegalArgumentException(
                     "remote view already exists: "
                             + definition.viewId());
         }
-        states.put(definition.viewId(), new RemoteViewState());
     }
 
-    /** CDC 增量同步：变更应用到远端快照。 */
+    /** CDC 增量同步：按视图锁串行化变更与聚合快照，防止并发覆盖导致 keys 与聚合值撕裂（M5-P2-10）。 */
     public RemoteSnapshot syncChange(String viewId,
                                      CdcChange change) {
         RemoteDefinition definition = require(viewId);
-        RemoteViewState state = states.get(viewId);
-        switch (change.type()) {
-            case INSERT, UPDATE -> state.keys.put(change.key(),
-                    change.value());
-            case DELETE -> state.keys.remove(change.key());
+        RemoteViewState state = requireState(viewId);
+        synchronized (state) {
+            switch (change.type()) {
+                case INSERT, UPDATE -> state.keys.put(change.key(),
+                        change.value());
+                case DELETE -> state.keys.remove(change.key());
+            }
+            AggregateResult result = aggregate(state.keys,
+                    definition.aggregate());
+            state.value = result.value();
+            state.count = result.count();
+            state.stale = false;
+            state.refreshedAtMillis = System.currentTimeMillis();
+            return snapshot(definition, state);
         }
-        AggregateResult result = aggregate(state.keys,
-                definition.aggregate());
-        state.value = result.value();
-        state.count = result.count();
-        state.stale = false;
-        state.refreshedAtMillis = System.currentTimeMillis();
-        return snapshot(definition, state);
     }
 
-    /** 全量刷新：跨云聚合 → 远端快照，清空增量状态。 */
+    /** 全量刷新：跨云聚合 → 视图锁内原子发布远端快照并清空增量状态（M5-P2-10）。 */
     public RemoteSnapshot refreshFull(
             String viewId,
             Function<CloudShard, CloudResult> shardExecutor) {
@@ -121,24 +124,36 @@ public final class RemoteMaterializationManager {
                 executor.execute(definition.coordinatorCloud(),
                         definition.shards(), shardExecutor,
                         definition.aggregate());
-        RemoteViewState state = states.get(viewId);
-        state.value = aggregate.value();
-        state.count = aggregate.count();
-        state.stale = false;
-        state.refreshedAtMillis = System.currentTimeMillis();
-        state.keys.clear();
-        return snapshot(definition, state);
+        RemoteViewState state = requireState(viewId);
+        synchronized (state) {
+            state.value = aggregate.value();
+            state.count = aggregate.count();
+            state.stale = false;
+            state.refreshedAtMillis = System.currentTimeMillis();
+            state.keys.clear();
+            return snapshot(definition, state);
+        }
     }
 
     public RemoteSnapshot snapshot(String viewId) {
-        return snapshot(require(viewId), states.get(viewId));
+        RemoteDefinition definition = require(viewId);
+        RemoteViewState state = requireState(viewId);
+        synchronized (state) {
+            return snapshot(definition, state);
+        }
     }
 
     public RemoteSnapshot invalidate(String viewId) {
-        RemoteViewState state = states.get(viewId);
-        require(viewId);
-        state.stale = true;
-        return snapshot(require(viewId), state);
+        RemoteDefinition definition = require(viewId);
+        RemoteViewState state = requireState(viewId);
+        synchronized (state) {
+            state.stale = true;
+            return snapshot(definition, state);
+        }
+    }
+
+    private RemoteViewState requireState(String viewId) {
+        return states.computeIfAbsent(viewId, ignored -> new RemoteViewState());
     }
 
     public boolean isStale(String viewId) {
