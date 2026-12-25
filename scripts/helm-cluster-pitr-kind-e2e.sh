@@ -177,12 +177,14 @@ start_port_forwards() {
 
 run_pre_disaster_and_corrupt() {
   start_port_forwards
-  python3 - "${CLUSTER_PWD}" "${WORK_DIR}/ca.crt" "${WORK_DIR}/pitr-state.json" \
-    "${S3_BUCKET}" "${S3_PREFIX}" "${CLUSTER_ID}" "${S3_ACCESS_KEY}" "${S3_SECRET_KEY}" <<'PY'
+  CLUSTER_PWD="${CLUSTER_PWD}" S3_ACCESS_KEY="${S3_ACCESS_KEY}" S3_SECRET_KEY="${S3_SECRET_KEY}" \
+  python3 - "${WORK_DIR}/ca.crt" "${WORK_DIR}/pitr-state.json" \
+    "${S3_BUCKET}" "${S3_PREFIX}" "${CLUSTER_ID}" <<'PY'
 import datetime
 import hashlib
 import hmac
 import json
+import os
 import socket
 import ssl
 import sys
@@ -191,7 +193,10 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-password, ca_file, state_file, bucket, prefix, cluster_id, ak, sk = sys.argv[1:9]
+password = os.environ["CLUSTER_PWD"]
+ak = os.environ["S3_ACCESS_KEY"]
+sk = os.environ["S3_SECRET_KEY"]
+ca_file, state_file, bucket, prefix, cluster_id = sys.argv[1:6]
 
 def send_cmd(sock, *parts):
     buf = f"*{len(parts)}\r\n".encode()
@@ -376,8 +381,16 @@ run_offline_restore_job() {
   echo "[helm-cluster-pitr-e2e] 5/7 Scaling gateway=0 and storage=0 for clean offline restore to T_good=${t_good}"
   kubectl -n "${NS}" scale deploy "${RELEASE}-tiering-kv-gateway" --replicas=0
   kubectl -n "${NS}" scale sts "${RELEASE}-tiering-kv-storage" --replicas=0
-  kubectl -n "${NS}" wait --for=delete pod -l "app.kubernetes.io/component=gateway" --timeout=90s || true
-  kubectl -n "${NS}" wait --for=delete pod -l "app.kubernetes.io/component=storage" --timeout=90s || true
+  # v7.3.3 M5-P2-06：移除 || true 并严格断言目标 Pod 均已彻底终止，防带活进程覆写数据目录
+  kubectl -n "${NS}" wait --for=delete pod -l "app.kubernetes.io/component=gateway" --timeout=90s
+  kubectl -n "${NS}" wait --for=delete pod -l "app.kubernetes.io/component=storage" --timeout=90s
+  local alive_gw alive_st
+  alive_gw="$(kubectl -n "${NS}" get pod -l "app.kubernetes.io/component=gateway" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+  alive_st="$(kubectl -n "${NS}" get pod -l "app.kubernetes.io/component=storage" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+  if [[ "${alive_gw}" != "0" || "${alive_st}" != "0" ]]; then
+    echo "ERROR: gateway (${alive_gw}) or storage (${alive_st}) pods still running before offline restore" >&2
+    exit 1
+  fi
 
   kubectl -n "${NS}" delete job tkp-pitr-restore --ignore-not-found=true
   kubectl -n "${NS}" apply -f - <<EOF
@@ -503,14 +516,16 @@ PY
 
 verify_post_restore() {
   start_port_forwards
-  python3 - "${CLUSTER_PWD}" "${WORK_DIR}/ca.crt" "${WORK_DIR}/pitr-state.json" <<'PY'
+  CLUSTER_PWD="${CLUSTER_PWD}" python3 - "${WORK_DIR}/ca.crt" "${WORK_DIR}/pitr-state.json" <<'PY'
 import json
+import os
 import socket
 import ssl
 import sys
 import time
 
-password, ca_file, state_file = sys.argv[1:4]
+password = os.environ["CLUSTER_PWD"]
+ca_file, state_file = sys.argv[1:3]
 state = json.load(open(state_file, encoding="utf-8"))
 expected = state["expected"]
 
@@ -587,9 +602,20 @@ case "${1:-run}" in
     generate_secrets
 
     echo "[helm-cluster-pitr-e2e] 3/7 Installing Helm chart (${RELEASE}) with mode=cluster + real PVCs + RustFS PITR"
+    SECRETS_VALUES="${WORK_DIR}/helm-pitr-secrets.yaml"
+    umask 077
+    cat > "${SECRETS_VALUES}" <<SECEOF
+tieringKv:
+  auth:
+    password: "${CLUSTER_PWD}"
+SECEOF
+    chmod 600 "${SECRETS_VALUES}"
+    umask 022
+
     helm install "${RELEASE}" deploy/helm/tiering-kv \
       -n "${NS}" \
       --wait --timeout 5m \
+      -f "${SECRETS_VALUES}" \
       --set global.imagePullPolicy=Never \
       --set "tieringKv.image.tag=${TAG}" \
       --set "tieringKv.mode=cluster" \
@@ -608,7 +634,6 @@ case "${1:-run}" in
       --set "tieringKv.tls.enabled=true" \
       --set "tieringKv.tls.existingSecret=${TLS_SECRET}" \
       --set "tieringKv.auth.enabled=true" \
-      --set "tieringKv.auth.password=${CLUSTER_PWD}" \
       --set "tieringKv.cluster.pitr.enabled=true" \
       --set "tieringKv.cluster.pitr.clusterId=${CLUSTER_ID}" \
       --set "tieringKv.cluster.pitr.backend=s3" \

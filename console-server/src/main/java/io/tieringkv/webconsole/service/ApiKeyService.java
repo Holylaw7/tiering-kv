@@ -59,6 +59,12 @@ public class ApiKeyService {
     private final TransactionTemplate requiresNewTx;
     private final SecureRandom secureRandom = new SecureRandom();
     private final ConcurrentHashMap<Long, Long> lastUsedTouchAt = new ConcurrentHashMap<>();
+    private DashboardSseHub sseHub;
+
+    @Autowired(required = false)
+    void setSseHub(DashboardSseHub sseHub) {
+        this.sseHub = sseHub;
+    }
 
     public ApiKeyService(ApiKeyRepository apiKeyRepository,
                          UserRepository userRepository,
@@ -177,6 +183,9 @@ public class ApiKeyService {
             key.setRevokedBy(caller.username());
             apiKeyRepository.save(key);
             lastUsedTouchAt.remove(key.getId());
+            if (sseHub != null) {
+                sseHub.disconnectApiKeyAfterCommit(key.getId(), "api_key_revoked");
+            }
             auditService.record("API_KEY_REVOKE", key.getKeyPrefix(),
                     "id=" + key.getId() + ",owner=" + key.getOwnerUsername(), true);
         }

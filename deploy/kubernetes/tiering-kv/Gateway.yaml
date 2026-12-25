@@ -17,6 +17,7 @@ spec:
         app: tiering-kv
         tier: gateway
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
@@ -49,6 +50,18 @@ spec:
               value: "7300"
             - name: REGIONS
               value: r1@tiering-kv-storage-0.tiering-kv-storage:7100,r2@tiering-kv-storage-1.tiering-kv-storage:7100,r3@tiering-kv-storage-2.tiering-kv-storage:7100
+            - name: TIERING_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tiering-kv-secrets
+                  key: admin-password
+                  optional: false
+            - name: TIERING_CLUSTER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: tiering-kv-secrets
+                  key: cluster-auth-token
+                  optional: false
           ports:
             - name: redis
               containerPort: 6379

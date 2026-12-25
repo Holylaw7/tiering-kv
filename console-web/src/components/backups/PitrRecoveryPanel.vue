@@ -37,9 +37,10 @@ function formatEpochMs(ms: number): string {
 }
 
 async function copyCli(cmd: string) {
+  if (!cmd) return
   try {
     await navigator.clipboard.writeText(cmd)
-    ElMessage.success('已复制脱敏离线恢复 CLI 命令')
+    ElMessage.success('已复制脱敏离线恢复 CLI 命令，执行前请人工核对目标目录与归档参数')
   } catch {
     ElMessage.warning('剪贴板不可用，请手动选中命令复制')
   }
@@ -200,9 +201,9 @@ function snapshotLocationLabel(localAvailable: boolean, archivedInStore: boolean
               <span class="mono num plan-ts">{{ formatEpochMs(row.targetTimestampMillis) }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="targetDataDir" label="隔离目标目录" min-width="190">
+          <el-table-column v-if="canOperate" prop="targetDataDir" label="隔离目标目录" min-width="190">
             <template #default="{ row }">
-              <span class="mono">{{ row.targetDataDir }}</span>
+              <span class="mono">{{ row.targetDataDir || '—' }}</span>
             </template>
           </el-table-column>
           <el-table-column label="审批人 / 段数" width="145">
@@ -210,11 +211,12 @@ function snapshotLocationLabel(localAvailable: boolean, archivedInStore: boolean
               <span class="mono num">{{ row.approvedBy }} · {{ row.segmentsToReplay }} 段</span>
             </template>
           </el-table-column>
-          <el-table-column label="离线命令" width="120" align="right">
+          <el-table-column v-if="canOperate" label="离线命令" width="120" align="right">
             <template #default="{ row }">
-              <el-button link type="primary" size="small" @click="copyCli(row.cliCommand)">
+              <el-button v-if="row.cliCommand" link type="primary" size="small" @click="copyCli(row.cliCommand)">
                 <el-icon><CopyDocument /></el-icon> 复制 CLI
               </el-button>
+              <span v-else class="muted">—</span>
             </template>
           </el-table-column>
         </el-table>

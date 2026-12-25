@@ -41,8 +41,15 @@ case "${1:-run}" in
 
     for fault in kill-coordinator kill-participant kill-meta partition; do
       echo "== fault injection: $fault ==" | tee -a "$REPORT"
-      scripts/container-chaos.sh "$fault" >> "$REPORT" 2>&1 || true
-      $COMPOSE up -d --wait >> "$REPORT" 2>&1 || true
+      # v7.3.3 M5-P2-06：故障注入与容器恢复必须成功，禁止 || true 假绿
+      if ! scripts/container-chaos.sh "$fault" >> "$REPORT" 2>&1; then
+        echo "ERROR: fault injection '${fault}' failed" | tee -a "$REPORT" >&2
+        exit 1
+      fi
+      if ! $COMPOSE up -d --wait >> "$REPORT" 2>&1; then
+        echo "ERROR: compose recovery after '${fault}' failed" | tee -a "$REPORT" >&2
+        exit 1
+      fi
       if java -cp "$HARNESS_CP" \
           io.tieringkv.distributed.harness.VerificationHarness \
           8 300 >> "$REPORT" 2>&1; then

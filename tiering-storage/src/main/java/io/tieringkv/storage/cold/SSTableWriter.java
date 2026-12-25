@@ -236,7 +236,8 @@ public final class SSTableWriter implements AutoCloseable {
                 entryCount,
                 offset,
                 firstKey == null ? new byte[0] : firstKey,
-                lastKey == null ? new byte[0] : lastKey);
+                lastKey == null ? new byte[0] : lastKey,
+                tombstoneCount);
     }
 
     @Override

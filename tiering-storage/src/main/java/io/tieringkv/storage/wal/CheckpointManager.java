@@ -47,8 +47,19 @@ public final class CheckpointManager {
         }
     }
 
-    /** 写入单 WAL checkpoint（v1 兼容格式）。 */
+    /**
+     * 写入单 WAL checkpoint（v7.3.3 M1-P2-07：默认升级为带整文件 CRC32C 校验的 v2 格式；
+     * {@link #read(Path)} 继续 100% 兼容读取历史 v1 checkpoint）。
+     */
     public static void write(
+            Path walDirectory,
+            WALManager.WALPosition position,
+            List<KeyValueEntry> entries) throws IOException {
+        writeSharded(walDirectory, List.of(position), entries);
+    }
+
+    /** 仅用于向后兼容测试：显式写出旧版无 CRC 的 v1 checkpoint。 */
+    static void writeLegacyV1ForTest(
             Path walDirectory,
             WALManager.WALPosition position,
             List<KeyValueEntry> entries) throws IOException {

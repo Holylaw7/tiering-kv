@@ -61,54 +61,61 @@ public final class StreamCommand implements Command {
         if (args.size() < 4) {
             return RespError.wrongArity(name);
         }
-        byte[] key = args.get(0);
-        String groupName = CommandUtil.text(args.get(1));
-        String consumer = CommandUtil.text(args.get(2));
-        java.util.Set<String> targets = new java.util.HashSet<>();
-        if (!auto) {
-            for (int i = 4; i < args.size(); i++) {
-                targets.add(CommandUtil.text(args.get(i)));
-            }
-        }
-        List<RespValue> claimed = new ArrayList<>();
-        TypeSupport.update(storage, key, current -> {
-            StreamCodec.Decoded decoded = decodeAll(current);
-            List<Group> groups = new ArrayList<>(decoded.groups());
-            int gi = indexOfGroup(groups, groupName);
-            if (gi < 0) {
-                return current;
-            }
-            Group group = groups.get(gi);
-            List<Pending> pending = new ArrayList<>();
-            int deadLetters = group.deadLetters();
-            for (Pending item : group.pending()) {
-                boolean match = auto
-                        ? item.ms() * 1_000_000 + item.seq()
-                        >= CommandUtil.parseLong(args.get(3))
-                        : targets.contains(item.ms() + "-"
-                        + item.seq());
-                if (match) {
-                    if (item.consumer().equals(consumer)) {
-                        deadLetters++;
-                    }
-                    pending.add(new Pending(item.ms(), item.seq(),
-                            consumer));
-                    for (Entry entry : decoded.entries()) {
-                        if (entry.ms() == item.ms()
-                                && entry.seq() == item.seq()) {
-                            claimed.add(entryValue(entry));
-                        }
-                    }
-                } else {
-                    pending.add(item);
+        try {
+            byte[] key = args.get(0);
+            String groupName = CommandUtil.text(args.get(1));
+            String consumer = CommandUtil.text(args.get(2));
+            long minIdle = auto ? CommandUtil.parseLong(args.get(3)) : 0L;
+            java.util.Set<String> targets = new java.util.HashSet<>();
+            if (!auto) {
+                for (int i = 4; i < args.size(); i++) {
+                    targets.add(CommandUtil.text(args.get(i)));
                 }
             }
-            groups.set(gi, new Group(group.name(), group.lastMs(),
-                    group.lastSeq(), pending, deadLetters));
-            return TypedValueCodec.encode(ValueType.STREAM,
-                    StreamCodec.encode(decoded.entries(), groups));
-        });
-        return new RespArray(claimed);
+            List<RespValue> claimed = new ArrayList<>();
+            TypeSupport.update(storage, key, current -> {
+                StreamCodec.Decoded decoded = decodeAll(current);
+                List<Group> groups = new ArrayList<>(decoded.groups());
+                int gi = indexOfGroup(groups, groupName);
+                if (gi < 0) {
+                    return current;
+                }
+                Group group = groups.get(gi);
+                List<Pending> pending = new ArrayList<>();
+                int deadLetters = group.deadLetters();
+                for (Pending item : group.pending()) {
+                    boolean match = auto
+                            ? item.ms() * 1_000_000 + item.seq() >= minIdle
+                            : targets.contains(item.ms() + "-" + item.seq());
+                    if (match) {
+                        if (item.consumer().equals(consumer)) {
+                            deadLetters++;
+                        }
+                        pending.add(new Pending(item.ms(), item.seq(),
+                                consumer));
+                        for (Entry entry : decoded.entries()) {
+                            if (entry.ms() == item.ms()
+                                    && entry.seq() == item.seq()) {
+                                claimed.add(entryValue(entry));
+                            }
+                        }
+                    } else {
+                        pending.add(item);
+                    }
+                }
+                groups.set(gi, new Group(group.name(), group.lastMs(),
+                        group.lastSeq(), pending, deadLetters));
+                return TypedValueCodec.encode(ValueType.STREAM,
+                        StreamCodec.encode(decoded.entries(), groups));
+            });
+            return new RespArray(claimed);
+        } catch (NumberFormatException e) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
+        } catch (IllegalArgumentException e) {
+            return new RespError("ERR " + e.getMessage());
+        }
     }
 
     private RespValue xgroup(List<byte[]> args,
@@ -182,8 +189,12 @@ public final class StreamCommand implements Command {
         } catch (GroupExistsException e) {
             return new RespError("BUSYGROUP Consumer Group "
                     + "name already exists");
+        } catch (NumberFormatException e) {
+            return new RespError(CommandUtil.NOT_INTEGER);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
+        } catch (IllegalArgumentException e) {
+            return new RespError("ERR " + e.getMessage());
         }
     }
 
@@ -194,83 +205,99 @@ public final class StreamCommand implements Command {
                 .equalsIgnoreCase("group")) {
             return RespError.wrongArity(name);
         }
-        String groupName = CommandUtil.text(args.get(1));
-        String consumer = CommandUtil.text(args.get(2));
-        int idx = 3;
-        if (args.size() > idx
-                && CommandUtil.text(args.get(idx))
-                .equalsIgnoreCase("count")) {
-            idx += 2;
-        }
-        if (idx >= args.size()
-                || !CommandUtil.text(args.get(idx))
-                .equalsIgnoreCase("streams")
-                || args.size() - idx - 1 < 2) {
-            return RespError.wrongArity(name);
-        }
-        int keys = (args.size() - idx - 1) / 2;
-        List<RespValue> streams = new ArrayList<>();
-        for (int i = 1; i <= keys; i++) {
-            byte[] key = args.get(idx + i);
-            String after = CommandUtil.text(
-                    args.get(idx + i + keys));
-            List<Entry> deliveredHolder = new ArrayList<>();
-            TypeSupport.update(storage, key, current -> {
-                        StreamCodec.Decoded decoded =
-                                decodeAll(current);
-                        List<Group> groups =
-                                new ArrayList<>(decoded.groups());
-                        int gi = indexOfGroup(groups, groupName);
-                        if (gi < 0) {
-                            throw new GroupNotFoundException();
-                        }
-                        Group group = groups.get(gi);
-                        long fromMs = group.lastMs();
-                        long fromSeq = group.lastSeq();
-                        List<Entry> delivered = new ArrayList<>();
-                        List<Pending> pending =
-                                new ArrayList<>(group.pending());
-                        for (Entry entry : decoded.entries()) {
-                            long numeric = entry.ms()
-                                    * 1_000_000 + entry.seq();
-                            boolean afterLast = after.equals(">")
-                                    ? entry.ms() > fromMs
-                                    || (entry.ms() == fromMs
-                                    && entry.seq() > fromSeq)
-                                    : numeric > parseAfter(after);
-                            if (afterLast) {
-                                delivered.add(entry);
-                                pending.add(new Pending(
-                                        entry.ms(), entry.seq(),
-                                        consumer));
-                            }
-                        }
-                        long lastMs = group.lastMs();
-                        long lastSeq = group.lastSeq();
-                        if (!delivered.isEmpty()) {
-                            Entry last = delivered.get(
-                                    delivered.size() - 1);
-                            lastMs = last.ms();
-                            lastSeq = last.seq();
-                        }
-                        deliveredHolder.addAll(delivered);
-                        groups.set(gi, new Group(groupName,
-                                lastMs, lastSeq, pending,
-                                group.deadLetters()));
-                        return TypedValueCodec.encode(
-                                ValueType.STREAM,
-                                StreamCodec.encode(
-                                        decoded.entries(), groups));
-                    });
-            List<RespValue> entries = new ArrayList<>();
-            for (Entry entry : deliveredHolder) {
-                entries.add(entryValue(entry));
+        try {
+            String groupName = CommandUtil.text(args.get(1));
+            String consumer = CommandUtil.text(args.get(2));
+            int idx = 3;
+            if (args.size() > idx
+                    && CommandUtil.text(args.get(idx))
+                    .equalsIgnoreCase("count")) {
+                if (idx + 1 >= args.size()) {
+                    return RespError.wrongArity(name);
+                }
+                CommandUtil.parseLong(args.get(idx + 1));
+                idx += 2;
             }
-            streams.add(new RespArray(List.of(
-                    new RespBulkString(key),
-                    new RespArray(entries))));
+            if (idx >= args.size()
+                    || !CommandUtil.text(args.get(idx))
+                    .equalsIgnoreCase("streams")
+                    || args.size() - idx - 1 < 2
+                    || (args.size() - idx - 1) % 2 != 0) {
+                return RespError.wrongArity(name);
+            }
+            int keys = (args.size() - idx - 1) / 2;
+            List<RespValue> streams = new ArrayList<>();
+            for (int i = 1; i <= keys; i++) {
+                byte[] key = args.get(idx + i);
+                String after = CommandUtil.text(
+                        args.get(idx + i + keys));
+                long afterThreshold = after.equals(">") ? -1L : parseAfter(after);
+                List<Entry> deliveredHolder = new ArrayList<>();
+                TypeSupport.update(storage, key, current -> {
+                            StreamCodec.Decoded decoded =
+                                    decodeAll(current);
+                            List<Group> groups =
+                                    new ArrayList<>(decoded.groups());
+                            int gi = indexOfGroup(groups, groupName);
+                            if (gi < 0) {
+                                throw new GroupNotFoundException();
+                            }
+                            Group group = groups.get(gi);
+                            long fromMs = group.lastMs();
+                            long fromSeq = group.lastSeq();
+                            List<Entry> delivered = new ArrayList<>();
+                            List<Pending> pending =
+                                    new ArrayList<>(group.pending());
+                            for (Entry entry : decoded.entries()) {
+                                long numeric = entry.ms()
+                                        * 1_000_000 + entry.seq();
+                                boolean afterLast = after.equals(">")
+                                        ? entry.ms() > fromMs
+                                        || (entry.ms() == fromMs
+                                        && entry.seq() > fromSeq)
+                                        : numeric > afterThreshold;
+                                if (afterLast) {
+                                    delivered.add(entry);
+                                    pending.add(new Pending(
+                                            entry.ms(), entry.seq(),
+                                            consumer));
+                                }
+                            }
+                            long lastMs = group.lastMs();
+                            long lastSeq = group.lastSeq();
+                            if (!delivered.isEmpty()) {
+                                Entry last = delivered.get(
+                                        delivered.size() - 1);
+                                lastMs = last.ms();
+                                lastSeq = last.seq();
+                            }
+                            deliveredHolder.addAll(delivered);
+                            groups.set(gi, new Group(groupName,
+                                    lastMs, lastSeq, pending,
+                                    group.deadLetters()));
+                            return TypedValueCodec.encode(
+                                    ValueType.STREAM,
+                                    StreamCodec.encode(
+                                            decoded.entries(), groups));
+                        });
+                List<RespValue> entries = new ArrayList<>();
+                for (Entry entry : deliveredHolder) {
+                    entries.add(entryValue(entry));
+                }
+                streams.add(new RespArray(List.of(
+                        new RespBulkString(key),
+                        new RespArray(entries))));
+            }
+            return new RespArray(streams);
+        } catch (GroupNotFoundException e) {
+            return new RespError("NOGROUP No such consumer group");
+        } catch (NumberFormatException e) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
+        } catch (IllegalArgumentException e) {
+            return new RespError("ERR " + e.getMessage());
         }
-        return new RespArray(streams);
     }
 
     private RespValue xack(List<byte[]> args,
@@ -278,37 +305,41 @@ public final class StreamCommand implements Command {
         if (args.size() < 3) {
             return RespError.wrongArity(name);
         }
-        byte[] key = args.get(0);
-        String groupName = CommandUtil.text(args.get(1));
-        java.util.Set<String> ids = new java.util.HashSet<>();
-        for (int i = 2; i < args.size(); i++) {
-            ids.add(CommandUtil.text(args.get(i)));
-        }
-        TypeSupport.update(storage, key, current -> {
-            StreamCodec.Decoded decoded = decodeAll(current);
-            List<Group> groups = new ArrayList<>(decoded.groups());
-            int gi = indexOfGroup(groups, groupName);
-            if (gi < 0) {
-                return current;
+        try {
+            byte[] key = args.get(0);
+            String groupName = CommandUtil.text(args.get(1));
+            java.util.Set<String> ids = new java.util.HashSet<>();
+            for (int i = 2; i < args.size(); i++) {
+                ids.add(CommandUtil.text(args.get(i)));
             }
-            Group group = groups.get(gi);
-            List<Pending> pending = new ArrayList<>();
-            for (Pending item : group.pending()) {
-                if (!ids.contains(item.ms() + "-" + item.seq())) {
-                    pending.add(item);
+            TypeSupport.update(storage, key, current -> {
+                StreamCodec.Decoded decoded = decodeAll(current);
+                List<Group> groups = new ArrayList<>(decoded.groups());
+                int gi = indexOfGroup(groups, groupName);
+                if (gi < 0) {
+                    return current;
                 }
-            }
-            groups.set(gi, new Group(group.name(), group.lastMs(),
-                    group.lastSeq(), pending,
-                    group.deadLetters()));
-            return TypedValueCodec.encode(ValueType.STREAM,
-                    StreamCodec.encode(decoded.entries(), groups));
-        });
-        StreamCodec.Decoded after = decodeAll(storage.get(key));
-        int gi = indexOfGroup(after.groups(), groupName);
-        long remaining = gi < 0 ? 0 : after.groups().get(gi)
-                .pending().size();
-        return new RespInteger(ids.size() - remaining);
+                Group group = groups.get(gi);
+                List<Pending> pending = new ArrayList<>();
+                for (Pending item : group.pending()) {
+                    if (!ids.contains(item.ms() + "-" + item.seq())) {
+                        pending.add(item);
+                    }
+                }
+                groups.set(gi, new Group(group.name(), group.lastMs(),
+                        group.lastSeq(), pending,
+                        group.deadLetters()));
+                return TypedValueCodec.encode(ValueType.STREAM,
+                        StreamCodec.encode(decoded.entries(), groups));
+            });
+            StreamCodec.Decoded after = decodeAll(storage.get(key));
+            int gi = indexOfGroup(after.groups(), groupName);
+            long remaining = gi < 0 ? 0 : after.groups().get(gi)
+                    .pending().size();
+            return new RespInteger(ids.size() - remaining);
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
+        }
     }
 
     private RespValue xpending(List<byte[]> args,
@@ -316,28 +347,32 @@ public final class StreamCommand implements Command {
         if (args.size() != 2) {
             return RespError.wrongArity(name);
         }
-        StreamCodec.Decoded decoded =
-                decodeAll(storage.get(args.get(0)));
-        int gi = indexOfGroup(decoded.groups(),
-                CommandUtil.text(args.get(1)));
-        if (gi < 0) {
-            return new RespError("NOGROUP No such consumer "
-                    + "group");
+        try {
+            StreamCodec.Decoded decoded =
+                    decodeAll(storage.get(args.get(0)));
+            int gi = indexOfGroup(decoded.groups(),
+                    CommandUtil.text(args.get(1)));
+            if (gi < 0) {
+                return new RespError("NOGROUP No such consumer "
+                        + "group");
+            }
+            List<Pending> pending = decoded.groups().get(gi)
+                    .pending();
+            List<RespValue> items = new ArrayList<>();
+            for (Pending item : pending) {
+                items.add(new RespArray(List.of(
+                        new RespBulkString(CommandUtil.bytes(
+                                item.ms() + "-" + item.seq())),
+                        new RespBulkString(CommandUtil.bytes(
+                                item.consumer())),
+                        new RespInteger(1))));
+            }
+            return new RespArray(List.of(
+                    new RespInteger(pending.size()),
+                    new RespArray(items)));
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
         }
-        List<Pending> pending = decoded.groups().get(gi)
-                .pending();
-        List<RespValue> items = new ArrayList<>();
-        for (Pending item : pending) {
-            items.add(new RespArray(List.of(
-                    new RespBulkString(CommandUtil.bytes(
-                            item.ms() + "-" + item.seq())),
-                    new RespBulkString(CommandUtil.bytes(
-                            item.consumer())),
-                    new RespInteger(1))));
-        }
-        return new RespArray(List.of(
-                new RespInteger(pending.size()),
-                new RespArray(items)));
     }
 
     private static int indexOfGroup(List<Group> groups,
@@ -359,7 +394,10 @@ public final class StreamCommand implements Command {
     }
 
     private static long[] parseId(String id) {
-        String[] parts = id.split("-");
+        String[] parts = id.split("-", -1);
+        if (parts.length == 0 || parts.length > 2 || parts[0].isEmpty()) {
+            throw new NumberFormatException("invalid stream id: " + id);
+        }
         long ms = Long.parseLong(parts[0]);
         long seq = parts.length > 1 ? Long.parseLong(parts[1]) : 0;
         return new long[]{ms, seq};
@@ -417,10 +455,9 @@ public final class StreamCommand implements Command {
                             ms = now;
                             seq = ms == lastMs ? lastSeq + 1 : 0;
                         } else {
-                            String[] parts = id.split("-");
-                            ms = Long.parseLong(parts[0]);
-                            seq = parts.length > 1
-                                    ? Long.parseLong(parts[1]) : 0;
+                            long[] parsed = parseId(id);
+                            ms = parsed[0];
+                            seq = parsed[1];
                             if (ms < lastMs
                                     || (ms == lastMs
                                     && seq <= lastSeq)) {
@@ -536,29 +573,38 @@ public final class StreamCommand implements Command {
                             StorageEngine storage) {
         if (args.size() < 3
                 || !CommandUtil.text(args.get(0))
-                .equalsIgnoreCase("streams")) {
+                .equalsIgnoreCase("streams")
+                || (args.size() - 1) % 2 != 0) {
             return RespError.wrongArity(name);
         }
-        int keys = args.size() / 2;
-        List<RespValue> streams = new ArrayList<>();
-        for (int i = 1; i <= keys; i++) {
-            byte[] key = args.get(i);
-            String after = CommandUtil.text(args.get(i + keys));
-            long threshold = parseAfter(after);
-            List<RespValue> entries = new ArrayList<>();
-            for (StreamCodec.Entry entry
-                    : decode(storage.get(key))) {
-                long numeric = entry.ms() * 1_000_000
-                        + entry.seq();
-                if (numeric > threshold) {
-                    entries.add(entryValue(entry));
+        try {
+            int keys = (args.size() - 1) / 2;
+            List<RespValue> streams = new ArrayList<>();
+            for (int i = 1; i <= keys; i++) {
+                byte[] key = args.get(i);
+                String after = CommandUtil.text(args.get(i + keys));
+                long threshold = parseAfter(after);
+                List<RespValue> entries = new ArrayList<>();
+                for (StreamCodec.Entry entry
+                        : decode(storage.get(key))) {
+                    long numeric = entry.ms() * 1_000_000
+                            + entry.seq();
+                    if (numeric > threshold) {
+                        entries.add(entryValue(entry));
+                    }
                 }
+                streams.add(new RespArray(List.of(
+                        new RespBulkString(key),
+                        new RespArray(entries))));
             }
-            streams.add(new RespArray(List.of(
-                    new RespBulkString(key),
-                    new RespArray(entries))));
+            return new RespArray(streams);
+        } catch (NumberFormatException e) {
+            return new RespError(CommandUtil.NOT_INTEGER);
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
+        } catch (IllegalArgumentException e) {
+            return new RespError("ERR " + e.getMessage());
         }
-        return new RespArray(streams);
     }
 
     private static RespArray entryValue(StreamCodec.Entry entry) {
@@ -582,7 +628,10 @@ public final class StreamCommand implements Command {
         if (text.equals("+")) {
             return Long.MAX_VALUE;
         }
-        String[] parts = text.split("-");
+        String[] parts = text.split("-", -1);
+        if (parts.length == 0 || parts.length > 2 || parts[0].isEmpty()) {
+            throw new NumberFormatException("invalid stream id bound: " + text);
+        }
         long ms = Long.parseLong(parts[0]);
         long seq = parts.length > 1 ? Long.parseLong(parts[1])
                 : (min ? 0 : Long.MAX_VALUE / 1_000_000);
@@ -596,10 +645,8 @@ public final class StreamCommand implements Command {
         if (id.equals("$")) {
             return Long.MAX_VALUE;
         }
-        String[] parts = id.split("-");
-        long ms = Long.parseLong(parts[0]);
-        long seq = parts.length > 1 ? Long.parseLong(parts[1]) : 0;
-        return ms * 1_000_000 + seq;
+        long[] parsed = parseId(id);
+        return parsed[0] * 1_000_000 + parsed[1];
     }
 
     static List<StreamCodec.Entry> decode(byte[] value) {

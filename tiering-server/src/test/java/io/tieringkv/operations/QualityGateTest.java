@@ -61,7 +61,10 @@ class QualityGateTest {
                 "quality-gates.sh"));
         assertThat(script).contains("jacoco:report");
         assertThat(script).contains("spotbugs:spotbugs");
+        assertThat(script).contains("spotbugs:check");
         assertThat(script).contains("dependency:analyze");
+        // v7.3.3 M5-P2-06 / D7-2：严禁静默吞错假绿
+        assertThat(script).doesNotContain("|| true");
     }
 
     @Test
@@ -114,7 +117,7 @@ class QualityGateTest {
                 Arguments.of("coverage-check.sh", "target/site/jacoco"),
                 Arguments.of("quality-gates.sh", "set -euo pipefail"),
                 Arguments.of("quality-gates.sh", "mvn -q"),
-                Arguments.of("quality-gates.sh", "|| true"),
+                Arguments.of("quality-gates.sh", "spotbugs:check"),
                 Arguments.of("quality-gates.sh", "target/"),
                 Arguments.of("benchmark-jmh.sh", "set -euo pipefail"),
                 Arguments.of("benchmark-jmh.sh", "INCLUDES"),

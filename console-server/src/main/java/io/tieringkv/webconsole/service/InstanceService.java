@@ -103,7 +103,8 @@ public class InstanceService {
                 .ifPresent(other -> {
                     throw BusinessException.conflict("实例名称已存在：" + name);
                 });
-        if (!host.equals(instance.getHost()) || request.port() != instance.getPort()) {
+        boolean endpointChanged = !host.equals(instance.getHost()) || request.port() != instance.getPort();
+        if (endpointChanged) {
             if (repository.existsByHostAndPort(host, request.port())) {
                 throw BusinessException.conflict("该地址已纳管：" + host + ":" + request.port());
             }
@@ -111,8 +112,13 @@ public class InstanceService {
         instance.setName(name);
         instance.setHost(host);
         instance.setPort(request.port());
+        boolean clearedOldPassword = false;
         if (request.password() != null && !request.password().isBlank()) {
             instance.setPassword(cipher.encrypt(request.password()));
+        } else if (endpointChanged && instance.getPassword() != null && !instance.getPassword().isBlank()) {
+            // v7.3.3 M4-P2-11：修改实例 host/port 且未重新提供口令时必须清除原托管口令，严禁向新主机发送旧明文 AUTH
+            instance.setPassword(null);
+            clearedOldPassword = true;
         }
         instance.setRemark(request.remark());
         if (request.enabled() != null) {
@@ -121,8 +127,12 @@ public class InstanceService {
         applyTls(instance, request, false);
         repository.save(instance);
         gateway.evict(id);
-        auditService.record("INSTANCE_UPDATE", instance.getName(),
-                instance.isTlsEnabled() ? "tls=true" : null, true);
+        String auditDetail = instance.isTlsEnabled() ? "tls=true" : null;
+        if (clearedOldPassword) {
+            auditDetail = auditDetail == null ? "passwordClearedOnEndpointChange=true"
+                    : auditDetail + ",passwordClearedOnEndpointChange=true";
+        }
+        auditService.record("INSTANCE_UPDATE", instance.getName(), auditDetail, true);
         return InstanceView.of(instance);
     }
 

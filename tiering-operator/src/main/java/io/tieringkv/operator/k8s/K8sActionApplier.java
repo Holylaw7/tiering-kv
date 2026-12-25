@@ -29,6 +29,8 @@ import io.fabric8.kubernetes.api.model.PodTemplateSpec;
 import io.fabric8.kubernetes.api.model.PodTemplateSpecBuilder;
 import io.fabric8.kubernetes.api.model.Probe;
 import io.fabric8.kubernetes.api.model.ProbeBuilder;
+import io.fabric8.kubernetes.api.model.SecretKeySelectorBuilder;
+import io.fabric8.kubernetes.api.model.SecretVolumeSourceBuilder;
 import io.fabric8.kubernetes.api.model.SecurityContext;
 import io.fabric8.kubernetes.api.model.SecurityContextBuilder;
 import io.fabric8.kubernetes.api.model.Service;
@@ -55,6 +57,13 @@ import io.fabric8.kubernetes.api.model.batch.v1.JobBuilder;
 import io.fabric8.kubernetes.api.model.batch.v1.JobSpecBuilder;
 import io.fabric8.kubernetes.api.model.batch.v1.JobStatus;
 import io.fabric8.kubernetes.api.model.batch.v1.JobTemplateSpecBuilder;
+import io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicy;
+import io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyBuilder;
+import io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyEgressRuleBuilder;
+import io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyIngressRuleBuilder;
+import io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyPeerBuilder;
+import io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyPortBuilder;
+import io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicySpecBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.tieringkv.operator.OperatorAction;
@@ -89,12 +98,20 @@ public final class K8sActionApplier implements ActionApplier {
             "tieringkv.io/backup-request-id";
     public static final String CONFIG_HASH_ANNOTATION =
             "tieringkv.io/config-hash";
+    public static final String CRONJOB_SPEC_HASH_ANNOTATION =
+            "tieringkv.io/cronjob-spec-hash";
 
     private static final String API_VERSION = "tieringkv.io/v1";
     private static final String CONFIG_MOUNT = "/etc/tiering-kv";
+    private static final String TLS_MOUNT = "/etc/tiering-kv/tls";
     private static final String DATA_MOUNT = "/data";
     private static final String CONFIG_VOLUME = "config";
+    private static final String TLS_VOLUME = "tls";
     private static final String DATA_VOLUME = "data";
+    private static final java.util.regex.Pattern DNS_1123_LABEL =
+            java.util.regex.Pattern.compile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$");
+    private static final java.util.regex.Pattern K8S_LABEL_VALUE =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$");
     private static final String CONFIG_FILE = "tiering-kv.yaml";
     private static final String CONFIG_MAP_SUFFIX = "config";
     private static final String METADATA_SUFFIX = "meta";
@@ -189,6 +206,11 @@ public final class K8sActionApplier implements ActionApplier {
         upsertService(resource, service(resource, false, true));
         upsertService(resource, service(resource, false, false));
         upsertDeployment(resource, deployment(resource, configHash));
+        if (Boolean.TRUE.equals(resource.getSpec().getNetworkPolicyEnabled())) {
+            upsertNetworkPolicy(resource, tierNetworkPolicy(resource, "metadata", METADATA_RPC_PORT));
+            upsertNetworkPolicy(resource, tierNetworkPolicy(resource, "storage", STORAGE_RPC_PORT));
+            upsertNetworkPolicy(resource, tierNetworkPolicy(resource, "gateway", REDIS_PORT));
+        }
         reconcileBackups(resource);
     }
 
@@ -342,6 +364,8 @@ public final class K8sActionApplier implements ActionApplier {
                         cj.setSpec(desired.getSpec());
                         cj.getMetadata().setLabels(
                                 desired.getMetadata().getLabels());
+                        cj.getMetadata().setAnnotations(
+                                desired.getMetadata().getAnnotations());
                         if (desired.getMetadata().getOwnerReferences() != null) {
                             cj.getMetadata().setOwnerReferences(
                                     desired.getMetadata().getOwnerReferences());
@@ -351,7 +375,11 @@ public final class K8sActionApplier implements ActionApplier {
         });
     }
 
-    /** 幂等比对（v6.5.2 P1-29）：CronJob 调度、镜像、挂起态与标签无漂移时跳过 edit()，消除 5s etcd 写风暴。 */
+    /**
+     * 幂等比对（v6.5.2 P1-29 + v7.3.3 M5-P2-02）：
+     * 比较调度、并发策略、挂起态、镜像、TTL、backoffLimit、历史保留数、标签、ownerReferences 与完整 spec-hash 注解，
+     * 保证升级后的备份脚本与 Pod 安全上下文可自动下发存量 CronJob，且稳态仍保持零 etcd 写风暴。
+     */
     private static boolean isCronJobInSync(CronJob existing, CronJob desired) {
         if (existing == null || existing.getSpec() == null || desired.getSpec() == null) {
             return false;
@@ -367,6 +395,12 @@ public final class K8sActionApplier implements ActionApplier {
         if (!java.util.Objects.equals(Boolean.TRUE.equals(es.getSuspend()), Boolean.TRUE.equals(ds.getSuspend()))) {
             return false;
         }
+        if (!java.util.Objects.equals(es.getSuccessfulJobsHistoryLimit(), ds.getSuccessfulJobsHistoryLimit())) {
+            return false;
+        }
+        if (!java.util.Objects.equals(es.getFailedJobsHistoryLimit(), ds.getFailedJobsHistoryLimit())) {
+            return false;
+        }
         String existingImage = firstCronJobImage(existing);
         String desiredImage = firstCronJobImage(desired);
         if (!java.util.Objects.equals(existingImage, desiredImage)) {
@@ -377,9 +411,39 @@ public final class K8sActionApplier implements ActionApplier {
         if (!java.util.Objects.equals(existingTtl, desiredTtl)) {
             return false;
         }
+        Integer existingBackoff = cronJobBackoffLimit(existing);
+        Integer desiredBackoff = cronJobBackoffLimit(desired);
+        if (!java.util.Objects.equals(existingBackoff, desiredBackoff)) {
+            return false;
+        }
         Map<String, String> existingLabels = existing.getMetadata() == null ? null : existing.getMetadata().getLabels();
         Map<String, String> desiredLabels = desired.getMetadata() == null ? null : desired.getMetadata().getLabels();
-        return java.util.Objects.equals(existingLabels, desiredLabels);
+        if (!java.util.Objects.equals(existingLabels, desiredLabels)) {
+            return false;
+        }
+        String existingSpecHash = annotation(existing.getMetadata(), CRONJOB_SPEC_HASH_ANNOTATION);
+        String desiredSpecHash = annotation(desired.getMetadata(), CRONJOB_SPEC_HASH_ANNOTATION);
+        if (!java.util.Objects.equals(existingSpecHash, desiredSpecHash)) {
+            return false;
+        }
+        var existingOwners = existing.getMetadata() == null ? null : existing.getMetadata().getOwnerReferences();
+        var desiredOwners = desired.getMetadata() == null ? null : desired.getMetadata().getOwnerReferences();
+        return java.util.Objects.equals(existingOwners, desiredOwners);
+    }
+
+    private static Integer cronJobBackoffLimit(CronJob cj) {
+        if (cj.getSpec() == null || cj.getSpec().getJobTemplate() == null
+                || cj.getSpec().getJobTemplate().getSpec() == null) {
+            return null;
+        }
+        return cj.getSpec().getJobTemplate().getSpec().getBackoffLimit();
+    }
+
+    private static String annotation(ObjectMeta meta, String key) {
+        if (meta == null || meta.getAnnotations() == null) {
+            return null;
+        }
+        return meta.getAnnotations().get(key);
     }
 
     private static Integer cronJobTtlSeconds(CronJob cj) {
@@ -425,6 +489,12 @@ public final class K8sActionApplier implements ActionApplier {
                     .withName(jobName).get();
             if (existing != null) {
                 OperatorOwnershipGuard.assertOwnedForMutation(existing, resource, "Job");
+                // v7.3.3 M5-P2-03：核验 Job 注解记录的原始 requestId，杜绝碰撞复用旧 Job
+                String recordedReq = annotation(existing.getMetadata(), BACKUP_REQUEST_ANNOTATION);
+                if (recordedReq != null && !recordedReq.equals(requestId)) {
+                    throw new IllegalStateException(
+                            "backup job name collision for requestId=" + requestId + " vs existing=" + recordedReq);
+                }
                 return;
             }
             client.batch().v1().jobs().inNamespace(namespace)
@@ -447,6 +517,12 @@ public final class K8sActionApplier implements ActionApplier {
         if (job == null || !OperatorOwnershipGuard.isOwnedByCluster(job, resource)) {
             return;
         }
+        if (requestId != null) {
+            String recordedReq = annotation(job.getMetadata(), BACKUP_REQUEST_ANNOTATION);
+            if (recordedReq != null && !recordedReq.equals(requestId)) {
+                return;
+            }
+        }
         observed.setLastBackupJob(jobName);
         JobStatus status = job.getStatus();
         if (status == null) {
@@ -468,9 +544,24 @@ public final class K8sActionApplier implements ActionApplier {
     private void deleteCluster(K8sTieringKVCluster resource) {
         String namespace = namespace(resource);
         deleteBackupCronJob(resource);
+        if (resource.getSpec() != null && Boolean.TRUE.equals(resource.getSpec().getNetworkPolicyEnabled())) {
+            for (String tier : List.of("metadata", "storage", "gateway")) {
+                String npName = networkPolicyName(resource, tier);
+                retry(() -> {
+                    NetworkPolicy existing = client.network().v1().networkPolicies()
+                            .inNamespace(namespace).withName(npName).get();
+                    if (existing != null && OperatorOwnershipGuard.isOwnedByCluster(existing, resource)) {
+                        client.network().v1().networkPolicies()
+                                .inNamespace(namespace).withName(npName)
+                                .withPropagationPolicy(DeletionPropagation.BACKGROUND)
+                                .delete();
+                    }
+                });
+            }
+        }
         var backupJobs = client.batch().v1().jobs()
                 .inNamespace(namespace)
-                .withLabel("tieringkv.io/cluster", clusterName(resource))
+                .withLabel("tieringkv.io/cluster", clusterLabelValue(resource))
                 .list();
         if (backupJobs != null && backupJobs.getItems() != null) {
             for (Job job : backupJobs.getItems()) {
@@ -636,10 +727,12 @@ public final class K8sActionApplier implements ActionApplier {
                         .withTtlSecondsAfterFinished(ttlSeconds)
                         .withTemplate(pod)
                         .build());
+        ObjectMeta meta = metadata(backupName(resource), resource, labels);
+        meta.setAnnotations(Map.of(CRONJOB_SPEC_HASH_ANNOTATION, cronJobSpecHash(resource, ttlSeconds)));
         return new CronJobBuilder()
                 .withApiVersion("batch/v1")
                 .withKind("CronJob")
-                .withMetadata(metadata(backupName(resource), resource, labels))
+                .withMetadata(meta)
                 .withSpec(new CronJobSpecBuilder()
                         .withSchedule(resource.getSpec().getBackupScheduleCron())
                         .withConcurrencyPolicy("Forbid")
@@ -651,15 +744,34 @@ public final class K8sActionApplier implements ActionApplier {
                 .build();
     }
 
+    private String cronJobSpecHash(K8sTieringKVCluster resource, int ttlSeconds) {
+        K8sTieringKVClusterSpec spec = resource.getSpec();
+        Map<String, String> canonical = new LinkedHashMap<>();
+        canonical.put("schedule", String.valueOf(spec.getBackupScheduleCron()));
+        canonical.put("image", String.valueOf(spec.getImage()));
+        canonical.put("ttl", String.valueOf(ttlSeconds));
+        canonical.put("backoffLimit", "2");
+        canonical.put("history", "3/3");
+        canonical.put("gateway", gatewayName(resource));
+        canonical.put("authSecret", String.valueOf(spec.getAuthSecretName()));
+        canonical.put("authSecretKey", spec.effectiveAuthSecretKey());
+        canonical.put("tlsSecret", String.valueOf(spec.getTlsSecretName()));
+        canonical.put("podSecurity", "nonRoot=10001,roRootFs=true,drop=ALL,automountSA=false");
+        canonical.put("script", backupScript());
+        return configHash(canonical);
+    }
+
     private Job backupJob(K8sTieringKVCluster resource,
                           String requestId,
                           String jobName) {
         Map<String, String> labels = labels(resource, "backup");
         PodTemplateSpec pod = backupPodTemplate(resource, labels, requestId);
+        ObjectMeta meta = metadata(jobName, resource, labels);
+        meta.setAnnotations(Map.of(BACKUP_REQUEST_ANNOTATION, requestId));
         return new JobBuilder()
                 .withApiVersion("batch/v1")
                 .withKind("Job")
-                .withMetadata(metadata(jobName, resource, labels))
+                .withMetadata(meta)
                 .withSpec(new JobSpecBuilder()
                         .withBackoffLimit(2)
                         .withTtlSecondsAfterFinished(backupJobTtlSeconds(resource))
@@ -671,6 +783,26 @@ public final class K8sActionApplier implements ActionApplier {
     private PodTemplateSpec backupPodTemplate(K8sTieringKVCluster resource,
                                               Map<String, String> labels,
                                               String requestId) {
+        List<EnvVar> backupEnv = new ArrayList<>();
+        backupEnv.add(new EnvVarBuilder().withName("CLUSTER_NAME")
+                .withValue(clusterName(resource)).build());
+        backupEnv.add(new EnvVarBuilder().withName("GATEWAY_HOST")
+                .withValue(gatewayName(resource)).build());
+        backupEnv.add(new EnvVarBuilder().withName("GATEWAY_PORT")
+                .withValue(String.valueOf(REDIS_PORT)).build());
+        backupEnv.add(new EnvVarBuilder().withName("BACKUP_REQUEST_ID")
+                .withValue(requestId).build());
+        if (hasText(resource.getSpec().getAuthSecretName())) {
+            backupEnv.add(new EnvVarBuilder().withName("TIERING_PASSWORD")
+                    .withValueFrom(new EnvVarSourceBuilder()
+                            .withSecretKeyRef(new SecretKeySelectorBuilder()
+                                    .withName(resource.getSpec().getAuthSecretName().trim())
+                                    .withKey(resource.getSpec().effectiveAuthSecretKey())
+                                    .withOptional(false)
+                                    .build())
+                            .build())
+                    .build());
+        }
         Container backupContainer = new ContainerBuilder()
                 .withName("backup")
                 .withImage(resource.getSpec().getImage())
@@ -679,15 +811,7 @@ public final class K8sActionApplier implements ActionApplier {
                 .withResources(containerResources("backup"))
                 .withCommand("/bin/bash", "-euo", "pipefail", "-c")
                 .withArgs(backupScript())
-                .withEnv(
-                        new EnvVarBuilder().withName("CLUSTER_NAME")
-                                .withValue(clusterName(resource)).build(),
-                        new EnvVarBuilder().withName("GATEWAY_HOST")
-                                .withValue(gatewayName(resource)).build(),
-                        new EnvVarBuilder().withName("GATEWAY_PORT")
-                                .withValue(String.valueOf(REDIS_PORT)).build(),
-                        new EnvVarBuilder().withName("BACKUP_REQUEST_ID")
-                                .withValue(requestId).build())
+                .withEnv(backupEnv)
                 .withVolumeMounts(new VolumeMountBuilder()
                         .withName("tmp")
                         .withMountPath("/tmp")
@@ -711,6 +835,15 @@ public final class K8sActionApplier implements ActionApplier {
 
     private static String backupScript() {
         return "exec 3<>/dev/tcp/\"$GATEWAY_HOST\"/\"$GATEWAY_PORT\"\n"
+                + "if [ -n \"${TIERING_PASSWORD:-}\" ]; then\n"
+                + "  printf '*2\\r\\n$4\\r\\nAUTH\\r\\n$%d\\r\\n%s\\r\\n' \"${#TIERING_PASSWORD}\" \"$TIERING_PASSWORD\" >&3\n"
+                + "  IFS= read -r -t 5 auth_reply <&3\n"
+                + "  auth_reply=${auth_reply%$'\\r'}\n"
+                + "  if [ \"$auth_reply\" != \"+OK\" ]; then\n"
+                + "    echo \"[backup] AUTH failed: $auth_reply\" >&2\n"
+                + "    exit 1\n"
+                + "  fi\n"
+                + "fi\n"
                 + "printf '*1\\r\\n$4\\r\\nPING\\r\\n' >&3\n"
                 + "IFS= read -r -t 5 pong <&3\n"
                 + "pong=${pong%$'\\r'}\n"
@@ -781,6 +914,26 @@ public final class K8sActionApplier implements ActionApplier {
                     .withValue(String.valueOf(METADATA_RPC_PORT)).build());
             env.add(new EnvVarBuilder().withName("REGIONS")
                     .withValue(regionEndpoints(resource)).build());
+            if (hasText(resource.getSpec().getAuthSecretName())) {
+                env.add(new EnvVarBuilder().withName("TIERING_PASSWORD")
+                        .withValueFrom(new EnvVarSourceBuilder()
+                                .withSecretKeyRef(new SecretKeySelectorBuilder()
+                                        .withName(resource.getSpec().getAuthSecretName().trim())
+                                        .withKey(resource.getSpec().effectiveAuthSecretKey())
+                                        .withOptional(false)
+                                        .build())
+                                .build())
+                        .build());
+            }
+            if (hasText(resource.getSpec().getTlsSecretName())) {
+                env.add(new EnvVarBuilder().withName("TIERING_TLS_ENABLED").withValue("true").build());
+                env.add(new EnvVarBuilder().withName("TIERING_TLS_CERT_PATH")
+                        .withValue(TLS_MOUNT + "/tls.crt").build());
+                env.add(new EnvVarBuilder().withName("TIERING_TLS_KEY_PATH")
+                        .withValue(TLS_MOUNT + "/tls.key").build());
+                mounts.add(new VolumeMountBuilder().withName(TLS_VOLUME)
+                        .withMountPath(TLS_MOUNT).withReadOnly(true).build());
+            }
         }
         Container container = new ContainerBuilder()
                 .withName(role)
@@ -798,17 +951,26 @@ public final class K8sActionApplier implements ActionApplier {
                 .withLivenessProbe(tcpProbe(portName, 15, 10))
                 .withVolumeMounts(mounts)
                 .build();
-        List<Volume> volumes = List.of(
-                new VolumeBuilder()
-                        .withName(CONFIG_VOLUME)
-                        .withConfigMap(new ConfigMapVolumeSourceBuilder()
-                                .withName(configMapName(resource)).build())
-                        .build(),
-                new VolumeBuilder()
-                        .withName("tmp")
-                        .withNewEmptyDir()
-                        .endEmptyDir()
-                        .build());
+        List<Volume> volumes = new ArrayList<>();
+        volumes.add(new VolumeBuilder()
+                .withName(CONFIG_VOLUME)
+                .withConfigMap(new ConfigMapVolumeSourceBuilder()
+                        .withName(configMapName(resource)).build())
+                .build());
+        volumes.add(new VolumeBuilder()
+                .withName("tmp")
+                .withNewEmptyDir()
+                .endEmptyDir()
+                .build());
+        if (gateway && hasText(resource.getSpec().getTlsSecretName())) {
+            volumes.add(new VolumeBuilder()
+                    .withName(TLS_VOLUME)
+                    .withSecret(new SecretVolumeSourceBuilder()
+                            .withSecretName(resource.getSpec().getTlsSecretName().trim())
+                            .withDefaultMode(0440)
+                            .build())
+                    .build());
+        }
         return new PodTemplateSpecBuilder()
                 .withMetadata(new ObjectMetaBuilder()
                         .withLabels(labels)
@@ -943,9 +1105,102 @@ public final class K8sActionApplier implements ActionApplier {
                                        String tier) {
         Map<String, String> labels = new LinkedHashMap<>();
         labels.put("app", "tiering-kv");
-        labels.put("tieringkv.io/cluster", clusterName(resource));
+        labels.put("tieringkv.io/cluster", clusterLabelValue(resource));
         labels.put("tier", tier);
         return labels;
+    }
+
+    private void upsertNetworkPolicy(K8sTieringKVCluster owner, NetworkPolicy desired) {
+        String namespace = desired.getMetadata().getNamespace();
+        String name = desired.getMetadata().getName();
+        retry(() -> {
+            NetworkPolicy existing = client.network().v1().networkPolicies()
+                    .inNamespace(namespace).withName(name).get();
+            if (existing == null) {
+                client.network().v1().networkPolicies().inNamespace(namespace)
+                        .resource(desired).create();
+                return;
+            }
+            OperatorOwnershipGuard.assertOwnedForMutation(existing, owner, "NetworkPolicy");
+            client.network().v1().networkPolicies().inNamespace(namespace).withName(name)
+                    .edit(np -> {
+                        np.setSpec(desired.getSpec());
+                        np.getMetadata().setLabels(desired.getMetadata().getLabels());
+                        if (desired.getMetadata().getOwnerReferences() != null) {
+                            np.getMetadata().setOwnerReferences(desired.getMetadata().getOwnerReferences());
+                        }
+                        return np;
+                    });
+        });
+    }
+
+    private NetworkPolicy tierNetworkPolicy(K8sTieringKVCluster resource, String tier, int port) {
+        Map<String, String> tierLabels = labels(resource, tier);
+        NetworkPolicySpecBuilder spec = new NetworkPolicySpecBuilder()
+                .withPodSelector(selector(tierLabels))
+                .withPolicyTypes("Ingress", "Egress");
+        if ("gateway".equals(tier)) {
+            spec.addToIngress(new NetworkPolicyIngressRuleBuilder()
+                    .addToPorts(new NetworkPolicyPortBuilder().withProtocol("TCP")
+                            .withPort(new IntOrString(port)).build())
+                    .build());
+            spec.addToEgress(new NetworkPolicyEgressRuleBuilder()
+                    .addToPorts(
+                            new NetworkPolicyPortBuilder().withProtocol("UDP").withPort(new IntOrString(53)).build(),
+                            new NetworkPolicyPortBuilder().withProtocol("TCP").withPort(new IntOrString(53)).build())
+                    .build());
+            spec.addToEgress(new NetworkPolicyEgressRuleBuilder()
+                    .addToTo(new NetworkPolicyPeerBuilder()
+                            .withPodSelector(selector(labels(resource, "metadata"))).build())
+                    .addToPorts(new NetworkPolicyPortBuilder().withProtocol("TCP")
+                            .withPort(new IntOrString(METADATA_RPC_PORT)).build())
+                    .build());
+            spec.addToEgress(new NetworkPolicyEgressRuleBuilder()
+                    .addToTo(new NetworkPolicyPeerBuilder()
+                            .withPodSelector(selector(labels(resource, "storage"))).build())
+                    .addToPorts(new NetworkPolicyPortBuilder().withProtocol("TCP")
+                            .withPort(new IntOrString(STORAGE_RPC_PORT)).build())
+                    .build());
+        } else {
+            // metadata / storage: only allow internal RPC from sibling cluster pods
+            NetworkPolicyIngressRuleBuilder ingress = new NetworkPolicyIngressRuleBuilder()
+                    .addToFrom(
+                            new NetworkPolicyPeerBuilder().withPodSelector(selector(labels(resource, "metadata"))).build(),
+                            new NetworkPolicyPeerBuilder().withPodSelector(selector(labels(resource, "storage"))).build(),
+                            new NetworkPolicyPeerBuilder().withPodSelector(selector(labels(resource, "gateway"))).build())
+                    .addToPorts(new NetworkPolicyPortBuilder().withProtocol("TCP")
+                            .withPort(new IntOrString(port)).build());
+            spec.addToIngress(ingress.build());
+            spec.addToEgress(new NetworkPolicyEgressRuleBuilder()
+                    .addToPorts(
+                            new NetworkPolicyPortBuilder().withProtocol("UDP").withPort(new IntOrString(53)).build(),
+                            new NetworkPolicyPortBuilder().withProtocol("TCP").withPort(new IntOrString(53)).build())
+                    .build());
+            spec.addToEgress(new NetworkPolicyEgressRuleBuilder()
+                    .addToTo(
+                            new NetworkPolicyPeerBuilder().withPodSelector(selector(labels(resource, "metadata"))).build(),
+                            new NetworkPolicyPeerBuilder().withPodSelector(selector(labels(resource, "storage"))).build())
+                    .addToPorts(
+                            new NetworkPolicyPortBuilder().withProtocol("TCP")
+                                    .withPort(new IntOrString(METADATA_RPC_PORT)).build(),
+                            new NetworkPolicyPortBuilder().withProtocol("TCP")
+                                    .withPort(new IntOrString(STORAGE_RPC_PORT)).build())
+                    .build());
+        }
+        return new NetworkPolicyBuilder()
+                .withApiVersion("networking.k8s.io/v1")
+                .withKind("NetworkPolicy")
+                .withMetadata(metadata(networkPolicyName(resource, tier), resource, tierLabels))
+                .withSpec(spec.build())
+                .build();
+    }
+
+    private static String networkPolicyName(K8sTieringKVCluster resource, String tier) {
+        return childName(resource, tier + "-np");
+    }
+
+    private static boolean hasText(String s) {
+        return s != null && !s.isBlank();
     }
 
     private LabelSelector selector(Map<String, String> labels) {
@@ -1096,19 +1351,39 @@ public final class K8sActionApplier implements ActionApplier {
         }
     }
 
+    /**
+     * v7.3.3 M5-P2-03：对原始 requestId 追加 8 位 SHA-256 哈希，确保净化与截断后仍严格单射，
+     * 避免不同按需备份请求映射到同一 Job 名并误报旧 Job 的 SUCCEEDED 状态。
+     */
     static String backupJobName(K8sTieringKVCluster resource,
                                 String requestId) {
-        String sanitized = requestId.toLowerCase(Locale.ROOT)
+        String raw = requestId == null ? "" : requestId;
+        String hash8 = shortSha256(raw, 8);
+        String sanitized = raw.toLowerCase(Locale.ROOT)
                 .replaceAll("[^a-z0-9-]+", "-")
                 .replaceAll("^-+|-+$", "");
         if (sanitized.isEmpty()) {
             sanitized = "manual";
         }
-        String suffix = BACKUP_SUFFIX + "-" + sanitized;
-        if (suffix.length() > 30) {
-            suffix = suffix.substring(0, 30).replaceAll("-+$", "");
+        int maxSanitized = Math.max(1, 30 - BACKUP_SUFFIX.length() - 1 - 1 - hash8.length());
+        if (sanitized.length() > maxSanitized) {
+            sanitized = sanitized.substring(0, maxSanitized).replaceAll("-+$", "");
+            if (sanitized.isEmpty()) {
+                sanitized = "req";
+            }
         }
+        String suffix = BACKUP_SUFFIX + "-" + sanitized + "-" + hash8;
         return childName(resource, suffix);
+    }
+
+    private static String shortSha256(String input, int hexLen) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest((input == null ? "" : input).getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest).substring(0, hexLen);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
     }
 
     private static String backupRequestId(K8sTieringKVCluster resource) {
@@ -1205,15 +1480,55 @@ public final class K8sActionApplier implements ActionApplier {
         return childName(resource, BACKUP_SUFFIX);
     }
 
-    private static String childName(K8sTieringKVCluster resource,
-                                    String suffix) {
+    /**
+     * v7.3.3 M5-P2-01：保持合法短 DNS-1123 集群名 100% 向后兼容；
+     * 对含点号/非法字符或超 63 字符的 CR 名自动净化并追加 8 位 SHA-256，保证严格单射且杜绝 422 校验失败。
+     */
+    static String childName(K8sTieringKVCluster resource,
+                            String suffix) {
         String cluster = clusterName(resource);
         int maxClusterLength = Math.max(1, 63 - suffix.length() - 1);
-        if (cluster.length() > maxClusterLength) {
-            cluster = cluster.substring(0, maxClusterLength)
-                    .replaceAll("-+$", "");
+        if (cluster.length() <= maxClusterLength && DNS_1123_LABEL.matcher(cluster).matches()) {
+            return cluster + "-" + suffix;
         }
-        return cluster + "-" + suffix;
+        String hash8 = shortSha256(cluster, 8);
+        String sanitized = cluster.toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9-]+", "-")
+                .replaceAll("-{2,}", "-")
+                .replaceAll("^-+|-+$", "");
+        if (sanitized.isEmpty()) {
+            sanitized = "c";
+        }
+        int maxPrefix = Math.max(1, 63 - suffix.length() - 1 - hash8.length() - 1);
+        if (sanitized.length() > maxPrefix) {
+            sanitized = sanitized.substring(0, maxPrefix).replaceAll("-+$", "");
+            if (sanitized.isEmpty()) {
+                sanitized = "c";
+            }
+        }
+        return sanitized + "-" + hash8 + "-" + suffix;
+    }
+
+    /** v7.3.3 M5-P2-01：与 childName 同步的合法 K8s label 值（<= 63 字符，超长或非法字符单射加哈希）。 */
+    static String clusterLabelValue(K8sTieringKVCluster resource) {
+        String cluster = clusterName(resource);
+        if (cluster.length() <= 63 && K8S_LABEL_VALUE.matcher(cluster).matches()) {
+            return cluster;
+        }
+        String hash8 = shortSha256(cluster, 8);
+        String sanitized = cluster.replaceAll("[^A-Za-z0-9_.-]+", "-")
+                .replaceAll("^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "");
+        if (sanitized.isEmpty()) {
+            sanitized = "c";
+        }
+        int maxPrefix = Math.max(1, 63 - 1 - hash8.length());
+        if (sanitized.length() > maxPrefix) {
+            sanitized = sanitized.substring(0, maxPrefix).replaceAll("[^A-Za-z0-9]+$", "");
+            if (sanitized.isEmpty()) {
+                sanitized = "c";
+            }
+        }
+        return sanitized + "-" + hash8;
     }
 
     private static boolean hasBackupSchedule(

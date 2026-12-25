@@ -382,8 +382,8 @@ networkPolicy:
   allowPublicWebhooks: true
   # 可选精确内网 Webhook 网关网段（如 ["10.20.30.40/32"]），严禁配置大网段
   webhookAllowedCidrs: []
-  # 允许控制面出站访问集群内及 VPC 联邦 Kubernetes API Server（默认放行 :6443 并硬剔除云元数据/回环，v6.5.1 P0-20）
-  allowK8sApiEgress: true
+  # v7.3.3 M5-P2-05：默认仅在 consoleServer.kubernetes.enabled=true 或显式开启时放行 K8s API 出口（并剔除云元数据含 WireServer）
+  allowK8sApiEgress: false
   k8sApiPorts:
     - 6443
   # 可选限定允许访问的 K8s API Server 网段（如 ["10.96.0.1/32", "10.20.0.0/16"]）；留空则按 k8sApiPorts 剔除元数据/回环放行

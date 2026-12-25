@@ -136,6 +136,7 @@ spec:
               - 127.0.0.0/8
               - 169.254.0.0/16
               - 100.64.0.0/10
+              - 168.63.129.16/32
       ports:
         - protocol: TCP
           port: 443
@@ -171,6 +172,7 @@ spec:
               - 127.0.0.0/8
               - 169.254.0.0/16
               - 100.100.100.200/32
+              - 168.63.129.16/32
         {{- end }}
       ports:
         {{- range .Values.networkPolicy.k8sApiPorts }}
@@ -203,6 +205,9 @@ spec:
       {{- end }}
   policyTypes:
     - Ingress
+    {{- if eq .Values.tieringKv.mode "cluster" }}
+    - Egress
+    {{- end }}
   ingress:
     {{- if .Values.consoleServer.enabled }}
     - from:
@@ -222,5 +227,127 @@ spec:
         - protocol: TCP
           port: {{ $.Values.tieringKv.ports.management }}
     {{- end }}
+  {{- if eq .Values.tieringKv.mode "cluster" }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: metadata
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tieringKv.ports.raftMetadata }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: storage
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tieringKv.ports.raftStorage }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-tiering-kv-metadata
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metadata
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "tiering-kv.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: metadata
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: metadata
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: storage
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: gateway
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tieringKv.ports.raftMetadata }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: metadata
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tieringKv.ports.raftMetadata }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-tiering-kv-storage
+  labels:
+    {{- include "tiering-kv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "tiering-kv.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: storage
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: storage
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: gateway
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tieringKv.ports.raftStorage }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: storage
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tieringKv.ports.raftStorage }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "tiering-kv.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: metadata
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tieringKv.ports.raftMetadata }}
+  {{- end }}
 {{- end }}
 {{- end }}

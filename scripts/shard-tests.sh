@@ -22,15 +22,25 @@ if [ "$TOTAL" -ne 3 ]; then
   exit 1
 fi
 
-ALL=$(find tiering-*/target/test-classes -name '*Test.class' \
+ALL=$(find tiering-*/target/test-classes -name '*Test.class' 2>/dev/null \
   | sed -e 's|^[^/]*/target/test-classes/||' -e 's|/|.|g' -e 's|\.class$||' \
   | sort)
 
+if [ -z "$ALL" ]; then
+  echo "ERROR: no *Test.class found under tiering-*/target/test-classes; run mvn test-compile first" >&2
+  exit 1
+fi
+
 case "$INDEX" in
   0|1|2)
-    printf '%s\n' "$ALL" \
+    SHARD_LIST=$(printf '%s\n' "$ALL" \
       | awk -v idx="$INDEX" -v total="$TOTAL" 'NR % total == idx' \
-      | paste -sd, -
+      | paste -sd, -)
+    if [ -z "$SHARD_LIST" ]; then
+      echo "ERROR: shard $INDEX/$TOTAL resolved to empty test list" >&2
+      exit 1
+    fi
+    printf '%s\n' "$SHARD_LIST"
     ;;
   *)
     echo "shard index must be 0..2" >&2

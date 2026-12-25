@@ -18,6 +18,7 @@ spec:
         app: tiering-kv
         tier: metadata
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
@@ -44,6 +45,12 @@ spec:
               value: "7300"
             - name: DATA_DIR
               value: /data
+            - name: TIERING_CLUSTER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: tiering-kv-secrets
+                  key: cluster-auth-token
+                  optional: false
           ports:
             - name: raft-rpc
               containerPort: 7300
@@ -102,6 +109,7 @@ spec:
         app: tiering-kv
         tier: storage
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
@@ -128,6 +136,12 @@ spec:
               value: "7100"
             - name: DATA_DIR
               value: /data
+            - name: TIERING_CLUSTER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: tiering-kv-secrets
+                  key: cluster-auth-token
+                  optional: false
           ports:
             - name: raft-rpc
               containerPort: 7100

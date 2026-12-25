@@ -123,6 +123,59 @@ final class WALShard implements AutoCloseable {
         this.stageBaseSeq = writer.currentSequence();
         this.stageBaseOff = writer.currentSize();
         this.asyncWakeup = asyncWakeup;
+        seedLocalSequenceFromSegments();
+    }
+
+    /**
+     * v7.3.3 M1-P2-09：重启打开分片时从已有 WAL 段回填历史最大记录版本号，
+     * 防止 {@code localSequence} 归零导致重启后同毫秒写入在 {@code ShardedRecoveryManager.isNewer} 中输给旧记录。
+     */
+    private void seedLocalSequenceFromSegments() {
+        try {
+            List<Long> segSeqs = segments.listSegments();
+            long maxVersion = 0L;
+            for (int i = segSeqs.size() - 1; i >= 0; i--) {
+                Path segPath = segments.segmentPath(segSeqs.get(i));
+                if (!java.nio.file.Files.isRegularFile(segPath) || java.nio.file.Files.size(segPath) == 0L) {
+                    continue;
+                }
+                try (WALReader reader = new WALReader(segPath)) {
+                    while (true) {
+                        WALEntry entry;
+                        try {
+                            entry = reader.next();
+                        } catch (WalCorruptionException e) {
+                            break;
+                        }
+                        if (entry == null) {
+                            break;
+                        }
+                        if (entry.operation() != WALEntry.Operation.CLEAR_ALL && entry.version() > maxVersion) {
+                            maxVersion = entry.version();
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // 尽力回填历史序列，单段读取异常不阻断启动
+                }
+                if (maxVersion > 0L) {
+                    break;
+                }
+            }
+            if (maxVersion > 0L) {
+                localSequence.accumulateAndGet(maxVersion, Math::max);
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    void advanceSequenceAtLeast(long minSequence) {
+        if (minSequence > 0L) {
+            localSequence.accumulateAndGet(minSequence, Math::max);
+        }
+    }
+
+    long currentLocalSequence() {
+        return localSequence.get();
     }
 
     int shardId() {

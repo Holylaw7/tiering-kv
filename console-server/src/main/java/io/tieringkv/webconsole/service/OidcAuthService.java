@@ -14,7 +14,8 @@ import io.tieringkv.webconsole.security.UserAuthStateCache;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -49,6 +50,7 @@ public class OidcAuthService {
     private final AuditService auditService;
     private UserAuthStateCache authStateCache;
     private DashboardSseHub sseHub;
+    private TransactionTemplate txTemplate;
     private final SecureRandom secureRandom = new SecureRandom();
 
     public record OidcPublicConfig(boolean enabled, String providerName, boolean localLoginEnabled) {
@@ -87,6 +89,11 @@ public class OidcAuthService {
         this.sseHub = sseHub;
     }
 
+    @Autowired(required = false)
+    void setTransactionManager(PlatformTransactionManager transactionManager) {
+        this.txTemplate = transactionManager == null ? null : new TransactionTemplate(transactionManager);
+    }
+
     public OidcPublicConfig publicConfig() {
         ConsoleProperties.Oidc oidc = properties.getOidc();
         if (oidc == null || !oidc.isEnabled()) {
@@ -97,8 +104,7 @@ public class OidcAuthService {
         return new OidcPublicConfig(true, name, oidc.isLocalLoginEnabled());
     }
 
-    /** 发起 OIDC Authorization Code + PKCE (S256) 登录，落库多副本共享状态。 */
-    @Transactional
+    /** 发起 OIDC Authorization Code + PKCE (S256) 登录，落库多副本共享状态（M4-P2-05：外部 discovery 移出 DB 事务）。 */
     public AuthorizeInitiation initiateAuthorize(String requestedRedirect) {
         ConsoleProperties.Oidc oidc = requireEnabledOidc();
         OidcClient.DiscoveryMetadata meta = oidcClient.discovery();
@@ -111,16 +117,19 @@ public class OidcAuthService {
         String safeRedirect = sanitizeRedirectPath(requestedRedirect);
         long ttlSeconds = Math.max(60L, oidc.getStateTtlSeconds());
 
-        stateRepository.deleteExpiredBefore(LocalDateTime.now().minusMinutes(5));
-        OidcAuthState entity = new OidcAuthState();
-        entity.setStateHash(sha256Hex(state));
-        entity.setTxHash(sha256Hex(txId));
-        entity.setNonce(nonce);
-        entity.setCodeVerifier(codeVerifier);
-        entity.setRedirectPath(safeRedirect);
-        entity.setConsumed(0);
-        entity.setExpiresAt(LocalDateTime.now().plusSeconds(ttlSeconds));
-        stateRepository.save(entity);
+        inTx(() -> {
+            stateRepository.deleteExpiredBefore(LocalDateTime.now().minusMinutes(5));
+            OidcAuthState entity = new OidcAuthState();
+            entity.setStateHash(sha256Hex(state));
+            entity.setTxHash(sha256Hex(txId));
+            entity.setNonce(nonce);
+            entity.setCodeVerifier(codeVerifier);
+            entity.setRedirectPath(safeRedirect);
+            entity.setConsumed(0);
+            entity.setExpiresAt(LocalDateTime.now().plusSeconds(ttlSeconds));
+            stateRepository.save(entity);
+            return null;
+        });
 
         String scopesParam = String.join(" ",
                 oidc.getScopes() == null || oidc.getScopes().isEmpty()
@@ -138,8 +147,7 @@ public class OidcAuthService {
         return new AuthorizeInitiation(url, txId, ttlSeconds);
     }
 
-    /** 处理 IdP 回调：校验浏览器绑定 Cookie、原子消费 state、换票验签、映射角色并签发控制台会话。 */
-    @Transactional
+    /** 处理 IdP 回调：短事务消费 state -> 事务外换票验签 -> 短事务同步用户并签发会话（v7.3.3 M4-P2-05）。 */
     public CallbackSuccess handleCallback(String code, String state, String txCookieValue,
                                           String error, String errorDescription) {
         ConsoleProperties.Oidc oidc = requireEnabledOidc();
@@ -153,26 +161,29 @@ public class OidcAuthService {
             throw BusinessException.unauthorized("OIDC 回调参数或浏览器会话绑定缺失");
         }
 
-        OidcAuthState stored = stateRepository.findByStateHash(sha256Hex(state))
-                .orElseThrow(() -> {
-                    auditService.record("OIDC_LOGIN_FAILED", "oidc", "unknown_state", false);
-                    return BusinessException.unauthorized("OIDC 授权状态无效或已过期");
-                });
+        OidcAuthState stored = inTx(() -> {
+            OidcAuthState found = stateRepository.findByStateHash(sha256Hex(state))
+                    .orElseThrow(() -> {
+                        auditService.record("OIDC_LOGIN_FAILED", "oidc", "unknown_state", false);
+                        return BusinessException.unauthorized("OIDC 授权状态无效或已过期");
+                    });
 
-        // 常量时间校验浏览器绑定 Cookie（防 Login CSRF）
-        byte[] expectedTx = decodeHexSafe(stored.getTxHash());
-        byte[] actualTx = sha256Bytes(txCookieValue);
-        if (expectedTx == null || !MessageDigest.isEqual(expectedTx, actualTx)) {
-            auditService.record("OIDC_LOGIN_FAILED", "oidc", "csrf_tx_mismatch", false);
-            throw BusinessException.unauthorized("OIDC 会话绑定校验失败（疑似 CSRF）");
-        }
+            // 常量时间校验浏览器绑定 Cookie（防 Login CSRF）
+            byte[] expectedTx = decodeHexSafe(found.getTxHash());
+            byte[] actualTx = sha256Bytes(txCookieValue);
+            if (expectedTx == null || !MessageDigest.isEqual(expectedTx, actualTx)) {
+                auditService.record("OIDC_LOGIN_FAILED", "oidc", "csrf_tx_mismatch", false);
+                throw BusinessException.unauthorized("OIDC 会话绑定校验失败（疑似 CSRF）");
+            }
 
-        // 多副本原子单次消费（防重放与并发双消费）
-        int consumed = stateRepository.consumeAtomically(stored.getId(), LocalDateTime.now());
-        if (consumed != 1) {
-            auditService.record("OIDC_LOGIN_FAILED", "oidc", "state_replayed_or_expired", false);
-            throw BusinessException.unauthorized("OIDC 授权状态已使用或已过期，请重新登录");
-        }
+            // 多副本原子单次消费（防重放与并发双消费）
+            int consumed = stateRepository.consumeAtomically(found.getId(), LocalDateTime.now());
+            if (consumed != 1) {
+                auditService.record("OIDC_LOGIN_FAILED", "oidc", "state_replayed_or_expired", false);
+                throw BusinessException.unauthorized("OIDC 授权状态已使用或已过期，请重新登录");
+            }
+            return found;
+        });
 
         OidcClient.OidcIdentity identity;
         try {
@@ -189,13 +200,20 @@ public class OidcAuthService {
             throw BusinessException.forbidden("您的 SSO 账号未命中任何已授权角色组，访问已拒绝");
         }
 
-        User user = provisionOrSyncUser(identity, mappedRole.get());
+        User user = inTx(() -> provisionOrSyncUser(identity, mappedRole.get()));
         String consoleJwt = jwtService.issue(user);
         String xsrfToken = randomUrlSafe(32);
         auditService.record("OIDC_LOGIN", user.getUsername(),
                 "issuer=" + identity.issuer() + ",role=" + user.getRole() + ",groups=" + identity.groups(), true);
         return new CallbackSuccess(consoleJwt, xsrfToken, jwtService.ttl().toSeconds(),
                 stored.getRedirectPath(), user);
+    }
+
+    private <T> T inTx(java.util.function.Supplier<T> action) {
+        if (txTemplate != null) {
+            return txTemplate.execute(status -> action.get());
+        }
+        return action.get();
     }
 
     /** 映射外部 groups/roles Claim 至本地最低必要角色（ADMIN > OPS > VIEWER；未命中按 policy 裁决）。 */
@@ -232,7 +250,7 @@ public class OidcAuthService {
             User existing = existingOpt.get();
             if (existing.getStatus() != 1) {
                 auditService.record("OIDC_LOGIN_FAILED", existing.getUsername(), "account_disabled", false);
-                throw BusinessException.unauthorized("账号已被禁用，请联系管理员");
+                throw BusinessException.unauthorized("登录认证失败，请联系管理员");
             }
             boolean roleChanged = existing.getRole() != role;
             existing.setRole(role);
