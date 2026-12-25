@@ -43,6 +43,7 @@ public final class TieringKVOperator implements AutoCloseable {
     private final String watchNamespace;
     private final OperatorLeaderElector leaderElector;
     private final OperatorMetrics metrics;
+    private final OperatorWriteGuard writeGuard = new OperatorWriteGuard();
     private final ConcurrentHashMap<String, KeyLock> resourceLocks =
             new ConcurrentHashMap<>();
     private final CountDownLatch stopped = new CountDownLatch(1);
@@ -187,7 +188,11 @@ public final class TieringKVOperator implements AutoCloseable {
                     @Override
                     public void onDelete(K8sTieringKVCluster resource,
                                          boolean deletedFinalStateUnknown) {
-                        // 资源删除：清理由 Finalizer + K8s GC 负责
+                        // v7.3.3 M5-P1-01：同步清理状态机与快照高水位，防止删除重建时旧状态串扰
+                        if (resource != null) {
+                            reconciler.forget(resource);
+                            writeGuard.forget(lockKey(resource));
+                        }
                     }
                 };
         SharedIndexInformer<K8sTieringKVCluster> created = watchNamespace == null
@@ -223,45 +228,85 @@ public final class TieringKVOperator implements AutoCloseable {
     }
 
     private void reconcileSafely(K8sTieringKVCluster resource) {
-        if (!watching.get() || closed.get()) {
+        if (!writeGuard.isWritePermitted(closed.get(), watching.get(), leaderElector, OperatorWriteGuard.Mode.STRICT)) {
             return;
         }
         try {
-            reconcileNow(resource);
+            reconcileInternal(resource, OperatorWriteGuard.Mode.STRICT);
         } catch (RuntimeException failure) {
             log.error("[operator] event reconcile failed: {}", failure.getMessage(), failure);
         }
     }
 
-    /** 同步 reconcile（每 CR 串行互斥）：计划 → 执行动作 → 状态回写。 */
+    /** 同步 reconcile（每 CR 串行互斥）：写前 fencing + 快照新鲜度校验 → 计划 → 执行动作 → 状态回写。 */
     public K8sTieringKVCluster reconcileNow(
             K8sTieringKVCluster resource) {
+        return reconcileInternal(resource, OperatorWriteGuard.Mode.DIRECT);
+    }
+
+    private K8sTieringKVCluster reconcileInternal(
+            K8sTieringKVCluster resource,
+            OperatorWriteGuard.Mode mode) {
         long startNanos = System.nanoTime();
         String key = lockKey(resource);
         KeyLock keyLock = acquireKeyLock(key);
         boolean deleting = false;
         try {
-            ensureFinalizer(resource);
+            // v7.3.3 M5-P1-01：锁内写前 fencing（失主/停机立即中止，绝不触发任何写操作或动作）
+            if (!writeGuard.isWritePermitted(closed.get(), watching.get(), leaderElector, mode)) {
+                log.debug("[operator] skipping reconcile for {}: not permitted (closed={}, watching={}, mode={})",
+                        key, closed.get(), watching.get(), mode);
+                return resource;
+            }
+            // v7.3.3 M5-P1-01：锁内快照单调新鲜度校验（拒绝过期 generation / resourceVersion 快照）
+            if (!writeGuard.isFreshSnapshot(key, resource)) {
+                log.debug("[operator] skipping stale snapshot for {}", key);
+                return resource;
+            }
+            boolean deletingResource = isDeleting(resource);
+            if (!deletingResource) {
+                // v7.3.3 M5-P1-03：非删除态若缺失 spec，拒绝在挂接 finalizer 之前，避免产生不可删僵尸 CR
+                if (resource == null || resource.getSpec() == null) {
+                    throw new IllegalArgumentException("resource metadata and spec required");
+                }
+                ensureFinalizer(resource);
+            }
             K8sTieringKVClusterStatus previousStatus = resource.getStatus();
-            K8sTieringKVClusterStatus observed = applier.observe(resource);
-            if (observed != null) {
-                resource.setStatus(observed);
+            // 删除态且 spec 缺失时跳过 observe()（observe 依赖 spec）；直接进入 reconcile -> DELETE -> 移除 finalizer
+            if (!deletingResource || resource.getSpec() != null) {
+                K8sTieringKVClusterStatus observed = applier.observe(resource);
+                if (observed != null) {
+                    resource.setStatus(observed);
+                }
             }
             TieringKVReconciler.ReconcileResult result =
                     reconciler.reconcile(resource);
             for (io.tieringkv.operator.OperatorAction action :
                     result.actions()) {
+                if (!writeGuard.isWritePermitted(closed.get(), watching.get(), leaderElector, mode)) {
+                    log.warn("[operator] leadership lost mid-reconcile before action {} on {}; aborting writes",
+                            action.type(), key);
+                    return resource;
+                }
                 applier.apply(resource, action);
                 metrics.recordAction(action.type().name());
             }
+            if (!writeGuard.isWritePermitted(closed.get(), watching.get(), leaderElector, mode)) {
+                log.warn("[operator] leadership lost before status/finalizer write on {}; aborting writes", key);
+                return resource;
+            }
             resource.setStatus(result.status());
-            if (isDeleting(resource)) {
+            if (deletingResource) {
                 removeFinalizer(resource);
                 client.upsert(resource);
                 reconciler.forget(resource);
+                writeGuard.forget(key);
                 deleting = true;
-            } else if (!statusEquals(previousStatus, result.status())) {
-                client.updateStatus(resource);
+            } else {
+                if (!statusEquals(previousStatus, result.status())) {
+                    client.updateStatus(resource);
+                }
+                writeGuard.recordCommitted(key, resource);
             }
             metrics.recordReconcileSuccess(System.nanoTime() - startNanos);
             return resource;

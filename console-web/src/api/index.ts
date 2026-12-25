@@ -18,7 +18,7 @@ import type {
 
 export const authApi = {
   login: (username: string, password: string) =>
-    http.post<unknown, LoginResponse>('/auth/login', { username, password }),
+    http.post<unknown, LoginResponse>('/auth/login', { username, password }, { skipAuthHandler: true } as ConsoleRequestConfig),
   me: () => http.get<unknown, UserView>('/auth/me'),
   probeSession: () =>
     http.get<unknown, UserView>('/auth/me', { skipAuthHandler: true } as ConsoleRequestConfig),

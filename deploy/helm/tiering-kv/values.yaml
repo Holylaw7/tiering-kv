@@ -10,12 +10,13 @@ global:
 
 tieringKv:
   enabled: true
-  # 数据面运行模式：standalone（默认，单机分层存储 io.tieringkv.Main）| cluster（分布式元数据+存储+网关 TxnRuntimeMain）
+  # 数据面运行模式：standalone（默认，生产推荐，单机分层存储 io.tieringkv.Main）
+  # | cluster（Experimental / NOT production-ready：分布式元数据+存储+网关 TxnRuntimeMain，仅限开发与演练评估，生产请使用 standalone）
   mode: standalone
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv
-    tag: v7.3.2
+    tag: v7.3.3
   # 网络传输一等配置（ADR-0379）：auto（默认，epoll -> nio，永不隐式开启 io_uring）| io_uring | epoll | nio
   # 模板会自动拼接 -Dtieringkv.transport=<transport> 到 JAVA_OPTS；
   # 如显式设为 io_uring，需在 Linux 5.10+ 节点配置自定义 seccompProfile 放行 io_uring_setup/enter/register 并核验 RLIMIT_MEMLOCK，
@@ -94,7 +95,7 @@ tieringKv:
     evictionPolicy: sampled-lfu
     slowlogThresholdMicros: 10000
     slowlogMaxLen: 128
-  # 仅在 mode=cluster 时生效
+  # 仅在 mode=cluster 时生效（Experimental / NOT production-ready：分布式集群栈留待 Stage 4-5 专项加固，生产环境请保持 mode=standalone）
   cluster:
     metadataReplicas: 3
     storageReplicas: 3
@@ -155,7 +156,7 @@ consoleServer:
   springdocEnabled: false
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-server
-    tag: v7.3.2
+    tag: v7.3.3
   javaOpts: "-XX:MaxRAMPercentage=75"
   service:
     type: ClusterIP
@@ -282,7 +283,7 @@ consoleWeb:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-console-web
-    tag: v7.3.2
+    tag: v7.3.3
   service:
     type: ClusterIP
     port: 80
@@ -328,7 +329,7 @@ operator:
   replicaCount: 1
   image:
     repository: ghcr.io/holylaw7/tiering-kv-operator
-    tag: v7.3.2
+    tag: v7.3.3
   javaOpts: "-XX:MaxRAMPercentage=70.0"
   healthPort: 8088
   leaderElection: true
@@ -381,8 +382,8 @@ networkPolicy:
   allowPublicWebhooks: true
   # 可选精确内网 Webhook 网关网段（如 ["10.20.30.40/32"]），严禁配置大网段
   webhookAllowedCidrs: []
-  # 允许控制面出站访问集群内及 VPC 联邦 Kubernetes API Server（默认放行 :6443 并硬剔除云元数据/回环，v6.5.1 P0-20）
-  allowK8sApiEgress: true
+  # v7.3.3 M5-P2-05：默认仅在 consoleServer.kubernetes.enabled=true 或显式开启时放行 K8s API 出口（并剔除云元数据含 WireServer）
+  allowK8sApiEgress: false
   k8sApiPorts:
     - 6443
   # 可选限定允许访问的 K8s API Server 网段（如 ["10.96.0.1/32", "10.20.0.0/16"]）；留空则按 k8sApiPorts 剔除元数据/回环放行

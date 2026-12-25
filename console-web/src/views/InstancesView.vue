@@ -47,8 +47,20 @@ async function load() {
   }
 }
 
+const editingOriginal = reactive({ host: '', port: 6379, hasPassword: false })
+
+const endpointChangedWithSavedPassword = computed(() =>
+  editingId.value !== null &&
+  editingOriginal.hasPassword &&
+  (form.host.trim() !== editingOriginal.host || form.port !== editingOriginal.port) &&
+  !form.password.trim()
+)
+
 function openCreate() {
   editingId.value = null
+  editingOriginal.host = ''
+  editingOriginal.port = 6379
+  editingOriginal.hasPassword = false
   Object.assign(form, {
     name: '',
     host: '127.0.0.1',
@@ -65,6 +77,9 @@ function openCreate() {
 
 function openEdit(row: InstanceView) {
   editingId.value = row.id
+  editingOriginal.host = row.host
+  editingOriginal.port = row.port
+  editingOriginal.hasPassword = Boolean(row.hasPassword)
   Object.assign(form, {
     name: row.name,
     host: row.host,
@@ -228,7 +243,15 @@ onMounted(load)
           <el-input-number v-model="form.port" :min="1" :max="65535" controls-position="right" />
         </el-form-item>
         <el-form-item label="口令">
-          <el-input v-model="form.password" type="password" show-password placeholder="未设置 AUTH 时留空" />
+          <el-input
+            v-model="form.password"
+            type="password"
+            show-password
+            :placeholder="endpointChangedWithSavedPassword ? '主机/端口已变更，需重新输入新节点口令（留空将清除原口令）' : '未设置 AUTH 时留空'"
+          />
+          <div v-if="endpointChangedWithSavedPassword" class="muted" style="font-size: 12px; margin-top: 4px; color: var(--el-color-warning)">
+            安全提示：变更主机或端口后将自动清除原托管口令以防凭据泄露；如新节点需认证请重新输入。
+          </div>
         </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="form.remark" placeholder="可选" />

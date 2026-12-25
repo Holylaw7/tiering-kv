@@ -44,6 +44,8 @@ dump_diagnostics() {
   kubectl -n "$NS" describe po -l tieringkv.io/cluster="$CR_NAME" >&2 || true
 }
 ACTIVE_PF_PID=""
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tiering-operator-e2e.XXXXXXXX")"
+chmod 0700 "${WORK_DIR}"
 cleanup_pf() {
   if [[ -n "${ACTIVE_PF_PID}" ]]; then
     kill "${ACTIVE_PF_PID}" 2>/dev/null || true
@@ -51,12 +53,18 @@ cleanup_pf() {
     ACTIVE_PF_PID=""
   fi
 }
+cleanup_all() {
+  cleanup_pf
+  if [[ -n "${WORK_DIR}" && -d "${WORK_DIR}" ]]; then
+    rm -rf "${WORK_DIR}"
+  fi
+}
 trap dump_diagnostics ERR
-trap cleanup_pf EXIT INT TERM
+trap cleanup_all EXIT INT TERM
 
 smoke_resp() {
   local local_port="$1"
-  kubectl -n "$NS" port-forward "svc/${CR_NAME}-gateway" "${local_port}:6379" >/tmp/pf-operator.log 2>&1 &
+  kubectl -n "$NS" port-forward "svc/${CR_NAME}-gateway" "${local_port}:6379" >"${WORK_DIR}/pf-operator.log" 2>&1 &
   ACTIVE_PF_PID=$!
   trap 'cleanup_pf' RETURN
   sleep 3
@@ -97,7 +105,7 @@ case "${1:-run}" in
     smoke_resp 16379
 
     echo "[operator-e2e] 2b/6 Verify Operator Prometheus /metrics endpoint (:8088)"
-    kubectl -n "$NS" port-forward deployment/tiering-kv-operator 18088:8088 >/tmp/pf-operator-metrics.log 2>&1 &
+    kubectl -n "$NS" port-forward deployment/tiering-kv-operator 18088:8088 >"${WORK_DIR}/pf-operator-metrics.log" 2>&1 &
     ACTIVE_PF_PID=$!
     sleep 2
     python3 - <<'PY'
@@ -152,14 +160,18 @@ PY
 
     echo "[operator-e2e] 5/6 Trigger on-demand backup Job via CR annotation"
     kubectl -n "$NS" annotate tkc "$CR_NAME" tieringkv.io/backup-request-id=e2e-1 --overwrite
-    wait_cr_condition "On-demand backup job demo-backup-e2e-1 SUCCEEDED" 120 '
-      succ=$(kubectl -n "$NS" get job "${CR_NAME}-backup-e2e-1" -o jsonpath="{.status.succeeded}" 2>/dev/null || true)
+    wait_cr_condition "On-demand backup job ${CR_NAME}-backup-e2e-1-* SUCCEEDED" 120 '
       bstat=$(kubectl -n "$NS" get tkc "$CR_NAME" -o jsonpath="{.status.lastBackupStatus}" 2>/dev/null || true)
       bjob=$(kubectl -n "$NS" get tkc "$CR_NAME" -o jsonpath="{.status.lastBackupJob}" 2>/dev/null || true)
+      succ=""
+      if [ -n "${bjob:-}" ]; then
+        succ=$(kubectl -n "$NS" get job "$bjob" -o jsonpath="{.status.succeeded}" 2>/dev/null || true)
+      fi
       echo "  backup poll: job_succeeded=${succ:-0} status=${bstat:-} job=${bjob:-}"
-      [ "${succ:-0}" = "1" ] && [ "$bstat" = "SUCCEEDED" ] && [ "$bjob" = "${CR_NAME}-backup-e2e-1" ]
+      [ "${succ:-0}" = "1" ] && [ "$bstat" = "SUCCEEDED" ] && case "$bjob" in "${CR_NAME}-backup-e2e-1-"*) true ;; *) false ;; esac
     '
-    backup_log=$(kubectl -n "$NS" logs "job/${CR_NAME}-backup-e2e-1")
+    bjob=$(kubectl -n "$NS" get tkc "$CR_NAME" -o jsonpath="{.status.lastBackupJob}")
+    backup_log=$(kubectl -n "$NS" logs "job/${bjob}")
     echo "$backup_log"
     echo "$backup_log" | grep -q "ping=+PONG"
     echo "$backup_log" | grep -Eq "dbsize=:[1-9][0-9]*"

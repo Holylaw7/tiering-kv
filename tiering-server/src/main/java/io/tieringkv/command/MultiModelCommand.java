@@ -98,22 +98,24 @@ public final class MultiModelCommand implements Command {
         } catch (NumberFormatException e) {
             return new RespError("ERR invalid TS.ADD arguments");
         }
-        List<MultiModelCodec.TimePoint> points;
-        byte[] existing = storage.get(args.get(0));
-        if (existing == null) {
-            points = new ArrayList<>();
-        } else {
-            if (TypedValueCodec.typeOf(existing)
-                    != ValueType.TIME_SERIES) {
-                return TypeSupport.wrongType();
-            }
-            points = new ArrayList<>(
-                    MultiModelCodec.decodeTimeSeries(existing));
+        try {
+            byte[] encoded = TypeSupport.update(storage, args.get(0), current -> {
+                List<MultiModelCodec.TimePoint> points;
+                if (current == null) {
+                    points = new ArrayList<>();
+                } else {
+                    if (TypedValueCodec.typeOf(current) != ValueType.TIME_SERIES) {
+                        throw TypeSupport.wrongTypeException();
+                    }
+                    points = new ArrayList<>(MultiModelCodec.decodeTimeSeries(current));
+                }
+                points.add(new MultiModelCodec.TimePoint(timestamp, sample));
+                return MultiModelCodec.encodeTimeSeries(points);
+            });
+            recordTsWrite(encoded);
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
         }
-        points.add(new MultiModelCodec.TimePoint(timestamp, sample));
-        byte[] encoded = MultiModelCodec.encodeTimeSeries(points);
-        storage.put(args.get(0), encoded);
-        recordTsWrite(encoded);
         return new RespSimpleString("OK");
     }
 

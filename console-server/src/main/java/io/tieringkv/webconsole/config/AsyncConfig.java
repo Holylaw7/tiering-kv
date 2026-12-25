@@ -23,7 +23,7 @@ public class AsyncConfig {
         return executor;
     }
 
-    /** O3-B：告警 Webhook 异步派发线程池，有界队列 + 丢弃最旧策略，确保绝不阻塞指标采集。 */
+    /** O3-B + v7.3.3 M4-P2-15：告警 Webhook 异步派发线程池，使用 AbortPolicy 由派发器记录告警且绝不静默丢弃已占位通知。 */
     @Bean(name = "alertWebhookExecutor")
     public Executor alertWebhookExecutor() {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
@@ -31,7 +31,7 @@ public class AsyncConfig {
         executor.setMaxPoolSize(2);
         executor.setQueueCapacity(64);
         executor.setThreadNamePrefix("alert-webhook-");
-        executor.setRejectedExecutionHandler(new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+        executor.setRejectedExecutionHandler(new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
         executor.initialize();
         return executor;
     }

@@ -18,6 +18,8 @@ import io.tieringkv.storage.types.MultiModelCodec;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -189,25 +191,27 @@ public final class JsonCommand implements Command {
         }
         try {
             JsonNode root = readTree(MultiModelCodec.decodeJson(raw));
+            long responseBudget = CommandLimits.maxMultiBulkResponseBytes();
+            JsonPath.EvalBudget evalBudget = new JsonPath.EvalBudget();
             if (args.size() == 2) {
                 String path = text(args.get(1));
                 JsonPath.Parsed parsed = JsonPath.parse(path);
-                List<JsonNode> matches = JsonPath.eval(root, parsed);
+                List<JsonNode> matches = JsonPath.eval(root, parsed, evalBudget);
                 if (!JsonPath.isJsonPath(path)) {
                     return matches.isEmpty() ? RespNull.BULK_STRING
-                            : bulk(serialize(matches.get(0)));
+                            : new RespBulkString(serializeBounded(matches.get(0), responseBudget));
                 }
                 ArrayNode array = MAPPER.createArrayNode();
                 for (JsonNode match : matches) {
                     array.add(match);
                 }
-                return bulk(array.toString());
+                return new RespBulkString(serializeBounded(array, responseBudget));
             }
             ObjectNode result = MAPPER.createObjectNode();
             for (int i = 1; i < args.size(); i++) {
                 String path = text(args.get(i));
                 JsonPath.Parsed parsed = JsonPath.parse(path);
-                List<JsonNode> matches = JsonPath.eval(root, parsed);
+                List<JsonNode> matches = JsonPath.eval(root, parsed, evalBudget);
                 if (JsonPath.isJsonPath(path)) {
                     ArrayNode array = MAPPER.createArrayNode();
                     matches.forEach(array::add);
@@ -217,7 +221,7 @@ public final class JsonCommand implements Command {
                             ? NullNode.instance : matches.get(0));
                 }
             }
-            return bulk(result.toString());
+            return new RespBulkString(serializeBounded(result, responseBudget));
         } catch (JsonPath.JsonPathException e) {
             return new RespError(e.getMessage());
         }
@@ -262,6 +266,8 @@ public final class JsonCommand implements Command {
             });
         } catch (JsonPath.JsonPathException e) {
             return new RespError(e.getMessage());
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
         }
         return new RespInteger(removedHolder[0]);
     }
@@ -478,6 +484,8 @@ public final class JsonCommand implements Command {
             });
         } catch (JsonPath.JsonPathException e) {
             return new RespError(e.getMessage());
+        } catch (TypeSupport.WrongTypeException e) {
+            return TypeSupport.wrongType();
         }
         return resultHolder[0] == null
                 ? RespNull.BULK_STRING
@@ -492,8 +500,7 @@ public final class JsonCommand implements Command {
             }
             return node;
         } catch (Exception e) {
-            throw new IllegalStateException(
-                    "stored json is invalid", e);
+            throw new JsonPath.JsonPathException("ERR stored JSON is invalid");
         }
     }
 
@@ -501,8 +508,50 @@ public final class JsonCommand implements Command {
         try {
             return MAPPER.writeValueAsString(node);
         } catch (Exception e) {
-            throw new IllegalStateException(
-                    "json serialize failed", e);
+            throw new JsonPath.JsonPathException("ERR JSON serialize failed");
+        }
+    }
+
+    private static byte[] serializeBounded(JsonNode node, long maxBytes) {
+        BoundedByteArrayOutputStream out = new BoundedByteArrayOutputStream(maxBytes);
+        try {
+            MAPPER.writeValue(out, node);
+            return out.toByteArray();
+        } catch (JsonPath.JsonPathException e) {
+            throw e;
+        } catch (IOException e) {
+            if (e.getCause() instanceof JsonPath.JsonPathException jpe) {
+                throw jpe;
+            }
+            throw new JsonPath.JsonPathException("ERR JSON serialize failed");
+        }
+    }
+
+    private static final class BoundedByteArrayOutputStream extends ByteArrayOutputStream {
+        private final long maxBytes;
+        private long written;
+
+        BoundedByteArrayOutputStream(long maxBytes) {
+            super(256);
+            this.maxBytes = maxBytes;
+        }
+
+        @Override
+        public void write(int b) {
+            if (written + 1L > maxBytes) {
+                throw new JsonPath.JsonPathException(CommandLimits.MULTI_BULK_RESPONSE_LIMIT_ERROR);
+            }
+            written += 1L;
+            super.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) {
+            if (written + len > maxBytes) {
+                throw new JsonPath.JsonPathException(CommandLimits.MULTI_BULK_RESPONSE_LIMIT_ERROR);
+            }
+            written += len;
+            super.write(b, off, len);
         }
     }
 

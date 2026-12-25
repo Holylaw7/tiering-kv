@@ -52,7 +52,7 @@ public class OidcConfigValidator implements InitializingBean {
         if (isBlank(oidc.getClientSecret())) {
             errors.add("console.oidc.client-secret 不能为空");
         }
-        validateUrl(oidc.getRedirectUri(), "console.oidc.redirect-uri", true, errors);
+        validateUrl(oidc.getRedirectUri(), "console.oidc.redirect-uri", oidc.isAllowInsecureHttp(), errors);
         if (!isBlank(oidc.getAuthorizationEndpoint())) {
             validateUrl(oidc.getAuthorizationEndpoint(), "console.oidc.authorization-endpoint",
                     oidc.isAllowInsecureHttp(), errors);

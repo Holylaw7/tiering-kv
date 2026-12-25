@@ -37,6 +37,8 @@ import java.util.function.Supplier;
  */
 public final class WALManager implements AutoCloseable {
 
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger(WALManager.class);
     static final String CLEAR_EPOCH_FILE = "clear.epoch";
 
     private final WALConfig config;
@@ -143,6 +145,7 @@ public final class WALManager implements AutoCloseable {
     }
 
     private final WalFsyncLatencyWindow fsyncLatencyWindow = new WalFsyncLatencyWindow();
+    private final AtomicLong recoveredVersionFloor = new AtomicLong();
 
     private void openShardsLocked() throws IOException {
         WALShard[] created = new WALShard[shardCount];
@@ -156,6 +159,7 @@ public final class WALManager implements AutoCloseable {
                     config.ioMode() == WALConfig.IoMode.IO_URING_DIRECT && this.ioUringSubmitter == null
                             ? WALConfig.IoMode.NIO
                             : config.ioMode();
+            long floor = recoveredVersionFloor.get();
             for (int i = 0; i < shardCount; i++) {
                 WALConfig shardCfg = config.forShard(i);
                 if (shardCfg.fsyncPolicy() != policy || shardCfg.ioMode() != effectiveIoMode) {
@@ -164,6 +168,9 @@ public final class WALManager implements AutoCloseable {
                 }
                 created[i] = new WALShard(i, shardCfg, this.ioUringSubmitter, this.fsyncLatencyWindow,
                         this::wakeupAsyncFlusher);
+                if (floor > 0L) {
+                    created[i].advanceSequenceAtLeast(floor);
+                }
                 if (archiveGuardEnabled) {
                     created[i].enableArchiveGuard(archivedSequences[i]);
                 }
@@ -171,6 +178,10 @@ public final class WALManager implements AutoCloseable {
                 if (hook != null) {
                     created[i].setDiskIoHook(hook);
                 }
+            }
+            if (shardCount > 1) {
+                // v7.3.3 M1-P1-05：在全部 shard-XX 子目录创建完毕后 fsync WAL 根目录以持久化子目录项
+                CheckpointManager.fsyncDirectory(config.directory());
             }
             this.shards = created;
             initFailed = false;
@@ -215,7 +226,7 @@ public final class WALManager implements AutoCloseable {
 
     private void ensureFlusherStarted() {
         synchronized (flusherLock) {
-            if (closed || flusherThread != null) {
+            if (closed || (flusherThread != null && flusherThread.isAlive())) {
                 return;
             }
             Thread thread = new Thread(this::runFlusherLoop, "wal-fsync");
@@ -273,7 +284,14 @@ public final class WALManager implements AutoCloseable {
             if (closed) {
                 return;
             }
-            shard.drainPendingAsyncQuietly();
+            try {
+                shard.drainPendingAsyncQuietly();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) {
+                    throw vme;
+                }
+                LOG.error("Unexpected failure in background WAL async drain on shard {}", shard.shardId(), t);
+            }
         }
     }
 
@@ -321,7 +339,14 @@ public final class WALManager implements AutoCloseable {
             if (closed) {
                 return;
             }
-            shard.flushQuietly();
+            try {
+                shard.flushQuietly();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) {
+                    throw vme;
+                }
+                LOG.error("Unexpected failure in background WAL EVERY_SEC flush on shard {}", shard.shardId(), t);
+            }
         }
     }
 
@@ -329,6 +354,12 @@ public final class WALManager implements AutoCloseable {
     public void append(WALEntry entry) {
         if (closed) {
             throw new WalWriteException("WAL is closed", null);
+        }
+        // v7.3.3 M1-P2-08：多分片模式下严禁单分片裸写 CLEAR_ALL（空 key 恒落单分片且不更新 clear.epoch，恢复时会被忽略）
+        if (entry != null && entry.operation() == WALEntry.Operation.CLEAR_ALL && shardCount > 1) {
+            throw new IllegalArgumentException(
+                    "CLEAR_ALL cannot be appended to a single shard when shardCount=" + shardCount
+                            + "; use WALStorageEngine.clear() or appendClearBarrierAllShards()");
         }
         int shardId = WalShardRouter.route(entry.key(), shardCount);
         ensureShardsOpen()[shardId].append(entry);
@@ -1164,6 +1195,17 @@ public final class WALManager implements AutoCloseable {
                     }
                 }
             }
+            if (checkpoint != null && checkpoint.entries() != null) {
+                long cpMaxVer = 0L;
+                for (KeyValueEntry entry : checkpoint.entries()) {
+                    if (entry != null && entry.version() > cpMaxVer) {
+                        cpMaxVer = entry.version();
+                    }
+                }
+                if (cpMaxVer > 0L) {
+                    recoveredVersionFloor.accumulateAndGet(cpMaxVer, Math::max);
+                }
+            }
             openShardsLocked();
         }
         return stats;
@@ -1383,21 +1425,17 @@ public final class WALManager implements AutoCloseable {
             flusherThread = null;
         }
         if (threadToStop != null) {
-            // 仅通过 closed=true + LockSupport.unpark 温和唤醒：严禁在 flusher 可能处于 FileChannel.write/force
-            // 期间提前调用 interrupt()，避免 AbstractInterruptibleChannel 触发 ClosedByInterruptException 关闭段句柄
+            // M2-P1-11：仅通过 closed=true + LockSupport.unpark 温和唤醒，严禁调用 interrupt()，
+            // 避免正在执行 FileChannel.write/force 的 wal-fsync 触发 ClosedByInterruptException 关闭段句柄
             LockSupport.unpark(threadToStop);
             try {
-                threadToStop.join(2_000L);
+                threadToStop.join(5_000L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
             if (threadToStop.isAlive()) {
-                threadToStop.interrupt();
-                try {
-                    threadToStop.join(500L);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
+                LOG.warn("WAL flusher thread {} still active after 5s graceful wait; proceeding to synchronized shard close without interrupt",
+                        threadToStop.getName());
             }
         }
         try {

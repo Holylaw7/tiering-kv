@@ -23,6 +23,7 @@ spec:
         {{- include "tiering-kv.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: metadata
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.tieringKv.terminationGracePeriodSeconds }}
       {{- with .Values.tieringKv.podSecurityContext }}
       securityContext:
@@ -131,6 +132,7 @@ spec:
         {{- include "tiering-kv.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: storage
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.tieringKv.terminationGracePeriodSeconds }}
       {{- with .Values.tieringKv.podSecurityContext }}
       securityContext:
@@ -238,6 +240,7 @@ spec:
         {{- include "tiering-kv.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: gateway
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
       {{- with .Values.tieringKv.podSecurityContext }}
       securityContext:
@@ -368,6 +371,7 @@ spec:
         {{- include "tiering-kv.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: core
     spec:
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.tieringKv.terminationGracePeriodSeconds }}
       {{- with .Values.tieringKv.podSecurityContext }}
       securityContext:

@@ -84,6 +84,53 @@ public class DbLoginAttemptStore implements LoginAttemptStore {
     }
 
     @Override
+    public boolean tryAcquireAttempt(String bucketKey, int maxFailures, Duration window) {
+        if (maxFailures <= 0) {
+            return false;
+        }
+        String key = normalizeKey(bucketKey);
+        LocalDateTime now = LocalDateTime.now(clock);
+        LocalDateTime expiresAt = now.plus(window);
+
+        Integer incremented = requiresNewTx.execute(
+                status -> repository.tryIncrementUnderLimit(key, now, maxFailures));
+        if (incremented != null && incremented > 0) {
+            return true;
+        }
+        Integer reset = requiresNewTx.execute(status -> repository.resetExpired(key, now, expiresAt));
+        if (reset != null && reset > 0) {
+            return true;
+        }
+        Boolean alreadyExists = requiresNewTx.execute(status -> repository.existsById(key));
+        if (Boolean.TRUE.equals(alreadyExists)) {
+            return false;
+        }
+        try {
+            requiresNewTx.executeWithoutResult(status -> {
+                LoginAttempt attempt = new LoginAttempt();
+                attempt.setBucketKey(key);
+                attempt.setFailCount(1);
+                attempt.setWindowStart(now);
+                attempt.setExpiresAt(expiresAt);
+                attempt.setUpdatedAt(now);
+                repository.saveAndFlush(attempt);
+            });
+            return true;
+        } catch (DataIntegrityViolationException concurrentInsert) {
+            Integer retried = requiresNewTx.execute(
+                    status -> repository.tryIncrementUnderLimit(key, now, maxFailures));
+            return retried != null && retried > 0;
+        }
+    }
+
+    @Override
+    public void releaseAttempt(String bucketKey) {
+        String key = normalizeKey(bucketKey);
+        LocalDateTime now = LocalDateTime.now(clock);
+        requiresNewTx.executeWithoutResult(status -> repository.decrementActive(key, now));
+    }
+
+    @Override
     public void clear(String bucketKey) {
         String key = normalizeKey(bucketKey);
         requiresNewTx.executeWithoutResult(status -> {

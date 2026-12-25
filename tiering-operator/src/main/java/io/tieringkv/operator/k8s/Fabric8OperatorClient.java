@@ -47,7 +47,7 @@ public final class Fabric8OperatorClient implements OperatorClient {
             String name = resource.getMetadata().getName();
             K8sTieringKVCluster latest = client.resources(K8sTieringKVCluster.class)
                     .inNamespace(ns).withName(name).get();
-            if (latest == null) {
+            if (!OperatorWriteGuard.isStatusRetrySafe(resource, latest)) {
                 throw ex;
             }
             latest.setStatus(resource.getStatus());

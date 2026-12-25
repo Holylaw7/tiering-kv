@@ -47,6 +47,7 @@ public class UserService {
     }
 
     public PageResult<UserView> page(String keyword, int page, int size) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许管理或查询用户账号");
         PageRequest request = PageRequest.of(Math.max(0, page - 1), Math.min(200, Math.max(1, size)));
         Page<User> result = keyword == null || keyword.isBlank()
                 ? userRepository.findAll(request)
@@ -57,6 +58,7 @@ public class UserService {
 
     @Transactional
     public UserView create(UserCreateRequest request) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许创建用户账号");
         String username = request.username().trim();
         if (userRepository.existsByUsername(username)) {
             throw BusinessException.conflict("用户名已存在：" + username);
@@ -75,6 +77,7 @@ public class UserService {
 
     @Transactional
     public UserView update(Long id, UserUpdateRequest request) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许修改用户账号");
         User user = find(id);
         if (request.nickname() != null) {
             user.setNickname(request.nickname());
@@ -121,6 +124,7 @@ public class UserService {
 
     @Transactional
     public void resetPassword(Long id, String rawPassword) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许重置用户口令");
         User user = find(id);
         user.setPassword(passwordEncoder.encode(rawPassword));
         user.bumpTokenVersion();
@@ -132,6 +136,7 @@ public class UserService {
 
     @Transactional
     public void delete(Long id) {
+        SecurityUtils.rejectIfApiKey("API Key 不允许删除用户账号");
         User user = find(id);
         if (user.getId().equals(SecurityUtils.currentUser().id())) {
             throw BusinessException.badRequest("不能删除当前登录账号");
@@ -160,14 +165,20 @@ public class UserService {
                 .orElseThrow(() -> BusinessException.notFound("用户不存在：" + id));
     }
 
-    /** 保护最后一个 ADMIN 不被降级/禁用/删除。 */
+    /** 保护最后一个 ADMIN 不被降级/禁用/删除（v7.3.3 M4-P2-06：先悲观锁全量启用 ADMIN 行再计数，杜绝并发 TOCTOU）。 */
     private void guardLastAdmin(User target, Role newRole) {
         if (target.getRole() != Role.ADMIN) {
             return;
         }
         boolean stillAdmin = newRole == Role.ADMIN;
-        long admins = userRepository.countByRoleAndStatus(Role.ADMIN, 1);
-        if (!stillAdmin && admins <= 1) {
+        if (stillAdmin) {
+            return;
+        }
+        List<User> lockedAdmins = userRepository.findAllByRoleAndStatusForUpdate(Role.ADMIN, 1);
+        long admins = (lockedAdmins != null && !lockedAdmins.isEmpty())
+                ? lockedAdmins.size()
+                : userRepository.countByRoleAndStatus(Role.ADMIN, 1);
+        if (admins <= 1) {
             throw BusinessException.badRequest("系统必须保留至少一个启用的管理员");
         }
     }

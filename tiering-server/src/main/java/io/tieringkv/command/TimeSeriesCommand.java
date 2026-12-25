@@ -8,6 +8,8 @@ import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.observability.MultiModelMetricsRegistry;
+import io.tieringkv.security.AclPolicy;
+import io.tieringkv.session.ConnectionContext;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.memory.KeyValueEntry;
@@ -34,16 +36,25 @@ public final class TimeSeriesCommand implements Command {
 
     private final String name;
     private final MultiModelMetricsRegistry metrics;
+    private final AclPolicy aclPolicy;
 
     public TimeSeriesCommand(String name) {
-        this(name, null);
+        this(name, null, null);
     }
 
     /** 多模型喂数（ADR-0345）：可选指标注册表（additive）。 */
     public TimeSeriesCommand(String name,
                              MultiModelMetricsRegistry metrics) {
+        this(name, metrics, null);
+    }
+
+    /** v7.3.3 M2-P1-03 (D4=A)：可选 ACL 策略，供 TS.MRANGE 按当前用户键权限过滤序列结果。 */
+    public TimeSeriesCommand(String name,
+                             MultiModelMetricsRegistry metrics,
+                             AclPolicy aclPolicy) {
         this.name = name;
         this.metrics = metrics;
+        this.aclPolicy = aclPolicy;
     }
 
     @Override
@@ -152,6 +163,8 @@ public final class TimeSeriesCommand implements Command {
                     return new RespError("ERR syntax error");
                 }
             }
+            ConnectionContext ctx = ConnectionContext.current();
+            String owner = ctx == null ? null : ctx.authenticatedUser();
             List<byte[]> seriesKeys = new ArrayList<>();
             try (StorageIterator iterator = storage.iterator()) {
                 while (iterator.hasNext()) {
@@ -159,6 +172,9 @@ public final class TimeSeriesCommand implements Command {
                     byte[] value = entry.value();
                     if (value != null && TypedValueCodec.typeOf(value)
                             == ValueType.TIME_SERIES) {
+                        if (aclPolicy != null && !aclPolicy.allowsKey(owner, entry.key())) {
+                            continue;
+                        }
                         seriesKeys.add(entry.key());
                     }
                 }

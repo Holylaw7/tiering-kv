@@ -1,6 +1,7 @@
 package io.tieringkv.storage.wal;
 
 import io.tieringkv.storage.AtomicStringOps;
+import io.tieringkv.storage.ExpirationMath;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.WriteOp;
@@ -465,9 +466,9 @@ public final class WALStorageEngine
                 return false;
             }
             long now = System.currentTimeMillis();
-            long ttl = expireAtMillis - now;
+            long ttl = ExpirationMath.remainingMillis(expireAtMillis, now);
             if (ttl <= 0L) {
-                // v6.5.1 P0-08：EXPIRE 0 / 过去时刻 EXPIREAT 必须记为 WAL DELETE，防止崩溃或 PITR 重放复活
+                // v6.5.1 P0-08 + v7.3.3 M2-P0-04：EXPIRE 0 / 过去或负时间戳 EXPIREAT 必须记为 WAL DELETE，防止崩溃或 PITR 重放复活
                 long token = wal.appendSingleAndTrack(
                         shardId, WALEntry.Operation.DELETE, now, key, null, NO_TTL);
                 try {
@@ -633,6 +634,11 @@ public final class WALStorageEngine
     public long versionOf(byte[] key) {
         return delegate instanceof AtomicStringOps atomic
                 ? atomic.versionOf(key) : 0;
+    }
+
+    @Override
+    public long watchTokenOf(byte[] key) {
+        return delegate.watchTokenOf(key);
     }
 
     @Override

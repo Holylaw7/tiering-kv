@@ -16,6 +16,10 @@ public final class K8sTieringKVClusterSpec {
     private String storageDataSize;
     private String backupScheduleCron;
     private long backupRetentionHours;
+    private String authSecretName;
+    private String authSecretKey;
+    private String tlsSecretName;
+    private Boolean networkPolicyEnabled;
 
     public int getMetadataReplicas() {
         return metadataReplicas;
@@ -111,5 +115,41 @@ public final class K8sTieringKVClusterSpec {
 
     public void setBackupRetentionHours(long backupRetentionHours) {
         this.backupRetentionHours = backupRetentionHours;
+    }
+
+    public String getAuthSecretName() {
+        return authSecretName;
+    }
+
+    public void setAuthSecretName(String authSecretName) {
+        this.authSecretName = authSecretName;
+    }
+
+    public String getAuthSecretKey() {
+        return authSecretKey;
+    }
+
+    public void setAuthSecretKey(String authSecretKey) {
+        this.authSecretKey = authSecretKey;
+    }
+
+    public String effectiveAuthSecretKey() {
+        return authSecretKey == null || authSecretKey.isBlank() ? "password" : authSecretKey.trim();
+    }
+
+    public String getTlsSecretName() {
+        return tlsSecretName;
+    }
+
+    public void setTlsSecretName(String tlsSecretName) {
+        this.tlsSecretName = tlsSecretName;
+    }
+
+    public Boolean getNetworkPolicyEnabled() {
+        return networkPolicyEnabled;
+    }
+
+    public void setNetworkPolicyEnabled(Boolean networkPolicyEnabled) {
+        this.networkPolicyEnabled = networkPolicyEnabled;
     }
 }

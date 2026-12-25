@@ -5,6 +5,23 @@
 
 ## [Unreleased]
 
+## [7.3.3] - 2026-12-25
+
+### Security & Reliability（全仓非集群安全与可靠性专项清零）
+
+- **全仓 86 项非集群审计漏洞分三波（Wave 1–3）彻底清零**（覆盖 `tiering-protocol`、`tiering-storage`、`tiering-server`、`console-server` / `console-web` 与 `tiering-operator` / Helm / K8s / 脚本，零新增重型第三方依赖，100% 保持既有磁盘格式与协议向后兼容）：
+  - **收口面 1 · 单连接全链路字节预算与背压**：将 `RespDecoder`（增量可恢复 `ArrayFrame` 状态机，消除半包 `O(N²)` 与嵌套数组内存放大）、`ResponseSequencer`（ring + overflow 字节记账与幂等释放）、`ResponseBatcher`、`MULTI` 队列（`1,024` 条 / `8 MiB` 硬顶）、`ScanCursorTable`（`1,024` 条 / `1 MiB` FIFO 有界）与 `PubSubBroker`（单连接/全局订阅硬顶、`O(own)` 反向退订索引、零克隆广播）纳入统一连接级配额；多值读命令编码前按 `long` 累加预算超限 Fail-Fast；`CommandHandler` 全出口经由 `maybePauseAutoRead` 与慢连接清理，协议错误置 `closing` 截断同批后续流水线帧，并为单条合法大响应（`8–16 MiB`）提供宽限同时保留持续积压 hard-limit 与软限计时。
+  - **收口面 2 · 命令元数据单一事实源与边界收口**：新增 `CommandMetadata` 与 `CommandMetadataRegistry`（覆盖全量 173 条注册命令 + 4 条 ACL 保留命令），统一驱动 `AclPolicy`、`WriteCommands`、`CommandCommand`、Barrier 与路由键提取（取消默认 `args[0]` 兜底并补齐 `SLOWLOG`/`INFO`/`BGSAVE`/`PITR.*` 至 `@dangerous`，`TS.MRANGE`/`VECTOR.LIST` 按 ACL 过滤）；落地 64 条带 128B 缓存行填充 `PaddedStampedLock` `TxnBarrier` + `watchTokenOf()` 防 ABA、`EXEC` 全键快照回滚、`MULTI/EXEC` 内阻塞命令立即返 `nil`；补齐无溢出 `TTL` 算术、`INCRBYFLOAT` 指数/精度护栏、`JSONPath` 迭代深度与递归步数硬顶、复合结构统一 `CodecBounds`、`LMOVE` 异常回补源列表、`ZREMRANGEBYLEX +/+` 边界修正、`Stream`/`JSON` 畸形输入可控报错不断连、RESP3 特殊浮点 `,nan`/`,inf`/`,-inf` 规范输出与 `CONFIG SET requirepass` 拒绝纯空白口令。
+  - **收口面 3 · 存储与停机一致性不变量**：WAL 段轮转先 `forceMetadata` + 新段打开 + 父目录 `fsync` 再切换关闭旧段，未确认写失败截断回滚并重同步 `stageBase`，`EVERY_SEC` 仅真实落盘/探活成功后清除异常锁存；`SSTableWriter` 32-bit 索引/Footer 溢出 Fail-Closed；`ColdStorageEngine` 先写 Manifest 再原子切换内存并延迟释放旧 reader，`Manifest` 零墓碑保持 v2 二进制兼容、含墓碑升 v3 持久化 `tombstoneCount`（读兼容 v1/v2）；单分片 `CheckpointManager` 默认落 CRC32C v2（读兼容 v1）；多分片 `WALManager.append(CLEAR_ALL)` Fail-Fast、`WALShard` 重启继承 `localSequence`；修复 `BlockCache` `< 4096 B` 分片硬顶抬高、`NativeGhostSet` FIFO 压缩及 OOME 双释放原子性；修复 `ColdFadviseExecutor` 原子队列配额与表前缀游标推进；`CgroupMemoryAutopilot` 限额丢失防抖、动态恢复激活与按容器内存比例精准卸压；`ShutdownManager` 静默门同时排空 `activeRequests + deferredRequests` 且不强行 `interrupt()` 在途写盘线程。
+  - **收口面 4 · 控制台纵深安全与前后端联动**：统一规范化 URI 路径解码并 Fail-Closed 拦截异常编码绕过；统一 `redactUrl()` 脱敏并联动 `AlertsView.vue` 编辑态防脱敏串回写覆盖；`ProductionConfigGuard` 补齐占位符与存量库弱口令拦截；`OidcConfigValidator` 收紧 `redirect-uri` HTTPS 校验；登录限流升级原子 `tryAcquireAttempt` + `username+IP` 组合桶防定向锁号，并补齐等时 dummy BCrypt 与统一 401 文案；OIDC 入口增加每 IP 60 req/min 限流并将 IdP HTTP 交互移出 DB 事务；最后管理员保护加悲观行锁；修复已吊销 API Key 的活跃 SSE 断流与 `tokenVersion=0` 哨兵误踢；审计 CSV 导出中和公式前缀；PITR 窗口/台账对 `VIEWER`/`backup:read` 脱敏并对 `PITR.PLAN` 响应字段实施白名单校验；修改实例 host/port 未重输口令自动清空旧密；Nginx 透传 `X-Forwarded-Proto` 并补齐 HSTS；在线终端拦截 `BLPOP`/`BRPOP`；告警 Webhook 去重占位下沉至 worker 内并改用 `AbortPolicy`；`OutboundUrlGuard`/`K8sEndpointGuard` 补齐 Azure WireServer 地址封堵。
+  - **收口面 5 · Operator / Helm / K8s / 脚本安全基线**：Operator 新增统一写前 `OperatorWriteGuard` fencing 与 `ownerReference UID` 校验、单射 DNS-1123 `childName`/标签、`isCronJobInSync` 全 spec-hash 比对、单射 `backupJobName` + 注解复核、CRD 可选 AUTH/TLS 与 NetworkPolicy 接线；Docker Compose 基础端口默认绑定 `127.0.0.1`、Helm 与 raw K8s 8 处工作负载模板补齐 `automountServiceAccountToken: false`、Helm NetworkPolicy 补齐 `metadata`/`storage` 内部 RPC 策略；raw K8s 清单去 `change-me` 占位并接入 `Secret`；清除 7+ 门禁/演练脚本静默假绿，`cloud-gate.sh` 移除世界可写临时目录 JAR 候选并加严远端路径白名单与参数引用，演练脚本消除通配绑定与 argv 明文凭据；补齐 `ConsoleRestServer` / `RemoteStateStore` / `RemoteMaterializationManager` 边界防护。
+
+### Verification & Regression Guardrails
+
+- **长效防回归防线**：新增全量命令注册表反射不变量测试（`CommandRegistryInvariantTest`）与语义行为测试（`CommandMetadataSemanticsTest`），以及固化边界回归套件（`AdversarialRegressionSuiteTest`），全仓 6 模块累计 **15,917 项 Java 单测 + 94 项前端 Vitest** 全绿、`6/6` JaCoCo 与 `SpotBugs High = 0`、`.trivyignore = 0`、远端 GitHub Actions **26/26 全绿**。
+- **双 VPS 热路径性能回归复核（`v7.3.2` vs `v7.3.3`）**：`standard` / `compact` 常规热路径与 `redis-benchmark`、HDD `fsync=ALWAYS` 共 **13/13 吞吐路径全部正提升（`+0.06%` 至 `+23.84%`，零回退）**，10s 稳态与 HDD 强持久化 P99 全达标（`-22.14%` 至 `+0.13%`），单连接内存硬顶零突破；双云 `cloud-gate --quick` **9/9 全绿**（`essd_1c1g_short_limit` `5,644 ops/s, P99 3.00 ms, peak_rss 628 MiB, oom=0`）。
+- **明确边界说明（`tiering-cluster` 状态维持 `Experimental`）**：本版本**未修改 `tiering-cluster` 核心分布式协议代码**，Helm Chart 默认关闭生产集群模式并保留 `Experimental` 提示；多节点分布式集群的深度安全与线性一致性加固留作后续 Stage 4–5 专项演进。
+
 ## [7.3.2] - 2026-12-22
 
 ### Added & Performance

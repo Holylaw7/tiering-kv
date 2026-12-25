@@ -1,10 +1,11 @@
 package io.tieringkv.webconsole.web.dto;
 
 import io.tieringkv.webconsole.domain.AlertChannel;
+import io.tieringkv.webconsole.security.SensitiveValueRedactor;
 
 import java.time.LocalDateTime;
 
-/** O3-B：告警渠道脱敏视图（不回传签名密钥）。 */
+/** O3-B + v7.3.3 M4-P1-02：告警渠道脱敏视图（不回传签名密钥与 Webhook URL 路径/查询/凭据段）。 */
 public record AlertChannelView(
         Long id,
         String name,
@@ -21,7 +22,7 @@ public record AlertChannelView(
                 channel.getId(),
                 channel.getName(),
                 channel.getType(),
-                channel.getUrl(),
+                SensitiveValueRedactor.redactUrl(channel.getUrl()),
                 channel.getSecret() != null && !channel.getSecret().isBlank(),
                 channel.getSilenceSeconds(),
                 channel.isEnabled(),

@@ -121,20 +121,21 @@ public final class KeyShardExecutor implements CommandExecutor {
         return metrics;
     }
 
-    private static final long DEFAULT_CLOSE_JOIN_TIMEOUT_MILLIS = 500L;
-    private static final long FALLBACK_INTERRUPT_JOIN_MILLIS = 100L;
+    private static final long DEFAULT_CLOSE_JOIN_TIMEOUT_MILLIS = 10_000L;
 
     @Override
     public void close() {
-        close(DEFAULT_CLOSE_JOIN_TIMEOUT_MILLIS);
+        closeGracefully(DEFAULT_CLOSE_JOIN_TIMEOUT_MILLIS);
     }
 
     /**
-     * 优雅关闭分片执行器并对工作线程执行有界等待（总预算 {@code joinTimeoutMillis}）：
-     * 先温和唤醒空闲 worker 并等待在途任务自然收尾（避免提前 {@code interrupt()} 打断在途 {@code FileChannel}），
-     * 超时后仅对仍未退出的滞留线程补发 {@code interrupt()} 兜底。
+     * 优雅关闭分片执行器并对工作线程执行有界等待（总预算 {@code joinTimeoutMillis}，v7.3.3 M2-P1-11）：
+     * 温和唤醒空闲 worker 并等待在途任务自然收尾，绝不对可能正在执行 WAL {@code FileChannel} I/O 的工作线程
+     * 调用 {@code interrupt()}（避免 {@code ClosedByInterruptException} 破坏打开中的段句柄）。
+     *
+     * @return 若全部分片工作线程均在预算内自然退出则返回 {@code true}，超时未完全静默返回 {@code false}
      */
-    public void close(long joinTimeoutMillis) {
+    public boolean closeGracefully(long joinTimeoutMillis) {
         closed.set(true);
         for (ShardQueue queue : queues) {
             queue.close();
@@ -142,21 +143,20 @@ public final class KeyShardExecutor implements CommandExecutor {
         long deadlineNanos = System.nanoTime()
                 + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(0L, joinTimeoutMillis));
         boolean interrupted = joinThreadsUntil(deadlineNanos);
-        boolean anyAlive = false;
-        for (Thread thread : threads) {
-            if (thread != Thread.currentThread() && thread.isAlive()) {
-                thread.interrupt();
-                anyAlive = true;
-            }
-        }
-        if (anyAlive && !interrupted) {
-            long fallbackDeadline = System.nanoTime()
-                    + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(FALLBACK_INTERRUPT_JOIN_MILLIS);
-            interrupted = joinThreadsUntil(fallbackDeadline);
-        }
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
+        for (Thread thread : threads) {
+            if (thread != Thread.currentThread() && thread.isAlive()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 兼容旧签名：委托至无中断优雅关闭。 */
+    public void close(long joinTimeoutMillis) {
+        closeGracefully(joinTimeoutMillis);
     }
 
     private boolean joinThreadsUntil(long deadlineNanos) {

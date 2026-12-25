@@ -52,7 +52,8 @@ public final class ShutdownManager implements AutoCloseable {
             metrics.stopAccepting();
             server.stopAccepting();
             long deadline = System.currentTimeMillis() + drainTimeoutMillis;
-            while (metrics.snapshot().activeRequests() > 0 && System.currentTimeMillis() < deadline) {
+            while ((metrics.snapshot().activeRequests() > 0 || metrics.deferredRequests() > 0)
+                    && System.currentTimeMillis() < deadline) {
                 try {
                     Thread.sleep(10);
                 } catch (InterruptedException e) {
@@ -65,27 +66,48 @@ public final class ShutdownManager implements AutoCloseable {
             } catch (RuntimeException e) {
                 log.warn("Server shutdown encountered error during graceful stop: {}", e.getMessage());
             }
-            // 在执行 WAL force / checkpoint 前先温和关停并有界 join KeyShardExecutor，防止 drain 超时后工作线程与落盘/关库竞态
+            // v7.3.3 M2-P1-11：在执行 WAL force / checkpoint 前温和关停并等待 KeyShardExecutor 自然静默（绝不 interrupt FileChannel I/O）
+            boolean allExecutorsQuiesced = true;
+            long joinBudgetMillis = Math.max(drainTimeoutMillis, 10_000L);
             for (int i = 0; i < extraCloseables.length; i++) {
                 if (extraCloseables[i] instanceof KeyShardExecutor executor) {
                     closedExtra[i] = true;
                     try {
-                        executor.close();
+                        if (!executor.closeGracefully(joinBudgetMillis)) {
+                            allExecutorsQuiesced = false;
+                            log.warn("KeyShardExecutor did not fully quiesce within {} ms; skipping destructive WAL close",
+                                    joinBudgetMillis);
+                        }
                     } catch (Throwable t) {
                         if (t instanceof VirtualMachineError vme) {
                             throw vme;
                         }
+                        allExecutorsQuiesced = false;
                         log.warn("KeyShardExecutor failed to close cleanly before WAL checkpoint: {}", t.getMessage());
                     }
                 }
             }
-            try {
-                wal.flushAndForce();
-                wal.checkpoint(memTable);
-            } catch (IOException | RuntimeException e) {
-                // ADR-0403 B1-P1-8：必须同时捕获 unchecked WalWriteException，绝不跳过后续资源关闭
-                log.warn("WAL flush/checkpoint failed during shutdown (continuing resource cleanup): {}",
-                        e.getMessage());
+            if (allExecutorsQuiesced) {
+                try {
+                    wal.flushAndForce();
+                    wal.checkpoint(memTable);
+                } catch (IOException | RuntimeException e) {
+                    // ADR-0403 B1-P1-8：必须同时捕获 unchecked WalWriteException，绝不跳过后续资源关闭
+                    log.warn("WAL flush/checkpoint failed during shutdown (continuing resource cleanup): {}",
+                            e.getMessage());
+                }
+            } else {
+                // 未完全静默时仅尝试 best-effort flush，避免底层关库打断仍在运行的写盘线程
+                for (int i = 0; i < extraCloseables.length; i++) {
+                    if (extraCloseables[i] == wal) {
+                        closedExtra[i] = true;
+                    }
+                }
+                try {
+                    wal.flushAndForce();
+                } catch (RuntimeException e) {
+                    log.warn("Best-effort WAL flush failed under unquiesced shutdown: {}", e.getMessage());
+                }
             }
         } finally {
             for (int i = 0; i < extraCloseables.length; i++) {

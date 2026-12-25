@@ -7,6 +7,7 @@ import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.protocol.RespValue;
+import io.tieringkv.storage.ExpirationMath;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.types.ListCodec;
 import io.tieringkv.storage.types.TypedValueCodec;
@@ -105,15 +106,19 @@ public final class ListCommand implements Command {
         if (immediate != null) {
             return immediate;
         }
+        // Redis 语义 + v7.3.3 M2-P0-06：MULTI/EXEC 事务内禁止阻塞，列表为空时立即返回 nil，防止分片 worker 死锁
+        if (ctx != null && ctx.isExecutingTransaction()) {
+            return RespNull.ARRAY;
+        }
         long deadline = spec.timeoutMillis() == 0
                 ? Long.MAX_VALUE
-                : System.currentTimeMillis() + spec.timeoutMillis();
+                : ExpirationMath.saturatingDeadline(System.currentTimeMillis(), spec.timeoutMillis());
         while (System.currentTimeMillis() < deadline) {
             if (ctx != null && ctx.isClosed()) {
                 return RespNull.ARRAY;
             }
             long remaining = deadline == Long.MAX_VALUE
-                    ? 50 : deadline - System.currentTimeMillis();
+                    ? 50 : ExpirationMath.remainingMillis(deadline, System.currentTimeMillis());
             if (remaining <= 0) {
                 break;
             }
@@ -237,11 +242,11 @@ public final class ListCommand implements Command {
         byte[] value = ((RespBulkString) popped).bytes();
         try {
             pushSingle(storage, dstKey, value, toLeft);
-        } catch (TypeSupport.WrongTypeException e) {
+        } catch (RuntimeException e) {
             try {
                 pushSingle(storage, srcKey, value, fromLeft);
             } catch (RuntimeException ignored) {
-                // 尽力回补源列表
+                // 尽力回补源列表（覆盖 WrongType / CollectionLimitExceeded / 存储写失败等全部路径）
             }
             throw e;
         }

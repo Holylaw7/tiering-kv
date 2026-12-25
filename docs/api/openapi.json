@@ -33,7 +33,7 @@
             "type" : "string"
           }
         },
-        "required" : [ "name", "url" ],
+        "required" : [ "name" ],
         "type" : "object"
       },
       "AlertChannelView" : {

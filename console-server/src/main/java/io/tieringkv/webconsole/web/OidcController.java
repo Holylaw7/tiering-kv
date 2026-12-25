@@ -2,14 +2,18 @@ package io.tieringkv.webconsole.web;
 
 import io.tieringkv.webconsole.common.ApiResponse;
 import io.tieringkv.webconsole.common.BusinessException;
+import io.tieringkv.webconsole.config.ConsoleProperties;
+import io.tieringkv.webconsole.security.ClientIpResolver;
 import io.tieringkv.webconsole.security.CookieCsrfFilter;
 import io.tieringkv.webconsole.security.JwtAuthenticationFilter;
+import io.tieringkv.webconsole.security.LoginAttemptGuard;
 import io.tieringkv.webconsole.service.OidcAuthService;
 import io.tieringkv.webconsole.service.OidcAuthService.AuthorizeInitiation;
 import io.tieringkv.webconsole.service.OidcAuthService.CallbackSuccess;
 import io.tieringkv.webconsole.service.OidcAuthService.OidcPublicConfig;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
@@ -20,6 +24,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.net.URI;
+import java.util.List;
 
 /**
  * OIDC/OAuth2 SSO 登录入口与回调端点（Wave 8B / ADR-0390）：
@@ -33,9 +38,21 @@ public class OidcController {
     public static final String OIDC_TX_COOKIE = "tk_oidc_tx";
 
     private final OidcAuthService oidcAuthService;
+    private LoginAttemptGuard attemptGuard;
+    private ConsoleProperties properties;
 
     public OidcController(OidcAuthService oidcAuthService) {
         this.oidcAuthService = oidcAuthService;
+    }
+
+    @Autowired(required = false)
+    void setAttemptGuard(LoginAttemptGuard attemptGuard) {
+        this.attemptGuard = attemptGuard;
+    }
+
+    @Autowired(required = false)
+    void setProperties(ConsoleProperties properties) {
+        this.properties = properties;
     }
 
     /** 公开查询 OIDC 启用状态与提供商名称（供登录页动态渲染 SSO 按钮）。 */
@@ -49,6 +66,9 @@ public class OidcController {
     public ResponseEntity<Void> authorize(
             @RequestParam(required = false) String redirect,
             HttpServletRequest request) {
+        if (!allowOidcRateLimit(request)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).build();
+        }
         AuthorizeInitiation init = oidcAuthService.initiateAuthorize(redirect);
         ResponseCookie txCookie = ResponseCookie.from(OIDC_TX_COOKIE, init.txId())
                 .httpOnly(true)
@@ -71,6 +91,9 @@ public class OidcController {
             @RequestParam(required = false) String error,
             @RequestParam(name = "error_description", required = false) String errorDescription,
             HttpServletRequest request) {
+        if (!allowOidcRateLimit(request)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).build();
+        }
         boolean secure = isSecureRequest(request);
         String txCookieValue = readCookie(request, OIDC_TX_COOKIE);
         ResponseCookie clearTx = ResponseCookie.from(OIDC_TX_COOKIE, "")
@@ -109,6 +132,17 @@ public class OidcController {
                     .location(URI.create("/#/login?oidc_error=" + errCode))
                     .build();
         }
+    }
+
+    private boolean allowOidcRateLimit(HttpServletRequest request) {
+        if (attemptGuard == null || request == null) {
+            return true;
+        }
+        List<String> trusted = properties != null && properties.getSecurity() != null
+                ? properties.getSecurity().getTrustedProxies()
+                : List.of();
+        String clientIp = ClientIpResolver.resolve(request, trusted);
+        return attemptGuard.tryAcquireOidcAttempt(clientIp);
     }
 
     public static boolean isSecureRequest(HttpServletRequest request) {

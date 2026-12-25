@@ -173,9 +173,16 @@ if [[ -n "$JAR_PATH" && ! -f "$JAR_PATH" ]]; then
 fi
 
 if [[ -z "$WORK_DIR" ]]; then
-    WORK_DIR="/tmp/tiering-soak-$(date +%Y%m%d-%H%M%S)"
+    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tiering-soak.XXXXXXXX")"
+    chmod 0700 "$WORK_DIR"
+else
+    if [[ -L "$WORK_DIR" ]]; then
+        echo "ERROR: refusing symlink work directory: $WORK_DIR" >&2
+        exit 2
+    fi
+    mkdir -p -m 0700 "$WORK_DIR"
 fi
-mkdir -p "$WORK_DIR/data" "$WORK_DIR/driver-classes"
+mkdir -p -m 0700 "$WORK_DIR/data" "$WORK_DIR/driver-classes"
 
 # Pre-flight disk space guard so long runs never fill the VPS root filesystem
 if (( SKIP_DISK_CHECK == 0 )); then

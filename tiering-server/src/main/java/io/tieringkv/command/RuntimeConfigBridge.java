@@ -103,7 +103,13 @@ public final class RuntimeConfigBridge {
                 int seconds = parseIntRange(value, 0, Integer.MAX_VALUE, "timeout");
                 timeoutSetter.accept(seconds);
             }
-            case "requirepass" -> passwordSetter.accept(value);
+            case "requirepass" -> {
+                if (value != null && !value.isEmpty() && value.isBlank()) {
+                    throw new IllegalArgumentException(
+                            "Invalid argument for CONFIG SET 'requirepass': whitespace-only password is not allowed");
+                }
+                passwordSetter.accept(value);
+            }
             case "save" -> saveSchedule = value;
             default -> throw new IllegalArgumentException("Unsupported CONFIG parameter: " + key);
         }

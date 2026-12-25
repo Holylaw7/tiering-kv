@@ -9,6 +9,7 @@ import io.tieringkv.webconsole.repository.AlertChannelRepository;
 import io.tieringkv.webconsole.security.InstanceCredentialCipher;
 import io.tieringkv.webconsole.security.OutboundUrlGuard;
 import io.tieringkv.webconsole.security.PinnedWebhookHttpClient;
+import io.tieringkv.webconsole.security.SensitiveValueRedactor;
 import io.tieringkv.webconsole.web.dto.WebhookTestResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -108,7 +109,11 @@ public class AlertWebhookDispatcher {
         this.stateStore = stateStore == null ? AlertStateStore.inMemoryOnly(null) : stateStore;
     }
 
-    /** 异步派发告警触发/恢复事件至所有启用中的 Webhook 渠道。 */
+    /**
+     * 异步派发告警触发/恢复事件至所有启用中的 Webhook 渠道（v7.3.3 M4-P2-15）：
+     * 将 {@link #shouldDeliver} 占位延迟至工作线程实际执行发送前，彻底杜绝线程池队列满丢弃/拒绝后
+     * 静默吞掉已占位告警事件且永不重发。
+     */
     public void dispatchAsync(AlertEvent event) {
         if (event == null) {
             return;
@@ -117,11 +122,19 @@ public class AlertWebhookDispatcher {
         if (channels.isEmpty()) {
             return;
         }
+        Map<String, Object> payload = buildEventPayload(event);
         for (AlertChannel channel : channels) {
-            if (!shouldDeliver(channel, event)) {
-                continue;
+            try {
+                executor.execute(() -> {
+                    if (!shouldDeliver(channel, event)) {
+                        return;
+                    }
+                    deliverSafely(channel, payload);
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ex) {
+                log.warn("告警 Webhook 异步队列已满，暂缓派发（未占位静默键，下周期可重试）channel={} eventId={}",
+                        channel.getName(), event.getId());
             }
-            executor.execute(() -> deliverSafely(channel, buildEventPayload(event)));
         }
     }
 
@@ -155,24 +168,9 @@ public class AlertWebhookDispatcher {
         }
     }
 
-    /** 日志脱敏：仅保留 scheme://host[:port]，剥离路径令牌、查询参数与凭据段，避免泄露 Webhook 密钥。 */
+    /** 日志脱敏：委托统一 {@link SensitiveValueRedactor#redactUrl(String)}，避免泄露 Webhook 密钥。 */
     static String redactUrl(String rawUrl) {
-        if (rawUrl == null || rawUrl.isBlank()) {
-            return "<empty>";
-        }
-        try {
-            java.net.URI uri = java.net.URI.create(rawUrl.trim());
-            String scheme = uri.getScheme();
-            String host = uri.getHost();
-            if (scheme == null || host == null) {
-                return "<redacted>";
-            }
-            return uri.getPort() > 0
-                    ? scheme + "://" + host + ":" + uri.getPort()
-                    : scheme + "://" + host;
-        } catch (IllegalArgumentException ex) {
-            return "<redacted>";
-        }
+        return SensitiveValueRedactor.redactUrl(rawUrl);
     }
 
     private WebhookTestResult deliverOnceWithRetry(AlertChannel channel, Map<String, Object> payload) {

@@ -38,7 +38,8 @@ public class TerminalService {
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
             "AUTH", "HELLO",
             "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",
-            "SELECT", "CLIENT"
+            "SELECT", "CLIENT",
+            "BLPOP", "BRPOP"
     );
 
     private final InstanceService instanceService;

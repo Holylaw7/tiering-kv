@@ -51,14 +51,14 @@ public class ApiKeyScopeEnforcementFilter extends OncePerRequestFilter {
         }
 
         String method = request.getMethod();
-        String path = resolvePath(request);
         if ("OPTIONS".equalsIgnoreCase(method)) {
             filterChain.doFilter(request, response);
             return;
         }
+        String path = resolveCanonicalPath(request);
 
         List<ApiKeyScope> matched = new ArrayList<>();
-        if (!ApiKeyScope.isHardForbiddenPath(path)) {
+        if (path != null && !ApiKeyScope.isHardForbiddenPath(path)) {
             for (ApiKeyScope scope : principal.apiKeyScopes()) {
                 if (scope.matchesRequest(method, path)) {
                     matched.add(scope);
@@ -68,7 +68,8 @@ public class ApiKeyScopeEnforcementFilter extends OncePerRequestFilter {
 
         if (matched.isEmpty()) {
             if (auditService != null) {
-                auditService.record("API_KEY_DENIED", method + " " + path,
+                String auditTarget = path != null ? path : safeAuditPath(request.getRequestURI());
+                auditService.record("API_KEY_DENIED", method + " " + auditTarget,
                         "prefix=" + principal.apiKeyPrefix()
                                 + ",scopes=" + ApiKeyScope.toCsv(principal.apiKeyScopes()),
                         false);
@@ -100,13 +101,42 @@ public class ApiKeyScopeEnforcementFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
-    private static String resolvePath(HttpServletRequest request) {
+    /**
+     * 统一解码并交叉核验 raw requestURI 与容器解码后的 servletPath/pathInfo（v7.3.3 M4-P1-01）：
+     * 任一侧异常或两者规范化结果不一致均返回 {@code null}（fail-closed 拒绝）。
+     */
+    private static String resolveCanonicalPath(HttpServletRequest request) {
         String uri = request.getRequestURI();
+        if (uri == null || uri.isBlank()) {
+            return null;
+        }
         String ctx = request.getContextPath();
         if (ctx != null && !ctx.isEmpty() && uri.startsWith(ctx)) {
-            return uri.substring(ctx.length());
+            uri = uri.substring(ctx.length());
         }
-        return uri;
+        String canonicalUri = ApiKeyScope.canonicalizePath(uri);
+        if (canonicalUri == null) {
+            return null;
+        }
+        String servletPath = request.getServletPath();
+        String pathInfo = request.getPathInfo();
+        String containerRaw = (servletPath == null ? "" : servletPath)
+                + (pathInfo == null ? "" : pathInfo);
+        if (!containerRaw.isEmpty()) {
+            String canonicalContainer = ApiKeyScope.canonicalizePath(containerRaw);
+            if (canonicalContainer == null || !canonicalContainer.equals(canonicalUri)) {
+                return null;
+            }
+        }
+        return canonicalUri;
+    }
+
+    private static String safeAuditPath(String rawUri) {
+        if (rawUri == null || rawUri.isBlank()) {
+            return "<empty>";
+        }
+        String cleaned = rawUri.replaceAll("[\\r\\n\\t]", "");
+        return cleaned.length() > 128 ? cleaned.substring(0, 128) : cleaned;
     }
 
     private void writeForbidden(HttpServletResponse response, String message) throws IOException {

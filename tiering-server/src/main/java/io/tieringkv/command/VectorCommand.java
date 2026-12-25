@@ -8,6 +8,8 @@ import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.observability.VectorMetricsRegistry;
+import io.tieringkv.security.AclPolicy;
+import io.tieringkv.session.ConnectionContext;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.vector.Embedding;
 import io.tieringkv.vector.VectorStore;
@@ -42,26 +44,36 @@ public final class VectorCommand implements Command {
     private final String name;
     private final VectorCollectionRegistry registry;
     private final VectorMetricsRegistry metrics;
+    private final AclPolicy aclPolicy;
 
     public VectorCommand(String name, VectorIndexStore store) {
-        this(name, VectorCollectionRegistry.ofDefault(store), null);
+        this(name, VectorCollectionRegistry.ofDefault(store), null, null);
     }
 
     public VectorCommand(String name,
                          VectorCollectionRegistry registry) {
-        this(name, registry, null);
+        this(name, registry, null, null);
     }
 
     /** checkpoint 喂数（ADR-0344 收口）：可选向量指标（additive）。 */
     public VectorCommand(String name,
                          VectorCollectionRegistry registry,
                          VectorMetricsRegistry metrics) {
+        this(name, registry, metrics, null);
+    }
+
+    /** v7.3.3 M2-P1-03：可选 ACL 策略，供 VECTOR.LIST 按当前用户键模式过滤集合列表。 */
+    public VectorCommand(String name,
+                         VectorCollectionRegistry registry,
+                         VectorMetricsRegistry metrics,
+                         AclPolicy aclPolicy) {
         if (registry == null) {
             throw new IllegalArgumentException("registry required");
         }
         this.name = name;
         this.registry = registry;
         this.metrics = metrics;
+        this.aclPolicy = aclPolicy;
     }
 
     @Override
@@ -180,11 +192,16 @@ public final class VectorCommand implements Command {
         if (!args.isEmpty()) {
             return RespError.wrongArity(name());
         }
+        ConnectionContext ctx = ConnectionContext.current();
+        String owner = ctx == null ? null : ctx.authenticatedUser();
         List<RespValue> items = new ArrayList<>();
         for (String collection : registry.names()) {
+            byte[] colBytes = collection.getBytes(StandardCharsets.UTF_8);
+            if (aclPolicy != null && !aclPolicy.allowsKey(owner, colBytes)) {
+                continue;
+            }
             items.add(new RespArray(List.of(
-                    new RespBulkString(collection.getBytes(
-                            StandardCharsets.UTF_8)),
+                    new RespBulkString(colBytes),
                     new RespInteger(registry.size(collection)))));
         }
         return new RespArray(items);

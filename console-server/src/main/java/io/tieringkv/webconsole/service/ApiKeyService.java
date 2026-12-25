@@ -59,6 +59,12 @@ public class ApiKeyService {
     private final TransactionTemplate requiresNewTx;
     private final SecureRandom secureRandom = new SecureRandom();
     private final ConcurrentHashMap<Long, Long> lastUsedTouchAt = new ConcurrentHashMap<>();
+    private DashboardSseHub sseHub;
+
+    @Autowired(required = false)
+    void setSseHub(DashboardSseHub sseHub) {
+        this.sseHub = sseHub;
+    }
 
     public ApiKeyService(ApiKeyRepository apiKeyRepository,
                          UserRepository userRepository,
@@ -85,7 +91,11 @@ public class ApiKeyService {
 
     /** 列出所有可选 Scope 并按当前用户角色标注是否允许勾选。 */
     public List<ApiKeyScopeView> availableScopes() {
-        Role currentRole = SecurityUtils.currentUser().role();
+        UserPrincipal caller = SecurityUtils.currentUser();
+        if (caller.isApiKey()) {
+            throw BusinessException.forbidden("API Key 不允许查询或管理 API Key");
+        }
+        Role currentRole = caller.role();
         return Arrays.stream(ApiKeyScope.values())
                 .map(s -> new ApiKeyScopeView(
                         s.code(), s.minRole(), s.description(), s.isAllowedForRole(currentRole)))
@@ -95,6 +105,9 @@ public class ApiKeyService {
     /** 列表查询：ADMIN 可查看全部（或按 ownerUserId 筛选），非 ADMIN 仅可见本人名下 Key。 */
     public List<ApiKeyView> list(Long ownerUserId, boolean includeRevoked) {
         UserPrincipal caller = SecurityUtils.currentUser();
+        if (caller.isApiKey()) {
+            throw BusinessException.forbidden("API Key 不允许查询或管理 API Key");
+        }
         List<ApiKey> rows;
         if (caller.isAdmin()) {
             rows = ownerUserId != null
@@ -170,6 +183,9 @@ public class ApiKeyService {
             key.setRevokedBy(caller.username());
             apiKeyRepository.save(key);
             lastUsedTouchAt.remove(key.getId());
+            if (sseHub != null) {
+                sseHub.disconnectApiKeyAfterCommit(key.getId(), "api_key_revoked");
+            }
             auditService.record("API_KEY_REVOKE", key.getKeyPrefix(),
                     "id=" + key.getId() + ",owner=" + key.getOwnerUsername(), true);
         }

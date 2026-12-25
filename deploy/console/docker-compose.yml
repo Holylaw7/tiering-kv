@@ -33,8 +33,8 @@ services:
     entrypoint: ["java", "-XX:+UseZGC", "-Dio.netty.allocator.type=pooled", "--enable-native-access=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow", "-Xmx1g", "-cp", "/app/tiering-kv.jar", "io.tieringkv.Main"]
     working_dir: /app
     ports:
-      - "6379:6379"
-      - "9100:9100"
+      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:9100:9100"
     volumes:
       - ../../config:/app/config:ro
       - core-data:/app/data
@@ -98,7 +98,7 @@ services:
       context: ../../console-web
     container_name: tk-web
     ports:
-      - "8081:8080"
+      - "127.0.0.1:8081:8080"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
       interval: 10s
@@ -120,8 +120,8 @@ services:
       RUSTFS_ACCESS_KEY: ${CONSOLE_BACKUP_S3_ACCESS_KEY:-minioadmin}
       RUSTFS_SECRET_KEY: ${CONSOLE_BACKUP_S3_SECRET_KEY:-minioadmin}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio-data:/data
     healthcheck:

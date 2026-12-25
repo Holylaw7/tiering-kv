@@ -6,6 +6,7 @@ import io.tieringkv.protocol.RespNull;
 import io.tieringkv.protocol.RespSimpleString;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.AtomicStringOps;
+import io.tieringkv.storage.ExpirationMath;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
@@ -97,10 +98,7 @@ public final class SetCommand implements Command {
                             return new RespError("ERR syntax error");
                         }
                         long targetMs = parsePositiveSecondsToMillis(args.get(i + 1));
-                        ttlMillis = Math.min(targetMs - System.currentTimeMillis(), Long.MAX_VALUE);
-                        if (ttlMillis == StorageEngine.NO_TTL || ttlMillis == AtomicStringOps.KEEP_TTL) {
-                            ttlMillis = 0L;
-                        }
+                        ttlMillis = ExpirationMath.remainingMillis(targetMs, System.currentTimeMillis());
                         hasTtlOption = true;
                         i += 2;
                     }
@@ -109,10 +107,7 @@ public final class SetCommand implements Command {
                             return new RespError("ERR syntax error");
                         }
                         long targetMs = parsePositiveMillis(args.get(i + 1));
-                        ttlMillis = targetMs - System.currentTimeMillis();
-                        if (ttlMillis == StorageEngine.NO_TTL || ttlMillis == AtomicStringOps.KEEP_TTL) {
-                            ttlMillis = 0L;
-                        }
+                        ttlMillis = ExpirationMath.remainingMillis(targetMs, System.currentTimeMillis());
                         hasTtlOption = true;
                         i += 2;
                     }

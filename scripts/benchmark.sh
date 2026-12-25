@@ -25,10 +25,11 @@ case "$SUITE" in
 esac
 
 echo "running benchmark suite: $SUITE"
+# v7.3.3 M5-P2-06：先校验 mvn 真实退出码，严禁用 || true 吞掉编译/单测失败
 mvn -B -Dsurefire.excludedGroups= -Dtest="$TESTS" \
-  -DfailIfNoTests=false test 2>&1 \
-  | tee target/benchmark-run.log \
-  | grep -E "PHASE[0-9]+-BENCH" > "$OUT" || true
+  -DfailIfNoTests=true test 2>&1 \
+  | tee target/benchmark-run.log
+grep -E "PHASE[0-9]+-BENCH" target/benchmark-run.log > "$OUT"
 
 if [ ! -s "$OUT" ]; then
   echo "no benchmark results captured" >&2

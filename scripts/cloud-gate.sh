@@ -168,9 +168,9 @@ resolve_jar() {
         fi
         return 1
     fi
+    # v7.3.3 M5-P2-07：移除世界可写 /var/tmp 候选目录，仅信任仓库自身构建产物
     local candidates=(
         "$REPO_ROOT/tiering-server/target/tiering-server-${REVISION}-shaded.jar"
-        "/var/tmp/tiering-kv-build/tiering-server/target/tiering-server-${REVISION}-shaded.jar"
         "$REPO_ROOT/tiering-cluster/target/tiering-cluster-${REVISION}-shaded.jar"
     )
     local c
@@ -249,8 +249,9 @@ if (( ! HAVE_ALL_ENV )); then
     exit 2
 fi
 
-if [[ "$REMOTE_BASE_DIR" == "/" || "$REMOTE_BASE_DIR" =~ ^[[:space:]]*$ ]]; then
-    echo "cloud-gate: ERROR invalid TIERING_CLOUD_REMOTE_DIR." >&2
+# v7.3.3 M5-P2-07：严格白名单校验远端目录，禁止相对路径、.. 穿越、引号、空白或 shell 元字符
+if [[ ! "$REMOTE_BASE_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "$REMOTE_BASE_DIR" == "/" ]] || [[ "$REMOTE_BASE_DIR" == *".."* ]]; then
+    echo "cloud-gate: ERROR invalid TIERING_CLOUD_REMOTE_DIR (must match ^/[A-Za-z0-9._/-]+$ without '..')." >&2
     exit 2
 fi
 
@@ -364,7 +365,10 @@ cleanup_remote_role() {
         host="$HDD_HOST"
     fi
     [[ -n "$ssh_bin" ]] || return 0
-    "$ssh_bin" "${SSH_OPTS[@]}" "$host" "bash -s -- '$REMOTE_RUN_DIR' '$RUN_ID'" <<'CLEAN_EOF' >/dev/null 2>&1 || true
+    local q_run_dir q_run_id
+    printf -v q_run_dir '%q' "$REMOTE_RUN_DIR"
+    printf -v q_run_id '%q' "$RUN_ID"
+    "$ssh_bin" "${SSH_OPTS[@]}" "$host" "bash -s -- ${q_run_dir} ${q_run_id}" <<'CLEAN_EOF' >/dev/null 2>&1 || true
 set +e
 RUN_DIR="$1"
 RID="$2"
@@ -2155,9 +2159,11 @@ detect_ssh_for_role "HDD" "$HDD_HOST"
 
 prepare_role() {
     local role="$1"
-    ssh_role "$role" "mkdir -p '$REMOTE_RUN_DIR' && command -v python3 >/dev/null && java -version >/dev/null 2>&1"
-    scp_to_role "$role" "$JAR_PATH" "$REMOTE_RUN_DIR/tiering-server.jar"
-    scp_to_role "$role" "$RUNNER_PY" "$REMOTE_RUN_DIR/gate_runner.py"
+    local q_run_dir
+    printf -v q_run_dir '%q' "$REMOTE_RUN_DIR"
+    ssh_role "$role" "mkdir -p -- ${q_run_dir} && command -v python3 >/dev/null && java -version >/dev/null 2>&1"
+    scp_to_role "$role" "$JAR_PATH" "${REMOTE_RUN_DIR}/tiering-server.jar"
+    scp_to_role "$role" "$RUNNER_PY" "${REMOTE_RUN_DIR}/gate_runner.py"
 }
 
 echo "cloud-gate: uploading JAR and stdlib runner to isolated remote dirs..."
@@ -2181,9 +2187,12 @@ HDD_ERR="$LOCAL_TMPDIR/hdd.err"
 
 echo "cloud-gate: running ${MODE} suites in parallel on ESSD and HDD..."
 T_START="$(date +%s)"
-ssh_role "ESSD" "python3 '$REMOTE_RUN_DIR/gate_runner.py' ESSD '$MODE' '$REMOTE_RUN_DIR'" >"$ESSD_OUT" 2>"$ESSD_ERR" &
+printf -v Q_REMOTE_RUN_DIR '%q' "$REMOTE_RUN_DIR"
+printf -v Q_REMOTE_RUNNER '%q' "${REMOTE_RUN_DIR}/gate_runner.py"
+printf -v Q_MODE '%q' "$MODE"
+ssh_role "ESSD" "python3 ${Q_REMOTE_RUNNER} ESSD ${Q_MODE} ${Q_REMOTE_RUN_DIR}" >"$ESSD_OUT" 2>"$ESSD_ERR" &
 PID_ESSD=$!
-ssh_role "HDD" "python3 '$REMOTE_RUN_DIR/gate_runner.py' HDD '$MODE' '$REMOTE_RUN_DIR'" >"$HDD_OUT" 2>"$HDD_ERR" &
+ssh_role "HDD" "python3 ${Q_REMOTE_RUNNER} HDD ${Q_MODE} ${Q_REMOTE_RUN_DIR}" >"$HDD_OUT" 2>"$HDD_ERR" &
 PID_HDD=$!
 
 RC_ESSD=0
@@ -2249,8 +2258,12 @@ if mode == "quick":
         raw = r["status"]
         detail = r["detail"]
         if raw.startswith("SKIP"):
-            outcome = raw
-            n_skip += 1
+            if stage == "strict":
+                outcome = "FAIL(strict-skip)"
+                n_fail += 1
+            else:
+                outcome = raw
+                n_skip += 1
         elif raw == "PASS":
             outcome = "PASS"
             n_pass += 1
@@ -2266,13 +2279,22 @@ if mode == "quick":
     print(f"Totals: PASS={n_pass} EXPECTED-RED={n_exp_red} FAIL={n_fail} SKIP={n_skip}")
     sys.exit(1 if n_fail > 0 else 0)
 else:
+    import os
     rows = essd.get("rows", []) + hdd.get("rows", [])
     print(f"\n=== Tiering-KV Dual-Cloud Benchmark vs v7.2.1 Baseline (wall={wall_sec}s) ===")
     print(f"{'Scenario':<24} | {'Metric':<18} | {'v7.2.1 Baseline':>15} | {'Current':>12} | {'Delta':>10}")
     print("-" * 91)
+    regressions = []
     for scen, metric, base, cur in rows:
         delta_pct = ((cur - base) / base * 100.0) if base else 0.0
         print(f"{scen:<24} | {metric:<18} | {base:>15.2f} | {cur:>12.2f} | {delta_pct:>+9.1f}%")
+        if base and ("ops" in metric.lower() or "qps" in metric.lower()) and delta_pct < -10.0:
+            regressions.append(f"{scen}/{metric}: {delta_pct:+.1f}%")
+        if base and ("p99" in metric.lower() or "rss" in metric.lower()) and delta_pct > 15.0:
+            regressions.append(f"{scen}/{metric}: {delta_pct:+.1f}%")
     print("-" * 91)
+    if regressions and os.environ.get("TIERING_CLOUD_BENCH_ALLOW_REGRESSION", "0") != "1":
+        print(f"BENCHMARK REGRESSION DETECTED: {', '.join(regressions)}", file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
 REPORT_EOF

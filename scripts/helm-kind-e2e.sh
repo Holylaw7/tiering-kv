@@ -96,27 +96,28 @@ smoke_stack() {
   local expected_val="$1"
   local expected_hb="$2"
   cleanup_pf
-  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-core" 16379:6379 >/tmp/pf-helm-core.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-core" 16379:6379 >"${TLS_DIR}/pf-helm-core.log" 2>&1 &
   PF_PIDS+=("$!")
-  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-server" 18080:8080 >/tmp/pf-helm-api.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-server" 18080:8080 >"${TLS_DIR}/pf-helm-api.log" 2>&1 &
   PF_PIDS+=("$!")
-  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-web" 18081:80 >/tmp/pf-helm-web.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-web" 18081:80 >"${TLS_DIR}/pf-helm-web.log" 2>&1 &
   PF_PIDS+=("$!")
   sleep 3
 
-  python3 - "${ADMIN_PWD}" "${DATA_PWD}" "${TLS_DIR}/ca.crt" "${expected_val}" "${expected_hb}" <<'PY'
+  ADMIN_PWD="${ADMIN_PWD}" DATA_PWD="${DATA_PWD}" python3 - "${TLS_DIR}/ca.crt" "${expected_val}" "${expected_hb}" <<'PY'
 import json
+import os
 import socket
 import ssl
 import sys
 import urllib.error
 import urllib.request
 
-admin_pwd = sys.argv[1]
-data_pwd = sys.argv[2]
-ca_file = sys.argv[3]
-expected_val = sys.argv[4]
-expected_hb = int(sys.argv[5])
+admin_pwd = os.environ["ADMIN_PWD"]
+data_pwd = os.environ["DATA_PWD"]
+ca_file = sys.argv[1]
+expected_val = sys.argv[2]
+expected_hb = int(sys.argv[3])
 
 def resp_cmd(sock, *parts):
     buf = f"*{len(parts)}\r\n".encode()
@@ -296,9 +297,28 @@ YAML
     kubectl -n "${NS}" rollout status deployment/tiering-kv-mysql --timeout=180s
 
     echo "[helm-e2e] 2/5 Installing Helm chart (${RELEASE}) with prod guard, TLS/AUTH, backup PVC & NetworkPolicy"
+    # v7.3.3 M5-P2-09：敏感凭据写入 0600 临时 values 文件经 -f 传入，严禁经 --set 暴露在进程 argv
+    SECRETS_VALUES="${TLS_DIR}/helm-secrets.yaml"
+    umask 077
+    cat > "${SECRETS_VALUES}" <<SECEOF
+tieringKv:
+  auth:
+    password: "${DATA_PWD}"
+consoleServer:
+  database:
+    password: "${MYSQL_PWD}"
+  security:
+    jwtSecret: "${JWT_SECRET}"
+    adminPassword: "${ADMIN_PWD}"
+    encryptionKey: "${ENC_KEY}"
+SECEOF
+    chmod 600 "${SECRETS_VALUES}"
+    umask 022
+
     helm install "${RELEASE}" deploy/helm/tiering-kv \
       -n "${NS}" \
       --wait --timeout 5m \
+      -f "${SECRETS_VALUES}" \
       --set global.imagePullPolicy=Never \
       --set "tieringKv.image.tag=${TAG}" \
       --set "tieringKv.persistence.size=1Gi" \
@@ -309,13 +329,8 @@ YAML
       --set "tieringKv.tls.existingSecret=${TLS_SECRET}" \
       --set "tieringKv.tls.verifyHostname=true" \
       --set "tieringKv.auth.enabled=true" \
-      --set "tieringKv.auth.password=${DATA_PWD}" \
       --set "consoleServer.image.tag=${TAG}" \
       --set "consoleServer.springProfilesActive=prod" \
-      --set "consoleServer.database.password=${MYSQL_PWD}" \
-      --set "consoleServer.security.jwtSecret=${JWT_SECRET}" \
-      --set "consoleServer.security.adminPassword=${ADMIN_PWD}" \
-      --set "consoleServer.security.encryptionKey=${ENC_KEY}" \
       --set "consoleServer.security.requireEncryptionInProd=true" \
       --set "consoleServer.backup.persistence.enabled=true" \
       --set "consoleServer.backup.persistence.size=1Gi" \

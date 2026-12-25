@@ -12,6 +12,7 @@ import io.tieringkv.vector.indexfile.VectorIndexStore;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /** 命令注册表：命令名（小写）→ 实现；启动时构建，运行期只读。 */
@@ -156,13 +157,13 @@ public final class CommandRegistry {
         List<Command> extra = new java.util.ArrayList<>();
         if (registry != null) {
             extra.addAll(List.of(
-                    new VectorCommand("vector.add", registry, vectorMetrics),
-                    new VectorCommand("vector.search", registry, vectorMetrics),
-                    new VectorCommand("vector.del", registry, vectorMetrics),
-                    new VectorCommand("vector.len", registry, vectorMetrics),
-                    new VectorCommand("vector.list", registry, vectorMetrics),
-                    new VectorCommand("vector.drop", registry, vectorMetrics),
-                    new VectorCommand("vector.checkpoint", registry, vectorMetrics),
+                    new VectorCommand("vector.add", registry, vectorMetrics, aclPolicy),
+                    new VectorCommand("vector.search", registry, vectorMetrics, aclPolicy),
+                    new VectorCommand("vector.del", registry, vectorMetrics, aclPolicy),
+                    new VectorCommand("vector.len", registry, vectorMetrics, aclPolicy),
+                    new VectorCommand("vector.list", registry, vectorMetrics, aclPolicy),
+                    new VectorCommand("vector.drop", registry, vectorMetrics, aclPolicy),
+                    new VectorCommand("vector.checkpoint", registry, vectorMetrics, aclPolicy),
                     new JsonCommand("json.set", metrics),
                     new JsonCommand("json.get", metrics),
                     new JsonCommand("json.del", metrics),
@@ -176,10 +177,10 @@ public final class CommandRegistry {
                     new MultiModelCommand("ts.add", metrics),
                     new MultiModelCommand("ts.get", metrics),
                     new MultiModelCommand("ts.len", metrics),
-                    new TimeSeriesCommand("ts.range", metrics),
-                    new TimeSeriesCommand("ts.mrange", metrics),
-                    new TimeSeriesCommand("ts.incrby", metrics),
-                    new TimeSeriesCommand("ts.reduce", metrics),
+                    new TimeSeriesCommand("ts.range", metrics, aclPolicy),
+                    new TimeSeriesCommand("ts.mrange", metrics, aclPolicy),
+                    new TimeSeriesCommand("ts.incrby", metrics, aclPolicy),
+                    new TimeSeriesCommand("ts.reduce", metrics, aclPolicy),
                     new MultiModelCommand("vector.set", metrics),
                     new MultiModelCommand("vector.get", metrics)));
         }
@@ -222,19 +223,18 @@ public final class CommandRegistry {
         for (Command command : extra) {
             map.put(command.name(), command);
         }
+        AtomicReference<CommandRegistry> finalRegistryRef = new AtomicReference<>();
         if (aclPolicy != null) {
             map.put("auth", new AuthCommand(aclPolicy));
             map.put("hello", new HelloCommand(aclPolicy));
             map.put("scan", new ScanCommand(aclPolicy));
-            List<String> namesSnapshot = new java.util.ArrayList<>(map.keySet());
-            namesSnapshot.add("exec");
-            namesSnapshot.add("command");
-            List<String> immutableNames = List.copyOf(namesSnapshot);
-            map.put("acl", new AclCommand(aclPolicy, () -> immutableNames));
+            map.put("acl", new AclCommand(aclPolicy, () -> finalRegistryRef.get().names()));
         }
-        map.put("exec", new ExecCommand(new CommandRegistry(map), aclPolicy));
-        map.put("command", new CommandCommand(new CommandRegistry(map)));
-        return new CommandRegistry(map);
+        map.put("exec", new ExecCommand(finalRegistryRef::get, aclPolicy));
+        map.put("command", new CommandCommand(finalRegistryRef::get));
+        CommandRegistry built = new CommandRegistry(map);
+        finalRegistryRef.set(built);
+        return built;
     }
 
     public List<String> names() {

@@ -217,10 +217,23 @@ public final class WALWriter implements AutoCloseable {
         lastForceMillis = System.currentTimeMillis();
     }
 
-    /** 故障自愈探测（供 {@code FsyncPolicy.NO} 在慢路径 ENOSPC 后无待排空块时探测磁盘恢复并解除 Fail-Closed）。 */
+    /** 故障自愈探测（供 {@code FsyncPolicy.NO} / {@code EVERY_SEC} 在锁存故障且无脏写时探测磁盘恢复并解除 Fail-Closed）。 */
     void forceForHealthCheck() throws IOException {
         invokeIoHook("force");
         segments.current().force();
+    }
+
+    /**
+     * 回滚当前段上未确认的物理追加字节（v7.3.3 M1-P1-02）：
+     * 仅在当前活跃段仍等于 {@code segmentSequence} 且偏移超过 {@code targetSize} 时截断/清零，
+     * 避免 force/rotate 失败后未确认写留在段文件并在重放时复活。
+     */
+    void rollbackUnackedAppend(long segmentSequence, long targetSize) throws IOException {
+        LogSegment current = segments.current();
+        if (current != null && current.sequence() == segmentSequence && current.size() > targetSize) {
+            current.truncateTo(targetSize);
+            dirty = false;
+        }
     }
 
     public void rotateIfNeeded(long maxSegmentBytes) throws IOException {

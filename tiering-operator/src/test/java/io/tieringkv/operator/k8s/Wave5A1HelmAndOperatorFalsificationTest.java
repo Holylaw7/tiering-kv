@@ -37,6 +37,7 @@ class Wave5A1HelmAndOperatorFalsificationTest {
         var metaBuilder = new ObjectMetaBuilder()
                 .withName(name)
                 .withNamespace("tiering-kv")
+                .withUid("uid-" + name)
                 .withGeneration(1L)
                 .withFinalizers(K8sActionApplier.FINALIZER);
         if (requestId != null) {

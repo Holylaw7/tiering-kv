@@ -81,6 +81,9 @@ async function submit() {
     ElMessage.success('登录成功')
     const redirect = (route.query.redirect as string) || '/dashboard'
     router.push(redirect)
+  } catch (err: unknown) {
+    const respMsg = (err as { response?: { data?: { message?: string } }; message?: string })?.response?.data?.message
+    ElMessage.error(respMsg || '用户名或密码错误')
   } finally {
     loading.value = false
   }
@@ -174,7 +177,7 @@ async function submit() {
         </div>
       </section>
 
-      <footer class="version-foot">Tiering-KV Console · v7.3.2</footer>
+      <footer class="version-foot">Tiering-KV Console · v7.3.3</footer>
     </main>
   </div>
 </template>

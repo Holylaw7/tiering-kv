@@ -60,9 +60,14 @@ run_suite() {
   local name="$1" tests="$2" grep_pattern="$3"
   for r in $(seq 1 "$ROUNDS"); do
     echo "=== round $r/$ROUNDS: $name ==="
+    local log_file="$OUT/${name}.round${r}.log"
+    # v7.3.3 M5-P2-06：校验 mvn 退出码与至少产出 1 条基准行，禁止 || true 假绿
     mvn -B -Dsurefire.excludedGroups= -Dtest="$tests" \
-      -DfailIfNoTests=false test 2>&1 \
-      | grep -E "$grep_pattern" >> "$OUT/$name.txt" || true
+      -DfailIfNoTests=true test 2>&1 | tee "$log_file" >/dev/null
+    if ! grep -E "$grep_pattern" "$log_file" >> "$OUT/$name.txt"; then
+      echo "ERROR: benchmark suite ${name} round ${r} produced no '${grep_pattern}' lines" >&2
+      exit 3
+    fi
   done
 }
 

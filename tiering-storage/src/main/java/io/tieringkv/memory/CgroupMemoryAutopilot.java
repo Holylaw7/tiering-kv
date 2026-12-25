@@ -39,7 +39,8 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
     static final double ELEVATED_EXIT_WS = 0.72;
     static final double ELEVATED_EXIT_TOTAL = 0.88;
     static final double PURE_PAGECACHE_TARGET_TOTAL = 0.87;
-    static final long PURE_PAGECACHE_MIN_RELEASE_BYTES = 32L << 20;
+    static final long PURE_PAGECACHE_MIN_RELEASE_BYTES = 64L << 10; // 64 KiB 页对齐下限（v7.3.3 M1-P2-12）
+    static final double PURE_PAGECACHE_MAX_RELEASE_RATIO = 0.25; // 单次最多卸压 25% 限额（适配大容器一次退出）
     static final long PURE_PAGECACHE_MAX_RELEASE_BYTES = 80L << 20;
 
     static final double HIGH_ENTER_WS = 0.87;
@@ -106,7 +107,7 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
     private final long recoveryStepNanos;
     private final long baseBlockCacheMaxBytes;
 
-    private final boolean active;
+    private volatile boolean active;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile ScheduledExecutorService scheduler;
@@ -279,9 +280,9 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
         return latestSnapshot;
     }
 
-    /** 启动低频后台巡检线程（未激活或已关闭时为安全 no-op）。 */
+    /** 启动低频后台巡检线程（仅 OFF 或已关闭时为安全 no-op；AUTO/ON 允许首次采样失败后持续重探测并自愈激活，M1-P2-11）。 */
     public void start() {
-        if (!active || closed.get()) {
+        if (mode == MemoryAutopilotMode.OFF || closed.get()) {
             return;
         }
         if (!started.compareAndSet(false, true)) {
@@ -312,14 +313,43 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
 
     /** 单次同步评估与动作执行（线程安全，亦供单测确定性驱动）。 */
     public synchronized Snapshot evaluateOnce() {
-        if (!active || closed.get()) {
+        if (mode == MemoryAutopilotMode.OFF || closed.get()) {
             return latestSnapshot;
         }
         CgroupMemorySnapshot cg = sampler == null
                 ? CgroupMemorySnapshot.unavailable("no-sampler")
                 : sampler.get();
+        if (!active) {
+            // v7.3.3 M1-P2-11：启动首采无有限限额后允许后续周期重探测；一旦出现有限限额立即激活状态机
+            if (cg == null || !cg.hasFiniteLimit()) {
+                latestSnapshot = buildSnapshot(cg == null ? CgroupMemorySnapshot.unavailable("null") : cg);
+                return latestSnapshot;
+            }
+            this.active = true;
+            this.currentLevel = PressureLevel.NORMAL;
+            long activatedAt = nanoTimeSource.getAsLong();
+            this.lastTransitionNanos = activatedAt;
+            this.lastRecoveryStepNanos = activatedAt;
+            log.info("Memory Autopilot activated dynamically after finite cgroup limit detected (limitBytes={})",
+                    cg.effectiveLimitBytes());
+        }
         if (cg == null || !cg.hasFiniteLimit()) {
+            // v7.3.3 M1-P1-08：cgroup 限额消失或变为无界时立即解除外部写背压并重置压力状态与缓存上限，避免永久卡死 CRITICAL
+            releaseBackpressureIfNeeded();
+            if (blockCache != null && baseBlockCacheMaxBytes > 0L
+                    && currentBlockCacheTargetBytes < baseBlockCacheMaxBytes) {
+                currentBlockCacheTargetBytes = blockCache.setEffectiveMaxBytes(baseBlockCacheMaxBytes);
+            }
+            elevatedByWorkingSet = false;
+            if (currentLevel != PressureLevel.DISABLED) {
+                currentLevel = PressureLevel.NORMAL;
+            }
             latestSnapshot = buildSnapshot(cg == null ? CgroupMemorySnapshot.unavailable("null") : cg);
+            return latestSnapshot;
+        }
+        if (cg.currentBytes() < 0L || cg.workingSetBytes() < 0L) {
+            // v7.3.3 M1-P2-10：memory.current 瞬时读取失败时严禁按 0.0 fail-open 降级解背压，维持当前级别等待下次采样
+            latestSnapshot = buildSnapshot(cg);
             return latestSnapshot;
         }
 
@@ -365,7 +395,8 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
         }
         if (ws >= ELEVATED_ENTER_WS || total >= ELEVATED_ENTER_TOTAL) {
             if (cur == PressureLevel.CRITICAL) {
-                return canDowngrade(now) ? PressureLevel.HIGH : PressureLevel.CRITICAL;
+                // v7.3.3 M1-P2-13：显式检查 ws < CRITICAL_EXIT_WS(0.86)，使 86% 滞回退出门限真实生效
+                return (ws < CRITICAL_EXIT_WS && canDowngrade(now)) ? PressureLevel.HIGH : PressureLevel.CRITICAL;
             }
             if (cur == PressureLevel.HIGH) {
                 return (ws < HIGH_EXIT_WS && canDowngrade(now)) ? PressureLevel.ELEVATED : PressureLevel.HIGH;
@@ -413,14 +444,17 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
                 releaseBackpressureIfNeeded();
                 if (wsRatio >= ELEVATED_ENTER_WS && reclaimableFileBytes >= FILE_CACHE_FADVISE_THRESHOLD_BYTES) {
                     maybeTriggerFadvise(now, false, DEFAULT_FADVISE_COOLDOWN_NANOS, 0L);
-                } else if (totalRatio >= ELEVATED_ENTER_TOTAL) {
-                    // 纯 OS 页缓存触顶且真实工作集安全（< 80%）时：仅精准卸压 32~80 MiB 超额页缓存（目标压回 87% < 88% 退出线）
-                    // 并采用 30s 长冷却，避免整表洗空活跃压缩 .sst 页缓存造成小容器冷读尖刺
-                    long targetRelease = Math.min(
+                } else if (totalRatio >= ELEVATED_EXIT_TOTAL) {
+                    // v7.3.3 M1-P2-12：按容器限额精确计算超额页缓存（目标压回 87% < 88% 退出线），
+                    // 取消固定 32~80 MiB 截断（小容器不过度卸压、大容器可一次退出且滞留 [0.88, 0.95) 时冷却后继续收敛）
+                    long limitBytes = Math.max(0L, cg.effectiveLimitBytes());
+                    long excessBytes = cg.currentBytes() - (long) (limitBytes * PURE_PAGECACHE_TARGET_TOTAL);
+                    long proportionalCap = Math.max(
                             PURE_PAGECACHE_MAX_RELEASE_BYTES,
-                            Math.max(
-                                    PURE_PAGECACHE_MIN_RELEASE_BYTES,
-                                    cg.currentBytes() - (long) (cg.effectiveLimitBytes() * PURE_PAGECACHE_TARGET_TOTAL)));
+                            (long) (limitBytes * PURE_PAGECACHE_MAX_RELEASE_RATIO));
+                    long targetRelease = Math.min(
+                            proportionalCap,
+                            Math.max(PURE_PAGECACHE_MIN_RELEASE_BYTES, excessBytes));
                     maybeTriggerFadvise(now, false, PURE_PAGECACHE_FADVISE_COOLDOWN_NANOS, targetRelease);
                 }
                 // ELEVATED 阶段仅做无感卸压（限频异步 fadvise + BlockCache 75% 软收缩），不打断正常 MemTable 刷盘节拍防 1C 写放大风暴

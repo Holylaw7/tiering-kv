@@ -9,6 +9,12 @@ import java.util.List;
  */
 public final class OperatorPlanner {
 
+    /** CRD 与计划引擎统一副本与区域硬上界（v7.3.3 M5-P1-02，防无界扩张 OOM/API 放大）。 */
+    public static final int MAX_METADATA_REPLICAS = 9;
+    public static final int MAX_STORAGE_REPLICAS = 128;
+    public static final int MAX_GATEWAY_REPLICAS = 64;
+    public static final int MAX_REGION_IDS = 128;
+
     public List<OperatorAction> plan(TieringKVClusterSpec spec,
                                      TieringKVClusterStatus current,
                                      long generation) {
@@ -21,6 +27,11 @@ public final class OperatorPlanner {
                                      long generation,
                                      int expectedGateway) {
         validate(spec);
+        if (expectedGateway > MAX_GATEWAY_REPLICAS) {
+            throw new IllegalArgumentException(
+                    "gatewayReplicas exceeds maximum allowed bound " + MAX_GATEWAY_REPLICAS
+                            + ": " + expectedGateway);
+        }
         List<OperatorAction> actions = new ArrayList<>();
         if (current.readyMetadata() == 0 && current.readyStorage() == 0
                 && current.readyGateway() == 0) {
@@ -84,12 +95,30 @@ public final class OperatorPlanner {
     }
 
     public void validate(TieringKVClusterSpec spec) {
+        if (spec == null) {
+            throw new IllegalArgumentException("spec required");
+        }
         if (spec.metadataReplicas() < 1 || spec.storageReplicas() < 1) {
             throw new IllegalArgumentException(
                     "replicas must be >= 1");
         }
-        if (spec.regionIds().isEmpty()) {
+        if (spec.metadataReplicas() > MAX_METADATA_REPLICAS) {
+            throw new IllegalArgumentException(
+                    "metadataReplicas exceeds maximum allowed bound " + MAX_METADATA_REPLICAS
+                            + ": " + spec.metadataReplicas());
+        }
+        if (spec.storageReplicas() > MAX_STORAGE_REPLICAS) {
+            throw new IllegalArgumentException(
+                    "storageReplicas exceeds maximum allowed bound " + MAX_STORAGE_REPLICAS
+                            + ": " + spec.storageReplicas());
+        }
+        if (spec.regionIds() == null || spec.regionIds().isEmpty()) {
             throw new IllegalArgumentException("region ids required");
+        }
+        if (spec.regionIds().size() > MAX_REGION_IDS) {
+            throw new IllegalArgumentException(
+                    "regionIds size exceeds maximum allowed bound " + MAX_REGION_IDS
+                            + ": " + spec.regionIds().size());
         }
         if (spec.image() == null || spec.image().isBlank()) {
             throw new IllegalArgumentException("image required");

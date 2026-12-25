@@ -1391,7 +1391,7 @@ export interface components {
             /** Format: int32 */
             silenceSeconds?: number;
             type?: string;
-            url: string;
+            url?: string;
         };
         AlertChannelView: {
             /** Format: date-time */

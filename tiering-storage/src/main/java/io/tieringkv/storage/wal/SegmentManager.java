@@ -60,6 +60,7 @@ public final class SegmentManager implements AutoCloseable {
         List<Long> existing = listSegments();
         long start = existing.isEmpty() ? 1 : existing.get(existing.size() - 1);
         this.current = LogSegment.openOrCreate(directory, start, this.ioMode, this.preallocateBytes, ioUringSubmitter);
+        CheckpointManager.fsyncDirectory(directory);
         this.nextSequence = start + 1;
     }
 
@@ -67,14 +68,38 @@ public final class SegmentManager implements AutoCloseable {
         return current;
     }
 
-    /** 强制刷盘关闭当前段并创建下一序号段；异步释放已封口只写段的 OS 页缓存，防止小容器页缓存虚胖挤压热冷数据。 */
+    /**
+     * 先对旧段 forceMetadata，再打开新段并 fsync 目录项，确认成功后再原子切换 {@code current} 并关闭旧段
+     * （v7.3.3 M1-P1-01 / M1-P1-05：杜绝新段打开失败时旧段已关闭导致的 NPE 与目录项掉电丢失）。
+     */
     public void rotate() throws IOException {
-        Path sealedPath = segmentPath(current.sequence());
-        long sealedSize = current.size();
-        current.forceMetadata();
-        current.close();
+        LogSegment previous = current;
+        Path sealedPath = segmentPath(previous.sequence());
+        long sealedSize = previous.size();
+        previous.forceMetadata();
+        long candidateSeq = nextSequence;
+        LogSegment opened = LogSegment.openOrCreate(
+                directory, candidateSeq, ioMode, preallocateBytes, ioUringSubmitter);
+        boolean switched = false;
+        try {
+            CheckpointManager.fsyncDirectory(directory);
+            current = opened;
+            nextSequence = candidateSeq + 1;
+            switched = true;
+        } finally {
+            if (!switched) {
+                try {
+                    opened.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        try {
+            previous.close();
+        } catch (IOException ignored) {
+            // 新段已持久化并生效，旧段关闭异常不影响当前活跃句柄
+        }
         ColdFadviseExecutor.enqueueDontNeedFile(sealedPath, sealedSize);
-        current = LogSegment.openOrCreate(directory, nextSequence++, ioMode, preallocateBytes, ioUringSubmitter);
     }
 
     public List<Long> listSegments() throws IOException {
