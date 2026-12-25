@@ -4,6 +4,7 @@ import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespInteger;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.storage.AtomicStringOps;
+import io.tieringkv.storage.ExpirationMath;
 import io.tieringkv.storage.StorageEngine;
 
 import java.util.List;
@@ -35,10 +36,10 @@ public final class ExpireCommand implements Command {
         }
         try {
             long parsed = CommandUtil.parseLong(args.get(1));
+            long now = System.currentTimeMillis();
             long absoluteMillis = absolute
                     ? Math.multiplyExact(parsed, multiplier)
-                    : Math.addExact(System.currentTimeMillis(),
-                    Math.multiplyExact(parsed, multiplier));
+                    : Math.addExact(now, Math.multiplyExact(parsed, multiplier));
             boolean ok;
             if (storage instanceof AtomicStringOps atomic) {
                 ok = atomic.expireAt(args.get(0), absoluteMillis);
@@ -47,10 +48,13 @@ public final class ExpireCommand implements Command {
                 if (value == null) {
                     ok = false;
                 } else {
-                    long ttl = Math.max(0, absoluteMillis
-                            - System.currentTimeMillis());
-                    storage.put(args.get(0), value, ttl);
-                    ok = true;
+                    long ttl = ExpirationMath.remainingMillis(absoluteMillis, now);
+                    if (ttl <= 0L) {
+                        ok = storage.delete(args.get(0));
+                    } else {
+                        storage.put(args.get(0), value, ttl);
+                        ok = true;
+                    }
                 }
             }
             return new RespInteger(ok ? 1 : 0);

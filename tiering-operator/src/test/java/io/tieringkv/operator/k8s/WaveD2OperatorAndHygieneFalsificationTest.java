@@ -47,6 +47,7 @@ class WaveD2OperatorAndHygieneFalsificationTest {
         cluster.setMetadata(new ObjectMetaBuilder()
                 .withName(name)
                 .withNamespace("tiering-kv")
+                .withUid("uid-" + name)
                 .withGeneration(1L)
                 .withFinalizers(K8sActionApplier.FINALIZER)
                 .build());

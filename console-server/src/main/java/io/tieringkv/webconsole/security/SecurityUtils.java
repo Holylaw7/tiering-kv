@@ -21,4 +21,17 @@ public final class SecurityUtils {
     public static String currentUsername() {
         return currentUser().username();
     }
+
+    /**
+     * 纵深防御（v7.3.3 M4-P1-01）：若当前上下文认证主体为 API Key，立即拒绝操作。
+     * 用于用户管理、API Key 管理等硬禁止领域服务层，独立于 Servlet Filter 生效。
+     */
+    public static void rejectIfApiKey(String message) {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null
+                && authentication.getPrincipal() instanceof UserPrincipal principal
+                && principal.isApiKey()) {
+            throw BusinessException.forbidden(message);
+        }
+    }
 }

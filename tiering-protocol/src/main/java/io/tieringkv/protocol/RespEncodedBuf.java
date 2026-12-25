@@ -25,10 +25,12 @@ public final class RespEncodedBuf implements RespValue {
             AtomicIntegerFieldUpdater.newUpdater(RespEncodedBuf.class, "consumed");
 
     private volatile int consumed;
+    private final int encodedBytes;
     private ByteBuf buffer;
 
     public RespEncodedBuf(ByteBuf buffer) {
         this.buffer = Objects.requireNonNull(buffer, "buffer");
+        this.encodedBytes = Math.max(0, this.buffer.readableBytes());
     }
 
     /**
@@ -93,6 +95,11 @@ public final class RespEncodedBuf implements RespValue {
             pos += n;
             remaining -= n;
         }
+    }
+
+    /** 构造时缓存的帧总字节数（即使底层 ByteBuf 已释放也可安全读取，零 IllegalReferenceCountException）。 */
+    public int encodedBytes() {
+        return encodedBytes;
     }
 
     public int readableBytes() {

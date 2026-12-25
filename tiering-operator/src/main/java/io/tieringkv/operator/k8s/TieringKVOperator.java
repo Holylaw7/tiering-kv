@@ -241,11 +241,21 @@ public final class TieringKVOperator implements AutoCloseable {
         KeyLock keyLock = acquireKeyLock(key);
         boolean deleting = false;
         try {
-            ensureFinalizer(resource);
+            boolean deletingResource = isDeleting(resource);
+            if (!deletingResource) {
+                // v7.3.3 M5-P1-03：非删除态若缺失 spec，拒绝在挂接 finalizer 之前，避免产生不可删僵尸 CR
+                if (resource == null || resource.getSpec() == null) {
+                    throw new IllegalArgumentException("resource metadata and spec required");
+                }
+                ensureFinalizer(resource);
+            }
             K8sTieringKVClusterStatus previousStatus = resource.getStatus();
-            K8sTieringKVClusterStatus observed = applier.observe(resource);
-            if (observed != null) {
-                resource.setStatus(observed);
+            // 删除态且 spec 缺失时跳过 observe()（observe 依赖 spec）；直接进入 reconcile -> DELETE -> 移除 finalizer
+            if (!deletingResource || resource.getSpec() != null) {
+                K8sTieringKVClusterStatus observed = applier.observe(resource);
+                if (observed != null) {
+                    resource.setStatus(observed);
+                }
             }
             TieringKVReconciler.ReconcileResult result =
                     reconciler.reconcile(resource);
@@ -255,7 +265,7 @@ public final class TieringKVOperator implements AutoCloseable {
                 metrics.recordAction(action.type().name());
             }
             resource.setStatus(result.status());
-            if (isDeleting(resource)) {
+            if (deletingResource) {
                 removeFinalizer(resource);
                 client.upsert(resource);
                 reconciler.forget(resource);

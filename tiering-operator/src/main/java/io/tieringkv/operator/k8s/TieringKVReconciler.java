@@ -29,21 +29,17 @@ public final class TieringKVReconciler {
     }
 
     public ReconcileResult reconcile(K8sTieringKVCluster resource) {
-        if (resource == null || resource.getSpec() == null) {
-            throw new IllegalArgumentException(
-                    "resource and spec required");
+        if (resource == null) {
+            throw new IllegalArgumentException("resource required");
         }
-        K8sTieringKVClusterSpec k8sSpec = resource.getSpec();
         K8sTieringKVClusterStatus k8sStatus =
                 resource.getStatus() == null
                         ? new K8sTieringKVClusterStatus()
                         : resource.getStatus();
-        long generation = resource.getMetadata() == null
-                || resource.getMetadata().getGeneration() == null
-                ? 0 : resource.getMetadata().getGeneration();
         // v6.5.1 P1-27：统一使用 namespace + "/" + name 作为状态机索引键，避免跨命名空间同名 CR 状态串扰
         String machineKey = clusterKey(resource);
 
+        // v7.3.3 M5-P1-03：删除判定必须先于 spec 非空校验，确保无 spec 的 CR 绝不卡死在 Terminating
         if (resource.getMetadata() != null
                 && resource.getMetadata().getDeletionTimestamp() != null) {
             machines.remove(machineKey);
@@ -59,6 +55,15 @@ public final class TieringKVReconciler {
                     OperatorAction.ActionType.DELETE, "cluster",
                     "delete owned workloads and services")), deleting);
         }
+
+        if (resource.getSpec() == null) {
+            throw new IllegalArgumentException(
+                    "resource and spec required");
+        }
+        K8sTieringKVClusterSpec k8sSpec = resource.getSpec();
+        long generation = resource.getMetadata() == null
+                || resource.getMetadata().getGeneration() == null
+                ? 0 : resource.getMetadata().getGeneration();
 
         TieringKVClusterSpec spec = new TieringKVClusterSpec(
                 k8sSpec.getMetadataReplicas(),

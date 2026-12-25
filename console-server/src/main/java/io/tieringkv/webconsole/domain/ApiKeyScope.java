@@ -1,5 +1,7 @@
 package io.tieringkv.webconsole.domain;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -125,23 +127,25 @@ public enum ApiKeyScope {
     }
 
     /**
-     * 硬禁止路径（防权限持久化与横向提权）：
+     * 硬禁止路径（防权限持久化与横向提权，v7.3.3 M4-P1-01）：
      * 任何 API Key（含 {@link #CLUSTER_ADMIN}）均不得操作用户管理、API Key 管理或认证口令接口。
+     * 对包含编码绕过、矩阵参数、反斜杠、双斜杠或路径穿越的异常 URI 一律 fail-closed 判为硬禁止。
      */
     public static boolean isHardForbiddenPath(String rawPath) {
         String path = normalizePath(rawPath);
-        if (path == null || path.contains("..")) {
+        if (path == null) {
             return true;
         }
-        return path.equals("/api/v1/users")
-                || path.startsWith("/api/v1/users/")
-                || path.equals("/api/v1/api-keys")
-                || path.startsWith("/api/v1/api-keys/")
-                || path.equals("/api/v1/auth/login")
-                || path.equals("/api/v1/auth/password")
-                || path.equals("/api/v1/auth/logout")
-                || path.equals("/api/v1/auth/oidc")
-                || path.startsWith("/api/v1/auth/oidc/");
+        String lower = path.toLowerCase(Locale.ROOT);
+        return lower.equals("/api/v1/users")
+                || lower.startsWith("/api/v1/users/")
+                || lower.equals("/api/v1/api-keys")
+                || lower.startsWith("/api/v1/api-keys/")
+                || lower.equals("/api/v1/auth/login")
+                || lower.equals("/api/v1/auth/password")
+                || lower.equals("/api/v1/auth/logout")
+                || lower.equals("/api/v1/auth/oidc")
+                || lower.startsWith("/api/v1/auth/oidc/");
     }
 
     /** 精确判断本 Scope 是否放行指定 (HTTP Method, Path)。 */
@@ -204,15 +208,107 @@ public enum ApiKeyScope {
                 || path.equals("/api/v1/pitr/plans");
     }
 
+    /**
+     * 严格规范化请求路径（v7.3.3 M4-P1-01）：
+     * <ul>
+     *   <li>先在解码前 fail-closed 拦截非法/截断百分号编码、二次编码 {@code %25}、编码分隔符
+     *       （{@code %2f/%5c/%3b/%2e/%00}）、矩阵参数 {@code ;}、反斜杠 {@code \}、双斜杠 {@code //}、点段与控制字符；</li>
+     *   <li>执行 RFC 3986 UTF-8 解码（保留 {@code +} 字面值），再复检解码后的分隔符与穿越段；</li>
+     *   <li>任何畸形或潜在解析器差异路径均返回 {@code null}，由调用方按 fail-closed 拒绝。</li>
+     * </ul>
+     */
+    public static String canonicalizePath(String rawPath) {
+        return normalizePath(rawPath);
+    }
+
     static String normalizePath(String rawPath) {
         if (rawPath == null || rawPath.isBlank()) {
             return null;
         }
         int q = rawPath.indexOf('?');
         String clean = q >= 0 ? rawPath.substring(0, q) : rawPath;
-        if (clean.length() > 1 && clean.endsWith("/")) {
-            clean = clean.substring(0, clean.length() - 1);
+        if (clean.isEmpty() || clean.charAt(0) != '/') {
+            return null;
         }
-        return clean;
+        if (containsUnsafeRawUriToken(clean)) {
+            return null;
+        }
+        String decoded = percentDecodePath(clean);
+        if (decoded == null || containsUnsafeDecodedPath(decoded)) {
+            return null;
+        }
+        if (decoded.length() > 1 && decoded.endsWith("/")) {
+            decoded = decoded.substring(0, decoded.length() - 1);
+        }
+        return decoded;
+    }
+
+    private static boolean containsUnsafeRawUriToken(String raw) {
+        if (raw.contains("//") || raw.contains("..")) {
+            return true;
+        }
+        int len = raw.length();
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            if (c <= 0x1F || c == 0x7F || c == '\\' || c == ';') {
+                return true;
+            }
+            if (c == '%') {
+                if (i + 2 >= len) {
+                    return true;
+                }
+                int hi = Character.digit(raw.charAt(i + 1), 16);
+                int lo = Character.digit(raw.charAt(i + 2), 16);
+                if (hi < 0 || lo < 0) {
+                    return true;
+                }
+                int b = (hi << 4) | lo;
+                // 拒绝控制字符、二次编码(%25)、路径分隔符(%2f/%5c)、矩阵参数(%3b)与点号(%2e)
+                if (b <= 0x1F || b == 0x7F || b == '%' || b == '/' || b == '\\' || b == ';' || b == '.') {
+                    return true;
+                }
+                i += 2;
+            }
+        }
+        return false;
+    }
+
+    private static String percentDecodePath(String raw) {
+        if (raw.indexOf('%') < 0) {
+            return raw;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(raw.length());
+        int len = raw.length();
+        for (int i = 0; i < len; i++) {
+            char c = raw.charAt(i);
+            if (c == '%') {
+                int hi = Character.digit(raw.charAt(i + 1), 16);
+                int lo = Character.digit(raw.charAt(i + 2), 16);
+                out.write((hi << 4) | lo);
+                i += 2;
+            } else if (c < 0x80) {
+                out.write(c);
+            } else {
+                byte[] utf8 = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+                out.write(utf8, 0, utf8.length);
+            }
+        }
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    private static boolean containsUnsafeDecodedPath(String decoded) {
+        if (decoded.isEmpty() || decoded.charAt(0) != '/'
+                || decoded.contains("//")
+                || decoded.contains("..")) {
+            return true;
+        }
+        for (int i = 0; i < decoded.length(); i++) {
+            char c = decoded.charAt(i);
+            if (c <= 0x1F || c == 0x7F || c == '\\' || c == ';') {
+                return true;
+            }
+        }
+        // 拒绝点段 "/./" 或尾部 "/."
+        return decoded.contains("/./") || decoded.endsWith("/.");
     }
 }

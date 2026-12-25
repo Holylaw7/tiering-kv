@@ -27,6 +27,7 @@ const formRef = ref<FormInstance>()
 
 const channelDialogVisible = ref(false)
 const editingChannelId = ref<number | null>(null)
+const editingChannelUrl = ref('')
 const channelFormRef = ref<FormInstance>()
 const testingChannelId = ref<number | null>(null)
 const channelForm = ref({
@@ -97,6 +98,7 @@ async function loadChannels() {
 
 function openCreateChannel() {
   editingChannelId.value = null
+  editingChannelUrl.value = ''
   channelForm.value = {
     name: '',
     type: 'WEBHOOK',
@@ -110,10 +112,11 @@ function openCreateChannel() {
 
 function openEditChannel(channel: AlertChannelView) {
   editingChannelId.value = channel.id
+  editingChannelUrl.value = channel.url
   channelForm.value = {
     name: channel.name,
     type: channel.type,
-    url: channel.url,
+    url: '',
     secret: '',
     silenceSeconds: channel.silenceSeconds,
     enabled: channel.enabled
@@ -484,8 +487,16 @@ onMounted(async () => {
         <el-form-item label="渠道名称" prop="name" :rules="[{ required: true, message: '请输入渠道名称', trigger: 'blur' }]">
           <el-input v-model="channelForm.name" placeholder="如 运维企微群 / PagerDuty" />
         </el-form-item>
-        <el-form-item label="Webhook URL" prop="url" :rules="[{ required: true, message: '请输入 http/https 地址', trigger: 'blur' }]">
-          <el-input v-model="channelForm.url" class="mono" placeholder="https://example.com/webhook/alerts" />
+        <el-form-item
+          label="Webhook URL"
+          prop="url"
+          :rules="editingChannelId ? [] : [{ required: true, message: '请输入 http/https 地址', trigger: 'blur' }]"
+        >
+          <el-input
+            v-model="channelForm.url"
+            class="mono"
+            :placeholder="editingChannelId ? `留空保持原 URL（当前：${editingChannelUrl}）` : 'https://example.com/webhook/alerts'"
+          />
         </el-form-item>
         <el-form-item label="签名密钥">
           <el-input v-model="channelForm.secret" type="password" show-password placeholder="可选：HMAC-SHA256 签名密钥（编辑留空保持原值）" />

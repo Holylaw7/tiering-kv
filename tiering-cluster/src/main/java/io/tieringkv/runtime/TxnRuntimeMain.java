@@ -1,5 +1,8 @@
 package io.tieringkv.runtime;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.HashMap;
 import java.util.Map;
 
@@ -9,12 +12,16 @@ import java.util.Map;
  */
 public final class TxnRuntimeMain {
 
+    private static final Logger log = LoggerFactory.getLogger(TxnRuntimeMain.class);
+
     private TxnRuntimeMain() {
     }
 
     public static void main(String[] args) throws Exception {
         Map<String, String> options = parse(args);
         String role = require(options, "role");
+        log.warn("Tiering-KV distributed cluster runtime (TxnRuntimeMain role={}) is Experimental and NOT production-ready; use standalone mode for production workloads.",
+                role);
         switch (role) {
             case "participant" -> ParticipantRuntime.start(options);
             case "metadata" -> MetadataRuntime.start(options);

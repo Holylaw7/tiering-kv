@@ -3,6 +3,7 @@ package io.tieringkv.storage.memory;
 import io.tieringkv.storage.StorageEngine;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.AtomicStringOps;
+import io.tieringkv.storage.ExpirationMath;
 import io.tieringkv.storage.types.ByteArrayKey;
 import io.tieringkv.storage.types.TypedValueCodec;
 import io.tieringkv.storage.types.ValueType;
@@ -813,12 +814,12 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             if (current == null) {
                 return false;
             }
-            if (expireAtMillis <= now) {
+            if (ExpirationMath.isExpired(expireAtMillis, now)) {
                 applyDeleteLocked(segment, key, now, version.next());
             } else {
                 applyLiveLocked(segment, KeyValueEntry.live(key,
                         current.value(), now,
-                        expireAtMillis - now, version.next()), now);
+                        ExpirationMath.remainingMillis(expireAtMillis, now), version.next()), now);
             }
             return true;
         } finally {

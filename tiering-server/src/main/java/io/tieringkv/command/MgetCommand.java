@@ -26,12 +26,22 @@ public final class MgetCommand implements Command {
         if (args.isEmpty()) {
             return RespError.wrongArity(name());
         }
+        long maxResponseBytes = CommandLimits.maxMultiBulkResponseBytes();
+        long accumulatedBytes = 16L;
         List<RespValue> values = new ArrayList<>(args.size());
         for (byte[] key : args) {
             byte[] value = storage.get(key);
             if (value == null || TypedValueCodec.typeOf(value) != ValueType.STRING) {
+                accumulatedBytes += 5L;
+                if (accumulatedBytes > maxResponseBytes) {
+                    return new RespError(CommandLimits.MULTI_BULK_RESPONSE_LIMIT_ERROR);
+                }
                 values.add(RespNull.BULK_STRING);
             } else {
+                accumulatedBytes += (long) TypedValueCodec.decodedStringLength(value) + 16L;
+                if (accumulatedBytes > maxResponseBytes) {
+                    return new RespError(CommandLimits.MULTI_BULK_RESPONSE_LIMIT_ERROR);
+                }
                 values.add(new RespBulkString(TypedValueCodec.decodeString(value)));
             }
         }
