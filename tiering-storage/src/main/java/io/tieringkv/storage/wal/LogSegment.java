@@ -368,6 +368,9 @@ public final class LogSegment implements AutoCloseable {
             }
             return;
         }
+        if (channel == null) {
+            throw new java.nio.channels.ClosedChannelException();
+        }
         if (!metadataSynced) {
             channel.force(true);
             metadataSynced = true;
@@ -386,6 +389,108 @@ public final class LogSegment implements AutoCloseable {
             metadataSynced = true;
             return;
         }
+        if (channel == null) {
+            throw new java.nio.channels.ClosedChannelException();
+        }
+        channel.force(true);
+        metadataSynced = true;
+    }
+
+    /**
+     * 回滚未确认的物理追加字节至 {@code targetLogicalSize}（v7.3.3 M1-P1-02）：
+     * 非预分配 NIO 直接截断并 {@code force(true)}；预分配或 {@code O_DIRECT} 模式将回滚区间清零
+     * （恢复扫描遇全 0 头即终止）并刷新元数据，确保失败未确认写绝不在重放时复活。
+     */
+    void truncateTo(long targetLogicalSize) throws IOException {
+        if (targetLogicalSize < 0L || targetLogicalSize >= logicalSize) {
+            return;
+        }
+        long previousLogicalSize = logicalSize;
+        if (!preallocated && !directIo && ioUringSubmitter == null) {
+            if (channel == null) {
+                throw new java.nio.channels.ClosedChannelException();
+            }
+            channel.truncate(targetLogicalSize);
+            channel.force(true);
+            logicalSize = targetLogicalSize;
+            metadataSynced = true;
+            return;
+        }
+        if (directIo) {
+            int mask = blockSize - 1;
+            int tailLen = (int) (targetLogicalSize & mask);
+            long alignedBase = targetLogicalSize - tailLen;
+            if (tailLen > 0) {
+                tailPage.clear();
+                loadTailPage(path, alignedBase, tailLen, tailPage);
+            }
+            long zeroEnd = alignUp(previousLogicalSize, blockSize);
+            long pos = alignedBase;
+            while (pos < zeroEnd) {
+                int chunk = (int) Math.min(DIRECT_STAGING_CAPACITY, zeroEnd - pos);
+                directStaging.clear();
+                if (pos == alignedBase && tailLen > 0) {
+                    ByteBuffer prev = tailPage.duplicate();
+                    prev.position(0).limit(tailLen);
+                    directStaging.put(prev);
+                    for (int i = tailLen; i < chunk; i++) {
+                        directStaging.put(i, (byte) 0);
+                    }
+                } else {
+                    for (int i = 0; i < chunk; i++) {
+                        directStaging.put(i, (byte) 0);
+                    }
+                }
+                directStaging.position(0).limit(chunk);
+                if (ioUringSubmitter != null) {
+                    if (directFd < 0) {
+                        throw new java.nio.channels.ClosedChannelException();
+                    }
+                    int offset = 0;
+                    while (offset < chunk) {
+                        int w = ioUringSubmitter.writeDirect(
+                                directFd, stagingBaseAddr + offset, chunk - offset, pos + offset, false);
+                        if (w <= 0) {
+                            throw new IOException("WAL rollback io_uring zero write returned " + w);
+                        }
+                        offset += w;
+                    }
+                } else {
+                    if (channel == null) {
+                        throw new java.nio.channels.ClosedChannelException();
+                    }
+                    long writePos = pos;
+                    while (directStaging.hasRemaining()) {
+                        int w = channel.write(directStaging, writePos);
+                        if (w <= 0) {
+                            throw new IOException("WAL rollback O_DIRECT zero write returned " + w);
+                        }
+                        writePos += w;
+                    }
+                }
+                pos += chunk;
+            }
+            logicalSize = targetLogicalSize;
+            forceMetadata();
+            return;
+        }
+        if (channel == null) {
+            throw new java.nio.channels.ClosedChannelException();
+        }
+        long pos = targetLogicalSize;
+        while (pos < previousLogicalSize) {
+            int len = (int) Math.min(PREALLOC_CHUNK_BYTES, previousLogicalSize - pos);
+            ByteBuffer zeros = ZERO_CHUNK.duplicate();
+            zeros.position(0).limit(len);
+            while (zeros.hasRemaining()) {
+                int w = channel.write(zeros, pos);
+                if (w <= 0) {
+                    throw new IOException("WAL rollback zero write returned " + w);
+                }
+                pos += w;
+            }
+        }
+        logicalSize = targetLogicalSize;
         channel.force(true);
         metadataSynced = true;
     }

@@ -319,7 +319,22 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
                 ? CgroupMemorySnapshot.unavailable("no-sampler")
                 : sampler.get();
         if (cg == null || !cg.hasFiniteLimit()) {
+            // v7.3.3 M1-P1-08：cgroup 限额消失或变为无界时立即解除外部写背压并重置压力状态与缓存上限，避免永久卡死 CRITICAL
+            releaseBackpressureIfNeeded();
+            if (blockCache != null && baseBlockCacheMaxBytes > 0L
+                    && currentBlockCacheTargetBytes < baseBlockCacheMaxBytes) {
+                currentBlockCacheTargetBytes = blockCache.setEffectiveMaxBytes(baseBlockCacheMaxBytes);
+            }
+            elevatedByWorkingSet = false;
+            if (currentLevel != PressureLevel.DISABLED) {
+                currentLevel = PressureLevel.NORMAL;
+            }
             latestSnapshot = buildSnapshot(cg == null ? CgroupMemorySnapshot.unavailable("null") : cg);
+            return latestSnapshot;
+        }
+        if (cg.currentBytes() < 0L || cg.workingSetBytes() < 0L) {
+            // v7.3.3 M1-P2-10：memory.current 瞬时读取失败时严禁按 0.0 fail-open 降级解背压，维持当前级别等待下次采样
+            latestSnapshot = buildSnapshot(cg);
             return latestSnapshot;
         }
 
@@ -365,7 +380,8 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
         }
         if (ws >= ELEVATED_ENTER_WS || total >= ELEVATED_ENTER_TOTAL) {
             if (cur == PressureLevel.CRITICAL) {
-                return canDowngrade(now) ? PressureLevel.HIGH : PressureLevel.CRITICAL;
+                // v7.3.3 M1-P2-13：显式检查 ws < CRITICAL_EXIT_WS(0.86)，使 86% 滞回退出门限真实生效
+                return (ws < CRITICAL_EXIT_WS && canDowngrade(now)) ? PressureLevel.HIGH : PressureLevel.CRITICAL;
             }
             if (cur == PressureLevel.HIGH) {
                 return (ws < HIGH_EXIT_WS && canDowngrade(now)) ? PressureLevel.ELEVATED : PressureLevel.HIGH;

@@ -17,6 +17,9 @@ while IFS= read -r node; do
 done < "$NODES"
 
 echo "== parity check =="
-sha256sum "$NODES" > /tmp/upgrade-drill.sha256
-sha256sum -c /tmp/upgrade-drill.sha256
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tiering-upgrade-drill.XXXXXXXX")"
+chmod 0700 "$WORK_DIR"
+trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+sha256sum "$NODES" > "$WORK_DIR/upgrade-drill.sha256"
+sha256sum -c "$WORK_DIR/upgrade-drill.sha256"
 echo "upgrade drill: OK"

@@ -637,6 +637,11 @@ public final class WALStorageEngine
     }
 
     @Override
+    public long watchTokenOf(byte[] key) {
+        return delegate.watchTokenOf(key);
+    }
+
+    @Override
     public long writeEpochOf(byte[] key) {
         return delegate.writeEpochOf(key);
     }

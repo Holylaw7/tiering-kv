@@ -32,8 +32,9 @@ public final class MultiModelCodec {
     // ---------- JSON ----------
 
     public static byte[] encodeJson(String json) {
-        JsonValidator.validate(json);
+        int elementCount = JsonValidator.validateAndCountElements(json);
         byte[] payload = json.getBytes(StandardCharsets.UTF_8);
+        CodecBounds.checkCollectionWriteLimits(elementCount, payload.length);
         return TypedValueCodec.encode(ValueType.JSON, payload);
     }
 
@@ -49,8 +50,14 @@ public final class MultiModelCodec {
         if (points == null) {
             throw new IllegalArgumentException("points required");
         }
+        long encodedBytesLong = 4L + (long) points.size() * 16L;
+        if (encodedBytesLong > Integer.MAX_VALUE) {
+            throw new CodecBounds.CollectionLimitExceededException(
+                    "timeseries encoded size exceeds integer limit: " + encodedBytesLong);
+        }
+        CodecBounds.checkCollectionWriteLimits(points.size(), (int) encodedBytesLong);
         try {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream((int) encodedBytesLong);
             DataOutputStream out = new DataOutputStream(bytes);
             out.writeInt(points.size());
             for (TimePoint point : points) {
@@ -99,8 +106,14 @@ public final class MultiModelCodec {
             throw new IllegalArgumentException(
                     "vector values required");
         }
+        long encodedBytesLong = 4L + (long) values.length * 4L;
+        if (encodedBytesLong > Integer.MAX_VALUE) {
+            throw new CodecBounds.CollectionLimitExceededException(
+                    "vector encoded size exceeds integer limit: " + encodedBytesLong);
+        }
+        CodecBounds.checkCollectionWriteLimits(values.length, (int) encodedBytesLong);
         try {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream((int) encodedBytesLong);
             DataOutputStream out = new DataOutputStream(bytes);
             out.writeInt(values.length);
             for (float value : values) {

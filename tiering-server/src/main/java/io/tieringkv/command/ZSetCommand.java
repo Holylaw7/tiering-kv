@@ -233,21 +233,23 @@ public final class ZSetCommand implements Command {
     private static boolean inLexRange(ByteArrayKey member,
                                       LexBound min,
                                       LexBound max) {
-        int cmpMin = min.infinity()
-                ? (min.negativeInfinity() ? -1 : 1)
-                : java.util.Arrays.compareUnsigned(member.data(),
-                min.value());
-        int cmpMax = max.infinity()
-                ? (max.negativeInfinity() ? -1 : 1)
-                : java.util.Arrays.compareUnsigned(member.data(),
-                max.value());
-        boolean aboveMin = min.infinity()
-                ? min.negativeInfinity() || cmpMin > 0
-                : min.inclusive() ? cmpMin >= 0 : cmpMin > 0;
-        boolean belowMax = max.infinity()
-                ? !max.negativeInfinity() || cmpMax < 0
-                : max.inclusive() ? cmpMax <= 0 : cmpMax < 0;
-        return aboveMin && belowMax;
+        boolean aboveMin;
+        if (min.infinity()) {
+            // min='-' 放行全部；min='+' 拒绝全部（v7.3.3 M2-P1-10）
+            aboveMin = min.negativeInfinity();
+        } else {
+            int cmpMin = java.util.Arrays.compareUnsigned(member.data(), min.value());
+            aboveMin = min.inclusive() ? cmpMin >= 0 : cmpMin > 0;
+        }
+        if (!aboveMin) {
+            return false;
+        }
+        if (max.infinity()) {
+            // max='+' 放行全部；max='-' 拒绝全部（v7.3.3 M2-P1-10）
+            return !max.negativeInfinity();
+        }
+        int cmpMax = java.util.Arrays.compareUnsigned(member.data(), max.value());
+        return max.inclusive() ? cmpMax <= 0 : cmpMax < 0;
     }
 
     private RespValue zadd(List<byte[]> args,

@@ -83,7 +83,7 @@ public final class ConnectionInitializer extends ChannelInitializer<SocketChanne
         }
         // 出站事件从调用点向 head 方向传播：Encoder 必须在写入方（command-handler）之前
         channel.pipeline().addLast("resp-encoder", new RespEncoder());
-        channel.pipeline().addLast("resp-decoder", new RespDecoder(fastCommandEnabled));
+        channel.pipeline().addLast("resp-decoder", RespDecoder.forServerRequests(fastCommandEnabled));
         channel.pipeline().addLast("command-handler",
                 new CommandHandler(engine, metrics, activeConnections, maxClients));
     }

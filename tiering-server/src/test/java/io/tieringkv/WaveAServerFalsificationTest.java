@@ -4,9 +4,12 @@ import io.tieringkv.command.CommandEngine;
 import io.tieringkv.command.CommandRegistry;
 import io.tieringkv.command.RespCommand;
 import io.tieringkv.execution.KeyShardExecutor;
+import io.tieringkv.protocol.RespArray;
+import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
 import io.tieringkv.protocol.RespValue;
 import io.tieringkv.security.AclPolicy;
+import io.tieringkv.session.ConnectionContext;
 import io.tieringkv.storage.memory.MemTable;
 import io.tieringkv.vector.Embedding;
 import io.tieringkv.vector.collection.VectorCollectionRegistry;
@@ -91,9 +94,9 @@ class WaveAServerFalsificationTest {
         }
     }
 
-    /** P1-14: AclPolicy 必须将 ts.reduce 归为只读命令、将 ts.mrange 归为无键命令。 */
+    /** P1-14 + v7.3.3 M2-P1-03 (D4=A): ts.reduce 归只读，ts.mrange 执行期按 ACL 逐键过滤绝不泄漏未授权序列。 */
     @Test
-    void p1_14_aclPolicyAllowsReadOnlyTsReduceAndKeylessTsMrange() {
+    void p1_14_aclPolicyAllowsReadOnlyTsReduceAndFiltersTsMrangeByUserKeys() {
         AclPolicy acl = new AclPolicy();
         acl.setUser("reader", List.of("on", ">secret", "-@all", "+@read", "~ts:*"));
 
@@ -104,6 +107,37 @@ class WaveAServerFalsificationTest {
         assertThat(acl.authorize("reader", "ts.mrange",
                 List.of("-inf".getBytes(StandardCharsets.UTF_8), "+inf".getBytes(StandardCharsets.UTF_8))))
                 .isNull();
+
+        VectorCollectionRegistry vecReg = new VectorCollectionRegistry(4);
+        CommandRegistry registry = CommandRegistry.createDefaultWithRuntime(
+                () -> "# Server\r\n", java.util.Map.of(), vecReg, null, null, acl, null);
+        try (MemTable mem = MemTable.create()) {
+            CommandEngine engine = new CommandEngine(registry, mem, acl);
+            ConnectionContext adminCtx = ConnectionContext.enter();
+            try {
+                engine.execute(cmd("ts.add", "ts:cpu", "100", "42.0"));
+                engine.execute(cmd("ts.add", "secret:billing", "100", "999.0"));
+            } finally {
+                adminCtx.cleanup();
+                ConnectionContext.exit();
+            }
+
+            ConnectionContext readerCtx = ConnectionContext.enter();
+            try {
+                readerCtx.setAuthenticatedUser("reader");
+                RespValue res = engine.execute(cmd("ts.mrange", "-inf", "+inf"));
+                assertThat(res).isInstanceOf(RespArray.class);
+                List<RespValue> series = ((RespArray) res).values();
+                assertThat(series).hasSize(1);
+                RespArray firstSeries = (RespArray) series.get(0);
+                String returnedKey = new String(((RespBulkString) firstSeries.values().get(0)).bytes(),
+                        StandardCharsets.UTF_8);
+                assertThat(returnedKey).isEqualTo("ts:cpu");
+            } finally {
+                readerCtx.cleanup();
+                ConnectionContext.exit();
+            }
+        }
     }
 
     /** P0-18: scripts/pitr-restore.sh 显式筛选 tiering-server-*-shaded.jar，严禁误选薄包或测试包。 */

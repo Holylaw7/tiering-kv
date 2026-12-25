@@ -25,12 +25,15 @@ public final class ConnectionSubscriber implements Subscriber {
     private final int capacity;
     private final long maxQueuedBytes;
     private final ReentrantLock lock = new ReentrantLock();
-    private final Queue<Message> queue;
+    private final Queue<QueuedEntry> queue;
     private long queuedBytes;
     private final AtomicLong dropped = new AtomicLong();
     private final AtomicBoolean pushScheduled = new AtomicBoolean(false);
     private volatile Runnable pushListener;
     private volatile LongConsumer dropListener;
+
+    private record QueuedEntry(String channel, byte[] payload, long bytes) {
+    }
 
     public record Message(String channel, byte[] payload) {
         public Message {
@@ -104,8 +107,49 @@ public final class ConnectionSubscriber implements Subscriber {
 
     @Override
     public void onMessage(String channel, byte[] message) {
-        Message msg = new Message(channel, message);
-        long msgBytes = msg.estimatedBytes();
+        if (channel == null || message == null) {
+            return;
+        }
+        // v7.3.3 M2-P1-13：先在分配/克隆前做消息大小预算校验，超预算消息零拷贝直接丢弃
+        long msgBytes = (long) channel.length() + message.length;
+        if (msgBytes > maxQueuedBytes) {
+            dropped.incrementAndGet();
+            LongConsumer dl = dropListener;
+            if (dl != null) {
+                dl.accept(1L);
+            }
+            return;
+        }
+        enqueueMessage(new Message(channel, message));
+    }
+
+    /**
+     * 供 {@link PubSubBroker} 扇出投递使用：由 broker 仅克隆一次不可变共享载荷，
+     * 订阅者先检查预算再决定是否入队，彻底消除 N 订阅者 × 完整载荷的瞬时克隆放大（v7.3.3 M2-P1-13）。
+     */
+    boolean canAcceptBytes(long msgBytes) {
+        return msgBytes <= maxQueuedBytes;
+    }
+
+    void onTrustedSharedMessage(String channel, byte[] sharedPayload) {
+        long msgBytes = (long) channel.length() + sharedPayload.length;
+        if (msgBytes > maxQueuedBytes) {
+            dropped.incrementAndGet();
+            LongConsumer dl = dropListener;
+            if (dl != null) {
+                dl.accept(1L);
+            }
+            return;
+        }
+        enqueueRaw(new QueuedEntry(channel, sharedPayload, msgBytes));
+    }
+
+    private void enqueueMessage(Message msg) {
+        enqueueRaw(new QueuedEntry(msg.channel(), msg.payload(), msg.estimatedBytes()));
+    }
+
+    private void enqueueRaw(QueuedEntry entry) {
+        long msgBytes = entry.bytes;
         long droppedNow = 0L;
         boolean enqueued = false;
         lock.lock();
@@ -116,14 +160,14 @@ public final class ConnectionSubscriber implements Subscriber {
             } else {
                 while (!queue.isEmpty()
                         && (queue.size() >= capacity || queuedBytes + msgBytes > maxQueuedBytes)) {
-                    Message evicted = queue.poll();
+                    QueuedEntry evicted = queue.poll();
                     if (evicted != null) {
-                        queuedBytes = Math.max(0L, queuedBytes - evicted.estimatedBytes());
+                        queuedBytes = Math.max(0L, queuedBytes - evicted.bytes);
                         dropped.incrementAndGet();
                         droppedNow++;
                     }
                 }
-                queue.offer(msg);
+                queue.offer(entry);
                 queuedBytes += msgBytes;
                 enqueued = true;
             }
@@ -142,16 +186,17 @@ public final class ConnectionSubscriber implements Subscriber {
     }
 
     public Message poll() {
+        QueuedEntry entry;
         lock.lock();
         try {
-            Message msg = queue.poll();
-            if (msg != null) {
-                queuedBytes = Math.max(0L, queuedBytes - msg.estimatedBytes());
+            entry = queue.poll();
+            if (entry != null) {
+                queuedBytes = Math.max(0L, queuedBytes - entry.bytes);
             }
-            return msg;
         } finally {
             lock.unlock();
         }
+        return entry == null ? null : new Message(entry.channel, entry.payload);
     }
 
     public boolean isEmpty() {

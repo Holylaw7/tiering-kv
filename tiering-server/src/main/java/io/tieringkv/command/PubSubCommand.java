@@ -91,18 +91,49 @@ public final class PubSubCommand implements Command {
             }
             return first;
         }
+        if (!unsubscribe) {
+            if (context != null && context.isClosed()) {
+                return new RespError("ERR connection closed");
+            }
+            int currentCount = context != null ? context.subscriptionCount() : 0;
+            int maxPerConn = PubSubBroker.maxSubscriptionsPerConnection();
+            int distinctIncoming = countNewSubscriptions(args,
+                    context != null ? context.snapshotSubscribedChannels() : List.of());
+            if (currentCount + distinctIncoming > maxPerConn) {
+                return new RespError("ERR max pubsub subscriptions per connection exceeded");
+            }
+            if (broker.totalChannelSubscriptions() + distinctIncoming > PubSubBroker.maxGlobalSubscriptions()) {
+                return new RespError("ERR max global pubsub subscriptions exceeded");
+            }
+        }
         RespValue first = null;
         for (byte[] channelBytes : args) {
             String channel = CommandUtil.text(channelBytes);
             int total;
             if (unsubscribe) {
-                broker.unsubscribe(channel, target);
-                total = context != null ? context.removeSubscribedChannel(channel) : 0;
+                if (context != null) {
+                    total = context.unsubscribeChannel(broker, channel);
+                } else {
+                    broker.unsubscribe(channel, target);
+                    total = 0;
+                }
             } else {
-                broker.subscribe(channel, target);
-                total = context != null
-                        ? context.addSubscribedChannel(channel)
-                        : broker.subscriberCount(channel);
+                if (context != null) {
+                    try {
+                        total = context.subscribeChannel(broker, channel);
+                    } catch (IllegalStateException capEx) {
+                        return new RespError(capEx.getMessage());
+                    }
+                    if (total < 0) {
+                        return new RespError("ERR connection closed");
+                    }
+                } else {
+                    try {
+                        total = broker.subscribe(channel, target);
+                    } catch (IllegalStateException capEx) {
+                        return new RespError(capEx.getMessage());
+                    }
+                }
             }
             RespValue frame = confirmation(context, kind, channel, total);
             if (first == null) {
@@ -143,18 +174,50 @@ public final class PubSubCommand implements Command {
             }
             return first;
         }
+        if (!unsubscribe) {
+            if (context != null && context.isClosed()) {
+                return new RespError("ERR connection closed");
+            }
+            int currentPatterns = context != null ? context.patternSubscriptionCount() : 0;
+            int currentTotal = context != null ? context.subscriptionCount() : 0;
+            int distinctIncoming = countNewSubscriptions(args,
+                    context != null ? context.snapshotSubscribedPatterns() : List.of());
+            if (currentPatterns + distinctIncoming > PubSubBroker.maxPatternsPerConnection()
+                    || currentTotal + distinctIncoming > PubSubBroker.maxSubscriptionsPerConnection()) {
+                return new RespError("ERR max pubsub patterns per connection exceeded");
+            }
+            if (broker.totalPatternSubscriptions() + distinctIncoming > PubSubBroker.maxGlobalPatterns()) {
+                return new RespError("ERR max global pubsub patterns exceeded");
+            }
+        }
         RespValue first = null;
         for (byte[] patternBytes : args) {
             String pat = CommandUtil.text(patternBytes);
             int total;
             if (unsubscribe) {
-                broker.punsubscribe(pat, target);
-                total = context != null ? context.removeSubscribedPattern(pat) : 0;
+                if (context != null) {
+                    total = context.unsubscribePattern(broker, pat);
+                } else {
+                    broker.punsubscribe(pat, target);
+                    total = 0;
+                }
             } else {
-                broker.psubscribe(pat, target);
-                total = context != null
-                        ? context.addSubscribedPattern(pat)
-                        : broker.patternCount(pat);
+                if (context != null) {
+                    try {
+                        total = context.subscribePattern(broker, pat);
+                    } catch (IllegalStateException capEx) {
+                        return new RespError(capEx.getMessage());
+                    }
+                    if (total < 0) {
+                        return new RespError("ERR connection closed");
+                    }
+                } else {
+                    try {
+                        total = broker.psubscribe(pat, target);
+                    } catch (IllegalStateException capEx) {
+                        return new RespError(capEx.getMessage());
+                    }
+                }
             }
             RespValue frame = confirmation(context, kind, pat, total);
             if (first == null) {
@@ -164,6 +227,17 @@ public final class PubSubCommand implements Command {
             }
         }
         return first;
+    }
+
+    private static int countNewSubscriptions(List<byte[]> incoming, List<String> existing) {
+        java.util.HashSet<String> seen = new java.util.HashSet<>(existing);
+        int added = 0;
+        for (byte[] item : incoming) {
+            if (seen.add(CommandUtil.text(item))) {
+                added++;
+            }
+        }
+        return added;
     }
 
     private static RespValue confirmation(ConnectionContext context,

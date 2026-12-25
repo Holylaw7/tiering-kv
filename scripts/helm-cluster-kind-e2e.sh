@@ -86,7 +86,7 @@ EOF
 smoke_cluster() {
   local mode="$1"
   cleanup_pf
-  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-gateway" 16389:6379 >/tmp/pf-helm-cluster-gw.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-gateway" 16389:6379 >"${TLS_DIR}/pf-helm-cluster-gw.log" 2>&1 &
   PF_PIDS+=("$!")
   sleep 3
 

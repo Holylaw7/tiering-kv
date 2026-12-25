@@ -309,7 +309,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         if (activeConnections != null) {
             activeConnections.decrementAndGet();
         }
-        deferred.clear();
+        clearDeferred();
         sequencer.releaseAll();
         if (startTimesOverflow != null) {
             startTimesOverflow.clear();
@@ -384,7 +384,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 }
                 boolean barrier = needsSerialBarrier(fast);
                 if (writePaused || !deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
-                    deferred.addLast(new PendingCommand(sequence, fast));
+                    enqueueDeferred(new PendingCommand(sequence, fast));
                     maybePauseAutoRead(ctx);
                     checkDeferredOverflow(ctx);
                     return;
@@ -439,7 +439,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                 }
                 boolean barrier = needsSerialBarrier(command);
                 if (writePaused || !deferred.isEmpty() || barrierRunning || (barrier && inflight > 0)) {
-                    deferred.addLast(new PendingCommand(sequence, command));
+                    enqueueDeferred(new PendingCommand(sequence, command));
                     maybePauseAutoRead(ctx);
                     checkDeferredOverflow(ctx);
                     return;
@@ -595,16 +595,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         if (context != null && context.inMulti()) {
             return true;
         }
-        return switch (command.name()) {
-            case "auth", "acl", "config",
-                 "multi", "exec", "discard", "watch", "unwatch",
-                 "hello", "flushdb", "flushall", "dbsize", "scan",
-                 "mget", "mset", "msetnx", "blpop", "brpop", "keys", "client",
-                 "rename",
-                 "subscribe", "unsubscribe", "psubscribe", "punsubscribe" -> true;
-            case "del", "unlink", "exists" -> command.args().size() > 1;
-            default -> false;
-        };
+        return io.tieringkv.command.CommandMetadataRegistry.requiresBarrier(command.name(), command.args());
     }
 
     private void dispatchFastCommand(ChannelHandlerContext ctx,
@@ -648,7 +639,37 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         }
     }
 
+    private void enqueueDeferred(PendingCommand pending) {
+        deferred.addLast(pending);
+        metrics.deferredAdded();
+    }
+
+    private PendingCommand pollDeferred() {
+        PendingCommand next = deferred.pollFirst();
+        if (next != null) {
+            metrics.deferredRemoved(1);
+        }
+        return next;
+    }
+
+    private void clearDeferred() {
+        int removed = deferred.size();
+        if (removed > 0) {
+            deferred.clear();
+            metrics.deferredRemoved(removed);
+        }
+    }
+
     private void drainDeferred(ChannelHandlerContext ctx) {
+        if (!metrics.accepting()) {
+            while (!deferred.isEmpty() && !slowDisconnectTriggered) {
+                PendingCommand next = pollDeferred();
+                if (next != null) {
+                    rejectShuttingDown(next.sequence());
+                }
+            }
+            return;
+        }
         while (!deferred.isEmpty() && !barrierRunning && !writePaused
                 && !sequencerBytesPaused && !slowDisconnectTriggered && ctx.channel().isWritable()
                 && (inflight + sequencer.pendingCount()) < maxInflightPerConnection) {
@@ -660,7 +681,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
             if (barrier && inflight > 0) {
                 return;
             }
-            deferred.pollFirst();
+            pollDeferred();
             if (cmd instanceof FastRespCommand fast) {
                 dispatchFastCommand(ctx, next.sequence(), fast, barrier);
             } else {
@@ -973,7 +994,7 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
                         reason, ctx.channel().remoteAddress(),
                         context == null ? 0L : context.id(),
                         pendingBytes, limitBytes, inflight, deferred.size(), suppressed));
-        deferred.clear();
+        clearDeferred();
         sequencer.releaseAll();
         if (batcher != null) {
             batcher.close();

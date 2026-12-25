@@ -140,6 +140,15 @@ public interface StorageEngine {
     }
 
     /**
+     * WATCH 专用防 ABA 版本令牌（v7.3.3 M2-P1-05）：
+     * 区分从未存在（0）、存活（+version）、已删/过期墓碑（-version）与 clear 纪元，
+     * 避免缺失键经 SET+DEL 或 FLUSHDB 后回落 0 导致 EXEC 误提交。
+     */
+    default long watchTokenOf(byte[] key) {
+        return versionOf(key);
+    }
+
+    /**
      * 无锁分段写 Epoch（ADR-0396 Wave 10C）：供 {@code HotKeyReadCache} 无锁校验新鲜度；
      * 返回非 0 表示底层保证该键所在分段任意写/删/过期/清空均严格递增此值；返回 0 表示不支持并回落 {@link #versionOf}。
      */

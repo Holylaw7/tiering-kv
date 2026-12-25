@@ -242,11 +242,11 @@ public final class ListCommand implements Command {
         byte[] value = ((RespBulkString) popped).bytes();
         try {
             pushSingle(storage, dstKey, value, toLeft);
-        } catch (TypeSupport.WrongTypeException e) {
+        } catch (RuntimeException e) {
             try {
                 pushSingle(storage, srcKey, value, fromLeft);
             } catch (RuntimeException ignored) {
-                // 尽力回补源列表
+                // 尽力回补源列表（覆盖 WrongType / CollectionLimitExceeded / 存储写失败等全部路径）
             }
             throw e;
         }

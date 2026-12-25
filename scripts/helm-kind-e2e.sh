@@ -96,11 +96,11 @@ smoke_stack() {
   local expected_val="$1"
   local expected_hb="$2"
   cleanup_pf
-  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-core" 16379:6379 >/tmp/pf-helm-core.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-core" 16379:6379 >"${TLS_DIR}/pf-helm-core.log" 2>&1 &
   PF_PIDS+=("$!")
-  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-server" 18080:8080 >/tmp/pf-helm-api.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-server" 18080:8080 >"${TLS_DIR}/pf-helm-api.log" 2>&1 &
   PF_PIDS+=("$!")
-  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-web" 18081:80 >/tmp/pf-helm-web.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-console-web" 18081:80 >"${TLS_DIR}/pf-helm-web.log" 2>&1 &
   PF_PIDS+=("$!")
   sleep 3
 

@@ -62,6 +62,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     private final Version version = new Version();
     private final TimeSource timeSource;
     private final AtomicLong liveSize = new AtomicLong();
+    private final AtomicLong clearEpoch = new AtomicLong();
     private final TTLManager ttlManager;
     private final ScheduledExecutorService scheduler;
     private final AtomicReference<SnapshotSession> activeSnapshot = new AtomicReference<>();
@@ -510,6 +511,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                 memoryManager.remove(reclaimedBytes);
             }
             liveSize.set(0L);
+            clearEpoch.incrementAndGet();
         } finally {
             for (int i = locked - 1; i >= 0; i--) {
                 unlockSegmentWrite(segments[i]);
@@ -956,6 +958,24 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             KeyValueEntry entry = segment.list.get(key);
             return entry != null && entry.isLive(now)
                     ? entry.version() : 0;
+        } finally {
+            segment.lock.readLock().unlock();
+        }
+    }
+
+    /** v7.3.3 M2-P1-05：防 ABA WATCH 令牌，区分存活（+ver）、墓碑/过期（-ver）与 clear 纪元。 */
+    @Override
+    public long watchTokenOf(byte[] key) {
+        long now = timeSource.nowMillis();
+        Segment segment = segments[segmentIndex(key)];
+        segment.lock.readLock().lock();
+        try {
+            KeyValueEntry entry = segment.list.get(key);
+            if (entry == null) {
+                long epoch = clearEpoch.get();
+                return epoch == 0L ? 0L : (Long.MIN_VALUE + epoch);
+            }
+            return entry.isLive(now) ? entry.version() : -entry.version();
         } finally {
             segment.lock.readLock().unlock();
         }

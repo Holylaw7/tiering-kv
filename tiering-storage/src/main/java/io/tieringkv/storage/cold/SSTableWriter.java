@@ -90,6 +90,10 @@ public final class SSTableWriter implements AutoCloseable {
             SstableFormatOptions formatOptions,
             CompactionRateLimiter rateLimiter,
             ColdIoOptions.ColdFadviseMode fadviseMode) throws IOException {
+        if (blockTargetBytes <= 0 || blockTargetBytes > Block.MAX_UNCOMPRESSED_BLOCK_BYTES) {
+            throw new IllegalArgumentException("blockTargetBytes must be in [1, "
+                    + Block.MAX_UNCOMPRESSED_BLOCK_BYTES + "], got: " + blockTargetBytes);
+        }
         this.id = id;
         this.path = directory.resolve(String.format("%08d.sst", id));
         this.rawOut = new FileOutputStream(path.toFile());
@@ -137,10 +141,15 @@ public final class SSTableWriter implements AutoCloseable {
 
     private void writeEntryV1(KeyValueEntry entry) throws IOException {
         int entrySize = estimateSize(entry);
+        if (entrySize > Block.MAX_UNCOMPRESSED_BLOCK_BYTES) {
+            throw new IllegalArgumentException("SSTable v1 entry exceeds max uncompressed block size: "
+                    + entrySize + " > " + Block.MAX_UNCOMPRESSED_BLOCK_BYTES);
+        }
         // ADR-0396 Wave 10C：计入 17B Block 头并在即将超过 blockTargetBytes 前先刷块，
         // 使 4 KiB 目标块 100% 落在 <= 4,096 B 以命中 DirectBufferPool 4K 桶（省 75% 堆外内存）
         if (!blockBuffer.isEmpty()
-                && Block.HEADER_SIZE + blockBytes + entrySize > blockTargetBytes) {
+                && (Block.HEADER_SIZE + (long) blockBytes + entrySize > blockTargetBytes
+                        || (long) blockBytes + entrySize > Block.MAX_UNCOMPRESSED_BLOCK_BYTES)) {
             flushBlock();
         }
         blockBuffer.add(entry);
@@ -152,20 +161,28 @@ public final class SSTableWriter implements AutoCloseable {
 
     private void writeEntryV2(KeyValueEntry entry) throws IOException {
         int restartInterval = formatOptions.restartInterval();
+        // v7.3.3 M1-P1-06：写侧与读侧 Block.MAX_UNCOMPRESSED_BLOCK_BYTES (64 MiB) 严格对称，
+        // 在进入 Block.encodeV2 分配编码数组之前即拒绝单条超限记录，防止写出不可读 SSTable
+        long singleEntryBodyBytes = (long) Block.exactV2EntryBytes(entry, 0) + Integer.BYTES + Integer.BYTES;
+        if (singleEntryBodyBytes > Block.MAX_UNCOMPRESSED_BLOCK_BYTES) {
+            throw new IllegalArgumentException("SSTable v2 entry exceeds max uncompressed block size: "
+                    + singleEntryBodyBytes + " > " + Block.MAX_UNCOMPRESSED_BLOCK_BYTES);
+        }
         int curCount = blockBuffer.size();
         int sharedLen = (curCount % restartInterval == 0)
                 ? 0 : Block.commonPrefixLength(lastBlockKey, entry.key());
         int entrySize = Block.exactV2EntryBytes(entry, sharedLen);
         int nextRestarts = (curCount + 1 + restartInterval - 1) / restartInterval;
-        int nextTotal = Block.HEADER_SIZE_V2 + blockBytes + entrySize
-                + nextRestarts * Integer.BYTES + Integer.BYTES;
+        long nextBodyBytes = (long) blockBytes + entrySize + (long) nextRestarts * Integer.BYTES + Integer.BYTES;
+        long nextTotal = Block.HEADER_SIZE_V2 + nextBodyBytes;
         // ADR-0407：当默认 4 KiB 目标块仅含 1 条 ~2 KiB 级大条目且第 2 条合装后 <= 4,608 B 时，
         // 允许双条合装命中 DirectBufferPool 4,608 B 余量档（净装率 50% -> ~89%、冷索引减半），
         // 同时保持小 KV（curCount > 1）100% 紧装 <= 4,096 B 命中 4K 桶契约不变。
         int effectiveTarget = (blockTargetBytes == 4096 && curCount == 1 && nextTotal <= 4608)
                 ? 4608
                 : blockTargetBytes;
-        if (!blockBuffer.isEmpty() && nextTotal > effectiveTarget) {
+        if (!blockBuffer.isEmpty()
+                && (nextTotal > effectiveTarget || nextBodyBytes > Block.MAX_UNCOMPRESSED_BLOCK_BYTES)) {
             flushBlock();
             // 刷块后新块从重启点 0 开始，sharedLen=0
             entrySize = Block.exactV2EntryBytes(entry, 0);
@@ -174,8 +191,8 @@ public final class SSTableWriter implements AutoCloseable {
         blockBytes += entrySize;
         lastBlockKey = entry.key();
         int totalRestarts = (blockBuffer.size() + restartInterval - 1) / restartInterval;
-        int curTotal = Block.HEADER_SIZE_V2 + blockBytes
-                + totalRestarts * Integer.BYTES + Integer.BYTES;
+        long curTotal = Block.HEADER_SIZE_V2 + (long) blockBytes
+                + (long) totalRestarts * Integer.BYTES + Integer.BYTES;
         if (curTotal >= blockTargetBytes) {
             flushBlock();
         }

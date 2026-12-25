@@ -140,19 +140,22 @@ public final class HashCommand implements Command {
         }
         try {
             byte[] key = args.get(0);
-            Map<ByteArrayKey, byte[]> fields =
-                    loadHash(storage, key);
-            int added = 0;
-            for (int i = 1; i < args.size(); i += 2) {
-                ByteArrayKey field = new ByteArrayKey(args.get(i));
-                if (!fields.containsKey(field)) {
-                    added++;
+            int[] addedHolder = {0};
+            TypeSupport.update(storage, key, current -> {
+                Map<ByteArrayKey, byte[]> fields = decodeHash(current);
+                int added = 0;
+                for (int i = 1; i < args.size(); i += 2) {
+                    ByteArrayKey field = new ByteArrayKey(args.get(i));
+                    if (!fields.containsKey(field)) {
+                        added++;
+                    }
+                    fields.put(field, args.get(i + 1));
                 }
-                fields.put(field, args.get(i + 1));
-            }
-            saveHash(storage, key, fields);
+                addedHolder[0] = added;
+                return TypedValueCodec.encode(ValueType.HASH, HashCodec.encode(fields));
+            });
             return hmset ? new RespSimpleString("OK")
-                    : new RespInteger(added);
+                    : new RespInteger(addedHolder[0]);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
@@ -181,23 +184,29 @@ public final class HashCommand implements Command {
         }
         try {
             byte[] key = args.get(0);
-            Map<ByteArrayKey, byte[]> fields =
-                    loadHash(storage, key);
-            int removed = 0;
-            for (int i = 1; i < args.size(); i++) {
-                if (fields.remove(new ByteArrayKey(args.get(i)))
-                        != null) {
-                    removed++;
+            int[] removedHolder = {0};
+            TypeSupport.update(storage, key, current -> {
+                if (current == null) {
+                    throw NoOpUpdateException.INSTANCE;
                 }
-            }
-            if (removed > 0) {
-                if (fields.isEmpty()) {
-                    storage.delete(key);
-                } else {
-                    saveHash(storage, key, fields);
+                Map<ByteArrayKey, byte[]> fields = decodeHash(current);
+                int removed = 0;
+                for (int i = 1; i < args.size(); i++) {
+                    if (fields.remove(new ByteArrayKey(args.get(i))) != null) {
+                        removed++;
+                    }
                 }
-            }
-            return new RespInteger(removed);
+                if (removed == 0) {
+                    throw NoOpUpdateException.INSTANCE;
+                }
+                removedHolder[0] = removed;
+                return fields.isEmpty()
+                        ? null
+                        : TypedValueCodec.encode(ValueType.HASH, HashCodec.encode(fields));
+            });
+            return new RespInteger(removedHolder[0]);
+        } catch (NoOpUpdateException e) {
+            return new RespInteger(0);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
@@ -372,23 +381,25 @@ public final class HashCommand implements Command {
         }
         try {
             byte[] key = args.get(0);
-            Map<ByteArrayKey, byte[]> fields =
-                    loadHash(storage, key);
             ByteArrayKey field = new ByteArrayKey(args.get(1));
-            if (fields.containsKey(field)) {
-                return new RespInteger(0);
-            }
-            fields.put(field, args.get(2));
-            saveHash(storage, key, fields);
+            byte[] val = args.get(2);
+            TypeSupport.update(storage, key, current -> {
+                Map<ByteArrayKey, byte[]> fields = decodeHash(current);
+                if (fields.containsKey(field)) {
+                    throw NoOpUpdateException.INSTANCE;
+                }
+                fields.put(field, val);
+                return TypedValueCodec.encode(ValueType.HASH, HashCodec.encode(fields));
+            });
             return new RespInteger(1);
+        } catch (NoOpUpdateException e) {
+            return new RespInteger(0);
         } catch (TypeSupport.WrongTypeException e) {
             return TypeSupport.wrongType();
         }
     }
 
-    private static Map<ByteArrayKey, byte[]> loadHash(
-            StorageEngine storage, byte[] key) {
-        byte[] value = storage.get(key);
+    private static Map<ByteArrayKey, byte[]> decodeHash(byte[] value) {
         if (value == null) {
             return new LinkedHashMap<>();
         }
@@ -398,17 +409,16 @@ public final class HashCommand implements Command {
         return HashCodec.decode(TypedValueCodec.payload(value));
     }
 
-    private static void saveHash(StorageEngine storage,
-                                 byte[] key,
-                                 Map<ByteArrayKey, byte[]> fields) {
-        TypeSupport.update(storage, key, current -> {
-            if (current != null
-                    && TypedValueCodec.typeOf(current)
-                    != ValueType.HASH) {
-                throw TypeSupport.wrongTypeException();
-            }
-            return TypedValueCodec.encode(ValueType.HASH,
-                    HashCodec.encode(fields));
-        });
+    private static Map<ByteArrayKey, byte[]> loadHash(
+            StorageEngine storage, byte[] key) {
+        return decodeHash(storage.get(key));
+    }
+
+    private static final class NoOpUpdateException extends RuntimeException {
+        static final NoOpUpdateException INSTANCE = new NoOpUpdateException();
+
+        private NoOpUpdateException() {
+            super(null, null, false, false);
+        }
     }
 }

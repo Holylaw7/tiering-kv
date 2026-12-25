@@ -173,6 +173,7 @@ public final class CommandEngine {
     private final boolean standardDel;
     private final boolean standardMset;
     private final boolean coldZeroCopyEnabled;
+    private final TxnBarrier txnBarrier;
 
     public CommandEngine(CommandRegistry registry, StorageEngine storage) {
         this(registry, storage, null, null, null, null);
@@ -225,6 +226,17 @@ public final class CommandEngine {
                          AclPolicy aclPolicy,
                          SlowLog slowLog,
                          boolean coldZeroCopyEnabled) {
+        this(registry, storage, executor, memoryPressure, aclPolicy, slowLog,
+                coldZeroCopyEnabled, new TxnBarrier());
+    }
+
+    CommandEngine(CommandRegistry registry, StorageEngine storage,
+                  CommandExecutor executor,
+                  java.util.function.BooleanSupplier memoryPressure,
+                  AclPolicy aclPolicy,
+                  SlowLog slowLog,
+                  boolean coldZeroCopyEnabled,
+                  TxnBarrier txnBarrier) {
         this.registry = registry;
         this.storage = storage;
         this.directReadStorage = unwrapPassThroughReadDecorators(storage);
@@ -237,6 +249,7 @@ public final class CommandEngine {
         this.standardDel = registry.find("del") instanceof DelCommand;
         this.standardMset = registry.find("mset") instanceof MsetCommand;
         this.coldZeroCopyEnabled = coldZeroCopyEnabled;
+        this.txnBarrier = txnBarrier;
     }
 
     public boolean isColdZeroCopyEnabled() {
@@ -248,31 +261,84 @@ public final class CommandEngine {
         if (accessError != null) {
             return accessError;
         }
-        ConnectionContext context = ConnectionContext.current();
-        if (context != null && context.inMulti()
-                && !isTxnControl(command.name())) {
-            context.enqueue(command);
-            return QUEUED;
-        }
         // Redis 语义：命令名大小写不敏感；RespRequestParser 已归一化，此处快路径免分配
         String rawName = command.name();
         String name = isLowerAscii(rawName) ? rawName : rawName.toLowerCase(Locale.ROOT);
+        ConnectionContext context = ConnectionContext.current();
+        if (context != null && context.inMulti() && !isTxnControl(name)) {
+            Command handler = registry.find(name);
+            if (handler == null) {
+                context.markTxnDirty();
+                return RespError.unknownCommand(name);
+            }
+            CommandMetadata meta = CommandMetadataRegistry.find(name);
+            if (meta != null && !meta.isAllowedInMulti()) {
+                context.markTxnDirty();
+                return new RespError("ERR command '" + name + "' not allowed inside MULTI");
+            }
+            if (meta != null && !meta.validArity(command.args().size())) {
+                context.markTxnDirty();
+                return RespError.wrongArity(name);
+            }
+            if (memoryPressure != null && WriteCommands.isRejectedUnderPressure(name)
+                    && memoryPressure.getAsBoolean()) {
+                context.markTxnDirty();
+                return OOM_RESP;
+            }
+            if (!context.tryEnqueue(command)) {
+                return new RespError("ERR MULTI queue limit exceeded");
+            }
+            return QUEUED;
+        }
         Command handler = registry.find(name);
         if (handler == null) {
             return RespError.unknownCommand(name);
         }
         if (memoryPressure != null && WriteCommands.isRejectedUnderPressure(name)
                 && memoryPressure.getAsBoolean()) {
-            return new RespError(OOM_ERROR);
+            return OOM_RESP;
+        }
+        if (handler instanceof ExecCommand execCommand) {
+            return executeExecCommand(execCommand, command.args(), name);
         }
         if (slowLog == null) {
-            return executeSafe(handler, command.args());
+            return executeWithBarrier(handler, command.args());
         }
         long startNanos = System.nanoTime();
         try {
-            return executeSafe(handler, command.args());
+            return executeWithBarrier(handler, command.args());
         } finally {
             slowLog.record(name, command.args(), System.nanoTime() - startNanos);
+        }
+    }
+
+    private RespValue executeExecCommand(ExecCommand execCommand, List<byte[]> args, String name) {
+        long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        try {
+            if (txnBarrier != null) {
+                return txnBarrier.runExclusive(() ->
+                        execCommand.executeInEngine(args, storage, memoryPressure, slowLog));
+            }
+            return execCommand.executeInEngine(args, storage, memoryPressure, slowLog);
+        } finally {
+            if (slowLog != null) {
+                slowLog.record(name, args, System.nanoTime() - startNanos);
+            }
+        }
+    }
+
+    private RespValue executeWithBarrier(Command handler, List<byte[]> args) {
+        if (txnBarrier == null
+                || handler instanceof PubSubCommand
+                || handler instanceof PingCommand
+                || handler instanceof EchoCommand) {
+            return executeSafe(handler, args);
+        }
+        TxnBarrier.SharedLease lease = txnBarrier.acquireSharedReentrant();
+        try {
+            return executeSafe(handler, args);
+        } finally {
+            txnBarrier.releaseSharedReentrant(lease);
         }
     }
 
@@ -308,10 +374,8 @@ public final class CommandEngine {
     }
 
     private static boolean isTxnControl(String name) {
-        return switch (name) {
-            case "multi", "exec", "discard", "watch" -> true;
-            default -> false;
-        };
+        CommandMetadata meta = CommandMetadataRegistry.find(name);
+        return meta != null && meta.isTxnControl();
     }
 
     /**
@@ -323,11 +387,7 @@ public final class CommandEngine {
             return CompletableFuture.completedFuture(execute(command));
         }
         ConnectionContext captured = ConnectionContext.current();
-        byte[] key = command.args().isEmpty()
-                ? COMMAND_KEYS.computeIfAbsent(
-                        command.name(),
-                        name -> name.getBytes(StandardCharsets.UTF_8))
-                : command.args().get(0);
+        byte[] key = CommandMetadataRegistry.routingKey(command.name(), command.args());
         CompletableFuture<RespValue> future = new CompletableFuture<>();
         executor.submit(key, () -> {
             try {
@@ -375,11 +435,7 @@ public final class CommandEngine {
                 && tryExecuteAsyncGet(command, captured, callback)) {
             return;
         }
-        byte[] key = command.args().isEmpty()
-                ? COMMAND_KEYS.computeIfAbsent(
-                        command.name(),
-                        name -> name.getBytes(StandardCharsets.UTF_8))
-                : command.args().get(0);
+        byte[] key = CommandMetadataRegistry.routingKey(command.name(), command.args());
         WriteOp batchOp = (executor.supportsWriteBatching()
                 && (captured == null || !captured.inMulti()))
                 ? tryParseBatchableWrite(command)
@@ -426,6 +482,9 @@ public final class CommandEngine {
         if (!standardGet || storage.supportsAsyncGet()) {
             return false;
         }
+        if (txnBarrier != null && txnBarrier.isExclusiveActive()) {
+            return false;
+        }
         if (executor != null && !executor.supportsInlineRead(key)) {
             return false;
         }
@@ -460,6 +519,9 @@ public final class CommandEngine {
                                                   ConnectionContext context,
                                                   boolean allowDirectResponseBuf) {
         if (!standardGet || storage.supportsAsyncGet()) {
+            return null;
+        }
+        if (txnBarrier != null && txnBarrier.isExclusiveActive()) {
             return null;
         }
         if (executor != null && !executor.supportsInlineRead(key)) {
@@ -642,6 +704,18 @@ public final class CommandEngine {
     }
 
     private RespValue executeFastGetValue(byte[] key, boolean allowDirectResponseBuf) {
+        if (txnBarrier != null && txnBarrier.isExclusiveActive()) {
+            TxnBarrier.SharedLease lease = txnBarrier.acquireSharedReentrant();
+            try {
+                return executeFastGetValueUnlocked(key, allowDirectResponseBuf);
+            } finally {
+                txnBarrier.releaseSharedReentrant(lease);
+            }
+        }
+        return executeFastGetValueUnlocked(key, allowDirectResponseBuf);
+    }
+
+    private RespValue executeFastGetValueUnlocked(byte[] key, boolean allowDirectResponseBuf) {
         if (allowDirectResponseBuf && coldZeroCopyEnabled) {
             return directReadStorage.readColdDirectOrHot(
                     key,
@@ -689,6 +763,7 @@ public final class CommandEngine {
             return OOM_RESP;
         }
         long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        TxnBarrier.SharedLease lease = txnBarrier != null ? txnBarrier.acquireSharedReentrant() : null;
         try {
             if (isDel) {
                 return storage.delete(key) ? INT_ONE : INT_ZERO;
@@ -696,6 +771,9 @@ public final class CommandEngine {
             storage.putOwned(key, TypedValueCodec.encodeString(fast.value()), StorageEngine.NO_TTL);
             return OK;
         } finally {
+            if (lease != null) {
+                txnBarrier.releaseSharedReentrant(lease);
+            }
             if (slowLog != null) {
                 long elapsed = System.nanoTime() - startNanos;
                 if (isDel) {
@@ -719,6 +797,7 @@ public final class CommandEngine {
             return OOM_RESP;
         }
         long startNanos = slowLog != null ? System.nanoTime() : 0L;
+        TxnBarrier.SharedLease lease = txnBarrier != null ? txnBarrier.acquireSharedReentrant() : null;
         try {
             List<Mutation> mutations = new ArrayList<>(kvPairs.length >>> 1);
             for (int i = 0; i < kvPairs.length; i += 2) {
@@ -728,6 +807,9 @@ public final class CommandEngine {
             storage.applyBatch(new BatchWriteRequest(mutations));
             return OK;
         } finally {
+            if (lease != null) {
+                txnBarrier.releaseSharedReentrant(lease);
+            }
             if (slowLog != null) {
                 slowLog.recordArgs("mset", kvPairs, System.nanoTime() - startNanos);
             }
@@ -1027,6 +1109,7 @@ public final class CommandEngine {
             }
             long startNanos = slowLog != null ? System.nanoTime() : 0L;
             long deletedMask;
+            long stamp = txnBarrier != null ? txnBarrier.lockSharedDirect(shardId) : 0L;
             try {
                 deletedMask = storage.applyWriteBatch(shardId, validOps);
             } catch (Throwable t) {
@@ -1034,6 +1117,10 @@ public final class CommandEngine {
                     validTasks.get(i).callback.accept(null, t);
                 }
                 return;
+            } finally {
+                if (txnBarrier != null) {
+                    txnBarrier.unlockSharedDirect(shardId, stamp);
+                }
             }
             if (slowLog != null) {
                 long elapsed = System.nanoTime() - startNanos;
@@ -1176,7 +1263,7 @@ public final class CommandEngine {
                     callback.accept(io.tieringkv.protocol.RespNull.ARRAY, null);
                     return;
                 }
-                RespValue immediate = listCommand.tryBlockingPopNow(spec, storage);
+                RespValue immediate = tryBlockingPopWithBarrier(listCommand, spec);
                 if (immediate != null) {
                     callback.accept(immediate, null);
                     return;
@@ -1249,7 +1336,7 @@ public final class CommandEngine {
                         } else {
                             ConnectionContext.detach();
                         }
-                        attempt.complete(listCommand.tryBlockingPopNow(spec, storage));
+                        attempt.complete(tryBlockingPopWithBarrier(listCommand, spec));
                     } catch (Throwable t) {
                         attempt.completeExceptionally(t);
                     } finally {
@@ -1277,6 +1364,18 @@ public final class CommandEngine {
             callback.accept(new RespError("ERR interrupted"), null);
         } catch (Throwable t) {
             callback.accept(null, t);
+        }
+    }
+
+    private RespValue tryBlockingPopWithBarrier(ListCommand listCommand, ListCommand.BlockingPopSpec spec) {
+        if (txnBarrier == null) {
+            return listCommand.tryBlockingPopNow(spec, storage);
+        }
+        TxnBarrier.SharedLease lease = txnBarrier.acquireSharedReentrant();
+        try {
+            return listCommand.tryBlockingPopNow(spec, storage);
+        } finally {
+            txnBarrier.releaseSharedReentrant(lease);
         }
     }
 }

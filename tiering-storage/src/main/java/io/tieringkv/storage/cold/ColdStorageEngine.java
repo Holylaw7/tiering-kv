@@ -1147,11 +1147,20 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 meta = writer.finish();
                 writtenTombstones = writer.tombstoneCount();
             }
-            nextTableId++;
+            List<SSTableMeta> candidateTables = new ArrayList<>(tables.size() + 1);
+            candidateTables.addAll(tables);
+            candidateTables.add(meta);
+            try {
+                // v7.3.3 M1-P1-07：严格先写 Manifest 落盘，成功后再提交内存状态；失败则立即清理未入账新 .sst
+                Manifest.write(config.directory(), clearEpoch, candidateTables);
+            } catch (IOException e) {
+                deleteQuietly(meta.path(config.directory()));
+                throw e;
+            }
+            nextTableId = Math.max(nextTableId, meta.id() + 1);
             tables.add(meta);
             tableTombstoneCounts.put(meta.id(), writtenTombstones);
             syncTableSlotsLocked();
-            Manifest.write(config.directory(), clearEpoch, tables);
             invalidateLiveCount();
             shouldCompact = tables.size() >= config.compactionThreshold() || needsTombstoneCompactionLocked();
         } finally {
@@ -1284,6 +1293,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         if (!inserted) {
             nextTables.add(output);
         }
+        // v7.3.3 M1-P1-07：先持久化新 Manifest，再原子切换内存表与清理旧输入 .sst，失败时内存与旧文件零损坏
+        Manifest.write(config.directory(), clearEpoch, nextTables);
         tables.clear();
         tables.addAll(nextTables);
         for (SSTableMeta input : inputs) {
@@ -1291,7 +1302,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
         tableTombstoneCounts.put(output.id(), Math.max(0L, outputTombstoneCount));
         nextTableId = Math.max(nextTableId, output.id() + 1);
-        Manifest.write(config.directory(), clearEpoch, tables);
+        syncTableSlotsLocked();
         for (SSTableMeta input : inputs) {
             if (blockCache != null) {
                 blockCache.invalidate(input.id());
@@ -1304,7 +1315,6 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 closeAndDeleteQuietly(reader, path, input.id());
             }
         }
-        syncTableSlotsLocked();
         cleanupRetiredLocked();
     }
 
@@ -1367,6 +1377,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         }
         long startedAt = System.nanoTime();
         SSTableMeta output = null;
+        boolean manifestCommitted = false;
         boolean installed = false;
         boolean pinsReleased = false;
         boolean needRetrigger = false;
@@ -1389,6 +1400,7 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                         && this.clearEpoch == plan.capturedClearEpoch()
                         && allInputsPresentLocked(plan.inputs())) {
                     installCompaction(output, plan.inputs(), outputTombstones);
+                    manifestCommitted = true;
                     if (plan.leveled() != null) {
                         plan.leveled().promoteMerged(
                                 plan.leveledFrom(), plan.leveledOlderTarget(), output);
@@ -1426,8 +1438,8 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             // ADR-0405（根治 Wave11D 中断抖动 #4）：暂存并清除中断位，确保 Phase 3 残表删除与 Pin 释放绝不被陈旧中断干扰
             boolean wasInterrupted = Thread.interrupted();
             try {
-                // 红线 1：Phase 3 检测到并发 clear/clearToEpoch/close 失效或任意异常/取消时立即物理删除新 .sst，绝不留孤儿文件
-                if (!installed && output != null) {
+                // 红线 1：仅在 Manifest 尚未提交时物理删除新 .sst，既防孤儿文件泄漏又防误删已提交输出表
+                if (!manifestCommitted && output != null) {
                     deleteQuietly(output.path(config.directory()));
                 }
                 if (!pinsReleased) {
@@ -1647,14 +1659,23 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 meta = writer.finish();
                 writtenTombstones = writer.tombstoneCount();
             }
-            nextTableId++;
+            List<SSTableMeta> candidateTables = new ArrayList<>(tables.size() + 1);
+            candidateTables.addAll(tables);
+            candidateTables.add(meta);
+            try {
+                // v7.3.3 M1-P1-07：先持久化 Manifest，再提交 tables 并清空 pending；失败则删新 .sst 并完整保留 pending
+                Manifest.write(config.directory(), clearEpoch, candidateTables);
+            } catch (IOException e) {
+                deleteQuietly(meta.path(config.directory()));
+                throw e;
+            }
+            nextTableId = Math.max(nextTableId, meta.id() + 1);
             tables.add(meta);
             tableTombstoneCounts.put(meta.id(), writtenTombstones);
             syncTableSlotsLocked();
             pending.clear();
             pendingBytes = 0;
             pendingTombstoneCount = 0;
-            Manifest.write(config.directory(), clearEpoch, tables);
             return tables.size() >= config.compactionThreshold() || needsTombstoneCompactionLocked();
         } catch (IOException e) {
             throw new ColdCorruptionException("pending flush failed: " + e.getMessage());
@@ -2125,6 +2146,12 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
     }
 
     private void clearToEpochLocked(long targetEpoch) {
+        try {
+            // v7.3.3 M1-P1-07：先持久化空表与 targetEpoch 的 Manifest，成功后再清空内存与删除旧 .sst
+            Manifest.write(config.directory(), targetEpoch, List.of());
+        } catch (IOException e) {
+            throw new ColdCorruptionException("clear manifest failed: " + e.getMessage());
+        }
         pending.clear();
         pendingBytes = 0;
         pendingTombstoneCount = 0;
@@ -2145,11 +2172,6 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         this.tableSlots = new TableSlot[0];
         this.totalColdDiskBytes = 0L;
         this.clearEpoch = targetEpoch;
-        try {
-            Manifest.write(config.directory(), this.clearEpoch, tables);
-        } catch (IOException e) {
-            throw new ColdCorruptionException("clear manifest failed: " + e.getMessage());
-        }
         liveCountCache = 0;
         liveCountDirty = false;
         liveCountKnown = true;

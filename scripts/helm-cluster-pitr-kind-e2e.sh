@@ -168,9 +168,9 @@ EOF
 
 start_port_forwards() {
   cleanup_pf
-  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-gateway" 16390:6379 >/tmp/pf-pitr-gw.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/${RELEASE}-tiering-kv-gateway" 16390:6379 >"${WORK_DIR}/pf-pitr-gw.log" 2>&1 &
   PF_PIDS+=("$!")
-  kubectl -n "${NS}" port-forward "svc/rustfs" 19000:9000 >/tmp/pf-pitr-s3.log 2>&1 &
+  kubectl -n "${NS}" port-forward "svc/rustfs" 19000:9000 >"${WORK_DIR}/pf-pitr-s3.log" 2>&1 &
   PF_PIDS+=("$!")
   sleep 3
 }
