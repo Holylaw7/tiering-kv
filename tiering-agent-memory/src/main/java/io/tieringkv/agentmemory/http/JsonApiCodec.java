@@ -1,0 +1,732 @@
+package io.tieringkv.agentmemory.http;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.tieringkv.agentmemory.api.AppendEventResult;
+import io.tieringkv.agentmemory.api.MemoryException;
+import io.tieringkv.agentmemory.api.MemoryKey;
+import io.tieringkv.agentmemory.api.MemoryKind;
+import io.tieringkv.agentmemory.api.MemoryLimits;
+import io.tieringkv.agentmemory.api.MemoryQuery;
+import io.tieringkv.agentmemory.api.MemoryRecord;
+import io.tieringkv.agentmemory.api.MemoryScope;
+import io.tieringkv.agentmemory.api.MemoryStats;
+import io.tieringkv.agentmemory.api.PutMemory;
+import io.tieringkv.agentmemory.api.ScoringWeights;
+import io.tieringkv.agentmemory.api.SearchHit;
+import io.tieringkv.agentmemory.api.SearchResult;
+import io.tieringkv.agentmemory.api.SessionEvent;
+import io.tieringkv.agentmemory.api.SessionEventsPage;
+import io.tieringkv.agentmemory.config.AgentMemoryConfig;
+import io.tieringkv.agentmemory.config.TokenPrincipal;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+
+/**
+ * HTTP/JSON 契约请求校验与响应序列化器（严格对齐 proposal §2.4 与 bench-kit）。
+ */
+public final class JsonApiCodec {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final DateTimeFormatter ISO_UTC_MS =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT)
+                    .withZone(ZoneOffset.UTC);
+
+    private static final Set<String> RECORD_ALLOWED_FIELDS = Set.of(
+            "tenant_id", "agent_id", "session_id", "id", "kind", "text",
+            "embedding", "metadata", "importance", "ttl_ms", "idempotency_key");
+    private static final Set<String> BATCH_ALLOWED_FIELDS = Set.of(
+            "tenant_id", "records", "atomic");
+    private static final Set<String> SEARCH_ALLOWED_FIELDS = Set.of(
+            "tenant_id", "agent_id", "session_id", "query_embedding", "query_text",
+            "top_k", "kinds", "filters", "metadata_equals", "required_tags",
+            "min_importance", "since_ms", "include_cold", "scoring");
+    private static final Set<String> FILTER_ALLOWED_FIELDS = Set.of("session_id");
+    private static final Set<String> SCORING_ALLOWED_FIELDS = Set.of(
+            "sim_weight", "importance_weight", "recency_weight", "half_life_ms");
+    private static final Set<String> EVENT_ALLOWED_FIELDS = Set.of(
+            "tenant_id", "agent_id", "event", "max_events_per_bucket");
+
+    private static final int MAX_UNKNOWN_SHOWN = 8;
+
+    private JsonApiCodec() {
+    }
+
+    public static ObjectNode parseJsonObject(byte[] raw) {
+        if (raw == null || raw.length == 0) {
+            throw new MemoryException(MemoryException.Code.INVALID_JSON,
+                    "request body must be a JSON object");
+        }
+        String text = new String(raw, StandardCharsets.UTF_8);
+        if (text.isBlank()) {
+            throw new MemoryException(MemoryException.Code.INVALID_JSON,
+                    "request body must be a JSON object");
+        }
+        JsonNode node;
+        try {
+            node = MAPPER.readTree(text);
+        } catch (IOException ex) {
+            throw new MemoryException(MemoryException.Code.INVALID_JSON,
+                    "request body is not valid JSON");
+        }
+        if (node == null || !node.isObject()) {
+            throw new MemoryException(MemoryException.Code.BAD_REQUEST,
+                    "request body must be a JSON object");
+        }
+        return (ObjectNode) node;
+    }
+
+    public static PutMemory parsePutMemory(ObjectNode body, TokenPrincipal principal) {
+        checkTenantNotOverridden(body, principal.tenantId());
+        rejectUnknownFields(body, RECORD_ALLOWED_FIELDS, "request body");
+
+        String agentId = requireAuthorizedAgent(body.get("agent_id"), principal);
+        String sessionId = optionalNullableString(body.get("session_id"), "session_id", MemoryScope.MAX_ID_LENGTH);
+        String recordId = optionalNullableRecordId(body.get("id"));
+        MemoryKind kind = parseRequiredKind(body.get("kind"));
+        String text = requireText(body.get("text"));
+        float[] embedding = parseOptionalEmbedding(body.get("embedding"), "embedding");
+        Map<String, String> metadata = parseOptionalMetadata(body.get("metadata"));
+        double importance = parseOptionalImportance(body.get("importance"), "importance", 0.0);
+        long ttlMillis = parseOptionalTtl(body.get("ttl_ms"));
+        String idemKey = optionalNullableString(
+                body.get("idempotency_key"), "idempotency_key", MemoryLimits.MAX_IDEMPOTENCY_KEY_CHARS);
+
+        MemoryScope scope = createValidatedScope(principal.tenantId(), agentId, sessionId);
+        return new PutMemory(scope, recordId, kind, text, embedding, metadata, importance, ttlMillis, idemKey);
+    }
+
+    public static List<JsonNode> parseBatchItems(ObjectNode body, TokenPrincipal principal) {
+        checkTenantNotOverridden(body, principal.tenantId());
+        rejectUnknownFields(body, BATCH_ALLOWED_FIELDS, "request body");
+
+        JsonNode recordsNode = body.get("records");
+        if (recordsNode == null || !recordsNode.isArray()
+                || recordsNode.isEmpty() || recordsNode.size() > MemoryLimits.MAX_BATCH_RECORDS) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "records must be an array of 1 to " + MemoryLimits.MAX_BATCH_RECORDS + " items");
+        }
+        JsonNode atomicNode = body.get("atomic");
+        if (atomicNode != null && !atomicNode.isNull()) {
+            if (!atomicNode.isBoolean() || atomicNode.asBoolean()) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        "atomic batches are not supported");
+            }
+        }
+        List<JsonNode> items = new ArrayList<>(recordsNode.size());
+        for (JsonNode n : recordsNode) {
+            items.add(n);
+        }
+        return items;
+    }
+
+    public static MemoryQuery parseSearchQuery(ObjectNode body, TokenPrincipal principal) {
+        checkTenantNotOverridden(body, principal.tenantId());
+        rejectUnknownFields(body, SEARCH_ALLOWED_FIELDS, "request body");
+
+        JsonNode queryText = body.get("query_text");
+        if (queryText != null && !queryText.isNull()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "query_text is not supported; pass query_embedding");
+        }
+        String agentId = requireAuthorizedAgent(body.get("agent_id"), principal);
+        JsonNode qEmbNode = body.get("query_embedding");
+        if (qEmbNode == null || qEmbNode.isNull()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "query_embedding is required");
+        }
+        float[] queryEmbedding = parseRequiredEmbedding(qEmbNode, "query_embedding");
+        int topK = parseOptionalIntRange(body.get("top_k"), "top_k",
+                MemoryLimits.DEFAULT_TOP_K, 1, MemoryLimits.MAX_TOP_K);
+        Set<MemoryKind> kinds = parseOptionalKinds(body.get("kinds"));
+        Set<String> requiredTags = parseOptionalStringSet(body.get("required_tags"), "required_tags");
+        Double minImp = body.has("min_importance") && !body.get("min_importance").isNull()
+                ? parseOptionalImportance(body.get("min_importance"), "min_importance", 0.0) : null;
+        Long sinceMs = parseOptionalLong(body.get("since_ms"), "since_ms");
+        boolean includeCold = parseOptionalBoolean(body.get("include_cold"), "include_cold", true);
+        Map<String, String> metadataEquals = parseOptionalMetadata(body.get("metadata_equals"));
+        ScoringWeights weights = parseOptionalScoring(body.get("scoring"));
+
+        String topSession = optionalNullableString(body.get("session_id"), "session_id", MemoryScope.MAX_ID_LENGTH);
+        String filterSession = null;
+        JsonNode filtersNode = body.get("filters");
+        if (filtersNode != null && !filtersNode.isNull()) {
+            if (!filtersNode.isObject()) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, "filters must be a JSON object");
+            }
+            ObjectNode filtersObj = (ObjectNode) filtersNode;
+            rejectUnknownFields(filtersObj, FILTER_ALLOWED_FIELDS, "filters");
+            filterSession = optionalNullableString(
+                    filtersObj.get("session_id"), "filters.session_id", MemoryScope.MAX_ID_LENGTH);
+        }
+        if (topSession != null && filterSession != null && !topSession.equals(filterSession)) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "session_id and filters.session_id must be equal when both are provided");
+        }
+        String effectiveSession = topSession != null ? topSession : filterSession;
+        MemoryScope scope = createValidatedScope(principal.tenantId(), agentId, effectiveSession);
+        return new MemoryQuery(
+                scope, queryEmbedding, topK, kinds, metadataEquals,
+                requiredTags, minImp, sinceMs, includeCold, weights);
+    }
+
+    public record ParsedEventInput(String agentId, String eventJson, Integer maxEventsPerBucket) {
+    }
+
+    public static ParsedEventInput parseAppendEvent(ObjectNode body, TokenPrincipal principal) {
+        checkTenantNotOverridden(body, principal.tenantId());
+        rejectUnknownFields(body, EVENT_ALLOWED_FIELDS, "request body");
+
+        String agentId = requireAuthorizedAgent(body.get("agent_id"), principal);
+        JsonNode eventNode = body.get("event");
+        if (eventNode == null || eventNode.isNull()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, "event is required");
+        }
+        String eventJson;
+        if (eventNode.isTextual()) {
+            eventJson = eventNode.asText();
+        } else {
+            try {
+                eventJson = MAPPER.writeValueAsString(eventNode);
+            } catch (JsonProcessingException ex) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, "event is not serializable JSON");
+            }
+        }
+        Integer maxEvents = null;
+        JsonNode maxNode = body.get("max_events_per_bucket");
+        if (maxNode != null && !maxNode.isNull()) {
+            maxEvents = parseStrictInt(maxNode, "max_events_per_bucket");
+        }
+        return new ParsedEventInput(agentId, eventJson, maxEvents);
+    }
+
+    // ---------- 响应序列化 ----------
+
+    public static ObjectNode recordPutResponse(MemoryRecord rec) {
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("id", rec.id());
+        out.put("version", rec.version());
+        out.put("created_at", formatUtcMs(rec.createdAtMillis()));
+        if (rec.expiresAtMillis() == MemoryRecord.NO_EXPIRY) {
+            out.putNull("expires_at");
+        } else {
+            out.put("expires_at", formatUtcMs(rec.expiresAtMillis()));
+        }
+        return out;
+    }
+
+    public static ObjectNode recordGetResponse(MemoryRecord rec, boolean includeEmbedding) {
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("id", rec.id());
+        out.put("version", rec.version());
+        out.put("agent_id", rec.scope().agentId());
+        if (rec.scope().sessionId() == null) {
+            out.putNull("session_id");
+        } else {
+            out.put("session_id", rec.scope().sessionId());
+        }
+        out.put("kind", rec.kind().apiName());
+        out.put("text", rec.text());
+        ObjectNode meta = out.putObject("metadata");
+        for (Map.Entry<String, String> e : rec.metadata().entrySet()) {
+            meta.put(e.getKey(), e.getValue());
+        }
+        out.put("importance", rec.importance());
+        out.put("created_at", formatUtcMs(rec.createdAtMillis()));
+        out.put("updated_at", formatUtcMs(rec.updatedAtMillis()));
+        if (rec.expiresAtMillis() == MemoryRecord.NO_EXPIRY) {
+            out.putNull("expires_at");
+        } else {
+            out.put("expires_at", formatUtcMs(rec.expiresAtMillis()));
+        }
+        if (includeEmbedding) {
+            float[] emb = rec.embeddingCopy();
+            if (emb == null) {
+                out.putNull("embedding");
+            } else {
+                ArrayNode arr = out.putArray("embedding");
+                for (float v : emb) {
+                    arr.add(v);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 构造搜索响应并严格将 UTF-8 序列化字节数钳制在 {@code maxResponseBytes}（≤ 32 KiB）以内。 */
+    public static byte[] encodeSearchResponseBounded(SearchResult result, int maxResponseBytes) {
+        List<ObjectNode> items = new ArrayList<>(result.hits().size());
+        boolean anyTextTruncated = result.truncated();
+        for (SearchHit hit : result.hits()) {
+            if (hit.textTruncated()) {
+                anyTextTruncated = true;
+            }
+            ObjectNode item = MAPPER.createObjectNode();
+            item.put("id", hit.id());
+            item.put("score", hit.score());
+            item.put("similarity", hit.similarity());
+            item.put("kind", hit.kind().apiName());
+            item.put("text", hit.text());
+            item.put("text_truncated", hit.textTruncated());
+            ObjectNode meta = item.putObject("metadata");
+            for (Map.Entry<String, String> e : hit.metadata().entrySet()) {
+                meta.put(e.getKey(), e.getValue());
+            }
+            item.put("importance", hit.importance());
+            item.put("created_at", formatUtcMs(hit.createdAtMillis()));
+            item.put("updated_at", formatUtcMs(hit.updatedAtMillis()));
+            items.add(item);
+        }
+
+        boolean dropped = false;
+        while (true) {
+            boolean truncated = anyTextTruncated || dropped;
+            ObjectNode envelope = MAPPER.createObjectNode();
+            ArrayNode arr = envelope.putArray("items");
+            for (ObjectNode item : items) {
+                arr.add(item);
+            }
+            envelope.put("truncated", truncated);
+            envelope.put("degraded", result.degraded());
+            String notice = buildNotice(result.degraded(), truncated, result.notice());
+            if (notice != null) {
+                envelope.put("notice", notice);
+            }
+            byte[] bytes = toJsonBytes(envelope);
+            if (bytes.length <= maxResponseBytes) {
+                return bytes;
+            }
+            if (items.isEmpty()) {
+                throw new MemoryException(MemoryException.Code.INTERNAL_ERROR, "internal server error");
+            }
+            items.remove(items.size() - 1);
+            dropped = true;
+        }
+    }
+
+    public static ObjectNode statsResponse(MemoryStats stats) {
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("records", stats.records());
+        out.put("index_resident_bytes", stats.indexResidentBytes());
+        out.put("index_budget_bytes", stats.indexBudgetBytes());
+        out.put("namespaces", stats.namespaces());
+        out.put("degraded", stats.degraded());
+        return out;
+    }
+
+    public static ObjectNode appendEventResponse(AppendEventResult res) {
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("event_id", res.eventId());
+        out.put("bucket", res.bucket());
+        out.put("cursor", res.cursor());
+        return out;
+    }
+
+    public static ObjectNode sessionEventsResponse(SessionEventsPage page) {
+        ObjectNode out = MAPPER.createObjectNode();
+        ArrayNode arr = out.putArray("items");
+        for (SessionEvent ev : page.items()) {
+            ObjectNode item = arr.addObject();
+            item.put("event_id", ev.eventId());
+            item.put("timestamp", formatUtcMs(ev.timestampMillis()));
+            item.put("event", ev.payloadJson());
+        }
+        if (page.cursor() == null) {
+            out.putNull("cursor");
+        } else {
+            out.put("cursor", page.cursor());
+        }
+        out.put("truncated", page.truncated());
+        return out;
+    }
+
+    /** 按实际 JSON 序列化字节严格钳制会话事件响应 ≤ {@code maxResponseBytes}（AM-P2-05，取消首条豁免）。 */
+    public static byte[] encodeSessionEventsResponseBounded(SessionEventsPage page, int maxResponseBytes) {
+        List<SessionEvent> retained = new ArrayList<>(page.items());
+        boolean truncated = page.truncated();
+        while (true) {
+            String cursor = retained.isEmpty()
+                    ? (page.items().isEmpty() ? page.cursor() : null)
+                    : retained.get(retained.size() - 1).eventId();
+            SessionEventsPage candidate = new SessionEventsPage(retained, cursor, truncated);
+            byte[] encoded = toJsonBytes(sessionEventsResponse(candidate));
+            if (encoded.length <= maxResponseBytes) {
+                return encoded;
+            }
+            if (retained.isEmpty()) {
+                // 极端情况下连空包+cursor 都超限时清空 cursor 兜底
+                SessionEventsPage minimal = new SessionEventsPage(List.of(), null, true);
+                byte[] fallback = toJsonBytes(sessionEventsResponse(minimal));
+                if (fallback.length <= maxResponseBytes) {
+                    return fallback;
+                }
+                throw new MemoryException(MemoryException.Code.INTERNAL_ERROR, "internal server error");
+            }
+            retained.remove(retained.size() - 1);
+            truncated = true;
+        }
+    }
+
+    public static MemoryScope createValidatedScope(String tenantId, String agentId, String sessionId) {
+        try {
+            return new MemoryScope(tenantId, agentId, sessionId);
+        } catch (IllegalArgumentException ex) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, ex.getMessage());
+        }
+    }
+
+    public static ObjectNode errorEnvelope(String code, String message, boolean retryable, String requestId) {
+        ObjectNode root = MAPPER.createObjectNode();
+        ObjectNode err = root.putObject("error");
+        err.put("code", code);
+        err.put("message", message);
+        err.put("retryable", retryable);
+        err.put("request_id", requestId);
+        return root;
+    }
+
+    public static ObjectNode newObject() {
+        return MAPPER.createObjectNode();
+    }
+
+    public static byte[] toJsonBytes(JsonNode node) {
+        try {
+            return MAPPER.writeValueAsBytes(node);
+        } catch (JsonProcessingException ex) {
+            throw new MemoryException(MemoryException.Code.INTERNAL_ERROR, "internal server error");
+        }
+    }
+
+    public static String formatUtcMs(long epochMillis) {
+        return ISO_UTC_MS.format(Instant.ofEpochMilli(epochMillis));
+    }
+
+    // ---------- 内部严格字段校验 ----------
+
+    private static void checkTenantNotOverridden(ObjectNode body, String boundTenant) {
+        JsonNode tenantNode = body.get("tenant_id");
+        if (tenantNode != null) {
+            if (!tenantNode.isTextual() || !boundTenant.equals(tenantNode.asText())) {
+                throw new MemoryException(MemoryException.Code.FORBIDDEN,
+                        "tenant_id does not match the authenticated tenant");
+            }
+        }
+    }
+
+    private static void rejectUnknownFields(ObjectNode obj, Set<String> allowed, String context) {
+        TreeSet<String> unknown = new TreeSet<>();
+        Iterator<String> names = obj.fieldNames();
+        while (names.hasNext()) {
+            String field = names.next();
+            if (!allowed.contains(field)) {
+                unknown.add(field);
+            }
+        }
+        if (unknown.isEmpty()) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        for (String name : unknown) {
+            if (shown >= MAX_UNKNOWN_SHOWN) {
+                sb.append(", ...");
+                break;
+            }
+            if (shown > 0) {
+                sb.append(", ");
+            }
+            sb.append(name.length() > 64 ? name.substring(0, 64) : name);
+            shown++;
+        }
+        throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                "unknown field(s) in " + context + ": " + sb);
+    }
+
+    private static String requireAuthorizedAgent(JsonNode node, TokenPrincipal principal) {
+        if (node == null || !node.isTextual()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "agent_id must be a non-empty string of at most " + MemoryScope.MAX_ID_LENGTH + " characters");
+        }
+        String agentId = node.asText();
+        if (agentId.isEmpty() || agentId.length() > MemoryScope.MAX_ID_LENGTH) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "agent_id must be a non-empty string of at most " + MemoryScope.MAX_ID_LENGTH + " characters");
+        }
+        if (!principal.allowsAgent(agentId)) {
+            throw new MemoryException(MemoryException.Code.FORBIDDEN,
+                    "agent_id is not permitted for this token");
+        }
+        return agentId;
+    }
+
+    private static String optionalNullableString(JsonNode node, String field, int maxLen) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (!node.isTextual() || node.asText().length() > maxLen) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must be null or a string of at most " + maxLen + " characters");
+        }
+        return node.asText();
+    }
+
+    private static String optionalNullableRecordId(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (!node.isTextual()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "id must match [A-Za-z0-9._:-]{1,128}");
+        }
+        String id = node.asText();
+        try {
+            MemoryKey.validateRecordId(id);
+        } catch (IllegalArgumentException ex) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, ex.getMessage());
+        }
+        return id;
+    }
+
+    private static MemoryKind parseRequiredKind(JsonNode node) {
+        if (node == null || !node.isTextual()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "kind must be one of: working, episodic, semantic, profile");
+        }
+        try {
+            return MemoryKind.parse(node.asText());
+        } catch (IllegalArgumentException ex) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, ex.getMessage());
+        }
+    }
+
+    private static String requireText(JsonNode node) {
+        if (node == null || !node.isTextual()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "text must be a non-empty string of at most " + MemoryLimits.MAX_TEXT_CHARS + " characters");
+        }
+        return MemoryLimits.validateText(node.asText());
+    }
+
+    private static float[] parseOptionalEmbedding(JsonNode node, String field) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        return parseRequiredEmbedding(node, field);
+    }
+
+    private static float[] parseRequiredEmbedding(JsonNode node, String field) {
+        if (!node.isArray() || node.isEmpty() || node.size() > MemoryLimits.MAX_EMBEDDING_DIM) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must contain between 1 and " + MemoryLimits.MAX_EMBEDDING_DIM + " finite numbers");
+        }
+        float[] vec = new float[node.size()];
+        for (int i = 0; i < vec.length; i++) {
+            JsonNode item = node.get(i);
+            if (!item.isNumber()) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        field + " elements must be finite numbers");
+            }
+            double val = item.asDouble();
+            float f = (float) val;
+            if (!Double.isFinite(val) || !Float.isFinite(f)) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        field + " elements must be finite numbers");
+            }
+            vec[i] = f;
+        }
+        return vec;
+    }
+
+    private static Map<String, String> parseOptionalMetadata(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return Map.of();
+        }
+        if (!node.isObject()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "metadata must be a JSON object whose values are all strings");
+        }
+        Map<String, String> map = new LinkedHashMap<>();
+        Iterator<Map.Entry<String, JsonNode>> fields = node.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> e = fields.next();
+            if (!e.getValue().isTextual()) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        "metadata must be a JSON object whose values are all strings");
+            }
+            map.put(e.getKey(), e.getValue().asText());
+        }
+        byte[] encoded = toJsonBytes(node);
+        if (encoded.length > MemoryLimits.MAX_METADATA_BYTES) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "metadata must serialize to at most " + MemoryLimits.MAX_METADATA_BYTES + " UTF-8 bytes");
+        }
+        return MemoryLimits.validateMetadata(map);
+    }
+
+    private static double parseOptionalImportance(JsonNode node, String field, double fallback) {
+        if (node == null || node.isNull()) {
+            return fallback;
+        }
+        if (!node.isNumber()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must be a finite number between 0 and 1");
+        }
+        return MemoryLimits.validateImportance(node.asDouble(), field);
+    }
+
+    private static long parseOptionalTtl(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return MemoryRecord.NO_EXPIRY;
+        }
+        if (!node.isIntegralNumber()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "ttl_ms must be an integer between 1 and " + MemoryLimits.MAX_TTL_MILLIS);
+        }
+        return MemoryLimits.validateTtlMillis(node.asLong());
+    }
+
+    private static int parseStrictInt(JsonNode node, String field) {
+        if (!node.isIntegralNumber() || !node.canConvertToInt()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must be an integer");
+        }
+        return node.asInt();
+    }
+
+    private static int parseOptionalIntRange(JsonNode node, String field, int fallback, int min, int max) {
+        if (node == null || node.isNull()) {
+            return fallback;
+        }
+        int val = parseStrictInt(node, field);
+        if (val < min || val > max) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must be an integer between " + min + " and " + max);
+        }
+        return val;
+    }
+
+    private static Long parseOptionalLong(JsonNode node, String field) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (!node.isIntegralNumber()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must be an integer");
+        }
+        return node.asLong();
+    }
+
+    private static boolean parseOptionalBoolean(JsonNode node, String field, boolean fallback) {
+        if (node == null || node.isNull()) {
+            return fallback;
+        }
+        if (!node.isBoolean()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must be a boolean");
+        }
+        return node.asBoolean();
+    }
+
+    private static Set<MemoryKind> parseOptionalKinds(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (!node.isArray()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "kinds must be a list of allowed record kinds");
+        }
+        EnumSet<MemoryKind> set = EnumSet.noneOf(MemoryKind.class);
+        for (JsonNode item : node) {
+            set.add(parseRequiredKind(item));
+        }
+        return set;
+    }
+
+    private static Set<String> parseOptionalStringSet(JsonNode node, String field) {
+        if (node == null || node.isNull()) {
+            return Set.of();
+        }
+        if (!node.isArray()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must be a list of strings");
+        }
+        if (node.size() > MemoryLimits.MAX_REQUIRED_TAGS) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must contain at most " + MemoryLimits.MAX_REQUIRED_TAGS + " items");
+        }
+        Set<String> set = new LinkedHashSet<>();
+        for (JsonNode item : node) {
+            if (!item.isTextual()) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        field + " must be a list of strings");
+            }
+            String val = item.asText();
+            if (val.isEmpty() || val.length() > MemoryLimits.MAX_TAG_CHARS) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        field + " items must be non-empty strings of at most " + MemoryLimits.MAX_TAG_CHARS + " characters");
+            }
+            set.add(val);
+        }
+        return set;
+    }
+
+    private static ScoringWeights parseOptionalScoring(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return ScoringWeights.PURE_COSINE;
+        }
+        if (!node.isObject()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "scoring must be a JSON object");
+        }
+        ObjectNode obj = (ObjectNode) node;
+        rejectUnknownFields(obj, SCORING_ALLOWED_FIELDS, "scoring");
+        double simW = parseOptionalDouble(obj.get("sim_weight"), "scoring.sim_weight", 1.0);
+        double impW = parseOptionalDouble(obj.get("importance_weight"), "scoring.importance_weight", 0.0);
+        double recW = parseOptionalDouble(obj.get("recency_weight"), "scoring.recency_weight", 0.0);
+        long halfLife = obj.has("half_life_ms") && !obj.get("half_life_ms").isNull()
+                ? parseOptionalLong(obj.get("half_life_ms"), "scoring.half_life_ms")
+                : AgentMemoryConfig.DEFAULT_RECENCY_HALF_LIFE_MILLIS;
+        return new ScoringWeights(simW, impW, recW, halfLife);
+    }
+
+    private static double parseOptionalDouble(JsonNode node, String field, double fallback) {
+        if (node == null || node.isNull()) {
+            return fallback;
+        }
+        if (!node.isNumber()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    field + " must be a finite number");
+        }
+        return node.asDouble();
+    }
+
+    private static String buildNotice(boolean degraded, boolean truncated, String baseNotice) {
+        if (degraded && truncated) {
+            return "index budget exceeded; search results truncated";
+        }
+        if (degraded) {
+            return baseNotice != null ? baseNotice : "index budget exceeded; streaming exact fallback";
+        }
+        if (truncated) {
+            return "search results truncated";
+        }
+        return null;
+    }
+}

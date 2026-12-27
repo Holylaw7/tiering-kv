@@ -1,0 +1,191 @@
+package io.tieringkv.agentmemory.api;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * 权威记忆记录（K1 单一事实源）：单条记录以独立二进制载荷存入单个 KV entry。
+ */
+public final class MemoryRecord {
+
+    public static final long NO_EXPIRY = -1L;
+
+    private final MemoryKey key;
+    private final MemoryKind kind;
+    private final String text;
+    private final float[] embedding;
+    private final double embeddingNorm;
+    private final Map<String, String> metadata;
+    private final double importance;
+    private final long createdAtMillis;
+    private final long updatedAtMillis;
+    private final long expiresAtMillis;
+    private final long version;
+    private final String idempotencyKey;
+
+    public MemoryRecord(
+            MemoryKey key,
+            MemoryKind kind,
+            String text,
+            float[] embedding,
+            double embeddingNorm,
+            Map<String, String> metadata,
+            double importance,
+            long createdAtMillis,
+            long updatedAtMillis,
+            long expiresAtMillis,
+            long version,
+            String idempotencyKey) {
+        this.key = Objects.requireNonNull(key, "key required");
+        this.kind = Objects.requireNonNull(kind, "kind required");
+        this.text = Objects.requireNonNull(text, "text required");
+        this.embedding = embedding == null ? null : embedding.clone();
+        this.embeddingNorm = embeddingNorm;
+        this.metadata = immutableOrderedCopy(metadata);
+        this.importance = importance;
+        this.createdAtMillis = createdAtMillis;
+        this.updatedAtMillis = updatedAtMillis;
+        this.expiresAtMillis = expiresAtMillis;
+        this.version = version;
+        this.idempotencyKey = idempotencyKey;
+    }
+
+    /** 内部所有权转移构造（解码器已分配独占数组时零二次拷贝）。 */
+    public static MemoryRecord fromOwnedEmbedding(
+            MemoryKey key,
+            MemoryKind kind,
+            String text,
+            float[] ownedEmbedding,
+            double embeddingNorm,
+            Map<String, String> metadata,
+            double importance,
+            long createdAtMillis,
+            long updatedAtMillis,
+            long expiresAtMillis,
+            long version,
+            String idempotencyKey) {
+        return new MemoryRecord(
+                key, kind, text, ownedEmbedding, embeddingNorm, metadata,
+                importance, createdAtMillis, updatedAtMillis, expiresAtMillis, version, idempotencyKey, true);
+    }
+
+    private MemoryRecord(
+            MemoryKey key,
+            MemoryKind kind,
+            String text,
+            float[] ownedEmbedding,
+            double embeddingNorm,
+            Map<String, String> metadata,
+            double importance,
+            long createdAtMillis,
+            long updatedAtMillis,
+            long expiresAtMillis,
+            long version,
+            String idempotencyKey,
+            boolean owned) {
+        this.key = Objects.requireNonNull(key, "key required");
+        this.kind = Objects.requireNonNull(kind, "kind required");
+        this.text = Objects.requireNonNull(text, "text required");
+        this.embedding = owned ? ownedEmbedding : (ownedEmbedding == null ? null : ownedEmbedding.clone());
+        this.embeddingNorm = embeddingNorm;
+        this.metadata = immutableOrderedCopy(metadata);
+        this.importance = importance;
+        this.createdAtMillis = createdAtMillis;
+        this.updatedAtMillis = updatedAtMillis;
+        this.expiresAtMillis = expiresAtMillis;
+        this.version = version;
+        this.idempotencyKey = idempotencyKey;
+    }
+
+    private static Map<String, String> immutableOrderedCopy(Map<String, String> metadata) {
+        if (metadata == null || metadata.isEmpty()) {
+            return Map.of();
+        }
+        return Collections.unmodifiableMap(new LinkedHashMap<>(metadata));
+    }
+
+    public MemoryKey key() {
+        return key;
+    }
+
+    public String id() {
+        return key.id();
+    }
+
+    public MemoryScope scope() {
+        return key.scope();
+    }
+
+    public MemoryKind kind() {
+        return kind;
+    }
+
+    public String text() {
+        return text;
+    }
+
+    public boolean hasEmbedding() {
+        return embedding != null && embedding.length > 0;
+    }
+
+    public int embeddingDim() {
+        return embedding == null ? 0 : embedding.length;
+    }
+
+    /** 防御拷贝返回向量（外部消费用）。 */
+    public float[] embeddingCopy() {
+        return embedding == null ? null : Arrays.copyOf(embedding, embedding.length);
+    }
+
+    /**
+     * 仅供模块内零拷贝写入/索引只读路径按索引访问分量，调用方严禁暴露或修改数组。
+     */
+    public float embeddingAt(int index) {
+        return embedding[index];
+    }
+
+    public void copyEmbeddingInto(float[] dest, int destOffset) {
+        if (embedding != null) {
+            System.arraycopy(embedding, 0, dest, destOffset, embedding.length);
+        }
+    }
+
+    public double embeddingNorm() {
+        return embeddingNorm;
+    }
+
+    public Map<String, String> metadata() {
+        return metadata;
+    }
+
+    public double importance() {
+        return importance;
+    }
+
+    public long createdAtMillis() {
+        return createdAtMillis;
+    }
+
+    public long updatedAtMillis() {
+        return updatedAtMillis;
+    }
+
+    public long expiresAtMillis() {
+        return expiresAtMillis;
+    }
+
+    public boolean isExpiredAt(long nowMillis) {
+        return expiresAtMillis != NO_EXPIRY && expiresAtMillis <= nowMillis;
+    }
+
+    public long version() {
+        return version;
+    }
+
+    public String idempotencyKey() {
+        return idempotencyKey;
+    }
+}

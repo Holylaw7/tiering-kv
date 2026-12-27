@@ -13,6 +13,8 @@ import io.tieringkv.concurrency.hotkey.HotKeyReadCache;
 import io.tieringkv.concurrency.hotkey.HotKeyStorageEngine;
 import io.tieringkv.config.ServerConfig;
 import io.tieringkv.execution.KeyShardExecutor;
+import io.tieringkv.extension.ServerExtensionContext;
+import io.tieringkv.extension.ServerExtensionLoader;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.lifecycle.ShutdownManager;
 import io.tieringkv.logging.OpsEventCode;
@@ -112,10 +114,14 @@ public final class Main {
         RuntimeProfile profile = RuntimeProfile.resolve(
                 cli.get("profile"), System::getProperty, System::getenv);
         String explicitConfig = cli.get("config");
+        Path defaultConfigPath = Path.of("config/application.yaml");
+        Path effectiveConfigPath = explicitConfig != null
+                ? Path.of(explicitConfig)
+                : (Files.exists(defaultConfigPath) ? defaultConfigPath : null);
         TieringConfig.LoadedConfig loadedConfig = explicitConfig != null
                 ? TieringConfig.loadWithMetadata(Path.of(explicitConfig), profile, System::getProperty, System::getenv)
                 : TieringConfig.loadOptionalWithMetadata(
-                        Path.of("config/application.yaml"), profile, System::getProperty, System::getenv);
+                        defaultConfigPath, profile, System::getProperty, System::getenv);
         MemoryAutopilotMode autopilotMode = MemoryAutopilotMode.resolve(
                 cli.get("memory-autopilot"),
                 loadedConfig.config().memory().autopilotMode(),
@@ -408,12 +414,23 @@ public final class Main {
         SlowLog slowLog = new SlowLog(
                 config.observability().slowLogThresholdMicros(),
                 config.observability().slowLogMaxLen());
+        ServerExtensionContext extensionContext = new ServerExtensionContext(
+                cli, effectiveConfigPath, config, commandStorage, metrics, System::getProperty, System::getenv);
+        ServerExtensionLoader.LoadedExtensions extensions;
+        try {
+            extensions = ServerExtensionLoader.loadAndInitialize(extensionContext);
+        } catch (Exception ex) {
+            OpsStructuredLog.error(log, OpsEventCode.LIFECYCLE_BOOT_GUARD_FAIL, ex,
+                    "Tiering-KV extension initialization failed");
+            throw ex;
+        }
         CommandEngine commandEngine = new CommandEngine(
                 CommandRegistry.createDefaultWithRuntime(
                         serverInfo::render, Map.copyOf(infoSections),
                         vectorRegistry,
                         observability.multimodel(), observability.vector(),
-                        aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, archiveStore),
+                        aclPolicy, runtimeConfig, slowLog, snapshotCoordinator, archiveStore,
+                        extensions.additionalCommands()),
                 commandStorage, executor, memoryManager::isOverLimit, aclPolicy, slowLog, coldZeroCopy);
         // 必须复用同一个 MetricsRegistry：否则 INFO 读取的实例与服务端
         // 实际埋点的实例不是同一个，qps/连接数会恒为 0（TD-082）
@@ -436,7 +453,8 @@ public final class Main {
                     memoryPool,
                     blockCache,
                     cold,
-                    memoryAutopilot);
+                    memoryAutopilot,
+                    extensions.isEmpty() ? null : extensions::prometheusMetrics);
             managementHttp.start();
             log.info("Tiering-KV management HTTP listening on {} (/healthz, /readyz, /metrics)",
                     managementHttp.boundPort());
@@ -463,9 +481,10 @@ public final class Main {
         };
         ShutdownManager shutdownManager = new ShutdownManager(
                 server, metrics, walManager, memTable, config.tiering().drainTimeoutMillis(),
-                memoryAutopilot, managementHttp, snapshotCoordinator, walArchiver, vectorCloser,
+                extensions, memoryAutopilot, managementHttp, snapshotCoordinator, walArchiver, vectorCloser,
                 executor, tiering, cold, walManager);
         server.start();
+        extensions.startAll(extensionContext);
         io.tieringkv.network.tcp.NettyTransportFactory.TransportResolution transport = server.transportResolution();
         if (transport.degraded()) {
             log.info("Tiering-KV listening on {} (io_transport={}, requested={}, degraded=true, reason={})",
