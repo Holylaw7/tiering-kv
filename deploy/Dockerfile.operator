@@ -5,6 +5,7 @@ COPY pom.xml .
 COPY tiering-protocol/pom.xml tiering-protocol/pom.xml
 COPY tiering-storage/pom.xml tiering-storage/pom.xml
 COPY tiering-server/pom.xml tiering-server/pom.xml
+COPY tiering-agent-memory/pom.xml tiering-agent-memory/pom.xml
 COPY tiering-cluster/pom.xml tiering-cluster/pom.xml
 COPY tiering-operator/pom.xml tiering-operator/pom.xml
 COPY console-server/pom.xml console-server/pom.xml

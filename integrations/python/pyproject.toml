@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tiering-agent-memory"
+version = "0.1.0"
+description = "Thin Python HTTP/JSON client and conceptual framework adapters for Tiering-KV AI Agent Memory (MVP-1)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tiering_agent_memory*"]

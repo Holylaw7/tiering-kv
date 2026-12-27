@@ -83,9 +83,31 @@ public final class ShutdownManager implements AutoCloseable {
             } catch (RuntimeException e) {
                 log.warn("Server shutdown encountered error during graceful stop: {}", e.getMessage());
             }
-            // v7.3.3 M2-P1-11：在执行 WAL force / checkpoint 前温和关停并等待 KeyShardExecutor 自然静默（绝不 interrupt FileChannel I/O）
+            // v7.3.3 M2-P1-11 + v7.4.0 Innovation B (IB-1):
+            // 在执行 WAL force / checkpoint 前先停止并排空所有 PreCheckpointDrainable 扩展入口（如 HTTP 数据面），
+            // 再温和关停并等待 KeyShardExecutor 自然静默（绝不 interrupt FileChannel I/O）
             boolean allExecutorsQuiesced = true;
             long joinBudgetMillis = Math.max(drainTimeoutMillis, 10_000L);
+            for (int i = 0; i < extraCloseables.length; i++) {
+                if (extraCloseables[i] instanceof PreCheckpointDrainable drainable) {
+                    try {
+                        if (!drainable.drainBeforeCheckpoint(joinBudgetMillis)) {
+                            allExecutorsQuiesced = false;
+                            OpsStructuredLog.warn(log, OpsEventCode.LIFECYCLE_SHUTDOWN_DRAIN_TIMEOUT,
+                                    "PreCheckpointDrainable did not quiesce before WAL checkpoint",
+                                    "component", drainable.getClass().getSimpleName(),
+                                    "joinBudgetMs", joinBudgetMillis);
+                        }
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError vme) {
+                            throw vme;
+                        }
+                        allExecutorsQuiesced = false;
+                        log.warn("PreCheckpointDrainable {} failed to drain before WAL checkpoint: {}",
+                                drainable.getClass().getSimpleName(), t.getMessage());
+                    }
+                }
+            }
             for (int i = 0; i < extraCloseables.length; i++) {
                 if (extraCloseables[i] instanceof KeyShardExecutor executor) {
                     closedExtra[i] = true;

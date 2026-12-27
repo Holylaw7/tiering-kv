@@ -24,11 +24,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PackageBoundaryTest {
 
     private static final Pattern IMPORT =
-            Pattern.compile("import io\\.tieringkv\\.(\\w+)\\.");
+            Pattern.compile("import\\s+(?:static\\s+)?io\\.tieringkv\\.(\\w+)\\.");
     private static final List<String> MODULES = List.of(
             "tiering-protocol",
             "tiering-storage",
             "tiering-server",
+            "tiering-agent-memory",
             "tiering-cluster",
             "tiering-operator");
 
@@ -100,7 +101,7 @@ class PackageBoundaryTest {
     }
 
     @Test
-    void coreRuntimeModulesDoNotDependOnKubernetesOperator() throws Exception {
+    void coreRuntimeModulesDoNotDependOnKubernetesOperatorOrAgentMemory() throws Exception {
         for (String module : List.of(
                 "tiering-protocol", "tiering-storage", "tiering-server", "tiering-cluster")) {
             Path srcRoot = Path.of(module, "src", "main", "java");
@@ -110,15 +111,39 @@ class PackageBoundaryTest {
                     try {
                         String text = Files.readString(p);
                         assertThat(text)
-                                .as("module %s file %s must not import fabric8/operator", module, p)
-                                .doesNotContain("import io.fabric8.")
-                                .doesNotContain("import io.tieringkv.operator.")
-                                .doesNotContain("import io.tieringkv.saas.");
+                                .as("module %s file %s must not reference fabric8/operator/agentmemory", module, p)
+                                .doesNotContain("io.fabric8.")
+                                .doesNotContain("io.tieringkv.operator.")
+                                .doesNotContain("io.tieringkv.saas.")
+                                .doesNotContain("io.tieringkv.agentmemory.");
                     } catch (IOException e) {
                         throw new RuntimeException(e);
                     }
                 });
             }
         }
+    }
+
+    @Test
+    void agentMemoryModuleDoesNotDependOnClusterOperatorOrFabric8() throws Exception {
+        Path srcRoot = Path.of("tiering-agent-memory", "src", "main", "java");
+        assertThat(srcRoot.toFile()).exists();
+        try (Stream<Path> files = Files.walk(srcRoot)) {
+            files.filter(p -> p.toString().endsWith(".java")).forEach(p -> {
+                try {
+                    String text = Files.readString(p);
+                    assertThat(text)
+                            .as("tiering-agent-memory file %s must not reference cluster/operator/fabric8", p)
+                            .doesNotContain("io.fabric8.")
+                            .doesNotContain("io.tieringkv.operator.")
+                            .doesNotContain("io.tieringkv.saas.")
+                            .doesNotContain("io.tieringkv.cluster.");
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
+        }
+        assertThat(deps(dependencies(), "agentmemory"))
+                .doesNotContain("cluster", "operator", "saas", "command", "network");
     }
 }

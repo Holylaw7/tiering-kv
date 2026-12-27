@@ -87,12 +87,12 @@ jobs:
           pattern: jacoco-shard-*
           path: target/jacoco-shards
           merge-multiple: true
-      - name: Merge shard coverage & enforce 5-module JaCoCo gate (LINE>=80%, BRANCH>=70%)
+      - name: Merge shard coverage & enforce 6-module JaCoCo gate (LINE>=80%, BRANCH>=70%)
         run: |
           ls -la target/jacoco-shards
           rm -f /tmp/tiering-kv-jacoco.exec
           mvn -B -N -Pmerge-jacoco org.jacoco:jacoco-maven-plugin:merge
-          mvn -B -pl tiering-protocol,tiering-storage,tiering-server,tiering-cluster,tiering-operator \
+          mvn -B -pl tiering-protocol,tiering-storage,tiering-server,tiering-agent-memory,tiering-cluster,tiering-operator \
             -DskipTests test-compile jar:test-jar org.jacoco:jacoco-maven-plugin:check
   jfr-smoke:
     runs-on: ubuntu-latest
@@ -622,7 +622,7 @@ jobs:
         run: mkdir -p ~/.m2 && cp .github/maven-ci-settings.xml ~/.m2/settings.xml
       - name: SpotBugs High severity gate
         run: |
-          mvn -B -pl tiering-protocol,tiering-storage,tiering-server,tiering-cluster,tiering-operator \
+          mvn -B -pl tiering-protocol,tiering-storage,tiering-server,tiering-agent-memory,tiering-cluster,tiering-operator \
             -DskipTests test-compile jar:test-jar com.github.spotbugs:spotbugs-maven-plugin:check \
             -Dspotbugs.threshold=High -Dspotbugs.failOnError=true
       - name: Console server SpotBugs High gate
@@ -1072,3 +1072,14 @@ jobs:
         if: always()
         working-directory: deploy/console
         run: docker compose -f docker-compose.yml -f docker-compose.oidc-e2e.yml down -v
+
+  python-adapter-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Run Python Agent Memory Adapter contract tests (stdlib unittest)
+        run: python3 -B -m unittest discover -s integrations/python/tests -v

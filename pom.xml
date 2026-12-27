@@ -16,6 +16,7 @@
         <module>tiering-protocol</module>
         <module>tiering-storage</module>
         <module>tiering-server</module>
+        <module>tiering-agent-memory</module>
         <module>tiering-cluster</module>
         <module>tiering-operator</module>
         <module>console-server</module>
@@ -86,6 +87,18 @@
             <dependency>
                 <groupId>io.tieringkv</groupId>
                 <artifactId>tiering-server</artifactId>
+                <version>${revision}</version>
+                <type>test-jar</type>
+                <scope>test</scope>
+            </dependency>
+            <dependency>
+                <groupId>io.tieringkv</groupId>
+                <artifactId>tiering-agent-memory</artifactId>
+                <version>${revision}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.tieringkv</groupId>
+                <artifactId>tiering-agent-memory</artifactId>
                 <version>${revision}</version>
                 <type>test-jar</type>
                 <scope>test</scope>

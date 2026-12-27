@@ -42,6 +42,7 @@ public final class ManagementHttpServer implements AutoCloseable {
     private final BlockCache blockCache;
     private final ColdStorageEngine coldStorage;
     private final CgroupMemoryAutopilot memoryAutopilot;
+    private final Supplier<String> extraMetricsSupplier;
 
     public ManagementHttpServer(String host,
                                 int port,
@@ -104,6 +105,23 @@ public final class ManagementHttpServer implements AutoCloseable {
                                 BlockCache blockCache,
                                 ColdStorageEngine coldStorage,
                                 CgroupMemoryAutopilot memoryAutopilot) throws IOException {
+        this(host, port, metrics, storageMetrics, cacheStats, observability, slowLog,
+                walManager, memoryPool, blockCache, coldStorage, memoryAutopilot, null);
+    }
+
+    public ManagementHttpServer(String host,
+                                int port,
+                                MetricsRegistry metrics,
+                                StorageMetrics storageMetrics,
+                                Supplier<CacheStatistics.Snapshot> cacheStats,
+                                ObservabilityRegistry observability,
+                                SlowLog slowLog,
+                                WALManager walManager,
+                                MemoryPool memoryPool,
+                                BlockCache blockCache,
+                                ColdStorageEngine coldStorage,
+                                CgroupMemoryAutopilot memoryAutopilot,
+                                Supplier<String> extraMetricsSupplier) throws IOException {
         this.metrics = metrics;
         this.storageMetrics = storageMetrics;
         this.cacheStats = cacheStats;
@@ -114,6 +132,7 @@ public final class ManagementHttpServer implements AutoCloseable {
         this.blockCache = blockCache;
         this.coldStorage = coldStorage;
         this.memoryAutopilot = memoryAutopilot;
+        this.extraMetricsSupplier = extraMetricsSupplier;
         this.server = HttpServer.create(new InetSocketAddress(host, port), 32);
         this.executor = Executors.newFixedThreadPool(2, r -> {
             Thread t = new Thread(r, "tiering-mgmt-http");
@@ -371,6 +390,15 @@ public final class ManagementHttpServer implements AutoCloseable {
             if (extra != null && !extra.isBlank()) {
                 sb.append(extra);
                 if (!extra.endsWith("\n")) {
+                    sb.append('\n');
+                }
+            }
+        }
+        if (extraMetricsSupplier != null) {
+            String extMetrics = extraMetricsSupplier.get();
+            if (extMetrics != null && !extMetrics.isBlank()) {
+                sb.append(extMetrics);
+                if (!extMetrics.endsWith("\n")) {
                     sb.append('\n');
                 }
             }
