@@ -3,11 +3,15 @@ package io.tieringkv.webconsole.security;
 import io.tieringkv.webconsole.common.ApiResponse;
 import io.tieringkv.webconsole.domain.ApiKeyScope;
 import io.tieringkv.webconsole.domain.Role;
+import io.tieringkv.webconsole.observability.OpsEventCode;
+import io.tieringkv.webconsole.observability.OpsStructuredLog;
 import io.tieringkv.webconsole.service.AuditService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -31,6 +35,8 @@ import java.util.List;
  * </ul>
  */
 public class ApiKeyScopeEnforcementFilter extends OncePerRequestFilter {
+
+    private static final Logger log = LoggerFactory.getLogger(ApiKeyScopeEnforcementFilter.class);
 
     private final AuditService auditService;
     private final ObjectMapper objectMapper;
@@ -56,9 +62,10 @@ public class ApiKeyScopeEnforcementFilter extends OncePerRequestFilter {
             return;
         }
         String path = resolveCanonicalPath(request);
+        boolean blockedPath = (path == null) || ApiKeyScope.isHardForbiddenPath(path);
 
         List<ApiKeyScope> matched = new ArrayList<>();
-        if (path != null && !ApiKeyScope.isHardForbiddenPath(path)) {
+        if (!blockedPath) {
             for (ApiKeyScope scope : principal.apiKeyScopes()) {
                 if (scope.matchesRequest(method, path)) {
                     matched.add(scope);
@@ -67,8 +74,15 @@ public class ApiKeyScopeEnforcementFilter extends OncePerRequestFilter {
         }
 
         if (matched.isEmpty()) {
+            String auditTarget = path != null ? path : safeAuditPath(request.getRequestURI());
+            OpsStructuredLog.warn(log,
+                    blockedPath ? OpsEventCode.AUTH_PATH_BLOCKED : OpsEventCode.AUTH_APIKEY_DENIED,
+                    blockedPath ? "API Key 请求命中规范化异常或硬禁止路径" : "API Key 缺少所需权限 Scope",
+                    "method", method,
+                    "path", auditTarget,
+                    "prefix", principal.apiKeyPrefix(),
+                    "scopes", ApiKeyScope.toCsv(principal.apiKeyScopes()));
             if (auditService != null) {
-                String auditTarget = path != null ? path : safeAuditPath(request.getRequestURI());
                 auditService.record("API_KEY_DENIED", method + " " + auditTarget,
                         "prefix=" + principal.apiKeyPrefix()
                                 + ",scopes=" + ApiKeyScope.toCsv(principal.apiKeyScopes()),

@@ -21,7 +21,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r -g 10001 console \
     && useradd -r -u 10001 -g 10001 console \
-    && mkdir -p /app/backups \
+    && mkdir -p /app/backups /app/logs \
     && chown -R 10001:10001 /app
 COPY --from=build --chown=10001:10001 /build/extracted /app
 USER 10001:10001

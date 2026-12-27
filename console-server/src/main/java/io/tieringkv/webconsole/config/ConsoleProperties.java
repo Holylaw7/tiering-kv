@@ -20,6 +20,7 @@ public class ConsoleProperties {
     private final Kubernetes kubernetes = new Kubernetes();
     private final Stream stream = new Stream();
     private final Oidc oidc = new Oidc();
+    private final Ops ops = new Ops();
 
     public Jwt getJwt() {
         return jwt;
@@ -63,6 +64,10 @@ public class ConsoleProperties {
 
     public Oidc getOidc() {
         return oidc;
+    }
+
+    public Ops getOps() {
+        return ops;
     }
 
     /** 启动引导：{@code name@host:port}，为空则沿用数据库中的实例；可选口令与 TLS/CA 仅在显式提供时同步（ADR-0383）。 */
@@ -673,6 +678,52 @@ public class ConsoleProperties {
             return "Oidc{enabled=" + enabled + ", providerName=" + providerName
                     + ", issuerUri=" + issuerUri + ", clientId=" + clientId
                     + ", unmappedRolePolicy=" + unmappedRolePolicy + "}";
+        }
+    }
+
+    /** 运维日志骨架、一键脱敏诊断包与动态调级配置（v7.3.4 Phase 1）。 */
+    public static class Ops {
+        private String logDir = "./logs";
+        private List<String> extraLogDirs = new ArrayList<>();
+        private String logMaxFileSize = "50MB";
+        private int logMaxHistoryDays = 7;
+        private String logTotalSizeCap = "1GB";
+        private int queryMaxScanLines = 20_000;
+        private int queryMaxResponseBytes = 1_048_576;
+        private int diagMaxBundleBytes = 10 * 1024 * 1024;
+        private int diagMaxLogEntries = 500;
+        private int logLevelDefaultTtlMinutes = 15;
+        private int logLevelMaxTtlMinutes = 60;
+
+        public String getLogDir() { return logDir; }
+        public void setLogDir(String logDir) { this.logDir = logDir; }
+        public List<String> getExtraLogDirs() { return new ArrayList<>(extraLogDirs); }
+        public void setExtraLogDirs(List<String> extraLogDirs) {
+            this.extraLogDirs = extraLogDirs == null ? new ArrayList<>() : new ArrayList<>(extraLogDirs);
+        }
+        public String getLogMaxFileSize() { return logMaxFileSize; }
+        public void setLogMaxFileSize(String logMaxFileSize) { this.logMaxFileSize = logMaxFileSize; }
+        public int getLogMaxHistoryDays() { return logMaxHistoryDays; }
+        public void setLogMaxHistoryDays(int logMaxHistoryDays) { this.logMaxHistoryDays = logMaxHistoryDays; }
+        public String getLogTotalSizeCap() { return logTotalSizeCap; }
+        public void setLogTotalSizeCap(String logTotalSizeCap) { this.logTotalSizeCap = logTotalSizeCap; }
+        public int getQueryMaxScanLines() { return queryMaxScanLines; }
+        public void setQueryMaxScanLines(int queryMaxScanLines) { this.queryMaxScanLines = queryMaxScanLines; }
+        public int getQueryMaxResponseBytes() { return queryMaxResponseBytes; }
+        public void setQueryMaxResponseBytes(int queryMaxResponseBytes) {
+            this.queryMaxResponseBytes = queryMaxResponseBytes;
+        }
+        public int getDiagMaxBundleBytes() { return diagMaxBundleBytes; }
+        public void setDiagMaxBundleBytes(int diagMaxBundleBytes) { this.diagMaxBundleBytes = diagMaxBundleBytes; }
+        public int getDiagMaxLogEntries() { return diagMaxLogEntries; }
+        public void setDiagMaxLogEntries(int diagMaxLogEntries) { this.diagMaxLogEntries = diagMaxLogEntries; }
+        public int getLogLevelDefaultTtlMinutes() { return logLevelDefaultTtlMinutes; }
+        public void setLogLevelDefaultTtlMinutes(int logLevelDefaultTtlMinutes) {
+            this.logLevelDefaultTtlMinutes = logLevelDefaultTtlMinutes;
+        }
+        public int getLogLevelMaxTtlMinutes() { return logLevelMaxTtlMinutes; }
+        public void setLogLevelMaxTtlMinutes(int logLevelMaxTtlMinutes) {
+            this.logLevelMaxTtlMinutes = logLevelMaxTtlMinutes;
         }
     }
 }

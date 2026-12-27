@@ -1,5 +1,7 @@
 package io.tieringkv.storage.wal;
 
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
 import io.tieringkv.storage.WriteOp;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1574,8 +1576,17 @@ final class WALShard implements AutoCloseable {
             String detail = cause == null
                     ? "unknown I/O error"
                     : (cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName());
-            LOG.error("WAL {} failed on shard={} (suppressed={}): {}",
-                    operation, shardId, suppressed, detail);
+            boolean isRotate = operation != null && operation.toLowerCase(java.util.Locale.ROOT).contains("rotate");
+            OpsStructuredLog.error(LOG,
+                    isRotate ? OpsEventCode.STORAGE_WAL_ROTATE_FAIL : OpsEventCode.GENERAL,
+                    null,
+                    "WAL " + operation + " failed on shard=" + shardId
+                            + " (suppressed=" + suppressed + "): " + detail,
+                    OpsStructuredLog.KV_MODULE, "wal",
+                    OpsStructuredLog.KV_SHARD_ID, shardId,
+                    "op", operation,
+                    "suppressed", suppressed,
+                    "detail", detail);
         } else {
             suppressedErrorLogs.incrementAndGet();
         }

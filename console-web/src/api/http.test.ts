@@ -1,33 +1,43 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 
-const { warningSpy, errorSpy, logoutSpy } = vi.hoisted(() => ({
+const { warningSpy, errorSpy, successSpy, logoutSpy } = vi.hoisted(() => ({
   warningSpy: vi.fn(),
   errorSpy: vi.fn(),
+  successSpy: vi.fn(),
   logoutSpy: vi.fn()
 }))
 
 vi.mock('element-plus', () => ({
   ElMessage: {
     warning: warningSpy,
-    error: errorSpy
+    error: errorSpy,
+    success: successSpy
   }
 }))
 
 vi.mock('../stores/auth', () => ({
   useAuthStore: () => ({
-    logout: logoutSpy
+    logout: logoutSpy,
+    canOperate: true
   })
 }))
 
-import http, { resetUnauthorizedGuard, TOKEN_KEY, USER_KEY } from './http'
+import http, {
+  generateRequestId,
+  REQUEST_ID_HEADER,
+  resetUnauthorizedGuard,
+  TOKEN_KEY,
+  USER_KEY
+} from './http'
 
-describe('http interceptors & 401 unauthorized storm debounce', () => {
+describe('http interceptors, X-Request-Id correlation & 401 unauthorized storm debounce', () => {
   let storage: Map<string, string>
 
   beforeEach(() => {
     warningSpy.mockClear()
     errorSpy.mockClear()
+    successSpy.mockClear()
     logoutSpy.mockReset()
     resetUnauthorizedGuard()
     vi.useFakeTimers()
@@ -46,36 +56,42 @@ describe('http interceptors & 401 unauthorized storm debounce', () => {
     vi.unstubAllGlobals()
   })
 
-  it('attaches Bearer token from localStorage and unwraps ApiResponse envelope', async () => {
+  it('generates 16-char hex X-Request-Id, attaches Bearer token, and unwraps ApiResponse envelope', async () => {
     storage.set(TOKEN_KEY, 'jwt-abc')
     let capturedAuth: unknown
+    let capturedReqId: unknown
     const adapter: AxiosAdapter = async (config: InternalAxiosRequestConfig) => {
       capturedAuth = config.headers?.Authorization
+      capturedReqId = config.headers?.[REQUEST_ID_HEADER]
       return {
         data: { code: 0, message: 'ok', data: { healthy: true } },
         status: 200,
         statusText: 'OK',
-        headers: {},
+        headers: { 'x-request-id': String(capturedReqId) },
         config
       }
     }
 
     const res = await http.get('/health', { adapter })
     expect(capturedAuth).toBe('Bearer jwt-abc')
+    expect(String(capturedReqId)).toMatch(/^[0-9a-f]{16}$/)
     expect(res).toEqual({ healthy: true })
+    expect(generateRequestId()).toMatch(/^[0-9a-f]{16}$/)
   })
 
-  it('rejects and shows error toast when envelope code is non-zero, and passes raw payloads through', async () => {
+  it('rejects and shows error toast with server X-Request-Id copy/jump actions when envelope code is non-zero', async () => {
     const errAdapter: AxiosAdapter = async (config) => ({
       data: { code: 40001, message: '参数非法', data: null },
       status: 200,
       statusText: 'OK',
-      headers: {},
+      headers: { 'x-request-id': 'srv-req-8899' },
       config
     })
 
     await expect(http.get('/bad', { adapter: errAdapter })).rejects.toThrow('参数非法')
-    expect(errorSpy).toHaveBeenCalledWith('参数非法')
+    expect(errorSpy).toHaveBeenCalledTimes(1)
+    const arg = errorSpy.mock.calls[0][0] as { message: { props?: Record<string, unknown> } }
+    expect(arg.message?.props?.['data-request-id']).toBe('srv-req-8899')
 
     const rawAdapter: AxiosAdapter = async (config) => ({
       data: 'csv,content',
@@ -131,11 +147,17 @@ describe('http interceptors & 401 unauthorized storm debounce', () => {
 
     const serverErrAdapter: AxiosAdapter = () =>
       Promise.reject({
-        response: { status: 500, data: { message: '内部服务异常' } },
+        response: {
+          status: 500,
+          headers: { 'X-Request-Id': 'req-500-trace' },
+          data: { message: '内部服务异常' }
+        },
         message: 'Request failed'
       })
     await expect(http.get('/boom', { adapter: serverErrAdapter })).rejects.toBeDefined()
-    expect(errorSpy).toHaveBeenCalledWith('内部服务异常')
+    expect(errorSpy).toHaveBeenCalledTimes(1)
+    const toastArg = errorSpy.mock.calls[0][0] as { message: { props?: Record<string, unknown> } }
+    expect(toastArg.message?.props?.['data-request-id']).toBe('req-500-trace')
   })
 
   it('sends X-XSRF-TOKEN on mutating requests from XSRF-TOKEN cookie, omits on GET, and supports skipAuthHandler', async () => {

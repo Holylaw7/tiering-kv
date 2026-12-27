@@ -2,6 +2,7 @@ package io.tieringkv.webconsole.security;
 
 import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.User;
+import io.tieringkv.webconsole.observability.RequestCorrelationFilter;
 import io.tieringkv.webconsole.repository.UserRepository;
 import io.tieringkv.webconsole.service.ApiKeyService;
 import io.tieringkv.webconsole.web.OidcController;
@@ -111,6 +112,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             var authentication = new UsernamePasswordAuthenticationToken(principal, null, scopeAuthorities);
             authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
             SecurityContextHolder.getContext().setAuthentication(authentication);
+            RequestCorrelationFilter.bindActor(principal);
         });
     }
 
@@ -125,6 +127,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     authentication.setDetails(
                             new WebAuthenticationDetailsSource().buildDetails(request));
                     SecurityContextHolder.getContext().setAuthentication(authentication);
+                    RequestCorrelationFilter.bindActor(principal);
                 });
     }
 

@@ -16,8 +16,6 @@ import io.tieringkv.storage.memory.MemoryManager;
 import io.tieringkv.storage.tiering.StorageMetrics;
 import io.tieringkv.storage.wal.WALManager;
 
-import java.lang.management.ManagementFactory;
-import java.lang.management.MemoryMXBean;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -253,14 +251,14 @@ public final class ServerInfoProvider {
 
     private String memorySection(StorageMetrics.Snapshot snapshot) {
         Runtime runtime = Runtime.getRuntime();
-        MemoryMXBean bean = ManagementFactory.getMemoryMXBean();
-        long jvmUsed = bean.getHeapMemoryUsage().getUsed();
-        long jvmMax = bean.getHeapMemoryUsage().getMax();
+        JvmDualLedgerSnapshot.Snapshot jvm = JvmDualLedgerSnapshot.capture();
+        long jvmUsed = jvm.heapUsedBytes();
+        long jvmMax = jvm.heapMaxBytes();
         // 与 # Tiering 取自同一快照，保证一次 INFO 内数值时间一致
         long engineUsed = snapshot != null ? snapshot.memoryUsedBytes()
                 : (memory == null ? 0 : memory.usedBytes());
         long engineMax = memory == null ? 0 : memory.maxBytes();
-        StringBuilder sb = new StringBuilder(512);
+        StringBuilder sb = new StringBuilder(640);
         sb.append("# Memory\r\n")
                 .append("used_memory:").append(engineUsed).append("\r\n")
                 .append("used_memory_human:").append(human(engineUsed)).append("\r\n")
@@ -268,8 +266,17 @@ public final class ServerInfoProvider {
                 .append("maxmemory_human:").append(human(engineMax)).append("\r\n")
                 .append("used_memory_jvm:").append(jvmUsed).append("\r\n")
                 .append("used_memory_jvm_human:").append(human(jvmUsed)).append("\r\n")
+                .append("jvm_heap_committed_bytes:").append(jvm.heapCommittedBytes()).append("\r\n")
                 .append("max_jvm_heap:").append(jvmMax).append("\r\n")
                 .append("max_jvm_heap_human:").append(human(jvmMax)).append("\r\n")
+                .append("jvm_nonheap_used_bytes:").append(jvm.nonHeapUsedBytes()).append("\r\n")
+                .append("jvm_direct_buffer_used_bytes:").append(jvm.directBufferUsedBytes()).append("\r\n")
+                .append("jvm_direct_buffer_capacity_bytes:").append(jvm.directBufferCapacityBytes()).append("\r\n")
+                .append("jvm_direct_buffer_count:").append(jvm.directBufferCount()).append("\r\n")
+                .append("jvm_mapped_buffer_used_bytes:").append(jvm.mappedBufferUsedBytes()).append("\r\n")
+                .append("jvm_gc_count_total:").append(jvm.totalGcCount()).append("\r\n")
+                .append("jvm_gc_time_ms_total:").append(jvm.totalGcTimeMs()).append("\r\n")
+                .append("process_rss_bytes:").append(jvm.processRssBytes()).append("\r\n")
                 .append("mem_allocator:jvm-").append(runtime.availableProcessors()).append("cpu\r\n");
         if (blockCache != null) {
             sb.append("block_cache_used_bytes:").append(blockCache.usedBytes()).append("\r\n")

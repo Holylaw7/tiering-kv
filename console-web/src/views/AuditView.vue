@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { auditApi } from '@/api'
 import type { OpLog } from '@/api/types'
@@ -37,6 +38,7 @@ function suggestActions(queryString: string, cb: (results: Array<{ value: string
   cb(matched.map((value) => ({ value })))
 }
 
+const router = useRouter()
 const rows = ref<OpLog[]>([])
 const total = ref(0)
 const page = ref(1)
@@ -70,6 +72,10 @@ async function copyRequestId(id: string) {
     requestId.value = id
     ElMessage.info('已填入筛选框')
   }
+}
+
+function openOpsLogs(id: string) {
+  router.push({ path: '/ops-logs', query: { requestId: id } })
 }
 
 async function load() {
@@ -191,18 +197,29 @@ onMounted(load)
           <el-table-column prop="ip" label="来源 IP" width="112">
             <template #default="{ row }"><span class="mono num muted">{{ row.ip || '—' }}</span></template>
           </el-table-column>
-          <el-table-column label="Request ID" width="148">
+          <el-table-column label="Request ID" width="186">
             <template #default="{ row }">
-              <el-tooltip v-if="row.requestId" :content="`${row.requestId}（点击复制）`" placement="top" :trigger="['hover', 'focus']">
+              <div v-if="row.requestId" class="req-cell">
+                <el-tooltip :content="`${row.requestId}（点击复制）`" placement="top" :trigger="['hover', 'focus']">
+                  <el-button
+                    link
+                    size="small"
+                    class="mono req-link"
+                    @click="copyRequestId(row.requestId)"
+                  >
+                    {{ row.requestId.length > 14 ? `${row.requestId.slice(0, 14)}…` : row.requestId }}
+                  </el-button>
+                </el-tooltip>
                 <el-button
                   link
+                  type="primary"
                   size="small"
-                  class="mono req-link"
-                  @click="copyRequestId(row.requestId)"
+                  class="req-jump"
+                  @click="openOpsLogs(row.requestId)"
                 >
-                  {{ row.requestId.length > 14 ? `${row.requestId.slice(0, 14)}…` : row.requestId }}
+                  查日志
                 </el-button>
-              </el-tooltip>
+              </div>
               <span v-else class="muted">—</span>
             </template>
           </el-table-column>
@@ -277,7 +294,18 @@ onMounted(load)
   width: 240px;
 }
 
+.req-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .req-link {
+  font-size: var(--text-xs);
+  padding: 0;
+}
+
+.req-jump {
   font-size: var(--text-xs);
   padding: 0;
 }

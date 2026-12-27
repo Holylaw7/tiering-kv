@@ -8,7 +8,9 @@ import type {
   K8sBackupTriggerResult, K8sClusterListView, K8sClusterSummary,
   K8sTargetCreateRequest, K8sTargetTestResult, K8sTargetUpdateRequest, K8sTargetView,
   KeyDetail, KeyScanPage, KeyspaceAnalysisView,
-  LoginResponse, OidcPublicConfig, OpLog, OverviewView, PageResult,
+  LogLevelOverrideView, LogLevelStateView, LogLevelUpdateRequest,
+  LoginResponse, OidcPublicConfig, OpLog, OpsLogPageView, OpsLogQuery,
+  OverviewView, PageResult, DiagBundleRequest,
   PitrPlanApproveRequest, PitrPlanView, PitrPreviewRequest, PitrPreviewView, PitrWindowView,
   RestorePreviewView, RestoreRequest, SlowLogView, SnapshotVerifyView,
   SstableTableView, SystemInfo, TerminalHistory,
@@ -184,6 +186,17 @@ export const slowLogApi = {
     http.get<unknown, SlowLogView>('/slowlog', { params: { instanceId, limit } }),
   reset: (instanceId: number) =>
     http.post<unknown, void>('/slowlog/reset', null, { params: { instanceId } })
+}
+
+export const opsApi = {
+  logs: (params: OpsLogQuery) => http.get<unknown, OpsLogPageView>('/ops/logs', { params }),
+  diagBundle: (payload?: DiagBundleRequest) =>
+    http.post<unknown, Blob>('/ops/diag-bundle', payload ?? {}, { responseType: 'blob' }),
+  logLevels: () => http.get<unknown, LogLevelStateView>('/ops/log-level'),
+  updateLogLevel: (payload: LogLevelUpdateRequest) =>
+    http.put<unknown, LogLevelOverrideView>('/ops/log-level', payload),
+  revertLogLevel: (logger: string) =>
+    http.delete<unknown, boolean>('/ops/log-level', { params: { logger } })
 }
 
 export const multiModelApi = {

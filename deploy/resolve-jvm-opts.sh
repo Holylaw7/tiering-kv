@@ -131,39 +131,74 @@ if [ -z "${JAVA_OPTS:-}" ]; then
     _tk_cg_mb=$(_tk_detect_cg_mb 2>/dev/null || true)
   fi
 
+  # v7.3.4 双账本预算红线（OD-6=A）：
+  # 严格约束 -Xmx + 堆外 BlockCache + -XX:MaxDirectMemorySize <= 容器内存限额 75%：
+  #   - <= 4 GiB 小机默认 G1GC（仅显式 --profile performance 在 >1.5 GiB 时启用分代 ZGC）；
+  #   - >= 8 GiB 大内存低延迟场景默认启用 Java 25 分代 ZGC（-XX:+UseZGC）。
   if [ -n "$_tk_cg_mb" ] && [ "$_tk_cg_mb" -le 1536 ]; then
-    # <= 1.5 GiB 容器（512Mi / 1Gi）：自动切 G1GC 紧凑堆防 OOM，彻底免手动调参
+    # <= 1.5 GiB 容器（512Mi / 1Gi）：G1GC 紧凑堆 + 显式 MaxDirectMemorySize（总预算 <= 75%）
     _tk_xms=$((_tk_cg_mb / 16))
     [ "$_tk_xms" -lt 32 ] && _tk_xms=32
     [ "$_tk_xms" -gt 64 ] && _tk_xms=64
     _tk_xmx=$((_tk_cg_mb * 42 / 100))
     [ "$_tk_xmx" -lt 128 ] && _tk_xmx=128
     [ "$_tk_xmx" -gt 640 ] && _tk_xmx=640
-    JAVA_OPTS="-XX:+UseG1GC -Xms${_tk_xms}m -Xmx${_tk_xmx}m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
-  elif [ -n "$_tk_cg_mb" ] && [ "$_tk_cg_mb" -le 3072 ]; then
-    # 1.5 GiB ~ 3 GiB 容器（2Gi）：按 46% 限额设 -Xmx，尊重 compact(G1GC) vs standard/perf(ZGC)
-    _tk_xmx=$((_tk_cg_mb * 46 / 100))
+    _tk_direct=$((_tk_cg_mb * 24 / 100))
+    [ "$_tk_direct" -lt 96 ] && _tk_direct=96
+    [ "$_tk_direct" -gt 360 ] && _tk_direct=360
+    JAVA_OPTS="-XX:+UseG1GC -Xms${_tk_xms}m -Xmx${_tk_xmx}m -XX:MaxDirectMemorySize=${_tk_direct}m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
+  elif [ -n "$_tk_cg_mb" ] && [ "$_tk_cg_mb" -le 4096 ]; then
+    # 1.5 GiB ~ 4 GiB 小机（2Gi / 4Gi）：默认 G1GC；显式 performance 使用分代 ZGC；总预算 <= 75%
+    _tk_xmx=$((_tk_cg_mb * 45 / 100))
+    _tk_direct=$((_tk_cg_mb * 22 / 100))
+    [ "$_tk_direct" -lt 256 ] && _tk_direct=256
     case "$_tk_profile_lower" in
-      compact|low-memory|low_memory)
-        JAVA_OPTS="-XX:+UseG1GC -Xms64m -Xmx${_tk_xmx}m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
+      performance|perf)
+        JAVA_OPTS="-XX:+UseZGC -Xms256m -Xmx${_tk_xmx}m -XX:MaxDirectMemorySize=${_tk_direct}m -XX:+ZUncommit -XX:ZUncommitDelay=30 $_tk_common"
         ;;
       *)
-        JAVA_OPTS="-XX:+UseZGC -Xms256m -Xmx${_tk_xmx}m -XX:+ZUncommit -XX:ZUncommitDelay=30 $_tk_common"
+        JAVA_OPTS="-XX:+UseG1GC -Xms128m -Xmx${_tk_xmx}m -XX:MaxDirectMemorySize=${_tk_direct}m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
+        ;;
+    esac
+  elif [ -n "$_tk_cg_mb" ] && [ "$_tk_cg_mb" -lt 8192 ]; then
+    # 4 GiB ~ 8 GiB 中型容器：默认 G1GC，performance 启用分代 ZGC；总预算 <= 75%
+    _tk_xmx=$((_tk_cg_mb * 46 / 100))
+    _tk_direct=$((_tk_cg_mb * 19 / 100))
+    [ "$_tk_direct" -gt 1536 ] && _tk_direct=1536
+    case "$_tk_profile_lower" in
+      performance|perf)
+        JAVA_OPTS="-XX:+UseZGC -Xms512m -Xmx${_tk_xmx}m -XX:MaxDirectMemorySize=${_tk_direct}m -XX:+ZUncommit -XX:ZUncommitDelay=30 $_tk_common"
+        ;;
+      *)
+        JAVA_OPTS="-XX:+UseG1GC -Xms256m -Xmx${_tk_xmx}m -XX:MaxDirectMemorySize=${_tk_direct}m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
+        ;;
+    esac
+  elif [ -n "$_tk_cg_mb" ]; then
+    # >= 8 GiB 低延迟容器：默认 Java 25 分代 ZGC（compact 仍保留 G1GC）；总预算 <= 75%
+    _tk_xmx=$((_tk_cg_mb * 50 / 100))
+    [ "$_tk_xmx" -gt 8192 ] && _tk_xmx=8192
+    _tk_direct=$((_tk_cg_mb * 18 / 100))
+    [ "$_tk_direct" -lt 512 ] && _tk_direct=512
+    [ "$_tk_direct" -gt 2048 ] && _tk_direct=2048
+    case "$_tk_profile_lower" in
+      compact|low-memory|low_memory)
+        JAVA_OPTS="-XX:+UseG1GC -Xms256m -Xmx${_tk_xmx}m -XX:MaxDirectMemorySize=${_tk_direct}m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
+        ;;
+      *)
+        JAVA_OPTS="-XX:+UseZGC -Xms512m -Xmx${_tk_xmx}m -XX:MaxDirectMemorySize=${_tk_direct}m -XX:+ZUncommit -XX:ZUncommitDelay=30 $_tk_common"
         ;;
     esac
   else
+    # 无有限 cgroup 限额（物理机/裸机）：compact/standard 默认 G1GC，performance 启用 Java 25 分代 ZGC
     case "$_tk_profile_lower" in
       compact|low-memory|low_memory)
-        JAVA_OPTS="-XX:+UseG1GC -Xms64m -Xmx512m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
+        JAVA_OPTS="-XX:+UseG1GC -Xms64m -Xmx512m -XX:MaxDirectMemorySize=256m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
         ;;
       performance|perf)
-        JAVA_OPTS="-XX:+UseZGC -Xms512m -Xmx2g -XX:+ZUncommit -XX:ZUncommitDelay=30 $_tk_common"
-        ;;
-      standard|default)
-        JAVA_OPTS="-XX:+UseZGC -Xms256m -Xmx1g -XX:+ZUncommit -XX:ZUncommitDelay=30 $_tk_common"
+        JAVA_OPTS="-XX:+UseZGC -Xms512m -Xmx2g -XX:MaxDirectMemorySize=1g -XX:+ZUncommit -XX:ZUncommitDelay=30 $_tk_common"
         ;;
       *)
-        JAVA_OPTS="-XX:+UseZGC -Xms256m -Xmx1g -XX:+ZUncommit -XX:ZUncommitDelay=30 $_tk_common"
+        JAVA_OPTS="-XX:+UseG1GC -Xms256m -Xmx1g -XX:MaxDirectMemorySize=512m -XX:MaxGCPauseMillis=20 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 $_tk_common"
         ;;
     esac
   fi

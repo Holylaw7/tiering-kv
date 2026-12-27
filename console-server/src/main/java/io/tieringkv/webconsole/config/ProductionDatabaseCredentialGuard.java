@@ -2,6 +2,8 @@ package io.tieringkv.webconsole.config;
 
 import io.tieringkv.webconsole.domain.Role;
 import io.tieringkv.webconsole.domain.User;
+import io.tieringkv.webconsole.observability.OpsEventCode;
+import io.tieringkv.webconsole.observability.OpsStructuredLog;
 import io.tieringkv.webconsole.repository.UserRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,8 +52,9 @@ public class ProductionDatabaseCredentialGuard implements ApplicationRunner {
             String storedHash = admin.getPassword();
             if (storedHash != null && !storedHash.isBlank()
                     && passwordEncoder.matches(DEFAULT_ADMIN_PASSWORD, storedHash)) {
-                log.error("生产安全门禁拒绝启动：存量启用管理员账号 {} 仍在使用默认弱口令，请先重置密码",
-                        admin.getUsername());
+                OpsStructuredLog.error(log, OpsEventCode.LIFECYCLE_BOOT_GUARD_FAIL, null,
+                        "生产安全门禁拒绝启动：存量启用管理员仍在使用默认弱口令",
+                        "username", admin.getUsername());
                 throw new IllegalStateException(
                         "生产安全门禁拒绝启动：检测到存量启用管理员仍在使用默认口令");
             }
