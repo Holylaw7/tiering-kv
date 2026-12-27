@@ -139,7 +139,7 @@ public class AlertChannelService {
         AlertChannel channel = repository.findById(id)
                 .orElseThrow(() -> BusinessException.notFound("通知渠道不存在：" + id));
         WebhookTestResult result = dispatcher.sendTest(channel);
-        auditService.record("ALERT_CHANNEL_TEST", channel.getName(),
+        auditService.recordBestEffort("ALERT_CHANNEL_TEST", channel.getName(),
                 "status=" + result.statusCode() + " " + result.message(), result.delivered());
         return result;
     }

@@ -103,10 +103,6 @@ public class BackupRestoreExecutor {
                 restored += restoreBatch(instance, batch);
                 batch.clear();
             }
-            finishRestore(record, RestoreStatus.SUCCEEDED, restored, null);
-            auditService.record("RESTORE_BACKUP", instance.getName(),
-                    "file=" + record.getFileName() + " restored=" + restored, true);
-            return restored;
         } catch (BatchRestoreFailure failure) {
             restored += failure.succeededInBatch();
             String reason = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();
@@ -126,6 +122,11 @@ public class BackupRestoreExecutor {
             log.error("恢复失败 recordId={} instance={} restored={}", recordId, instance.getName(), restored, ex);
             return restored;
         }
+        // 成功路径审计独立于业务 try/catch，避免审计异常将已成功恢复误覆写为 FAILED
+        finishRestore(record, RestoreStatus.SUCCEEDED, restored, null);
+        auditService.record("RESTORE_BACKUP", instance.getName(),
+                "file=" + record.getFileName() + " restored=" + restored, true);
+        return restored;
     }
 
     /** 写终态并落库；无论成功失败都必须执行，避免实例停留在 RESTORING。 */

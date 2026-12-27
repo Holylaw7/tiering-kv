@@ -3,11 +3,15 @@ package io.tieringkv.webconsole.common;
 import io.tieringkv.webconsole.observability.LogRateLimiter;
 import io.tieringkv.webconsole.observability.OpsEventCode;
 import io.tieringkv.webconsole.observability.OpsStructuredLog;
+import io.tieringkv.webconsole.security.RequestBodySizeLimitFilter;
+import io.tieringkv.webconsole.security.SensitiveValueRedactor;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.ConstraintViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -15,6 +19,9 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpMediaTypeNotAcceptableException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -25,6 +32,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /** 全局异常 → 统一响应。 */
@@ -34,22 +42,17 @@ public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
     private final LogRateLimiter clientWarnLimiter = new LogRateLimiter();
     private final LogRateLimiter authWarnLimiter = new LogRateLimiter();
+    private final LogRateLimiter serverErrorLimiter = new LogRateLimiter();
 
     @ExceptionHandler(BusinessException.class)
     public ResponseEntity<ApiResponse<Void>> handleBusiness(BusinessException ex,
                                                             HttpServletRequest request) {
+        String safeMessage = SensitiveValueRedactor.maskSecrets(ex.getMessage());
         if (ex.getStatus() >= 500) {
-            OpsStructuredLog.error(log, OpsEventCode.GENERAL, ex,
-                    "业务上游异常",
-                    "method", request != null ? request.getMethod() : "",
-                    "path", request != null ? request.getRequestURI() : "",
-                    "status", ex.getStatus(),
-                    "errCode", ex.getCode());
-        } else {
-            long suppressed = clientWarnLimiter.tryAcquire();
+            long suppressed = serverErrorLimiter.tryAcquire();
             if (suppressed >= 0L) {
-                OpsStructuredLog.warn(log, OpsEventCode.GENERAL,
-                        "业务请求失败: " + ex.getMessage(),
+                OpsStructuredLog.error(log, OpsEventCode.GENERAL, ex,
+                        "业务上游异常",
                         "method", request != null ? request.getMethod() : "",
                         "path", request != null ? request.getRequestURI() : "",
                         "status", ex.getStatus(),
@@ -57,7 +60,25 @@ public class GlobalExceptionHandler {
                         "suppressed", suppressed);
             } else {
                 OpsStructuredLog.debug(log, OpsEventCode.GENERAL,
-                        "业务请求失败（已节流）: " + ex.getMessage(),
+                        "业务上游异常（已节流）",
+                        "method", request != null ? request.getMethod() : "",
+                        "path", request != null ? request.getRequestURI() : "",
+                        "status", ex.getStatus(),
+                        "errCode", ex.getCode());
+            }
+        } else {
+            long suppressed = clientWarnLimiter.tryAcquire();
+            if (suppressed >= 0L) {
+                OpsStructuredLog.warn(log, OpsEventCode.GENERAL,
+                        "业务请求失败: " + safeMessage,
+                        "method", request != null ? request.getMethod() : "",
+                        "path", request != null ? request.getRequestURI() : "",
+                        "status", ex.getStatus(),
+                        "errCode", ex.getCode(),
+                        "suppressed", suppressed);
+            } else {
+                OpsStructuredLog.debug(log, OpsEventCode.GENERAL,
+                        "业务请求失败（已节流）: " + safeMessage,
                         "method", request != null ? request.getMethod() : "",
                         "path", request != null ? request.getRequestURI() : "",
                         "status", ex.getStatus(),
@@ -66,7 +87,16 @@ public class GlobalExceptionHandler {
         }
         return ResponseEntity.status(ex.getStatus())
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(ApiResponse.error(ex.getCode(), ex.getMessage()));
+                .body(ApiResponse.error(ex.getCode(), safeMessage));
+    }
+
+    @ExceptionHandler(RequestBodySizeLimitFilter.PayloadTooLargeException.class)
+    public ResponseEntity<ApiResponse<Void>> handlePayloadTooLarge(
+            RequestBodySizeLimitFilter.PayloadTooLargeException ex) {
+        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(RequestBodySizeLimitFilter.CODE_PAYLOAD_TOO_LARGE,
+                        "请求体过大，最大允许 " + ex.maxBodyBytes() + " 字节"));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -86,6 +116,12 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ApiResponse<Void>> handleUnreadableBody(HttpMessageNotReadableException ex) {
+        if (RequestBodySizeLimitFilter.isPayloadTooLarge(ex)) {
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(ApiResponse.error(RequestBodySizeLimitFilter.CODE_PAYLOAD_TOO_LARGE,
+                            "请求体过大，超出最大允许字节上限"));
+        }
         return ResponseEntity.badRequest()
                 .body(ApiResponse.error(40003, "请求体 JSON 格式非法或字段类型不匹配"));
     }
@@ -103,6 +139,34 @@ public class GlobalExceptionHandler {
                 .collect(Collectors.joining("; "));
         return ResponseEntity.badRequest()
                 .body(ApiResponse.error(40001, message.isBlank() ? "参数校验失败" : message));
+    }
+
+    @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleUnsupportedMediaType(HttpMediaTypeNotSupportedException ex) {
+        return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(41500, "不支持的请求媒体类型"));
+    }
+
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleMethodNotSupported(HttpRequestMethodNotSupportedException ex) {
+        ResponseEntity.BodyBuilder builder = ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED)
+                .contentType(MediaType.APPLICATION_JSON);
+        Set<HttpMethod> supported = ex.getSupportedHttpMethods();
+        if (supported != null && !supported.isEmpty()) {
+            builder.header(HttpHeaders.ALLOW, supported.stream()
+                    .map(HttpMethod::name)
+                    .sorted()
+                    .collect(Collectors.joining(", ")));
+        }
+        return builder.body(ApiResponse.error(40500, "不支持的 HTTP 请求方法"));
+    }
+
+    @ExceptionHandler(HttpMediaTypeNotAcceptableException.class)
+    public ResponseEntity<ApiResponse<Void>> handleNotAcceptable(HttpMediaTypeNotAcceptableException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_ACCEPTABLE)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(ApiResponse.error(40600, "不支持的响应媒体类型"));
     }
 
     @ExceptionHandler(AccessDeniedException.class)
@@ -172,8 +236,21 @@ public class GlobalExceptionHandler {
     })
     public ResponseEntity<ApiResponse<Void>> handleDatabaseUnavailable(Exception ex,
                                                                       HttpServletRequest request) {
-        log.error("数据库不可用 {} {}: {}", request.getMethod(), request.getRequestURI(),
-                ex.getClass().getSimpleName());
+        long suppressed = serverErrorLimiter.tryAcquire();
+        if (suppressed >= 0L) {
+            OpsStructuredLog.error(log, OpsEventCode.GENERAL, null,
+                    "数据库不可用",
+                    "method", request != null ? request.getMethod() : "",
+                    "path", request != null ? request.getRequestURI() : "",
+                    "errClass", ex.getClass().getSimpleName(),
+                    "suppressed", suppressed);
+        } else {
+            OpsStructuredLog.debug(log, OpsEventCode.GENERAL,
+                    "数据库不可用（已节流）",
+                    "method", request != null ? request.getMethod() : "",
+                    "path", request != null ? request.getRequestURI() : "",
+                    "errClass", ex.getClass().getSimpleName());
+        }
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .body(ApiResponse.error(50300, "数据库暂不可用，请稍后重试"));
     }
@@ -195,12 +272,33 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleOther(Exception ex,
                                                          HttpServletRequest request,
                                                          HttpServletResponse response) {
+        if (RequestBodySizeLimitFilter.isPayloadTooLarge(ex)) {
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(ApiResponse.error(RequestBodySizeLimitFilter.CODE_PAYLOAD_TOO_LARGE,
+                            "请求体过大，超出最大允许字节上限"));
+        }
         if (response != null && response.isCommitted()) {
             log.debug("响应已提交，跳过全局 JSON 错误写回 {} {}: {}",
-                    request.getMethod(), request.getRequestURI(), ex.getMessage());
+                    request != null ? request.getMethod() : "",
+                    request != null ? request.getRequestURI() : "",
+                    ex.getMessage());
             return null;
         }
-        log.error("请求处理失败 {} {}", request.getMethod(), request.getRequestURI(), ex);
+        long suppressed = serverErrorLimiter.tryAcquire();
+        if (suppressed >= 0L) {
+            OpsStructuredLog.error(log, OpsEventCode.GENERAL, ex,
+                    "请求处理失败",
+                    "method", request != null ? request.getMethod() : "",
+                    "path", request != null ? request.getRequestURI() : "",
+                    "suppressed", suppressed);
+        } else {
+            OpsStructuredLog.debug(log, OpsEventCode.GENERAL,
+                    "请求处理失败（已节流）",
+                    "method", request != null ? request.getMethod() : "",
+                    "path", request != null ? request.getRequestURI() : "",
+                    "errClass", ex.getClass().getSimpleName());
+        }
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(ApiResponse.error(50000, "服务内部错误，请稍后重试"));
     }

@@ -107,55 +107,59 @@ public class PitrService {
     public PitrDtos.SnapshotVerifyView verifySnapshot(Long instanceId, String snapshotId) {
         DbInstance instance = instanceService.require(instanceId);
         String sanitizedId = sanitizeOptionalSnapshotId(snapshotId);
+        RespReply reply;
+        JsonNode root = null;
         try {
-            RespReply reply = sanitizedId == null
+            reply = sanitizedId == null
                     ? gateway.execute(instance, "SNAPSHOT.VERIFY")
                     : gateway.execute(instance, "SNAPSHOT.VERIFY", sanitizedId);
-            if (reply instanceof RespReply.Error err) {
-                String msg = err.message() == null ? "" : err.message();
-                if (msg.toLowerCase(Locale.ROOT).contains("unknown command")) {
-                    auditService.record("SNAPSHOT_VERIFY", instance.getName(), "unsupported", false);
-                    return new PitrDtos.SnapshotVerifyView(
-                            false, false, sanitizedId, 0L, 0L, 0, 0, 0, 0, false,
-                            List.of("目标实例不支持 SNAPSHOT.VERIFY"));
-                }
-                auditService.record("SNAPSHOT_VERIFY", instance.getName(), truncate(msg), false);
-                throw BusinessException.upstream("校验物理快照失败：" + msg);
+            if (reply instanceof RespReply.Bulk bulk) {
+                root = objectMapper.readTree(bulk.utf8());
             }
-            if (!(reply instanceof RespReply.Bulk bulk)) {
-                auditService.record("SNAPSHOT_VERIFY", instance.getName(), "响应类型异常", false);
-                throw BusinessException.upstream("SNAPSHOT.VERIFY 返回异常响应类型");
-            }
-            JsonNode root = objectMapper.readTree(bulk.utf8());
-            List<String> errors = new ArrayList<>();
-            JsonNode errArr = root.path("errors");
-            if (errArr.isArray()) {
-                for (JsonNode e : errArr) {
-                    errors.add(e.asText(""));
-                }
-            }
-            boolean valid = root.path("valid").asBoolean(false);
-            String resolvedId = root.path("snapshotId").isNull() ? sanitizedId : root.path("snapshotId").asText(null);
-            auditService.record("SNAPSHOT_VERIFY", instance.getName(),
-                    "snapshot=" + resolvedId + " valid=" + valid, valid);
-            return new PitrDtos.SnapshotVerifyView(
-                    true,
-                    valid,
-                    resolvedId,
-                    root.path("createdAtEpochMillis").asLong(0L),
-                    root.path("clearEpoch").asLong(0L),
-                    root.path("walShardCount").asInt(0),
-                    root.path("memTableEntries").asInt(0),
-                    root.path("coldTableCount").asInt(0),
-                    root.path("fileCount").asInt(0),
-                    root.path("archivedInStore").asBoolean(false),
-                    List.copyOf(errors));
         } catch (BusinessException ex) {
             throw ex;
         } catch (IOException | RuntimeException ex) {
-            auditService.record("SNAPSHOT_VERIFY", instance.getName(), truncate(ex.getMessage()), false);
+            auditService.recordBestEffort("SNAPSHOT_VERIFY", instance.getName(), truncate(ex.getMessage()), false);
             throw BusinessException.upstream("校验物理快照失败：" + ex.getMessage());
         }
+        if (reply instanceof RespReply.Error err) {
+            String msg = err.message() == null ? "" : err.message();
+            if (msg.toLowerCase(Locale.ROOT).contains("unknown command")) {
+                auditService.recordBestEffort("SNAPSHOT_VERIFY", instance.getName(), "unsupported", false);
+                return new PitrDtos.SnapshotVerifyView(
+                        false, false, sanitizedId, 0L, 0L, 0, 0, 0, 0, false,
+                        List.of("目标实例不支持 SNAPSHOT.VERIFY"));
+            }
+            auditService.recordBestEffort("SNAPSHOT_VERIFY", instance.getName(), truncate(msg), false);
+            throw BusinessException.upstream("校验物理快照失败：" + msg);
+        }
+        if (!(reply instanceof RespReply.Bulk) || root == null) {
+            auditService.recordBestEffort("SNAPSHOT_VERIFY", instance.getName(), "响应类型异常", false);
+            throw BusinessException.upstream("SNAPSHOT.VERIFY 返回异常响应类型");
+        }
+        List<String> errors = new ArrayList<>();
+        JsonNode errArr = root.path("errors");
+        if (errArr.isArray()) {
+            for (JsonNode e : errArr) {
+                errors.add(e.asText(""));
+            }
+        }
+        boolean valid = root.path("valid").asBoolean(false);
+        String resolvedId = root.path("snapshotId").isNull() ? sanitizedId : root.path("snapshotId").asText(null);
+        auditService.recordBestEffort("SNAPSHOT_VERIFY", instance.getName(),
+                "snapshot=" + resolvedId + " valid=" + valid, valid);
+        return new PitrDtos.SnapshotVerifyView(
+                true,
+                valid,
+                resolvedId,
+                root.path("createdAtEpochMillis").asLong(0L),
+                root.path("clearEpoch").asLong(0L),
+                root.path("walShardCount").asInt(0),
+                root.path("memTableEntries").asInt(0),
+                root.path("coldTableCount").asInt(0),
+                root.path("fileCount").asInt(0),
+                root.path("archivedInStore").asBoolean(false),
+                List.copyOf(errors));
     }
 
     /** 只读 Dry-Run 预演（调用 PITR.PLAN 并生成脱敏离线恢复 CLI 命令），绝不修改实例数据。 */
@@ -168,7 +172,7 @@ public class PitrService {
                 request.targetMode(), request.targetTimestampMillis(),
                 request.baseSnapshotId(), request.targetDataDir());
         PitrDtos.PitrPreviewView view = executeDryRunPlan(instance, validated);
-        auditService.record("PITR_PLAN_PREVIEW", instance.getName(),
+        auditService.recordBestEffort("PITR_PLAN_PREVIEW", instance.getName(),
                 "mode=" + validated.targetMode() + " valid=" + view.valid()
                         + " snap=" + view.selectedSnapshotId()
                         + " targetDir=" + validated.targetDataDir(),

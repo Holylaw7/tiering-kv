@@ -175,7 +175,9 @@ public final class SlowLog {
         }
         boolean redactAllArgs = "auth".equals(cmd)
                 || ("acl".equals(cmd) && args.size() > 0 && "setuser".equalsIgnoreCase(text(args.get(0))))
-                || ("config".equals(cmd) && args.size() >= 2 && "requirepass".equalsIgnoreCase(text(args.get(1))));
+                || ("config".equals(cmd) && args.size() >= 2
+                        && ("requirepass".equalsIgnoreCase(text(args.get(1)))
+                        || "masterauth".equalsIgnoreCase(text(args.get(1)))));
         int limit = Math.min(args.size(), 15);
         boolean redactRest = false;
         for (int i = 0; i < limit; i++) {
