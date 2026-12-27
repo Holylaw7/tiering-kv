@@ -12,7 +12,7 @@
 | :---: | :---: | :---: | :---: |
 | cgroup v2/v1 Autopilot 自动推导 `-Xmx` 与引擎配额（`Swap=0`） | `1C1G` 混跑 72 万次校验零丢零损零孤儿 `.sst`，`ERROR=0` | `2C2G` 预热稳态 `P99 1.19 ms`；`P=1 SET 63.6K` / `GET 79.7K` | 纯 JDK 25 FFM，无原生编译依赖；配套 Web 管控台与 Operator |
 
-> **当前正式版本**：**`v7.3.4`**（发布于 2026-12-27，详见 [v7.3.4 发布说明](docs/release/v7.3.4-release-notes.md)），在 `v7.3.3` 安全与可靠性基线上交付 Phase 1 轻量运维日志骨架（统一 JSONL 脱敏/防爆盘、`X-Request-Id` 前后端全链路关联、脱敏诊断包、TTL 动态调级、JVM 堆内/堆外双账本与 75% 容器预算预设，`tiering-cluster` 维持 `Experimental`）。下文所有性能与长稳数据均严格标注实测口径与对应 commit。
+> **当前正式版本**：**`v7.3.5`**（发布于 2026-12-27，详见 [v7.3.5 发布说明](docs/release/v7.3.5-release-notes.md)），在 `v7.3.4` 轻量运维日志骨架与全链路关联基础上完成全部 11 项运维可观测安全/并发/脱敏/边界加固热修复与 WAL 慢 fsync 热路径零查找收口（`tiering-cluster` 维持 `Experimental`）。下文所有性能与长稳数据均严格标注实测口径与对应 commit。
 
 ---
 
@@ -49,7 +49,7 @@ docker run -d --name tiering-kv \
   --cpus=1 --memory=512m --memory-swap=512m \
   -p 6379:6379 -p 9100:9100 \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/holylaw7/tiering-kv:v7.3.4
+  ghcr.io/holylaw7/tiering-kv:v7.3.5
 ```
 
 <details>
@@ -79,7 +79,7 @@ mvn -pl tiering-server -am -DskipTests package
 
 # 或直接运行单 JAR（启用 Linux FFM posix_fadvise 需传 --enable-native-access=ALL-UNNAMED）
 java --enable-native-access=ALL-UNNAMED \
-  -jar tiering-server/target/tiering-server-7.3.4-shaded.jar \
+  -jar tiering-server/target/tiering-server-7.3.5-shaded.jar \
   --profile=compact --config config/application.yaml
 ```
 
@@ -259,7 +259,7 @@ docs/benchmark/                全阶段云端与本机基准归档
 - 动态事实表：[PROJECT_STATE.md](PROJECT_STATE.md) · 产品定位与路线：[产品定位与错位演进战略](docs/planning/product-positioning-and-evolution-strategy.md) · 路线图：[ROADMAP.md](ROADMAP.md) · 变更日志：[CHANGELOG.md](CHANGELOG.md)
 - 总体架构：[docs/architecture/overview.md](docs/architecture/overview.md) · 需求规范：[docs/requirements/requirements.md](docs/requirements/requirements.md) · 运维手册：[docs/operations/maintenance-runbook.md](docs/operations/maintenance-runbook.md)
 - 控制面文档：[控制面架构](docs/design/console-platform-architecture.md) · [数据模型](docs/design/console-data-model.md) · [REST API](docs/api/console-rest-api.md)
-- 演进历史与收尾（含 `v3.7.0` / `v4.1.0` / `v6.x` / `v7.3.4` 等完整里程碑）：[docs/project-history.md](docs/project-history.md) · [docs/review/final-project-closure.md](docs/review/final-project-closure.md)
+- 演进历史与收尾（含 `v3.7.0` / `v4.1.0` / `v6.x` / `v7.3.5` 等完整里程碑）：[docs/project-history.md](docs/project-history.md) · [docs/review/final-project-closure.md](docs/review/final-project-closure.md)
 
 ## 开发与贡献
 

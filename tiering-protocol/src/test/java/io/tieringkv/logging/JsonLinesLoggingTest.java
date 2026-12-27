@@ -130,10 +130,7 @@ class JsonLinesLoggingTest {
                 ILoggingEvent.class.getClassLoader(),
                 new Class<?>[]{ILoggingEvent.class},
                 (proxy, method, args) -> {
-                    if ("getLevel".equals(method.getName())) {
-                        return Level.ERROR;
-                    }
-                    throw new RuntimeException("boom in event");
+                    throw new RuntimeException("boom in event including getLevel");
                 });
         String fallback = new String(encoder.encode(broken), StandardCharsets.UTF_8);
         assertThat(fallback).contains("\"level\":\"ERROR\"").contains("<log-encode-fallback>").endsWith("\n");

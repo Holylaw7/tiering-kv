@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 
 /**
  * WAL 写入器（ADR-0014 / B3 Group Commit / v6.5.0 堆外直写与 fsync 耗时观测）：
@@ -25,6 +26,9 @@ public final class WALWriter implements AutoCloseable {
     private static final long SLOW_FSYNC_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1L);
     private static final AtomicLong LAST_SLOW_FSYNC_LOG_NANOS = new AtomicLong(0L);
     private static final AtomicLong SUPPRESSED_SLOW_FSYNC_LOGS = new AtomicLong(0L);
+    /** 类初始化期一次性解析并缓存的默认慢 fsync 阈值（纳秒），热路径零 System.getProperty 查找（Hotfix F-11）。 */
+    private static volatile long defaultSlowFsyncThresholdNanos =
+            parseSlowFsyncThresholdNanos(System.getProperty(SYSPROP_SLOW_FSYNC_MS));
 
     /** 同包测试故障/慢盘注入钩子（默认 null，生产热路径零开销）。 */
     @FunctionalInterface
@@ -35,6 +39,7 @@ public final class WALWriter implements AutoCloseable {
     private final SegmentManager segments;
     private volatile WALConfig.FsyncPolicy fsyncPolicy;
     private volatile DiskIoHook diskIoHook;
+    private volatile long slowFsyncThresholdNanos;
     private long lastForceMillis;
     /** 自上次 force 以来是否有新写入（TD-106）：空闲时跳过无意义的 fsync。 */
     private volatile boolean dirty;
@@ -52,9 +57,39 @@ public final class WALWriter implements AutoCloseable {
             SegmentManager segments,
             WALConfig.FsyncPolicy fsyncPolicy,
             WalFsyncLatencyWindow fsyncLatencyWindow) {
+        this(segments, fsyncPolicy, fsyncLatencyWindow, null);
+    }
+
+    WALWriter(
+            SegmentManager segments,
+            WALConfig.FsyncPolicy fsyncPolicy,
+            WalFsyncLatencyWindow fsyncLatencyWindow,
+            Supplier<String> slowFsyncPropertySupplier) {
         this.segments = segments;
         this.fsyncPolicy = fsyncPolicy;
         this.fsyncLatencyWindow = fsyncLatencyWindow == null ? new WalFsyncLatencyWindow() : fsyncLatencyWindow;
+        this.slowFsyncThresholdNanos = slowFsyncPropertySupplier == null
+                ? defaultSlowFsyncThresholdNanos
+                : parseSlowFsyncThresholdNanos(slowFsyncPropertySupplier.get());
+    }
+
+    /** 显式刷新类默认慢 fsync 阈值缓存（仅在运维或测试更新系统属性后按需调用，不进入 fsync 热路径）。 */
+    public static void refreshDefaultSlowFsyncThreshold() {
+        defaultSlowFsyncThresholdNanos = parseSlowFsyncThresholdNanos(System.getProperty(SYSPROP_SLOW_FSYNC_MS));
+    }
+
+    public static long defaultSlowFsyncThresholdNanos() {
+        return defaultSlowFsyncThresholdNanos;
+    }
+
+    public long slowFsyncThresholdNanos() {
+        return slowFsyncThresholdNanos;
+    }
+
+    public void setSlowFsyncThresholdMillis(long thresholdMillis) {
+        this.slowFsyncThresholdNanos = thresholdMillis < 0L
+                ? TimeUnit.MILLISECONDS.toNanos(DEFAULT_SLOW_FSYNC_MS)
+                : TimeUnit.MILLISECONDS.toNanos(thresholdMillis);
     }
 
     public WALConfig.FsyncPolicy fsyncPolicy() {
@@ -218,9 +253,9 @@ public final class WALWriter implements AutoCloseable {
         maybeLogSlowFsync(elapsed, segment.sequence());
     }
 
-    /** 慢 fsync 观测（非热路径：常规快盘单次 primitive long 比较即返回，零分配；超阈值按 1s CAS 限频）。 */
-    private static void maybeLogSlowFsync(long elapsedNanos, long segmentSeq) {
-        long thresholdNanos = resolveSlowFsyncThresholdNanos();
+    /** 慢 fsync 观测（热路径仅单次 volatile primitive long 比较即返回，零 System.getProperty 查找与零分配；超阈值按 1s CAS 限频）。 */
+    private void maybeLogSlowFsync(long elapsedNanos, long segmentSeq) {
+        long thresholdNanos = this.slowFsyncThresholdNanos;
         if (thresholdNanos <= 0L || elapsedNanos < thresholdNanos) {
             return;
         }
@@ -243,8 +278,7 @@ public final class WALWriter implements AutoCloseable {
         }
     }
 
-    private static long resolveSlowFsyncThresholdNanos() {
-        String raw = System.getProperty(SYSPROP_SLOW_FSYNC_MS);
+    static long parseSlowFsyncThresholdNanos(String raw) {
         long millis = DEFAULT_SLOW_FSYNC_MS;
         if (raw != null && !raw.isBlank()) {
             try {
