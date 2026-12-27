@@ -157,7 +157,7 @@ class OpsServicesBranchCoverageTest {
                 .doesNotContain("secret-ak")
                 .doesNotContain("secret-sk")
                 .doesNotContain("sig=abc");
-        verify(auditSvc).record(anyString(), anyString(), anyString(), anyBoolean());
+        verify(auditSvc).recordStrict(anyString(), anyString(), anyString(), anyBoolean());
         assertThat(ConsoleMetricsBinder.captureJvmDualLedger()).containsKey("heapUsedBytes");
     }
 
@@ -187,7 +187,7 @@ class OpsServicesBranchCoverageTest {
             assertThat(second.originalLevel()).isEqualTo(first.originalLevel());
 
             // 自动回落
-            svc.autoRevert(loggerName, before);
+            svc.autoRevert(loggerName, svc.currentGeneration(loggerName));
             assertThat(logbackLogger.getLevel()).isEqualTo(before);
             assertThat(svc.state().activeOverrides()).isEmpty();
 

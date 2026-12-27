@@ -167,6 +167,7 @@ console:
     log-max-history-days: ${CONSOLE_OPS_LOG_MAX_HISTORY_DAYS:7}
     log-total-size-cap: ${CONSOLE_OPS_LOG_TOTAL_SIZE_CAP:1GB}
     query-max-scan-lines: ${CONSOLE_OPS_QUERY_MAX_SCAN_LINES:20000}
+    query-max-scan-bytes: ${CONSOLE_OPS_QUERY_MAX_SCAN_BYTES:16777216}
     query-max-response-bytes: ${CONSOLE_OPS_QUERY_MAX_RESPONSE_BYTES:1048576}
     diag-max-bundle-bytes: ${CONSOLE_OPS_DIAG_MAX_BUNDLE_BYTES:10485760}
     diag-max-log-entries: ${CONSOLE_OPS_DIAG_MAX_LOG_ENTRIES:500}

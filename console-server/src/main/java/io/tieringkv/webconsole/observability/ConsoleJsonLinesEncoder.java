@@ -28,6 +28,10 @@ public final class ConsoleJsonLinesEncoder extends EncoderBase<ILoggingEvent> {
     private static final DateTimeFormatter ISO_UTC_MILLIS =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT)
                     .withZone(ZoneOffset.UTC);
+    private static final String FALLBACK_LINE =
+            "{\"ts\":\"1970-01-01T00:00:00.000Z\",\"level\":\"ERROR\","
+                    + "\"service\":\"console-server\",\"module\":\"console\",\"eventCode\":\"GENERAL\","
+                    + "\"msg\":\"<log-encode-fallback>\",\"ctx\":{}}\n";
 
     private String service = "console-server";
     private int maxFieldBytes = SensitiveValueRedactor.DEFAULT_MAX_FIELD_BYTES;
@@ -70,7 +74,7 @@ public final class ConsoleJsonLinesEncoder extends EncoderBase<ILoggingEvent> {
         try {
             return formatLine(event).getBytes(StandardCharsets.UTF_8);
         } catch (Throwable ignored) {
-            return fallbackLine(event).getBytes(StandardCharsets.UTF_8);
+            return FALLBACK_LINE.getBytes(StandardCharsets.UTF_8);
         }
     }
 
@@ -156,9 +160,15 @@ public final class ConsoleJsonLinesEncoder extends EncoderBase<ILoggingEvent> {
                 sb.append(',');
             }
             first = false;
-            SensitiveValueRedactor.appendJsonString(sb, SensitiveValueRedactor.sanitizeField(entry.getKey(), 64));
+            String rawKey = entry.getKey();
+            SensitiveValueRedactor.appendJsonString(sb, SensitiveValueRedactor.sanitizeField(rawKey, 64));
             sb.append(':');
-            appendCtxValue(sb, entry.getValue());
+            Object val = entry.getValue();
+            if (SensitiveValueRedactor.isSensitiveKey(rawKey) && val != null && !(val instanceof Boolean)) {
+                SensitiveValueRedactor.appendJsonString(sb, "***");
+            } else {
+                appendCtxValue(sb, val);
+            }
         }
         sb.append("}}\n");
         return sb.toString();
@@ -229,13 +239,5 @@ public final class ConsoleJsonLinesEncoder extends EncoderBase<ILoggingEvent> {
         } catch (RuntimeException ignored) {
             return Map.of();
         }
-    }
-
-    private String fallbackLine(ILoggingEvent event) {
-        String level = event.getLevel() == null ? "ERROR" : event.getLevel().toString();
-        return "{\"ts\":\"" + ISO_UTC_MILLIS.format(Instant.now())
-                + "\",\"level\":\"" + level
-                + "\",\"service\":\"console-server\",\"module\":\"console\",\"eventCode\":\"GENERAL\","
-                + "\"msg\":\"<log-encode-fallback>\",\"ctx\":{}}\n";
     }
 }

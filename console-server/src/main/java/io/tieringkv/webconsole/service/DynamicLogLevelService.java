@@ -15,14 +15,17 @@ import io.tieringkv.webconsole.web.dto.OpsDtos.LogLevelUpdateRequest;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.ILoggerFactory;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -30,11 +33,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
- * 不停机动态日志级别调节与 TTL 自动回落服务（v7.3.4 Phase 1，OD-5=A）：
+ * 不停机动态日志级别调节与 TTL 自动回落服务（v7.3.4 Phase 1 + Hotfix F-01/F-04 加固）：
  * <ul>
  *   <li>仅限白名单前缀 {@code io.tieringkv.*}，禁止篡改框架/SQL Logger 引发日志风暴；</li>
- *   <li>自动回落调度器采用 {@code daemon=true} 守护线程并在 {@link PreDestroy} 优雅关闭；</li>
- *   <li>每次调级与手动恢复均写 {@code op_log} 审计留痕。</li>
+ *   <li>状态迁移、{@code scheduler.schedule}、{@code Logger.setLevel} 与 {@link #shutdown()} 均在同一临界区内串行化，
+ *       并配合递增 {@code generation} 校验与 {@code closed} 封闭标志消除 TTL/重复调级/停机竞态；</li>
+ *   <li>先调度成功再修改级别、失败回滚，每次调级与手动恢复均写 {@code op_log} 审计留痕。</li>
  * </ul>
  */
 @Service
@@ -49,9 +53,15 @@ public class DynamicLogLevelService {
     private final ConsoleProperties properties;
     private final AuditService auditService;
     private final ScheduledExecutorService scheduler;
-    private final ConcurrentHashMap<String, ActiveOverride> overrides = new ConcurrentHashMap<>();
+    private final Object stateLock = new Object();
+    private final Map<String, ActiveOverride> overrides = new HashMap<>();
+    private long nextGeneration = 0L;
+    private boolean closed = false;
+    /** 仅同包单测注入的锁内暂停钩子，生产恒为 null。 */
+    private volatile Runnable afterRemoveHook;
 
     private record ActiveOverride(
+            long generation,
             String loggerName,
             Level originalLevel,
             Level activeLevel,
@@ -60,19 +70,41 @@ public class DynamicLogLevelService {
             ScheduledFuture<?> revertTask) {
     }
 
+    @Autowired
     public DynamicLogLevelService(ConsoleProperties properties, AuditService auditService) {
-        this.properties = properties;
-        this.auditService = auditService;
-        this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        this(properties, auditService, Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "ops-log-level-ttl");
             t.setDaemon(true);
             return t;
-        });
+        }));
+    }
+
+    DynamicLogLevelService(ConsoleProperties properties,
+                           AuditService auditService,
+                           ScheduledExecutorService scheduler) {
+        this.properties = Objects.requireNonNull(properties, "properties");
+        this.auditService = Objects.requireNonNull(auditService, "auditService");
+        this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
+    }
+
+    void setAfterRemoveHook(Runnable afterRemoveHook) {
+        this.afterRemoveHook = afterRemoveHook;
+    }
+
+    long currentGeneration(String loggerName) {
+        synchronized (stateLock) {
+            ActiveOverride ov = overrides.get(loggerName);
+            return ov == null ? -1L : ov.generation();
+        }
     }
 
     public LogLevelStateView state() {
         Instant now = Instant.now();
-        List<LogLevelOverrideView> list = overrides.values().stream()
+        List<ActiveOverride> snapshot;
+        synchronized (stateLock) {
+            snapshot = List.copyOf(overrides.values());
+        }
+        List<LogLevelOverrideView> list = snapshot.stream()
                 .sorted(Comparator.comparing(ActiveOverride::loggerName))
                 .map(ov -> toView(ov, now))
                 .toList();
@@ -101,16 +133,42 @@ public class DynamicLogLevelService {
         String actor = currentActorSafe();
         Instant expiresAt = Instant.now().plusSeconds(ttlMinutes * 60L);
 
-        ActiveOverride installed = overrides.compute(loggerName, (name, existing) -> {
+        ActiveOverride installed;
+        synchronized (stateLock) {
+            if (closed) {
+                throw new BusinessException(503, 50300, "动态日志调级服务正在关闭，已拒绝调级请求");
+            }
+            ActiveOverride existing = overrides.get(loggerName);
             Level original = existing != null ? existing.originalLevel() : target.getLevel();
+            long generation = ++nextGeneration;
+
+            ScheduledFuture<?> future;
+            try {
+                future = scheduler.schedule(
+                        (Runnable) () -> autoRevert(loggerName, generation), ttlMinutes, TimeUnit.MINUTES);
+            } catch (RuntimeException ex) {
+                throw new BusinessException(503, 50300, "无法调度日志级别自动回落任务：" + ex.getMessage());
+            }
+
+            try {
+                target.setLevel(targetLevel);
+            } catch (RuntimeException ex) {
+                future.cancel(false);
+                Level rollbackLevel = existing != null ? existing.activeLevel() : original;
+                try {
+                    target.setLevel(rollbackLevel);
+                } catch (RuntimeException ignored) {
+                    // 尽力回滚级别
+                }
+                throw ex;
+            }
+
             if (existing != null && existing.revertTask() != null) {
                 existing.revertTask().cancel(false);
             }
-            target.setLevel(targetLevel);
-            ScheduledFuture<?> future = scheduler.schedule(
-                    () -> autoRevert(name, original), ttlMinutes, TimeUnit.MINUTES);
-            return new ActiveOverride(name, original, targetLevel, expiresAt, actor, future);
-        });
+            installed = new ActiveOverride(generation, loggerName, original, targetLevel, expiresAt, actor, future);
+            overrides.put(loggerName, installed);
+        }
 
         String detail = "level=" + targetLevel + ",original=" + formatLevel(installed.originalLevel())
                 + ",ttlMinutes=" + ttlMinutes;
@@ -126,15 +184,19 @@ public class DynamicLogLevelService {
 
     public boolean revert(String rawLoggerName) {
         String loggerName = validateLoggerName(rawLoggerName);
-        ActiveOverride removed = overrides.remove(loggerName);
-        if (removed == null) {
-            return false;
-        }
-        if (removed.revertTask() != null) {
-            removed.revertTask().cancel(false);
-        }
         LoggerContext context = requireLogbackContext();
-        context.getLogger(loggerName).setLevel(removed.originalLevel());
+        ActiveOverride removed;
+        synchronized (stateLock) {
+            removed = overrides.remove(loggerName);
+            if (removed == null) {
+                return false;
+            }
+            invokeAfterRemoveHook();
+            if (removed.revertTask() != null) {
+                removed.revertTask().cancel(false);
+            }
+            context.getLogger(loggerName).setLevel(removed.originalLevel());
+        }
         auditService.record("LOG_LEVEL_CHANGE", loggerName,
                 "reverted=" + formatLevel(removed.originalLevel()), true);
         OpsStructuredLog.info(LOG, OpsEventCode.GENERAL,
@@ -144,42 +206,63 @@ public class DynamicLogLevelService {
         return true;
     }
 
-    void autoRevert(String loggerName, Level originalLevel) {
-        ActiveOverride current = overrides.remove(loggerName);
-        if (current == null) {
-            return;
+    boolean autoRevert(String loggerName, long expectedGeneration) {
+        ActiveOverride reverted;
+        synchronized (stateLock) {
+            if (closed) {
+                return false;
+            }
+            ActiveOverride current = overrides.get(loggerName);
+            if (current == null || current.generation() != expectedGeneration) {
+                return false;
+            }
+            overrides.remove(loggerName);
+            invokeAfterRemoveHook();
+            restoreLevelSafe(loggerName, current.originalLevel());
+            reverted = current;
         }
-        try {
-            LoggerContext context = requireLogbackContext();
-            context.getLogger(loggerName).setLevel(originalLevel);
-            OpsStructuredLog.info(LOG, OpsEventCode.GENERAL,
-                    "Dynamic log level auto-reverted after TTL expiry",
-                    "logger", loggerName,
-                    "restoredLevel", formatLevel(originalLevel));
-        } catch (RuntimeException ignored) {
-            // 停机阶段忽略回落异常
-        }
+        OpsStructuredLog.info(LOG, OpsEventCode.GENERAL,
+                "Dynamic log level auto-reverted after TTL expiry",
+                "logger", loggerName,
+                "restoredLevel", formatLevel(reverted.originalLevel()));
+        return true;
     }
 
     @PreDestroy
     public void shutdown() {
-        for (String key : List.copyOf(overrides.keySet())) {
-            ActiveOverride ov = overrides.remove(key);
-            if (ov != null) {
+        synchronized (stateLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            List<ActiveOverride> active = List.copyOf(overrides.values());
+            overrides.clear();
+            for (ActiveOverride ov : active) {
                 if (ov.revertTask() != null) {
                     ov.revertTask().cancel(false);
                 }
-                try {
-                    ILoggerFactory factory = LoggerFactory.getILoggerFactory();
-                    if (factory instanceof LoggerContext lc) {
-                        lc.getLogger(ov.loggerName()).setLevel(ov.originalLevel());
-                    }
-                } catch (RuntimeException ignored) {
-                    // 停机清理忽略异常
-                }
+                restoreLevelSafe(ov.loggerName(), ov.originalLevel());
             }
         }
         scheduler.shutdownNow();
+    }
+
+    private void invokeAfterRemoveHook() {
+        Runnable hook = this.afterRemoveHook;
+        if (hook != null) {
+            hook.run();
+        }
+    }
+
+    private static void restoreLevelSafe(String loggerName, Level originalLevel) {
+        try {
+            ILoggerFactory factory = LoggerFactory.getILoggerFactory();
+            if (factory instanceof LoggerContext lc) {
+                lc.getLogger(loggerName).setLevel(originalLevel);
+            }
+        } catch (RuntimeException ignored) {
+            // 停机阶段忽略回落异常
+        }
     }
 
     private static String validateLoggerName(String raw) {
