@@ -281,9 +281,18 @@ public class BackupService {
             repository.save(created);
             throw ex;
         }
-        // 备份是可恢复数据的敏感操作，必须留痕（Phase 11 P1）
-        auditService.record("CREATE_BACKUP",
-                BackupSnapshotSupport.instanceName(instanceService, instanceId), created.getFileName(), true);
+        // 备份是可恢复数据的敏感操作，必须留痕（Phase 11 P1）；严格审计失败时立即释放容量预留并收敛终态
+        try {
+            auditService.record("CREATE_BACKUP",
+                    BackupSnapshotSupport.instanceName(instanceService, instanceId), created.getFileName(), true);
+        } catch (RuntimeException ex) {
+            capacityService.release(recordId, 0L);
+            created.setStatus(BackupStatus.FAILED);
+            created.setMessage(BackupSnapshotSupport.truncate("审计留痕失败：" + ex.getMessage()));
+            created.setFinishedAt(LocalDateTime.now());
+            repository.save(created);
+            throw ex;
+        }
         try {
             executor.execute(() -> runExport(recordId));
         } catch (RejectedExecutionException ex) {
@@ -393,9 +402,20 @@ public class BackupService {
                         BackupSnapshotSupport.truncate("恢复前保护快照容量预留失败：" + ex.getMessage()));
                 throw ex;
             }
-            auditService.record("CREATE_SAFETY_SNAPSHOT",
-                    BackupSnapshotSupport.instanceName(instanceService, instanceId),
-                    "beforeRestore=" + recordId + " file=" + safetyRecord.getFileName(), true);
+            try {
+                auditService.record("CREATE_SAFETY_SNAPSHOT",
+                        BackupSnapshotSupport.instanceName(instanceService, instanceId),
+                        "beforeRestore=" + recordId + " file=" + safetyRecord.getFileName(), true);
+            } catch (RuntimeException ex) {
+                capacityService.release(safetyId, 0L);
+                safetyRecord.setStatus(BackupStatus.FAILED);
+                safetyRecord.setMessage(BackupSnapshotSupport.truncate("审计留痕失败：" + ex.getMessage()));
+                safetyRecord.setFinishedAt(LocalDateTime.now());
+                repository.save(safetyRecord);
+                restoreExecutor.finishRestore(saved, RestoreStatus.FAILED, 0L,
+                        BackupSnapshotSupport.truncate("恢复前保护快照审计留痕失败：" + ex.getMessage()));
+                throw ex;
+            }
             try {
                 executor.execute(() -> runSafetySnapshotThenRestore(safetyId, recordId, instanceId, record.getFileName()));
             } catch (RejectedExecutionException ex) {
@@ -469,7 +489,16 @@ public class BackupService {
             throw BusinessException.upstream("读取备份文件失败：" + ex.getMessage());
         }
         String target = BackupSnapshotSupport.instanceName(instanceService, record.getInstanceId());
-        auditService.record("DOWNLOAD_BACKUP", target, record.getFileName(), true);
+        try {
+            auditService.record("DOWNLOAD_BACKUP", target, record.getFileName(), true);
+        } catch (RuntimeException ex) {
+            try {
+                stream.close();
+            } catch (IOException closeEx) {
+                ex.addSuppressed(closeEx);
+            }
+            throw ex;
+        }
         return new DownloadStream(record.getFileName(), stream);
     }
 

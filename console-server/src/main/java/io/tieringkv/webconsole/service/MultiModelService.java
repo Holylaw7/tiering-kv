@@ -90,10 +90,10 @@ public class MultiModelService {
     }
 
     public void addVector(VectorAddRequest request) {
+        validateFiniteNumbers(request.values(), "向量分量");
         DbInstance instance = instanceService.require(request.instanceId());
         String collection = normalizeCollection(request.collection());
         String id = request.id().trim();
-        validateFiniteNumbers(request.values(), "向量分量");
 
         List<String> args = new ArrayList<>(5 + request.values().size());
         args.add("VECTOR.ADD");
@@ -114,9 +114,9 @@ public class MultiModelService {
     }
 
     public VectorSearchResultView searchVector(VectorSearchRequest request) {
+        validateFiniteNumbers(request.vector(), "查询向量");
         DbInstance instance = instanceService.require(request.instanceId());
         String collection = normalizeCollection(request.collection());
-        validateFiniteNumbers(request.vector(), "查询向量");
         int topK = request.topK() == null ? 10 : request.topK();
 
         List<String> args = new ArrayList<>(6 + request.vector().size());

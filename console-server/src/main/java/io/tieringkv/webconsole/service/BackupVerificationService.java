@@ -118,7 +118,7 @@ public class BackupVerificationService {
         record.setVerifiedAt(now);
         repository.save(record);
         boolean ok = status == BackupVerifyStatus.VERIFIED;
-        auditService.record("VERIFY_BACKUP", BackupSnapshotSupport.instanceName(instanceService, record.getInstanceId()),
+        auditService.recordBestEffort("VERIFY_BACKUP", BackupSnapshotSupport.instanceName(instanceService, record.getInstanceId()),
                 "file=" + fileName + " status=" + status + " entries=" + validEntries, ok);
         return new BackupService.BackupVerifyResult(
                 record.getId(), fileName, status,

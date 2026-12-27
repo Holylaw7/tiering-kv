@@ -37,7 +37,10 @@ public class AuthService {
     private final JwtService jwtService;
     private final AuditService auditService;
     private final LoginAttemptGuard attemptGuard;
-    private final LogRateLimiter rateLimitWarnLimiter = new LogRateLimiter();
+    /** 共享单桶 1s CAS：覆盖全部限流拦截与普通登录失败分支，确保突发请求 AuthService≤1 + GlobalExceptionHandler≤1（总 WARN≤2）。 */
+    private final LogRateLimiter loginFailWarnLimiter = new LogRateLimiter();
+    /** 已锁定分支审计写 1s 窗口采样：止住被锁后的 op_log REQUIRES_NEW 写放大，同时保留首条与合并计数。 */
+    private final LogRateLimiter lockedAuditLimiter = new LogRateLimiter();
     /** v7.3.3 M4-P2-03：同成本哑散列，消除不存在/禁用/OIDC 账号分支与真实口令校验间的耗时侧信道。 */
     private final String dummyPasswordHash;
     private UserAuthStateCache authStateCache;
@@ -86,31 +89,15 @@ public class AuthService {
         String username = request.username().trim();
         // v7.3.3 M4-P2-02/04：先原子预占来源 IP 与「用户名+IP」组合配额，消除并发放大与跨 IP 锁号 DoS
         if (!attemptGuard.tryAcquireIpAttempt(clientIp)) {
-            long suppressed = rateLimitWarnLimiter.tryAcquire();
-            if (suppressed >= 0L) {
-                OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                        "登录被来源 IP 限流拦截", "username", username, "reason", "ip_rate_limited",
-                        "suppressed", suppressed);
-            } else {
-                OpsStructuredLog.debug(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                        "登录被来源 IP 限流拦截（已节流）", "username", username, "reason", "ip_rate_limited");
-            }
-            auditService.record("LOGIN", username, "来源 IP(" + clientIp + ") 失败次数过多，已限流", false);
+            logLoginFailureWarn("登录被来源 IP 限流拦截", username, "ip_rate_limited");
+            recordLockedLoginAudit(username, "来源 IP(" + clientIp + ") 失败次数过多，已限流");
             throw BusinessException.tooManyRequests(
                     "当前来源失败尝试过多，请 " + attemptGuard.remainingIpSeconds(clientIp) + " 秒后再试");
         }
         if (!attemptGuard.tryAcquireUserAttempt(username, clientIp)) {
             attemptGuard.releaseIpAttempt(clientIp);
-            long suppressed = rateLimitWarnLimiter.tryAcquire();
-            if (suppressed >= 0L) {
-                OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                        "登录被账号失败频率限流拦截", "username", username, "reason", "user_rate_limited",
-                        "suppressed", suppressed);
-            } else {
-                OpsStructuredLog.debug(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                        "登录被账号失败频率限流拦截（已节流）", "username", username, "reason", "user_rate_limited");
-            }
-            auditService.record("LOGIN", username, "失败次数过多，已限流", false);
+            logLoginFailureWarn("登录被账号失败频率限流拦截", username, "user_rate_limited");
+            recordLockedLoginAudit(username, "失败次数过多，已限流");
             throw BusinessException.tooManyRequests(
                     "登录失败次数过多，请 " + attemptGuard.remainingSeconds(username, clientIp) + " 秒后再试");
         }
@@ -118,27 +105,23 @@ public class AuthService {
         User user = userRepository.findByUsername(username).orElse(null);
         if (user == null) {
             passwordEncoder.matches(request.password(), dummyPasswordHash);
-            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                    "登录认证失败", "username", username, "reason", "unknown_user");
+            logLoginFailureWarn("登录认证失败", username, "unknown_user");
             throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (user.getStatus() != 1) {
             passwordEncoder.matches(request.password(), dummyPasswordHash);
-            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                    "登录认证失败（账号已禁用）", "username", user.getUsername(), "reason", "disabled");
+            logLoginFailureWarn("登录认证失败（账号已禁用）", user.getUsername(), "disabled");
             auditService.record("LOGIN", user.getUsername(), "账号已禁用", false);
             throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (user.getAuthSource() == AuthSource.OIDC) {
             passwordEncoder.matches(request.password(), dummyPasswordHash);
-            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                    "登录认证失败（OIDC 账号禁止本地口令登录）", "username", user.getUsername(), "reason", "oidc_only");
+            logLoginFailureWarn("登录认证失败（OIDC 账号禁止本地口令登录）", user.getUsername(), "oidc_only");
             auditService.record("LOGIN", user.getUsername(), "OIDC 账号禁止本地口令登录", false);
             throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (!passwordEncoder.matches(request.password(), user.getPassword())) {
-            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                    "登录认证失败（口令错误）", "username", user.getUsername(), "reason", "bad_password");
+            logLoginFailureWarn("登录认证失败（口令错误）", user.getUsername(), "bad_password");
             auditService.record("LOGIN", user.getUsername(), "口令错误", false);
             throw BusinessException.unauthorized("用户名或密码错误");
         }
@@ -190,6 +173,27 @@ public class AuthService {
         evictAuthCache(user.getId());
         disconnectSse(user.getId(), "logout");
         auditService.record("LOGOUT", user.getUsername(), "主动登出并吊销令牌", true);
+    }
+
+    private void logLoginFailureWarn(String message, String username, String reason) {
+        long suppressed = loginFailWarnLimiter.tryAcquire();
+        if (suppressed >= 0L) {
+            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                    message, "username", username, "reason", reason, "suppressed", suppressed);
+        } else {
+            OpsStructuredLog.debug(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                    message + "（已节流）", "username", username, "reason", reason);
+        }
+    }
+
+    private void recordLockedLoginAudit(String username, String baseDetail) {
+        long suppressed = lockedAuditLimiter.tryAcquire();
+        if (suppressed >= 0L) {
+            String detail = suppressed > 0L
+                    ? baseDetail + "（窗口内合并 " + suppressed + " 次重复拦截）"
+                    : baseDetail;
+            auditService.record("LOGIN", username, detail, false);
+        }
     }
 
     private void evictAuthCache(Long userId) {

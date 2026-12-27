@@ -20,6 +20,16 @@ env:
     -Daether.connector.http.retryHandler.serviceUnavailable=429,500,502,503,504
 
 jobs:
+  module-sync-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify Maven module sync across pom.xml, test.yml and Dockerfiles
+        run: |
+          bash -n scripts/module-sync-check.sh
+          bash scripts/module-sync-check.sh
+
   unit-and-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 30

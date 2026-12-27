@@ -431,7 +431,7 @@
     </build>
 
     <profiles>
-        <!-- CI 分片测试后合并 3 份 JaCoCo exec 再执行内核 5 模块覆盖率硬门禁（Wave 2B T3） -->
+        <!-- CI 分片测试后合并 3 份 JaCoCo exec 再执行内核 6 模块覆盖率硬门禁（Wave 2B T3） -->
         <profile>
             <id>merge-jacoco</id>
             <build>

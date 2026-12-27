@@ -3,6 +3,7 @@ package io.tieringkv.webconsole.service;
 import io.tieringkv.webconsole.common.BusinessException;
 import io.tieringkv.webconsole.domain.DbInstance;
 import io.tieringkv.webconsole.resp.RespReply;
+import io.tieringkv.webconsole.security.SensitiveValueRedactor;
 import io.tieringkv.webconsole.support.InfoParser;
 import io.tieringkv.webconsole.web.dto.InstanceView;
 import io.tieringkv.webconsole.web.dto.SystemInfoView;
@@ -14,26 +15,18 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 /**
  * 系统信息只读快照（TD-092 / M4）：`INFO` 全部非空段落 + `CONFIG GET *`。
  *
  * <p>字段名以 Tiering-KV 的 INFO 为准（见 `ServerInfoProvider`），
- * Redis 同名段落有差异的字段保留回退取值；透出的全部 `sections` 与 `config`
- * 均对口令/密钥/令牌类敏感键自动脱敏。
+ * Redis 同名段落有差异的字段保留回退取值；透出的全部 `sections`、`config` 与 `warnings`
+ * 均经 {@link SensitiveValueRedactor} 对敏感键与凭据值统一脱敏。
  */
 @Service
 public class SystemInfoService {
 
     static final String MASKED_VALUE = "******";
-    private static final Pattern CAMEL_BOUNDARY = Pattern.compile("([a-z0-9])([A-Z])");
-    private static final Pattern SENSITIVE_KEY_PATTERN = Pattern.compile(
-            "(?i)(?:^|[_.-])(?:"
-                    + "requirepass|masterauth|pass(?:word|wd|phrase)?|secret|token|credential|"
-                    + "apikey|privatekey|accesskey|secretkey|"
-                    + "(?:private|secret|access|api|auth|encrypt(?:ion)?|tls|ssl|signing|master)[_.-]key"
-                    + ")(?:$|[_.-])");
 
     private final InstanceService instanceService;
     private final RespGateway gateway;
@@ -100,7 +93,8 @@ public class SystemInfoService {
             }
             return InfoParser.parse(text);
         } catch (IOException ex) {
-            throw BusinessException.upstream("读取 INFO 失败：" + ex.getMessage());
+            throw BusinessException.upstream("读取 INFO 失败："
+                    + SensitiveValueRedactor.sanitizeField(ex.getMessage(), 200));
         }
     }
 
@@ -121,7 +115,8 @@ public class SystemInfoService {
                 warnings.add("CONFIG GET 返回结构异常");
             }
         } catch (IOException ex) {
-            warnings.add("读取 CONFIG 失败：" + ex.getMessage());
+            warnings.add("读取 CONFIG 失败："
+                    + SensitiveValueRedactor.sanitizeField(ex.getMessage(), 200));
         }
         return config;
     }
@@ -149,18 +144,14 @@ public class SystemInfoService {
     }
 
     static boolean isSensitiveKey(String key) {
-        if (key == null || key.isBlank()) {
-            return false;
-        }
-        String normalized = CAMEL_BOUNDARY.matcher(key.trim()).replaceAll("$1_$2");
-        return SENSITIVE_KEY_PATTERN.matcher(normalized).find();
+        return SensitiveValueRedactor.isSensitiveKey(key);
     }
 
     static String maskIfSensitive(String key, String value) {
         if (value == null || value.isBlank()) {
             return value == null ? "" : value;
         }
-        return isSensitiveKey(key) ? MASKED_VALUE : value;
+        return isSensitiveKey(key) ? MASKED_VALUE : SensitiveValueRedactor.maskSecrets(value);
     }
 
     private static List<SystemInfoView.Keyspace> keyspace(Map<String, String> section) {

@@ -376,8 +376,13 @@ class LargeServicesBranchCoverageTest {
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req));
         try {
             when(opRepo.save(any(OpLog.class))).thenThrow(new RuntimeException("db hiccup"));
-            audit.record("TEST_ACT", "tgt", "det", false); // 吞并 save 异常不影响主流程
+            assertThatThrownBy(() -> audit.record("TEST_ACT", "tgt", "det", false))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessageContaining("db hiccup"); // 默认严格：save 异常必须上抛
             verify(binder).recordAudit("TEST_ACT", false);
+
+            audit.recordBestEffort("TEST_BE", "tgt", "det", false); // 显式最佳努力：吞并 save 异常并保留指标计数
+            verify(binder).recordAudit("TEST_BE", false);
 
             req.removeHeader("X-Forwarded-For");
             req.setRemoteAddr("192.0.2.9");

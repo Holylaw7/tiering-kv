@@ -124,16 +124,16 @@ public class BackupController {
     public ApiResponse<Void> delete(@PathVariable Long id) {
         try {
             retentionService.delete(id);
-            if (auditService != null) {
-                auditService.record("BACKUP_DELETE", "backup#" + id, "deleted", true);
-            }
-            return ApiResponse.ok();
         } catch (RuntimeException ex) {
             if (auditService != null) {
                 auditService.record("BACKUP_DELETE", "backup#" + id, ex.getMessage(), false);
             }
             throw ex;
         }
+        if (auditService != null) {
+            auditService.record("BACKUP_DELETE", "backup#" + id, "deleted", true);
+        }
+        return ApiResponse.ok();
     }
 
     /** 手工触发数据面物理快照 BGSAVE（N1-B）。 */

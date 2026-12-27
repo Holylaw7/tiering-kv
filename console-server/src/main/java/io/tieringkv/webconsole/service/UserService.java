@@ -1,6 +1,7 @@
 package io.tieringkv.webconsole.service;
 
 import io.tieringkv.webconsole.common.BusinessException;
+import io.tieringkv.webconsole.common.PageBounds;
 import io.tieringkv.webconsole.common.PageResult;
 import io.tieringkv.webconsole.domain.Role;
 import io.tieringkv.webconsole.domain.User;
@@ -48,12 +49,16 @@ public class UserService {
 
     public PageResult<UserView> page(String keyword, int page, int size) {
         SecurityUtils.rejectIfApiKey("API Key 不允许管理或查询用户账号");
-        PageRequest request = PageRequest.of(Math.max(0, page - 1), Math.min(200, Math.max(1, size)));
+        if (PageBounds.isOffsetOverflow(page, size)) {
+            return PageResult.of(List.of(), 0L, PageBounds.safePage(page), PageBounds.safeSize(size));
+        }
+        PageRequest request = PageBounds.of(page, size);
         Page<User> result = keyword == null || keyword.isBlank()
                 ? userRepository.findAll(request)
                 : userRepository.findByUsernameContainingOrderByIdAsc(keyword.trim(), request);
         List<UserView> items = result.getContent().stream().map(UserView::of).toList();
-        return PageResult.of(items, result.getTotalElements(), page, size);
+        return PageResult.of(items, result.getTotalElements(),
+                PageBounds.safePage(page), PageBounds.safeSize(size));
     }
 
     @Transactional

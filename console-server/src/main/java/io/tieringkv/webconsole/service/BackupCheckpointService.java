@@ -35,27 +35,9 @@ public class BackupCheckpointService {
     /** 触发数据面异步物理快照 BGSAVE（WAL + Cold SSTable + 向量索引），结果记入审计。 */
     public BackupService.CheckpointResult triggerCheckpoint(Long instanceId) {
         DbInstance instance = instanceService.require(instanceId);
+        RespReply reply;
         try {
-            RespReply reply = gateway.execute(instance, "BGSAVE");
-            if (reply instanceof RespReply.Simple simple) {
-                long lastSave = queryLastSaveQuietly(instance);
-                auditService.record("BACKUP_CHECKPOINT", instance.getName(), simple.value(), true);
-                return new BackupService.CheckpointResult(true, simple.value(), lastSave);
-            }
-            if (reply instanceof RespReply.Error error) {
-                String msg = error.message() == null ? "" : error.message();
-                String lower = msg.toLowerCase(Locale.ROOT);
-                auditService.record("BACKUP_CHECKPOINT", instance.getName(), BackupSnapshotSupport.truncate(msg), false);
-                if (lower.contains("already in progress")) {
-                    return new BackupService.CheckpointResult(false, msg, queryLastSaveQuietly(instance));
-                }
-                if (lower.contains("unknown command")) {
-                    throw BusinessException.badRequest("目标实例不支持 BGSAVE 命令：" + msg);
-                }
-                throw BusinessException.upstream("触发物理快照失败：" + msg);
-            }
-            auditService.record("BACKUP_CHECKPOINT", instance.getName(), "BGSAVE 返回异常响应类型", false);
-            throw BusinessException.upstream("BGSAVE 返回异常响应类型");
+            reply = gateway.execute(instance, "BGSAVE");
         } catch (BusinessException ex) {
             throw ex;
         } catch (IOException | RuntimeException ex) {
@@ -63,6 +45,25 @@ public class BackupCheckpointService {
                     BackupSnapshotSupport.truncate(ex.getMessage()), false);
             throw BusinessException.upstream("触发 BGSAVE 失败：" + ex.getMessage());
         }
+        if (reply instanceof RespReply.Simple simple) {
+            long lastSave = queryLastSaveQuietly(instance);
+            auditService.record("BACKUP_CHECKPOINT", instance.getName(), simple.value(), true);
+            return new BackupService.CheckpointResult(true, simple.value(), lastSave);
+        }
+        if (reply instanceof RespReply.Error error) {
+            String msg = error.message() == null ? "" : error.message();
+            String lower = msg.toLowerCase(Locale.ROOT);
+            auditService.record("BACKUP_CHECKPOINT", instance.getName(), BackupSnapshotSupport.truncate(msg), false);
+            if (lower.contains("already in progress")) {
+                return new BackupService.CheckpointResult(false, msg, queryLastSaveQuietly(instance));
+            }
+            if (lower.contains("unknown command")) {
+                throw BusinessException.badRequest("目标实例不支持 BGSAVE 命令：" + msg);
+            }
+            throw BusinessException.upstream("触发物理快照失败：" + msg);
+        }
+        auditService.record("BACKUP_CHECKPOINT", instance.getName(), "BGSAVE 返回异常响应类型", false);
+        throw BusinessException.upstream("BGSAVE 返回异常响应类型");
     }
 
     /** 查询实例最近一次物理快照状态（LASTSAVE + INFO persistence），兼容旧版数据面降级。 */

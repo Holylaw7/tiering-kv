@@ -202,6 +202,8 @@ public class BackupScheduleService {
     private BackupScheduleRunResult executeSchedule(BackupSchedule schedule, boolean scheduled) {
         LocalDateTime executedAt = LocalDateTime.now();
         String action = scheduled ? "BACKUP_SCHEDULE_TRIGGER" : "BACKUP_SCHEDULE_RUN";
+        BackupScheduleRunResult runResult;
+        String successAuditDetail;
         try {
             if (schedule.getMode() == BackupScheduleMode.CHECKPOINT) {
                 BackupService.CheckpointResult result = backupService.triggerCheckpoint(schedule.getInstanceId());
@@ -210,28 +212,26 @@ public class BackupScheduleService {
                         ? (result.triggered() ? "已触发物理 Checkpoint (BGSAVE)" : "物理快照正在执行中，已跳过")
                         : result.message();
                 updateRunStatus(schedule, executedAt, status, message);
-                auditService.record(action, schedule.getName(),
-                        "mode=CHECKPOINT,status=" + status + "," + message, true);
-                return new BackupScheduleRunResult(schedule.getId(), schedule.getMode(),
+                successAuditDetail = "mode=CHECKPOINT,status=" + status + "," + message;
+                runResult = new BackupScheduleRunResult(schedule.getId(), schedule.getMode(),
                         status, message, null, executedAt);
-            }
-
-            BackupRecord record = backupService.export(schedule.getInstanceId());
-            int purged = 0;
-            if (retentionService != null && schedule.getRetentionCount() >= 1) {
-                try {
-                    purged = retentionService.purgeInstance(schedule.getInstanceId(), schedule.getRetentionCount());
-                } catch (RuntimeException purgeEx) {
-                    log.warn("定时策略留存清理失败 scheduleId={}", schedule.getId(), purgeEx);
+            } else {
+                BackupRecord record = backupService.export(schedule.getInstanceId());
+                int purged = 0;
+                if (retentionService != null && schedule.getRetentionCount() >= 1) {
+                    try {
+                        purged = retentionService.purgeInstance(schedule.getInstanceId(), schedule.getRetentionCount());
+                    } catch (RuntimeException purgeEx) {
+                        log.warn("定时策略留存清理失败 scheduleId={}", schedule.getId(), purgeEx);
+                    }
                 }
+                String message = "已提交逻辑备份 #" + record.getId() + " (" + record.getFileName() + ")"
+                        + (purged > 0 ? "，清理旧备份 " + purged + " 份" : "");
+                updateRunStatus(schedule, executedAt, "SUCCESS", message);
+                successAuditDetail = "mode=LOGICAL,backupId=" + record.getId() + ",purged=" + purged;
+                runResult = new BackupScheduleRunResult(schedule.getId(), schedule.getMode(),
+                        "SUCCESS", message, record.getId(), executedAt);
             }
-            String message = "已提交逻辑备份 #" + record.getId() + " (" + record.getFileName() + ")"
-                    + (purged > 0 ? "，清理旧备份 " + purged + " 份" : "");
-            updateRunStatus(schedule, executedAt, "SUCCESS", message);
-            auditService.record(action, schedule.getName(),
-                    "mode=LOGICAL,backupId=" + record.getId() + ",purged=" + purged, true);
-            return new BackupScheduleRunResult(schedule.getId(), schedule.getMode(),
-                    "SUCCESS", message, record.getId(), executedAt);
         } catch (BusinessException ex) {
             String msg = truncate(ex.getMessage());
             updateRunStatus(schedule, executedAt, "FAILED", msg);
@@ -252,6 +252,9 @@ public class BackupScheduleService {
             return new BackupScheduleRunResult(schedule.getId(), schedule.getMode(),
                     "FAILED", msg, null, executedAt);
         }
+        // 成功审计移出业务 try/catch，避免严格审计异常把已成功策略误覆写为 FAILED 并重复写失败审计
+        auditService.record(action, schedule.getName(), successAuditDetail, true);
+        return runResult;
     }
 
     private void updateRunStatus(BackupSchedule schedule, LocalDateTime executedAt,

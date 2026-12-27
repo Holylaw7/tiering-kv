@@ -1,6 +1,7 @@
 package io.tieringkv.webconsole.service;
 
 import io.tieringkv.webconsole.common.BusinessException;
+import io.tieringkv.webconsole.common.PageBounds;
 import io.tieringkv.webconsole.common.PageResult;
 import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.DbInstance;
@@ -93,9 +94,13 @@ public class TerminalService {
     }
 
     public PageResult<TerminalHistory> history(int page, int size) {
-        PageRequest request = PageRequest.of(Math.max(0, page - 1), Math.min(200, Math.max(1, size)));
+        if (PageBounds.isOffsetOverflow(page, size)) {
+            return PageResult.of(List.of(), 0L, PageBounds.safePage(page), PageBounds.safeSize(size));
+        }
+        PageRequest request = PageBounds.of(page, size);
         Page<TerminalHistory> result = historyRepository.findAllByOrderByCreatedAtDesc(request);
-        return PageResult.of(result.getContent(), result.getTotalElements(), page, size);
+        return PageResult.of(result.getContent(), result.getTotalElements(),
+                PageBounds.safePage(page), PageBounds.safeSize(size));
     }
 
     private void record(DbInstance instance, String command, boolean success,
@@ -227,7 +232,8 @@ public class TerminalService {
                             changed = true;
                         } else {
                             out.add(tok);
-                            if ((i % 2 == 0) && "requirepass".equalsIgnoreCase(tok)) {
+                            if ((i % 2 == 0) && ("requirepass".equalsIgnoreCase(tok)
+                                    || "masterauth".equalsIgnoreCase(tok))) {
                                 expectValueForRequirePass = true;
                             }
                         }
