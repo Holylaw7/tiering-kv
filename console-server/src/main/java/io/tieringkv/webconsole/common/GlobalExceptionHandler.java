@@ -1,5 +1,7 @@
 package io.tieringkv.webconsole.common;
 
+import io.tieringkv.webconsole.observability.OpsEventCode;
+import io.tieringkv.webconsole.observability.OpsStructuredLog;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.ConstraintViolationException;
@@ -31,7 +33,23 @@ public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     @ExceptionHandler(BusinessException.class)
-    public ResponseEntity<ApiResponse<Void>> handleBusiness(BusinessException ex) {
+    public ResponseEntity<ApiResponse<Void>> handleBusiness(BusinessException ex,
+                                                            HttpServletRequest request) {
+        if (ex.getStatus() >= 500) {
+            OpsStructuredLog.error(log, OpsEventCode.GENERAL, ex,
+                    "业务上游异常",
+                    "method", request != null ? request.getMethod() : "",
+                    "path", request != null ? request.getRequestURI() : "",
+                    "status", ex.getStatus(),
+                    "errCode", ex.getCode());
+        } else {
+            OpsStructuredLog.warn(log, OpsEventCode.GENERAL,
+                    "业务请求失败: " + ex.getMessage(),
+                    "method", request != null ? request.getMethod() : "",
+                    "path", request != null ? request.getRequestURI() : "",
+                    "status", ex.getStatus(),
+                    "errCode", ex.getCode());
+        }
         return ResponseEntity.status(ex.getStatus())
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(ApiResponse.error(ex.getCode(), ex.getMessage()));
@@ -74,13 +92,25 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(AccessDeniedException.class)
-    public ResponseEntity<ApiResponse<Void>> handleAccessDenied(AccessDeniedException ex) {
+    public ResponseEntity<ApiResponse<Void>> handleAccessDenied(AccessDeniedException ex,
+                                                                HttpServletRequest request) {
+        OpsStructuredLog.warn(log, OpsEventCode.AUTH_APIKEY_DENIED,
+                "接口访问被拒绝（权限不足）",
+                "method", request != null ? request.getMethod() : "",
+                "path", request != null ? request.getRequestURI() : "",
+                "status", 403);
         return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .body(ApiResponse.error(40300, "权限不足"));
     }
 
     @ExceptionHandler(AuthenticationException.class)
-    public ResponseEntity<ApiResponse<Void>> handleAuth(AuthenticationException ex) {
+    public ResponseEntity<ApiResponse<Void>> handleAuth(AuthenticationException ex,
+                                                        HttpServletRequest request) {
+        OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                "请求未认证或凭证已失效",
+                "method", request != null ? request.getMethod() : "",
+                "path", request != null ? request.getRequestURI() : "",
+                "status", 401);
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                 .body(ApiResponse.error(40100, "未认证或凭证已失效"));
     }

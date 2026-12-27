@@ -1,47 +1,31 @@
 package io.tieringkv.observability;
 
-import java.util.List;
-import java.util.regex.Pattern;
+import io.tieringkv.logging.LogSanitizer;
 
 /**
- * 敏感信息脱敏（ADR-0263）：凭据/密钥/token/连接串密码在任何日志
- * 输出前统一替换为 ***。
+ * 敏感信息脱敏（ADR-0263 + v7.3.4 统一脱敏收口）：凭据/密钥/token/连接串密码在任何日志
+ * 输出前统一替换为 ***，并支持防日志注入清洗与单字段截断。
  */
 public final class Redactor {
 
     private static final String MASK = "***";
-    private static final List<Pattern> SECRET_PATTERNS = List.of(
-            Pattern.compile(
-                    "(?i)(password|passwd|pwd|secret|token|"
-                            + "api[_-]?key|access[_-]?key|"
-                            + "key|credential)\\s*=\\s*"
-                            + "([^&\\s]+)"),
-            Pattern.compile(
-                    "(?i)(authorization\\s*[:=]\\s*"
-                            + "(?:bearer|basic|digest)\\s+)"
-                            + "(\\S+)"),
-            Pattern.compile("(://[^:/\\s@]+:)([^@\\s]+)(@)"));
 
     private Redactor() {
     }
 
     /** 脱敏文本：匹配到的凭据值替换为 ***。 */
     public static String mask(String text) {
-        if (text == null || text.isBlank()) {
-            return text;
-        }
-        String masked = text;
-        for (Pattern pattern : SECRET_PATTERNS) {
-            masked = pattern.matcher(masked).replaceAll(
-                    matcher -> {
-                        if (matcher.groupCount() >= 2
-                                && matcher.group(2) != null) {
-                            return matcher.group(1) + MASK;
-                        }
-                        return matcher.group(0);
-                    });
-        }
-        return masked;
+        return LogSanitizer.maskSecrets(text);
+    }
+
+    /** 脱敏 + 防换行/控制字符日志注入 + 单字段截断（默认 512 B）。 */
+    public static String sanitizeForLog(String text) {
+        return LogSanitizer.sanitizeField(text);
+    }
+
+    /** URL 脱敏：剥离 userinfo、路径令牌、查询参数与片段。 */
+    public static String redactUrl(String url) {
+        return LogSanitizer.redactUrl(url);
     }
 
     /** URL 脱敏：user:pass@ 形式。 */

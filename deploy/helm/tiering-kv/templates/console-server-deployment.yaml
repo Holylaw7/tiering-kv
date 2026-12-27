@@ -108,6 +108,8 @@ spec:
               value: {{ .Values.consoleServer.backup.storageType | quote }}
             - name: CONSOLE_BACKUP_DIR
               value: {{ .Values.consoleServer.backup.dir | quote }}
+            - name: CONSOLE_OPS_LOG_DIR
+              value: "/app/logs"
             {{- if eq .Values.consoleServer.backup.storageType "s3" }}
             - name: CONSOLE_BACKUP_S3_ENDPOINT
               value: {{ .Values.consoleServer.backup.s3.endpoint | quote }}
@@ -250,6 +252,8 @@ spec:
               mountPath: {{ .Values.consoleServer.backup.dir }}
             - name: tmp
               mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
             {{- if and .Values.tieringKv.enabled .Values.tieringKv.tls.enabled .Values.tieringKv.tls.caKey }}
             - name: tiering-kv-ca
               mountPath: /etc/tiering-kv/tls
@@ -266,6 +270,8 @@ spec:
           emptyDir: {}
           {{- end }}
         - name: tmp
+          emptyDir: {}
+        - name: logs
           emptyDir: {}
         {{- if and .Values.tieringKv.enabled .Values.tieringKv.tls.enabled .Values.tieringKv.tls.caKey }}
         - name: tiering-kv-ca

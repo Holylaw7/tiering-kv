@@ -1,9 +1,15 @@
 package io.tieringkv.storage.wal;
 
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -12,6 +18,13 @@ import java.util.concurrent.atomic.LongAdder;
  * 负责记录编码、零拷贝整批段追加与 fsync 策略执行。
  */
 public final class WALWriter implements AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(WALWriter.class);
+    public static final String SYSPROP_SLOW_FSYNC_MS = "tieringkv.wal.slow-fsync-ms";
+    private static final long DEFAULT_SLOW_FSYNC_MS = 200L;
+    private static final long SLOW_FSYNC_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1L);
+    private static final AtomicLong LAST_SLOW_FSYNC_LOG_NANOS = new AtomicLong(0L);
+    private static final AtomicLong SUPPRESSED_SLOW_FSYNC_LOGS = new AtomicLong(0L);
 
     /** 同包测试故障/慢盘注入钩子（默认 null，生产热路径零开销）。 */
     @FunctionalInterface
@@ -170,6 +183,7 @@ public final class WALWriter implements AutoCloseable {
         fsyncTotalNanos.add(elapsed);
         fsyncMaxNanos.accumulateAndGet(elapsed, Math::max);
         fsyncLatencyWindow.record(elapsed);
+        maybeLogSlowFsync(elapsed, segment.sequence());
     }
 
     private void applyFsyncAfterAppend(LogSegment segment) throws IOException {
@@ -201,6 +215,48 @@ public final class WALWriter implements AutoCloseable {
         fsyncTotalNanos.add(elapsed);
         fsyncMaxNanos.accumulateAndGet(elapsed, Math::max);
         fsyncLatencyWindow.record(elapsed);
+        maybeLogSlowFsync(elapsed, segment.sequence());
+    }
+
+    /** 慢 fsync 观测（非热路径：常规快盘单次 primitive long 比较即返回，零分配；超阈值按 1s CAS 限频）。 */
+    private static void maybeLogSlowFsync(long elapsedNanos, long segmentSeq) {
+        long thresholdNanos = resolveSlowFsyncThresholdNanos();
+        if (thresholdNanos <= 0L || elapsedNanos < thresholdNanos) {
+            return;
+        }
+        long now = System.nanoTime();
+        long prev = LAST_SLOW_FSYNC_LOG_NANOS.get();
+        if (prev != 0L && (now - prev) < SLOW_FSYNC_LOG_INTERVAL_NANOS) {
+            SUPPRESSED_SLOW_FSYNC_LOGS.incrementAndGet();
+            return;
+        }
+        if (LAST_SLOW_FSYNC_LOG_NANOS.compareAndSet(prev, now)) {
+            long suppressed = SUPPRESSED_SLOW_FSYNC_LOGS.getAndSet(0L);
+            OpsStructuredLog.warn(LOG, OpsEventCode.STORAGE_FSYNC_SLOW,
+                    "WAL fsync exceeded slow threshold",
+                    "segmentSeq", segmentSeq,
+                    "latencyMs", elapsedNanos / 1_000_000L,
+                    "thresholdMs", thresholdNanos / 1_000_000L,
+                    "suppressed", suppressed);
+        } else {
+            SUPPRESSED_SLOW_FSYNC_LOGS.incrementAndGet();
+        }
+    }
+
+    private static long resolveSlowFsyncThresholdNanos() {
+        String raw = System.getProperty(SYSPROP_SLOW_FSYNC_MS);
+        long millis = DEFAULT_SLOW_FSYNC_MS;
+        if (raw != null && !raw.isBlank()) {
+            try {
+                long parsed = Long.parseLong(raw.trim());
+                if (parsed >= 0L) {
+                    millis = parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // 保持默认 200ms 阈值
+            }
+        }
+        return TimeUnit.MILLISECONDS.toNanos(millis);
     }
 
     /** 是否有未落盘的写入（供后台调度判断是否需要 force）。 */

@@ -783,3 +783,65 @@ export interface K8sTargetTestResult {
   httpStatus?: number
   error?: string
 }
+
+export interface OpsLogEntry {
+  ts: string
+  level: string
+  service: string
+  module: string
+  eventCode: string
+  requestId?: string | null
+  connId?: string | null
+  shardId?: number | null
+  msg: string
+  ctx: Record<string, unknown>
+}
+
+export interface OpsLogPageView {
+  items: OpsLogEntry[]
+  total: number
+  page: number
+  size: number
+  scannedLines: number
+  truncated: boolean
+  eventCodes: string[]
+}
+
+export interface OpsLogQuery {
+  requestId?: string
+  eventCode?: string
+  level?: string
+  module?: string
+  from?: string
+  to?: string
+  page?: number
+  size?: number
+}
+
+export interface DiagBundleRequest {
+  instanceId?: number
+  maxLogEntries?: number
+  slowLogLimit?: number
+}
+
+export interface LogLevelOverrideView {
+  logger: string
+  originalLevel: string
+  activeLevel: string
+  expiresAt: string
+  remainingSeconds: number
+  updatedBy: string
+}
+
+export interface LogLevelStateView {
+  allowedPrefixes: string[]
+  defaultTtlMinutes: number
+  maxTtlMinutes: number
+  activeOverrides: LogLevelOverrideView[]
+}
+
+export interface LogLevelUpdateRequest {
+  logger: string
+  level: string
+  ttlMinutes?: number
+}

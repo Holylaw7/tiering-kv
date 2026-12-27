@@ -30,6 +30,8 @@ console:
   ha:
     reconcile-interval-ms: 3600000
     reconcile-initial-delay-ms: 3600000
+  ops:
+    log-dir: ./target/test-ops-logs
 
 logging:
   level:

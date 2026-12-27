@@ -1,6 +1,8 @@
 package io.tieringkv.command;
 
 import io.tieringkv.ServerVersion;
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
 import io.tieringkv.protocol.RespArray;
 import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
@@ -11,6 +13,8 @@ import io.tieringkv.protocol.RespVersion;
 import io.tieringkv.security.AclPolicy;
 import io.tieringkv.session.ConnectionContext;
 import io.tieringkv.storage.StorageEngine;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -21,6 +25,8 @@ import java.util.Locale;
  * 协议版本协商、握手鉴权与会话命名；严格返回 {@code proto} 整数、动态版本号、连接 {@code id} 与 {@code role}。
  */
 public final class HelloCommand implements Command {
+
+    private static final Logger LOG = LoggerFactory.getLogger(HelloCommand.class);
 
     private final AclPolicy aclPolicy;
 
@@ -82,6 +88,10 @@ public final class HelloCommand implements Command {
         ConnectionContext context = ConnectionContext.current();
         if (authUser != null) {
             if (aclPolicy != null && !aclPolicy.authenticate(authUser, authPass)) {
+                OpsStructuredLog.warn(LOG, OpsEventCode.AUTH_LOGIN_FAIL,
+                        "RESP HELLO AUTH failed",
+                        OpsStructuredLog.KV_CONN_ID, context != null ? context.id() : 0L,
+                        "user", authUser);
                 return new RespError("WRONGPASS invalid username-password pair or user is disabled.");
             }
             if (context != null) {

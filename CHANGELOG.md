@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+## [7.3.4] - 2026-12-27
+
+### Added & Observability（Phase 1：轻量运维日志骨架与 `X-Request-Id` 前后端全链路关联）
+
+- **统一 JSONL 日志契约、脱敏防注入与防爆盘滚动（零三方 JSON/ELK 依赖）**：
+  - `tiering-protocol` 新增 `JsonLinesEncoder`、`LogSanitizer`、`OpsEventCode` 与 `OpsStructuredLog`（SLF4J 2.0 `KeyValuePair`，级别未启用零分配），`console-server` 新增 `ConsoleJsonLinesEncoder`、`OpsEventCode`、`OpsStructuredLog` 并扩展 `SensitiveValueRedactor`；统一遮罩凭据、`Authorization` 头、`tkv_*` API Key 明文与 URL 敏感段，折叠 `\r`/`\n` 与控制字符防日志注入、按 UTF-8 512 B 安全截断并完整 JSON 转义，编码器异常安全降级绝不递归打日志，严格保持 `level` 在 `msg` 之前以兼容既有日志正则门禁；
+  - 数据面 `logback.xml` 与控制面 `logback-spring.xml` 启用 `SizeAndTimeBasedRollingPolicy`（默认单文件 `50 MiB` / `7` 天 / 总上限 `1 GiB` / `.jsonl.gz` / `cleanHistoryOnStart=true`）；`console-server` Dockerfile 与 Helm Deployment 补齐 `/app/logs` `emptyDir` 挂载适配只读根文件系统。
+- **`X-Request-Id` 全链路关联与 `OpsEventCode` 4 大类事件接线**：
+  - `console-web` 统一 HTTP 拦截器生成/透传 16 位十六进制 `X-Request-Id`，失败 Toast 支持一键复制与直达 `#/ops-logs?requestId=...`，`AuditView.vue` 新增按 `requestId` 一键跳转「查日志」；
+  - `console-server` 加固 `RequestCorrelationFilter`（严格字符集/长度校验、`requestId`/`actor`/`clientIp` MDC 绑定、`finally { MDC.clear(); }` 与响应头回写），直接复用 `V12` `op_log.request_id`（无新 DDL）；`RespGateway` 单点收口全部 KV 运维命令结构化桥接日志（例行 `INFO`/批量 `SCAN` 默认降 `DEBUG`）；
+  - 接入 `STORAGE_*`、`NET_BUDGET_*` / `NET_SLOW_CMD`、`AUTH_*`、`LIFECYCLE_*` 4 大类故障/慢路径/状态跃迁事件（WAL 慢 fsync 与慢命令均 1s CAS 限频；常规 `SET/GET` 成功热路径零 `INFO` 日志、零临时对象分配）。
+- **运维日志检索、脱敏诊断包、TTL 动态调级与「运维日志」页签**：
+  - 新增 `GET /api/v1/ops/logs`（仅 `ADMIN`/`OPS`，`OpsLogQueryService` 强制 `toRealPath()` 目录边界与防符号链接逃逸，上限 20,000 行 / 1 MiB）、`POST /api/v1/ops/diag-bundle`（仅 `ADMIN`/`OPS`，纯 JDK 脱敏 `.zip` 硬顶 10 MiB + `manifest.json` 截断标记 + `DIAG_BUNDLE_EXPORT` 审计留痕）与 `GET/PUT/DELETE /api/v1/ops/log-level`（仅 `ADMIN`、加入 `ApiKeyScope` 硬禁路径、`io.tieringkv.*` 白名单、默认 15 min / 上限 60 min `daemon=true` 自动回落线程 + `@PreDestroy` + `LOG_LEVEL_CHANGE` 审计）；无鉴权 `:9100` 端口保持只读指标，不暴露日志读写面；
+  - `console-web` 新增 `OpsLogsView.vue`（`opsOnly: true` 守卫）并同步更新 `docs/api/openapi.json` 与 `schema.d.ts`。
+- **JDK 内置 JVM 双账本透明化与 75% 容器内存预算预设**：
+  - 新增 `JvmDualLedgerSnapshot`（`MemoryMXBean` + `BufferPoolMXBean` + `GarbageCollectorMXBean` + `VmRSS`），通过数据面 `/metrics`、`INFO MEMORY` 与控制面 `ConsoleMetricsBinder` 统一导出堆内/堆外/GC/RSS 双账本；
+  - 更新 `deploy/resolve-jvm-opts.sh` 严格保障 `-Xmx + BlockCache + -XX:MaxDirectMemorySize <= 75%` 容器预算并输出 `-XX:MaxDirectMemorySize`，`<= 4 GiB` 默认 G1GC、`>= 8 GiB` 及 `performance` 默认 Java 25 分代 ZGC。
+
+### Verification
+
+- 全仓 6 模块累计 **15,939 项 Java 单测 + 95 项前端 Vitest** 全绿、`6/6` JaCoCo 与 `SpotBugs High = 0`、`OpenApiSnapshotTest` 0 漂移、`.trivyignore = 0`、远端 GitHub Actions **26/26 全绿**；同宿主机 A/B 对照验证 `v7.3.4` 零热路径退化；**`tiering-cluster` 核心协议代码零改动，维持 `Experimental`**，100% 向前兼容 `v7.3.3` 存量磁盘与协议格式。
+
 ## [7.3.3] - 2026-12-25
 
 ### Security & Reliability（全仓非集群安全与可靠性专项清零）

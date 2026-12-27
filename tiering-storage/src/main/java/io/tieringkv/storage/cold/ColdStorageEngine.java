@@ -1,11 +1,15 @@
 package io.tieringkv.storage.cold;
 
 import io.tieringkv.cache.block.BlockCache;
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
 import io.tieringkv.storage.ColdValueCopier;
 import io.tieringkv.storage.StorageIterator;
 import io.tieringkv.storage.io.IOStatistics;
 import io.tieringkv.storage.io.MmapSSTableReader;
 import io.tieringkv.storage.memory.KeyValueEntry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -35,6 +39,8 @@ import java.util.stream.Stream;
  * 读取顺序：pending → 新表 → 旧表；compaction 全量合并（ADR-0019）。
  */
 public final class ColdStorageEngine implements TierStorage, AutoCloseable {
+
+    private static final Logger LOG = LoggerFactory.getLogger(ColdStorageEngine.class);
 
     /** Wave 10D Blocked Bloom 默认位密度（10.5 bpk 精确理论 FPR = 0.7810%，严格优于 v1 0.82%）。 */
     public static final double DEFAULT_BLOOM_BITS_PER_KEY = 10.5;
@@ -1212,6 +1218,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 // v7.3.3 M1-P1-07：严格先写 Manifest 落盘，成功后再提交内存状态；失败则立即清理未入账新 .sst
                 Manifest.write(config.directory(), clearEpoch, candidateTables);
             } catch (IOException e) {
+                OpsStructuredLog.error(LOG, OpsEventCode.STORAGE_MANIFEST_COMMIT_FAIL, e,
+                        "Manifest commit failed during flush",
+                        "phase", "flush", "tables", candidateTables.size());
                 deleteQuietly(meta.path(config.directory()));
                 throw e;
             }
@@ -1238,13 +1247,21 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
         try {
             return executeCompaction(CompactionMode.IF_NEEDED, null) != null;
         } catch (IOException e) {
+            OpsStructuredLog.error(LOG, OpsEventCode.STORAGE_COMPACTION_FAIL, e,
+                    "Cold SSTable compaction failed", "mode", "IF_NEEDED");
             throw new ColdCorruptionException("compaction failed: " + e.getMessage());
         }
     }
 
     /** 全量合并（Wave 11D 3 阶段无锁 I/O）。 */
     public SSTableMeta compactAll() throws IOException {
-        return executeCompaction(CompactionMode.ALL, null);
+        try {
+            return executeCompaction(CompactionMode.ALL, null);
+        } catch (IOException e) {
+            OpsStructuredLog.error(LOG, OpsEventCode.STORAGE_COMPACTION_FAIL, e,
+                    "Cold SSTable compaction failed", "mode", "ALL");
+            throw e;
+        }
     }
 
     /** Leveled compaction（ADR-0323 + Wave 11D 3 阶段无锁 I/O）：合并 nextMergeLevel 与下一级表。 */
@@ -1357,7 +1374,14 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             nextTables.add(effectiveOutput);
         }
         // v7.3.3 M1-P1-07：先持久化新 Manifest，再原子切换内存表与清理旧输入 .sst，失败时内存与旧文件零损坏
-        Manifest.write(config.directory(), clearEpoch, nextTables);
+        try {
+            Manifest.write(config.directory(), clearEpoch, nextTables);
+        } catch (IOException e) {
+            OpsStructuredLog.error(LOG, OpsEventCode.STORAGE_MANIFEST_COMMIT_FAIL, e,
+                    "Manifest commit failed during compaction",
+                    "phase", "compaction", "tables", nextTables.size());
+            throw e;
+        }
         tables.clear();
         tables.addAll(nextTables);
         for (SSTableMeta input : inputs) {
@@ -1729,6 +1753,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
                 // v7.3.3 M1-P1-07：先持久化 Manifest，再提交 tables 并清空 pending；失败则删新 .sst 并完整保留 pending
                 Manifest.write(config.directory(), clearEpoch, candidateTables);
             } catch (IOException e) {
+                OpsStructuredLog.error(LOG, OpsEventCode.STORAGE_MANIFEST_COMMIT_FAIL, e,
+                        "Manifest commit failed during pending flush",
+                        "phase", "pending_flush", "tables", candidateTables.size());
                 deleteQuietly(meta.path(config.directory()));
                 throw e;
             }
@@ -2231,6 +2258,9 @@ public final class ColdStorageEngine implements TierStorage, AutoCloseable {
             // v7.3.3 M1-P1-07：先持久化空表与 targetEpoch 的 Manifest，成功后再清空内存与删除旧 .sst
             Manifest.write(config.directory(), targetEpoch, List.of());
         } catch (IOException e) {
+            OpsStructuredLog.error(LOG, OpsEventCode.STORAGE_MANIFEST_COMMIT_FAIL, e,
+                    "Manifest commit failed during clear",
+                    "phase", "clear", "targetEpoch", targetEpoch);
             throw new ColdCorruptionException("clear manifest failed: " + e.getMessage());
         }
         pending.clear();

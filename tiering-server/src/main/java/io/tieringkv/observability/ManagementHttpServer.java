@@ -17,8 +17,6 @@ import io.tieringkv.storage.wal.WALManager;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.lang.management.BufferPoolMXBean;
-import java.lang.management.ManagementFactory;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -230,9 +228,50 @@ public final class ManagementHttpServer implements AutoCloseable {
                     "Cumulative DirectBufferPool buffer reuse hits",
                     alloc.reuseCount());
         }
+        JvmDualLedgerSnapshot.Snapshot jvm = JvmDualLedgerSnapshot.capture();
+        gauge(sb, "tieringkv_jvm_heap_used_bytes",
+                "JVM heap memory used in bytes (MemoryMXBean)",
+                jvm.heapUsedBytes());
+        gauge(sb, "tieringkv_jvm_heap_committed_bytes",
+                "JVM heap memory committed in bytes (MemoryMXBean)",
+                jvm.heapCommittedBytes());
+        gauge(sb, "tieringkv_jvm_heap_max_bytes",
+                "JVM heap memory max in bytes (MemoryMXBean)",
+                jvm.heapMaxBytes());
+        gauge(sb, "tieringkv_jvm_nonheap_used_bytes",
+                "JVM non-heap memory used in bytes (MemoryMXBean)",
+                jvm.nonHeapUsedBytes());
         gauge(sb, "tieringkv_jvm_direct_buffer_used_bytes",
                 "JVM direct BufferPoolMXBean memory used in bytes",
-                jvmDirectBufferUsedBytes());
+                jvm.directBufferUsedBytes());
+        gauge(sb, "tieringkv_jvm_direct_buffer_capacity_bytes",
+                "JVM direct BufferPoolMXBean total capacity in bytes",
+                jvm.directBufferCapacityBytes());
+        gauge(sb, "tieringkv_jvm_direct_buffer_count",
+                "JVM direct BufferPoolMXBean buffer count",
+                jvm.directBufferCount());
+        gauge(sb, "tieringkv_jvm_mapped_buffer_used_bytes",
+                "JVM mapped BufferPoolMXBean memory used in bytes",
+                jvm.mappedBufferUsedBytes());
+        if (!jvm.gcStats().isEmpty()) {
+            sb.append("# HELP tieringkv_jvm_gc_pause_count_total Cumulative JVM garbage collection count by collector\n");
+            sb.append("# TYPE tieringkv_jvm_gc_pause_count_total counter\n");
+            for (JvmDualLedgerSnapshot.GcStat gc : jvm.gcStats()) {
+                sb.append("tieringkv_jvm_gc_pause_count_total{gc=\"")
+                        .append(escapePromLabel(gc.name()))
+                        .append("\"} ").append(gc.collectionCount()).append('\n');
+            }
+            sb.append("# HELP tieringkv_jvm_gc_pause_ms_total Cumulative JVM garbage collection pause time in ms by collector\n");
+            sb.append("# TYPE tieringkv_jvm_gc_pause_ms_total counter\n");
+            for (JvmDualLedgerSnapshot.GcStat gc : jvm.gcStats()) {
+                sb.append("tieringkv_jvm_gc_pause_ms_total{gc=\"")
+                        .append(escapePromLabel(gc.name()))
+                        .append("\"} ").append(gc.collectionTimeMs()).append('\n');
+            }
+        }
+        gauge(sb, "tieringkv_process_rss_bytes",
+                "OS process resident set size (VmRSS) in bytes (-1 if unavailable)",
+                jvm.processRssBytes());
         if (cacheStats != null) {
             CacheStatistics.Snapshot c = cacheStats.get();
             counter(sb, "tieringkv_block_cache_hits_total", "BlockCache hits", c.hits());
@@ -363,17 +402,11 @@ public final class ManagementHttpServer implements AutoCloseable {
         sb.append(name).append(' ').append(String.format(Locale.ROOT, "%.3f", val)).append('\n');
     }
 
-    private static long jvmDirectBufferUsedBytes() {
-        long total = 0L;
-        for (BufferPoolMXBean pool : ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class)) {
-            if ("direct".equals(pool.getName())) {
-                long used = pool.getMemoryUsed();
-                if (used > 0L) {
-                    total += used;
-                }
-            }
+    private static String escapePromLabel(String raw) {
+        if (raw == null) {
+            return "unknown";
         }
-        return total;
+        return raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ");
     }
 
     private static void respond(HttpExchange ex, int status, String contentType, String body) throws IOException {

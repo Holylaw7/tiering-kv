@@ -4,6 +4,8 @@ import io.tieringkv.webconsole.common.BusinessException;
 import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.AuthSource;
 import io.tieringkv.webconsole.domain.User;
+import io.tieringkv.webconsole.observability.OpsEventCode;
+import io.tieringkv.webconsole.observability.OpsStructuredLog;
 import io.tieringkv.webconsole.repository.UserRepository;
 import io.tieringkv.webconsole.security.JwtService;
 import io.tieringkv.webconsole.security.LoginAttemptGuard;
@@ -14,6 +16,8 @@ import io.tieringkv.webconsole.web.dto.ChangePasswordRequest;
 import io.tieringkv.webconsole.web.dto.LoginRequest;
 import io.tieringkv.webconsole.web.dto.LoginResponse;
 import io.tieringkv.webconsole.web.dto.UserView;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -24,6 +28,8 @@ import java.time.LocalDateTime;
 /** 认证服务：口令校验 + 令牌签发。 */
 @Service
 public class AuthService {
+
+    private static final Logger log = LoggerFactory.getLogger(AuthService.class);
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
@@ -78,12 +84,16 @@ public class AuthService {
         String username = request.username().trim();
         // v7.3.3 M4-P2-02/04：先原子预占来源 IP 与「用户名+IP」组合配额，消除并发放大与跨 IP 锁号 DoS
         if (!attemptGuard.tryAcquireIpAttempt(clientIp)) {
+            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                    "登录被来源 IP 限流拦截", "username", username, "reason", "ip_rate_limited");
             auditService.record("LOGIN", username, "来源 IP(" + clientIp + ") 失败次数过多，已限流", false);
             throw BusinessException.tooManyRequests(
                     "当前来源失败尝试过多，请 " + attemptGuard.remainingIpSeconds(clientIp) + " 秒后再试");
         }
         if (!attemptGuard.tryAcquireUserAttempt(username, clientIp)) {
             attemptGuard.releaseIpAttempt(clientIp);
+            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                    "登录被账号失败频率限流拦截", "username", username, "reason", "user_rate_limited");
             auditService.record("LOGIN", username, "失败次数过多，已限流", false);
             throw BusinessException.tooManyRequests(
                     "登录失败次数过多，请 " + attemptGuard.remainingSeconds(username, clientIp) + " 秒后再试");
@@ -92,19 +102,27 @@ public class AuthService {
         User user = userRepository.findByUsername(username).orElse(null);
         if (user == null) {
             passwordEncoder.matches(request.password(), dummyPasswordHash);
+            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                    "登录认证失败", "username", username, "reason", "unknown_user");
             throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (user.getStatus() != 1) {
             passwordEncoder.matches(request.password(), dummyPasswordHash);
+            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                    "登录认证失败（账号已禁用）", "username", user.getUsername(), "reason", "disabled");
             auditService.record("LOGIN", user.getUsername(), "账号已禁用", false);
             throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (user.getAuthSource() == AuthSource.OIDC) {
             passwordEncoder.matches(request.password(), dummyPasswordHash);
+            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                    "登录认证失败（OIDC 账号禁止本地口令登录）", "username", user.getUsername(), "reason", "oidc_only");
             auditService.record("LOGIN", user.getUsername(), "OIDC 账号禁止本地口令登录", false);
             throw BusinessException.unauthorized("用户名或密码错误");
         }
         if (!passwordEncoder.matches(request.password(), user.getPassword())) {
+            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                    "登录认证失败（口令错误）", "username", user.getUsername(), "reason", "bad_password");
             auditService.record("LOGIN", user.getUsername(), "口令错误", false);
             throw BusinessException.unauthorized("用户名或密码错误");
         }
