@@ -5,7 +5,7 @@
 
 ## 当前基线核心能力（`v7.3.x` · JDK 25 LTS）
 
-| 能力域 | 当前生产就绪能力（截至 `v7.3.4`） | 关键指标 / 依据 |
+| 能力域 | 当前生产就绪能力（截至 `v7.3.5`） | 关键指标 / 依据 |
 | :--- | :--- | :--- |
 | **协议与执行管线** | RESP2/RESP3 完整类型、`FastRespCommand` 零分配无损回卷（`GET/SET/DEL/MSET`）、`FastThreadLocalThread` 分片 + 空闲分片 EventLoop 内联直写、单连接流水线 `autoRead` 反压、Pub/Sub、Redis Cluster 网关 | 单机热读 `6.35M ops/s`、`P=1` `14 µs`（`ADR-0401`） |
 | **冷热分层存储引擎** | 16 分片 WAL（纯 Java 25 FFM 集中式 `O_DIRECT` `io_uring` + Checkpoint 安全裁剪含归档水位与快照 Pin 守卫）、无锁 `writeEpoch` 热缓存 + 128 KiB HeavyKeeper、SSTable v2（64B Blocked Bloom + 纯 Java LZ4 + 前缀差分/SWAR）+ 16 分条悲观 `StampedLock` BlockCache 零拷贝冷直写、3 阶段无锁 64 KiB 令牌桶限速 Compaction | 单机冷读 `3.44M ops/s`（分配 `-99.8%`/op）、冷盘 `-87.4%`、合并期冷读 P99 `0.006 ms`（`ADR-0393/0396/0397/0401/0402`） |
@@ -17,7 +17,7 @@
 > - **`Phase 74 → 76` 跨度说明**：`Phase 75` 对应 `v5.0.0 → v5.0.2` Web 运维管理平台首版，历史上曾追加于总览表末尾；本次已按时间序归位至 `Phase 76` 之前以便连续检索。
 > - **Wave 与 Phase 对应关系**：`Wave 10（10A–10E）` 对应 **Phase 95 · `v7.1.0`**（`ADR-0394–0398`）；`Wave 11（11A–11D）` 对应 **Phase 96 · `v7.2.0`**（`ADR-0399–0402`）及长稳态补丁 **Phase 97 · `v7.2.1`**。
 
-## 演进总览（`v5.0.0 – v7.3.4`）
+## 演进总览（`v5.0.0 – v7.3.5`）
 
 | Phase | 目标 | 状态 |
 | --- | --- | --- |
@@ -47,6 +47,7 @@
 | 98 | 极低内存冷盘架构、内核压榨与 cgroup 零调参 Autopilot 正式版（Stage 1–3.5 + Innovation A · v7.3.2） | ✅ 完成（2026-12-22）：零新增重型第三方依赖、`.trivyignore = 0`（含 `tomcat-embed 11.0.29` 修复 `CVE-2026-118028`）、100% 向前兼容 `v7.2.1`，依次交付 Stage 1（`ADR-0403` 12 项持久化与冷热并发不变量）、Stage 2（`ADR-0404` 慢消费者背压/有序 ACL/`HELLO 3` 协议与安全边界）、Stage 3（`ADR-0405` 默认 `pread` + Java 25 FFM 零 JNI `posix_fadvise` + 懒加载启动 + 早期/STCS/墓碑回收与无锁 AIMD Compaction + `--profile=compact`）、Stage 3.5（`ADR-0406` 根治 `BlockCache` 准入死锁 + S3-FIFO 字节隔离 + 2-Hit Doorkeeper + 原生 `(long,long)` 无 GC 索引 + 扁平 `BlockIndex` + 纯 JDK 25 `VarHandle` Vyukov MPSC `ShardQueue` + 非阻塞异步 `EVERY_SEC` WAL）与 Innovation A（`ADR-0407` 零 JNI cgroup v2/v1 Autopilot + POSIX 自动 `-Xmx` + 12 档 `DirectBufferPool` 与 `2 KiB` 配对装箱将碎片率压至 `9.6%–10.0%`），并完成发版前 8h `1C1G` 混合长跑 Soak（`2.80 亿 ops / 15× kill -9` 零损 / `ERROR=0`）与 4 项轻量边界加固 + 前缀区间精准 `fadvise`；ESSD `512Mi/1Gi/2Gi` 零调参全部 `0 OOM`、`1C1G` `9,174.9/s`、`2C2G P=16 GET 1.04M/s`、双云 `cloud-gate` 3 轮 `27/27`（终版 `1C1G 5,015/s, P99 3.21ms, peak_rss 634MiB`）、4 模块 `10,957` 单测 + `343` 控制面单测、`SpotBugs High = 0` 与远端 `26/26` CI 全绿发布 `v7.3.2` |
 | 99 | 全仓非集群安全与可靠性纵深加固（Wave 1–3 · v7.3.3） | ✅ 完成（2026-12-25）：基于全仓源码级交叉审计分三波彻底清零 86 项非集群缺陷（5 大统一收口面：单连接全链路字节预算与渐进解帧、`CommandMetadata` 173 命令单一事实源 + 64 条带 `PaddedStampedLock` `TxnBarrier`、存储 WAL/SSTable/Manifest v3/Checkpoint v2/BlockCache/Autopilot 与停机静默门、控制台 URI/脱敏/弱口令/OIDC/登录限流/SSE 吊销/CSV/PITR/Nginx/Webhook/Azure WireServer 防护、Operator `OperatorWriteGuard` fencing/单射命名/Helm NetworkPolicy/脚本严格门禁），补齐命令注册表反射不变量与对抗边界回归套件；全仓 6 模块 **15,917 项 Java 单测 + 94 项前端单测**、6/6 JaCoCo 与 SpotBugs High=0、`.trivyignore = 0`、双 VPS 热路径 13/13 吞吐正提升（`+0.06%` 至 `+23.84%`）、双云 `cloud-gate --quick` 9/9 与远端 26/26 CI 全绿发布 `v7.3.3`；`tiering-cluster` 核心协议代码零改动并明确维持 `Experimental`（留作 Stage 4–5 专项清零） |
 | 100 | 轻量运维日志骨架与 `X-Request-Id` 全链路关联（Phase 1 · v7.3.4） | ✅ 完成（2026-12-27）：零三方 JSON/ELK 依赖交付数据面/控制面统一 JSONL 编码器（`JsonLinesEncoder` / `ConsoleJsonLinesEncoder`）、脱敏防注入与 50 MiB/7d/1 GiB 防爆盘滚动；贯通 `console-web` 拦截器与失败 Toast 一键跳转、`RequestCorrelationFilter` MDC、`op_log.request_id` 复用与 `RespGateway` 单点 KV 桥接日志；接入 `STORAGE_*` / `NET_BUDGET_*` / `AUTH_*` / `LIFECYCLE_*` 4 大类事件（常规 `SET/GET` 热路径零 `INFO`、零分配）；新增 `GET /api/v1/ops/logs`（`toRealPath()` 边界）、`POST /api/v1/ops/diag-bundle`（纯 JDK 脱敏 `.zip <= 10 MiB` + 审计）、`GET/PUT/DELETE /api/v1/ops/log-level`（`ADMIN` 专属、API Key 硬禁、`daemon=true` TTL 自动回落）与 `OpsLogsView.vue`；落地 `JvmDualLedgerSnapshot` 堆内/堆外/GC/RSS 双账本透明化与 `deploy/resolve-jvm-opts.sh` 75% 容器预算 + G1GC/ZGC 分档预设及 Helm `/app/logs` `emptyDir`；全仓 6 模块 **15,939 项 Java 单测 + 95 项前端 Vitest**、6/6 JaCoCo 与 SpotBugs High=0、OpenAPI 0 漂移、同机 A/B 证零热路径退化与远端 26/26 CI 全绿发布 `v7.3.4`；`tiering-cluster` 零改动维持 `Experimental` |
+| 101 | 运维可观测安全与边界加固热修复（Hotfix · v7.3.5） | ✅ 完成（2026-12-27）：一次性清零 `v7.3.4` 复查全部 11 项安全/并发/脱敏/边界问题与 2 处残余防护——`DynamicLogLevelService` 串行锁 + 递增 `generation` + `closed` 标志 + 先调度后改级、`DiagBundleService` SlowLog 默认拒绝全脱敏/完整边界裁剪/真实 `manifest.json` 截断原因与 `AuditService.recordStrict` 强一致审计、`HelloCommand`/`AuthCommand` 共享 1s CAS 限频与控制台限流/4xx 降噪、`SensitiveValueRedactor` 与 `ConsoleJsonLinesEncoder` key-aware/JSON/引号/路径令牌脱敏、`OpsLogQueryService` `JsonNode` 字段级脱敏/`long` 分页防溢出/`16 MiB` 扫描硬顶、`WALWriter` 慢 fsync 阈值缓存零属性查找、`RequestCorrelationFilter` `MDC.put` 全包裹 `try/finally` 及纯常量兜底行；全仓 6 模块 **15,955 项 Java 单测（净增 16 例）+ 95 项前端 Vitest**、6/6 JaCoCo（`88.09%`）与 SpotBugs High=0、OpenAPI 0 漂移发布 `v7.3.5`；`tiering-cluster` 零改动维持 `Experimental` |
 
 <details>
 <summary>展开早期阶段历史总览（Phase 0–74 · v1.0 – v4.1.0 GA）</summary>

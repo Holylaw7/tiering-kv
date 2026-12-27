@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+## [7.3.5] - 2026-12-27
+
+### Fixed & Hardened（`v7.3.4` 运维可观测安全与边界加固热修复）
+
+- **动态日志级别并发与停机竞态收口**：`DynamicLogLevelService` 以统一锁串行化状态迁移、`scheduler.schedule`、`Logger.setLevel` 与 `shutdown()`，新增递增 `generation` 校验与 `closed` 标志，严格先 `schedule` 成功再 `setLevel`（失败回滚），杜绝 `DEBUG`/`TRACE` 永久残留。
+- **诊断包 SlowLog 默认拒绝全脱敏**：`DiagBundleService` 对 `instance/slowlog.json` 统一将所有原始 `args` 遮盖为 `<redacted>` 并脱敏 `message`，防止业务命令参数凭据随诊断包外泄。
+- **未认证日志放大与高频 4xx 限频**：`HelloCommand` 与 `AuthCommand` 共享 1s CAS 限频器 `AuthFailureLogLimiter` 与 `suppressed` 汇总；控制台新增 `LogRateLimiter` 对 `AuthService` IP/账号限流命中与 `GlobalExceptionHandler` 4xx/401/403 重复 WARN 限频并在抑制期降级为 `DEBUG`。
+- **结构化 JSONL 脱敏与格式完整性**：升级 `SensitiveValueRedactor` 与 `ConsoleJsonLinesEncoder`（支持 `ctx` key-aware 脱敏、JSON/带引号凭据及大小写不敏感路径令牌 URL 脱敏）；移除 `OpsLogQueryService.collectRecentWarnErrorLines` 对已序列化整行 JSON 跑扁平正则的做法，改为 `JsonNode` 字段级脱敏并重序列化自检，确保逐行合法可解析。
+- **诊断包真实截断标记与完整边界裁剪**：`collectRecentWarnError` 与 `scrapePrometheusSafe` 回传真实 `truncated` 状态与原因汇入 `manifest.json`（含 `truncatedReasons`/`entryTruncated`/`logScannedLines`）；JSON/JSONL/文本条目均按完整记录/行与 UTF-8 边界裁剪，64 KiB 预算下所有 `.json`/`.jsonl` 100% 合法可解析。
+- **强一致导出审计与非法路径保护**：`DiagBundleService` 外层 `try/catch/finally` 覆盖 `RuntimeException` 路径审计，通过 `AuditService.recordStrict` 杜绝审计落盘失败静默放行；`OpsLogQueryService` 捕获 `InvalidPathException`/`DirectoryIteratorException` 安全跳过非法路径，配置摘要改为 null-safe Map。
+- **日志分页防溢出、扫描字节硬顶与 WAL 热路径零查找**：`OpsLogQueryService` 分页改 `long` 防 `int` 溢出，新增 `console.ops.query-max-scan-bytes`（默认及硬顶 `16 MiB`）、空行计入扫描配额并用 `Math.min` 夹紧上限；`WALWriter` 慢 fsync 阈值改为类初始化缓存 `volatile long`，热路径仅单次 primitive `long` 比较、零 `System.getProperty` 查找；`RequestCorrelationFilter` 全量 `MDC.put` 包入 `try/finally`，双侧 JSONL 编码器兜底行改为纯常量字符串。
+
+### Verification
+
+- 全仓 6 模块累计 **15,955 项 Java 单测（净增 16 例 Red → Green 回归）+ 95 项前端 Vitest** 全绿、`6/6` JaCoCo（`88.09%`）与 `SpotBugs High = 0`、`OpenApiSnapshotTest` 0 漂移、`./scripts/version-check.sh` 18 文件一致、`.trivyignore = 0`；**`tiering-cluster` 核心协议代码零改动，维持 `Experimental`**，100% 向前兼容 `v7.3.4` / `v7.3.3`。
+
 ## [7.3.4] - 2026-12-27
 
 ### Added & Observability（Phase 1：轻量运维日志骨架与 `X-Request-Id` 前后端全链路关联）
