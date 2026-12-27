@@ -70,6 +70,32 @@ public class AuditService {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void record(String action, String target, String detail, boolean success) {
+        OpLog entry = buildEntry(action, target, detail, success);
+        if (metricsBinder != null) {
+            metricsBinder.recordAudit(action, success);
+        }
+        try {
+            repository.save(entry);
+        } catch (RuntimeException ex) {
+            // 审计失败不影响主流程，但必须可观测
+            log.warn("审计日志写入失败 action={} target={}", action, target, ex);
+        }
+    }
+
+    /**
+     * 强一致审计写入（v7.3.4 Hotfix F-08）：适用于诊断包导出等要求强制落盘留痕的敏感操作，
+     * 持久化异常直接上抛，绝不静默吞掉导致无痕放行。
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void recordStrict(String action, String target, String detail, boolean success) {
+        OpLog entry = buildEntry(action, target, detail, success);
+        if (metricsBinder != null) {
+            metricsBinder.recordAudit(action, success);
+        }
+        repository.save(entry);
+    }
+
+    private OpLog buildEntry(String action, String target, String detail, boolean success) {
         OpLog entry = new OpLog();
         try {
             UserPrincipal principal = SecurityUtils.currentUser();
@@ -84,15 +110,7 @@ public class AuditService {
         entry.setIp(clamp(clientIp(), 64));
         entry.setSuccess(success);
         entry.setRequestId(clamp(RequestCorrelationFilter.currentRequestId(), 64));
-        if (metricsBinder != null) {
-            metricsBinder.recordAudit(action, success);
-        }
-        try {
-            repository.save(entry);
-        } catch (RuntimeException ex) {
-            // 审计失败不影响主流程，但必须可观测
-            log.warn("审计日志写入失败 action={} target={}", action, target, ex);
-        }
+        return entry;
     }
 
     public Page<OpLog> page(String action, int page, int size) {

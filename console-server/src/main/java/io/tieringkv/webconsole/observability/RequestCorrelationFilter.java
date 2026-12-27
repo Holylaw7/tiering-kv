@@ -58,17 +58,17 @@ public class RequestCorrelationFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request,
                                     HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
-        String requestId = resolveRequestId(request);
-        MDC.put(MDC_KEY, requestId);
-        List<String> trusted = properties != null && properties.getSecurity() != null
-                ? properties.getSecurity().getTrustedProxies()
-                : List.of();
-        String clientIp = ClientIpResolver.resolve(request, trusted);
-        if (clientIp != null && !clientIp.isBlank()) {
-            MDC.put(MDC_CLIENT_IP_KEY, SensitiveValueRedactor.sanitizeField(clientIp, 64));
-        }
-        response.setHeader(HEADER_REQUEST_ID, requestId);
         try {
+            String requestId = resolveRequestId(request);
+            MDC.put(MDC_KEY, requestId);
+            List<String> trusted = properties != null && properties.getSecurity() != null
+                    ? properties.getSecurity().getTrustedProxies()
+                    : List.of();
+            String clientIp = ClientIpResolver.resolve(request, trusted);
+            if (clientIp != null && !clientIp.isBlank()) {
+                MDC.put(MDC_CLIENT_IP_KEY, SensitiveValueRedactor.sanitizeField(clientIp, 64));
+            }
+            response.setHeader(HEADER_REQUEST_ID, requestId);
             filterChain.doFilter(request, response);
         } finally {
             MDC.clear();

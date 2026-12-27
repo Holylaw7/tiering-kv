@@ -1,8 +1,6 @@
 package io.tieringkv.command;
 
 import io.tieringkv.ServerVersion;
-import io.tieringkv.logging.OpsEventCode;
-import io.tieringkv.logging.OpsStructuredLog;
 import io.tieringkv.protocol.RespArray;
 import io.tieringkv.protocol.RespBulkString;
 import io.tieringkv.protocol.RespError;
@@ -21,21 +19,28 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * HELLO [protover [AUTH username password] [SETNAME clientname]]（ADR-0404 B2-P1-9）：
- * 协议版本协商、握手鉴权与会话命名；严格返回 {@code proto} 整数、动态版本号、连接 {@code id} 与 {@code role}。
+ * HELLO [protover [AUTH username password] [SETNAME clientname]]（ADR-0404 B2-P1-9 + Hotfix F-03）：
+ * 协议版本协商、握手鉴权与会话命名；严格返回 {@code proto} 整数、动态版本号、连接 {@code id} 与 {@code role}，
+ * 认证失败复用 1s CAS 限频防止未认证客户端放大日志写入。
  */
 public final class HelloCommand implements Command {
 
     private static final Logger LOG = LoggerFactory.getLogger(HelloCommand.class);
 
     private final AclPolicy aclPolicy;
+    private final AuthFailureLogLimiter failureLogLimiter;
 
     public HelloCommand() {
-        this(null);
+        this(null, AuthFailureLogLimiter.shared());
     }
 
     public HelloCommand(AclPolicy aclPolicy) {
+        this(aclPolicy, AuthFailureLogLimiter.shared());
+    }
+
+    HelloCommand(AclPolicy aclPolicy, AuthFailureLogLimiter failureLogLimiter) {
         this.aclPolicy = aclPolicy;
+        this.failureLogLimiter = failureLogLimiter == null ? AuthFailureLogLimiter.shared() : failureLogLimiter;
     }
 
     @Override
@@ -88,10 +93,8 @@ public final class HelloCommand implements Command {
         ConnectionContext context = ConnectionContext.current();
         if (authUser != null) {
             if (aclPolicy != null && !aclPolicy.authenticate(authUser, authPass)) {
-                OpsStructuredLog.warn(LOG, OpsEventCode.AUTH_LOGIN_FAIL,
-                        "RESP HELLO AUTH failed",
-                        OpsStructuredLog.KV_CONN_ID, context != null ? context.id() : 0L,
-                        "user", authUser);
+                failureLogLimiter.logAuthFailure(LOG, "RESP HELLO AUTH failed",
+                        context != null ? context.id() : 0L, authUser);
                 return new RespError("WRONGPASS invalid username-password pair or user is disabled.");
             }
             if (context != null) {

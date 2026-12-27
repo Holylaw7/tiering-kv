@@ -28,6 +28,10 @@ public final class JsonLinesEncoder extends EncoderBase<ILoggingEvent> {
     private static final DateTimeFormatter ISO_UTC_MILLIS =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT)
                     .withZone(ZoneOffset.UTC);
+    private static final String FALLBACK_LINE =
+            "{\"ts\":\"1970-01-01T00:00:00.000Z\",\"level\":\"ERROR\","
+                    + "\"service\":\"kv-core\",\"module\":\"core\",\"eventCode\":\"GENERAL\","
+                    + "\"msg\":\"<log-encode-fallback>\",\"ctx\":{}}\n";
 
     private String service = "kv-core";
     private int maxFieldBytes = LogSanitizer.DEFAULT_MAX_FIELD_BYTES;
@@ -70,8 +74,8 @@ public final class JsonLinesEncoder extends EncoderBase<ILoggingEvent> {
         try {
             return formatLine(event).getBytes(StandardCharsets.UTF_8);
         } catch (Throwable ignored) {
-            // 编码器自身异常绝不递归打日志，回退最小合法 JSONL 行
-            return fallbackLine(event).getBytes(StandardCharsets.UTF_8);
+            // 编码器自身异常绝不递归打日志，回退纯常量合法 JSONL 行
+            return FALLBACK_LINE.getBytes(StandardCharsets.UTF_8);
         }
     }
 
@@ -281,13 +285,5 @@ public final class JsonLinesEncoder extends EncoderBase<ILoggingEvent> {
         } catch (RuntimeException ignored) {
             return Map.of();
         }
-    }
-
-    private String fallbackLine(ILoggingEvent event) {
-        String level = event.getLevel() == null ? "ERROR" : event.getLevel().toString();
-        return "{\"ts\":\"" + ISO_UTC_MILLIS.format(Instant.now())
-                + "\",\"level\":\"" + level
-                + "\",\"service\":\"kv-core\",\"module\":\"core\",\"eventCode\":\"GENERAL\","
-                + "\"msg\":\"<log-encode-fallback>\",\"ctx\":{}}\n";
     }
 }

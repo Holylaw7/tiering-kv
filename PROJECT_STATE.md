@@ -7,15 +7,16 @@
 
 | 项 | 当前状态 |
 | :--- | :--- |
-| **当前正式版本** | **`v7.3.4`**（`7.3.4`，发布于 2026-12-27；详见 [v7.3.4-release-notes.md](docs/release/v7.3.4-release-notes.md)） |
+| **当前正式版本** | **`v7.3.5`**（`7.3.5`，发布于 2026-12-27；详见 [v7.3.5-release-notes.md](docs/release/v7.3.5-release-notes.md)） |
 | **产品定位** | 纯 Java 25 LTS（`~7.9 MiB` 单 JAR、零 JNI）低内存冷热分层 KV（`512Mi–2Gi Pod` / `1C1G–2C4G` 云主机零调参稳扛数倍于内存的冷热数据）；`tiering-cluster` 明确维持 `Experimental`（非生产就绪） |
-| **活跃分支** | `main`（生产发布，`v7.3.4`）、`develop`（日常集成）、`release/6.9`（JDK 21 长期维护分支） |
+| **活跃分支** | `main`（生产发布，`v7.3.5`）、`develop`（日常集成）、`release/6.9`（JDK 21 长期维护分支） |
 | **运行时与核心底座** | **JDK 25 LTS**（`maven.compiler.release=25`）· **Spring Boot 4.2.0**（Spring Framework 7.1.0 / Jackson 3.1.8 / `tomcat-embed 11.0.29`）· **Netty 4.1.137.Final**（`io_uring 0.0.26.Final`）· **fabric8 6.13.4** |
 | **最新 ADR 编号** | **`ADR-0407`**（下一顺延编号：`ADR-0408`，目录 [docs/adr/](docs/adr/)） |
 | **兼容与依赖红线** | `tiering-storage` 零新增重型第三方依赖；`.trivyignore = 0`；100% 向前兼容 v1/v2 SSTable、`TKCL v1`、`txn-meta.log` v1/v2、`TKVS v2` 与 S3 PITR |
 
 ## 2. 最近验证与云端长稳基线
 
+- **运维可观测安全与边界加固热修复（`v7.3.5`，基于 `v7.3.4` 专项复查一次性清零 11 项安全/边界问题 + 2 处残余防护）**：收口 `DynamicLogLevelService` 串行锁/递增 `generation`/`closed` 标志与先调度后改级防 `DEBUG`/`TRACE` 残留；`DiagBundleService` 对 SlowLog 默认拒绝原始参数全遮盖 `<redacted>`、按完整行/记录/键值边界截断并如实汇报 `manifest.json` 截断原因、`try/finally` + `AuditService.recordStrict` 强制审计落盘；`HelloCommand`/`AuthCommand` 共享 1s CAS 限频与控制台登录限流/4xx WARN 降噪；`SensitiveValueRedactor` 与 `ConsoleJsonLinesEncoder` 升级 key-aware/JSON/引号/路径令牌脱敏，移除 `OpsLogQueryService` 整行扁平正则改用 `JsonNode` 字段级脱敏、`long` 分页防溢出与 `16 MiB` 原始扫描字节硬顶；`WALWriter` 慢 fsync 阈值缓存实现热路径零 `System.getProperty` 查找；`RequestCorrelationFilter` `MDC.put` 全包裹 `try/finally` 及编码器纯常量兜底行。全仓 6 模块 **15,955 项 Java 单测（净增 16 例）+ 95 项前端 Vitest 全绿**、`6/6` JaCoCo（`88.09%`）与 `SpotBugs High = 0`、`OpenApiSnapshotTest` 0 漂移、`tiering-cluster` 零改动维持 `Experimental`。
 - **轻量运维日志骨架与全链路关联（`v7.3.4` Phase 1，PR #5 已合入 `develop @ 36b0cc47`，远端 CI 26/26 全绿）**：零三方 JSON/ELK 依赖落地统一 JSONL 编码器（`JsonLinesEncoder` / `ConsoleJsonLinesEncoder`）、凭据/URL 脱敏防注入与 50 MiB/7d/1 GiB 防爆盘滚动；贯通 `console-web` → `RequestCorrelationFilter` → `op_log.request_id` → `RespGateway` 全链路 `X-Request-Id` 关联与 4 大类 `OpsEventCode`（热路径零 `INFO`/零分配）；交付 `GET /api/v1/ops/logs`（`toRealPath()` 边界）、`POST /api/v1/ops/diag-bundle`（纯 JDK 脱敏 `.zip <= 10 MiB` + 审计）、`GET/PUT/DELETE /api/v1/ops/log-level`（`ADMIN` 专属、API Key 硬禁、TTL 自动回落）与 `OpsLogsView.vue`；落地 `JvmDualLedgerSnapshot` 堆内/堆外/GC/RSS 双账本透明化与 `deploy/resolve-jvm-opts.sh` 75% 容器预算 + G1GC/ZGC 分档预设；全仓 6 模块 **15,939 项 Java 单测 + 95 项前端 Vitest 全绿**、`6/6` JaCoCo 与 `SpotBugs High = 0`、`.trivyignore = 0`，同宿主机 A/B 对照验证零热路径退化；`tiering-cluster` 零改动维持 `Experimental`。
 - **全仓安全与可靠性审计清零（`v7.3.3`，Wave 1–3 已合入 `develop @ 9799539f`，远端 CI 26/26 全绿）**：清零全部 **86 项**非集群审计发现（5 大收口面：单连接全链路字节预算、`CommandMetadata` 173 命令单一事实源与 64 条带 `PaddedStampedLock` `TxnBarrier`、存储/Manifest v3/Checkpoint v2/停机静默门、控制台认证/SSE/CSV/PITR/Nginx/SSRF 纵深防护、Operator `OperatorWriteGuard` fencing/单射命名/Helm/脚本严格门禁）；全仓 6 模块 **15,917 项 Java 单测 + 94 项前端 Vitest 全绿**、`6/6` JaCoCo 与 `SpotBugs High = 0`、`.trivyignore = 0`；双 VPS 热路径对比 `v7.3.2` 达成 **13/13 吞吐正提升（`+0.06%` 至 `+23.84%`）**；双云 `cloud-gate --quick` **9/9 全绿**（`essd_1c1g_short_limit` `5,644/s, P99 3.00ms, peak_rss 628MiB, oom=0`）；**`tiering-cluster` 核心协议代码零改动，维持 `Experimental`**（留作 Stage 4–5 专项清零）。
 - **远端 Linux CI（`develop @ 36b0cc47`）**：**26/26 全绿**（`build` 1/1、`test` 16/16 含 `kernel-coverage-gate` / `spotbugs-high` / `security-scan` Trivy 0-CVE 零例外 / `container-image-scan` / `multiarch-build-check`、`transaction-e2e` 9/9 含 `jepsen-e2e` / `block-device-chaos` / `helm-cluster-pitr-kind-e2e` / `operator-kind-e2e`）。
@@ -49,6 +50,7 @@
 - **`Prompt 4（公开发布级 README 升级）` & `v7.3.2` 正式发版**：✅ 已完成公开发布级 [README.md](README.md)、统一升版至 `7.3.2` 并撰写 [v7.3.2-release-notes.md](docs/release/v7.3.2-release-notes.md)
 - **`v7.3.3` 全仓非集群安全与可靠性专项清零（Wave 1–3）**：✅ 已清零全部 86 项非集群审计缺陷（5 大收口面 + `CommandMetadata` 不变量 + 对抗回归套件 + 双 VPS 13/13 吞吐正提升，15,917 Java 单测 + 94 前端单测 + 6/6 JaCoCo/SpotBugs + 远端 CI 26/26 全绿），`tiering-cluster` 维持 `Experimental` 留作 Stage 4–5 专项清零
 - **`v7.3.4` 轻量运维日志骨架与 `X-Request-Id` 全链路关联（Phase 1）**：✅ 已交付统一 JSONL 日志契约/脱敏防注入/防爆盘滚动、`X-Request-Id` 前后端到审计与 KV 桥接全链路关联、`OpsEventCode` 4 大类事件骨架、运维日志检索/脱敏诊断包/TTL 动态调级 API 与 `OpsLogsView.vue`、JVM 堆内/堆外双账本与 75% 容器预算预设（15,939 Java 单测 + 95 前端单测 + 6/6 JaCoCo/SpotBugs + 远端 CI 26/26 全绿，零热路径退化）
+- **`v7.3.5` 运维可观测安全与边界加固热修复**：✅ 一次性清零 `v7.3.4` 复查全部 11 项问题 + 2 处残余防护（动态调级串行锁与代际校验、SlowLog 默认拒绝脱敏、`HELLO AUTH`/控制台 4xx 1s CAS 限频、`JsonNode` 字段级脱敏、诊断包真实截断标记与完整边界裁剪、强一致导出审计、`long` 分页与 `16 MiB` 扫描硬顶、`WALWriter` 热路径零属性查找；15,955 Java 单测 + 95 前端单测 + 6/6 JaCoCo/SpotBugs，零热路径退化）
 - **`Innovation B`**：Route 4（AI Agent / LLM 轻量级统一记忆与状态层适配）
 - **`Stage 4 (v7.4.0)`**：Batch 3 Multi-Raft / 2PC / RPC 加固
 - **`Stage 5 (v7.5.0)`**：分布式混沌线性一致性与 1PC / Async Commit / LeaseRead / Pipeline

@@ -4,6 +4,7 @@ import io.tieringkv.webconsole.common.BusinessException;
 import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.AuthSource;
 import io.tieringkv.webconsole.domain.User;
+import io.tieringkv.webconsole.observability.LogRateLimiter;
 import io.tieringkv.webconsole.observability.OpsEventCode;
 import io.tieringkv.webconsole.observability.OpsStructuredLog;
 import io.tieringkv.webconsole.repository.UserRepository;
@@ -36,6 +37,7 @@ public class AuthService {
     private final JwtService jwtService;
     private final AuditService auditService;
     private final LoginAttemptGuard attemptGuard;
+    private final LogRateLimiter rateLimitWarnLimiter = new LogRateLimiter();
     /** v7.3.3 M4-P2-03：同成本哑散列，消除不存在/禁用/OIDC 账号分支与真实口令校验间的耗时侧信道。 */
     private final String dummyPasswordHash;
     private UserAuthStateCache authStateCache;
@@ -84,16 +86,30 @@ public class AuthService {
         String username = request.username().trim();
         // v7.3.3 M4-P2-02/04：先原子预占来源 IP 与「用户名+IP」组合配额，消除并发放大与跨 IP 锁号 DoS
         if (!attemptGuard.tryAcquireIpAttempt(clientIp)) {
-            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                    "登录被来源 IP 限流拦截", "username", username, "reason", "ip_rate_limited");
+            long suppressed = rateLimitWarnLimiter.tryAcquire();
+            if (suppressed >= 0L) {
+                OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                        "登录被来源 IP 限流拦截", "username", username, "reason", "ip_rate_limited",
+                        "suppressed", suppressed);
+            } else {
+                OpsStructuredLog.debug(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                        "登录被来源 IP 限流拦截（已节流）", "username", username, "reason", "ip_rate_limited");
+            }
             auditService.record("LOGIN", username, "来源 IP(" + clientIp + ") 失败次数过多，已限流", false);
             throw BusinessException.tooManyRequests(
                     "当前来源失败尝试过多，请 " + attemptGuard.remainingIpSeconds(clientIp) + " 秒后再试");
         }
         if (!attemptGuard.tryAcquireUserAttempt(username, clientIp)) {
             attemptGuard.releaseIpAttempt(clientIp);
-            OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
-                    "登录被账号失败频率限流拦截", "username", username, "reason", "user_rate_limited");
+            long suppressed = rateLimitWarnLimiter.tryAcquire();
+            if (suppressed >= 0L) {
+                OpsStructuredLog.warn(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                        "登录被账号失败频率限流拦截", "username", username, "reason", "user_rate_limited",
+                        "suppressed", suppressed);
+            } else {
+                OpsStructuredLog.debug(log, OpsEventCode.AUTH_LOGIN_FAIL,
+                        "登录被账号失败频率限流拦截（已节流）", "username", username, "reason", "user_rate_limited");
+            }
             auditService.record("LOGIN", username, "失败次数过多，已限流", false);
             throw BusinessException.tooManyRequests(
                     "登录失败次数过多，请 " + attemptGuard.remainingSeconds(username, clientIp) + " 秒后再试");

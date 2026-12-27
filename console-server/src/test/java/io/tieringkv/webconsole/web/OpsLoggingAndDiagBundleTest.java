@@ -295,6 +295,22 @@ class OpsLoggingAndDiagBundleTest {
                     .andExpect(jsonPath("$.data.total").value(1))
                     .andExpect(jsonPath("$.data.items[0].ctx.actor").value("alice"));
 
+            // F-09 回归：超大 page 与回绕值通过 HTTP 接口应返回 200 空页而非 500 或错页
+            mockMvc.perform(get("/api/v1/ops/logs")
+                            .header("Authorization", "Bearer " + opsToken)
+                            .param("page", String.valueOf(Integer.MAX_VALUE))
+                            .param("size", "50"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(0))
+                    .andExpect(jsonPath("$.data.items").isEmpty());
+            mockMvc.perform(get("/api/v1/ops/logs")
+                            .header("Authorization", "Bearer " + opsToken)
+                            .param("page", "1073741825")
+                            .param("size", "4"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(0))
+                    .andExpect(jsonPath("$.data.items").isEmpty());
+
             // 验证响应字节硬上限截断
             ConsoleProperties smallProps = new ConsoleProperties();
             smallProps.getOps().setLogDir(logDir.toString());

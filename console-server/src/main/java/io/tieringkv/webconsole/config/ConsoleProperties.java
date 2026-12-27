@@ -689,6 +689,7 @@ public class ConsoleProperties {
         private int logMaxHistoryDays = 7;
         private String logTotalSizeCap = "1GB";
         private int queryMaxScanLines = 20_000;
+        private long queryMaxScanBytes = 16L * 1024L * 1024L;
         private int queryMaxResponseBytes = 1_048_576;
         private int diagMaxBundleBytes = 10 * 1024 * 1024;
         private int diagMaxLogEntries = 500;
@@ -709,6 +710,8 @@ public class ConsoleProperties {
         public void setLogTotalSizeCap(String logTotalSizeCap) { this.logTotalSizeCap = logTotalSizeCap; }
         public int getQueryMaxScanLines() { return queryMaxScanLines; }
         public void setQueryMaxScanLines(int queryMaxScanLines) { this.queryMaxScanLines = queryMaxScanLines; }
+        public long getQueryMaxScanBytes() { return queryMaxScanBytes; }
+        public void setQueryMaxScanBytes(long queryMaxScanBytes) { this.queryMaxScanBytes = queryMaxScanBytes; }
         public int getQueryMaxResponseBytes() { return queryMaxResponseBytes; }
         public void setQueryMaxResponseBytes(int queryMaxResponseBytes) {
             this.queryMaxResponseBytes = queryMaxResponseBytes;
