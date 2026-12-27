@@ -363,40 +363,38 @@ jobs:
           findmnt -no OPTIONS "$TIERINGKV_BLOCK_MOUNT" | tr ',' '\n' | grep -qx 'ro' \
             || { echo "expected ro mount on $TIERINGKV_BLOCK_MOUNT" >&2; findmnt -no TARGET,OPTIONS "$TIERINGKV_BLOCK_MOUNT" >&2 || true; exit 1; }
           env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
-            docker compose -f deploy/docker-compose.transaction.yml start participant-a \
-            || true
-          PART_RO_VERIFIED=false
-          for _ in $(seq 1 15); do
-            PART_STATE="$(docker inspect -f '{{.State.Status}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' txn-participant-a 2>/dev/null || echo 'missing|1|none')"
+            docker compose -f deploy/docker-compose.transaction.yml start participant-a
+          # ADR-0395 语义：participant-a 只读挂载下允许重放并监听 7100，
+          # 须先就绪（避免 Connection refused 造成假失败）且容器内 /data 严格不可写（EROFS），
+          # 从而确保后续 1PC/2PC 写请求真正命中 RegionCommitLog EROFS Fail-Closed。
+          PART_RO_READY=false
+          for i in $(seq 1 60); do
+            PART_STATE="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' txn-participant-a 2>/dev/null || echo 'missing|none')"
+            if [ "$PART_STATE" = "running|healthy" ]; then
+              echo "txn-participant-a ready for live readonly 1PC/2PC EROFS test after ${i}s"
+              PART_RO_READY=true
+              break
+            fi
             case "$PART_STATE" in
-              running\|*\|healthy)
-                echo "txn-participant-a unexpectedly became healthy under readonly mount ($PART_STATE)" >&2
+              exited\|*|dead\|*|*\|unhealthy)
+                echo "txn-participant-a failed to start under readonly mount ($PART_STATE)" >&2
                 docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 participant-a >&2 || true
                 exit 1
-                ;;
-              exited\|0\|*)
-                echo "txn-participant-a exited with code 0 unexpectedly under readonly mount ($PART_STATE)" >&2
-                docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 participant-a >&2 || true
-                exit 1
-                ;;
-              exited\|*\|*|dead\|*\|*)
-                echo "txn-participant-a readonly failure verified ($PART_STATE)"
-                PART_RO_VERIFIED=true
-                break
                 ;;
             esac
             sleep 1
           done
-          if [ "$PART_RO_VERIFIED" != "true" ]; then
-            PART_STATE="$(docker inspect -f '{{.State.Status}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' txn-participant-a 2>/dev/null || echo 'missing|1|none')"
-            case "$PART_STATE" in
-              running\|*\|healthy)
-                echo "txn-participant-a unexpectedly healthy after readonly window ($PART_STATE)" >&2
-                exit 1
-                ;;
-            esac
-            echo "txn-participant-a not healthy under readonly mount ($PART_STATE)"
+          if [ "$PART_RO_READY" != "true" ]; then
+            echo "txn-participant-a did not become ready within 60s under readonly mount" >&2
+            docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 participant-a >&2 || true
+            exit 1
           fi
+          if docker exec txn-participant-a sh -c 'touch /data/.ro-probe 2>/dev/null'; then
+            echo "txn-participant-a /data unexpectedly writable under readonly mount" >&2
+            docker exec txn-participant-a sh -c 'rm -f /data/.ro-probe' 2>/dev/null || true
+            exit 1
+          fi
+          echo "txn-participant-a container /data readonly (EROFS) verified"
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=failure \
             mvn -q -Dtest='RealContainerDiskChaosTest#singleRegion1pcSetMustFailUnderParticipantDiskFault+crossRegionMsetMustFailUnderParticipantDiskFault' \
             -DfailIfNoTests=false test
