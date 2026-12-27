@@ -12,7 +12,17 @@ import io.tieringkv.webconsole.repository.AlertEventRepository;
 import io.tieringkv.webconsole.service.RespGateway;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryMXBean;
+import java.lang.management.MemoryUsage;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -69,6 +79,79 @@ public class ConsoleMetricsBinder {
         Gauge.builder("tieringkv_console_alerts_firing", this, ConsoleMetricsBinder::firingAlertCount)
                 .description("Current number of firing alerts in the operations console")
                 .register(registry);
+        Gauge.builder("tieringkv_console_process_rss_bytes", this, binder -> readProcessRssBytes())
+                .description("Console JVM process resident set size (VmRSS) in bytes (-1 if unavailable)")
+                .register(registry);
+    }
+
+    /** 采集控制台 JVM 堆内/堆外双账本与进程 VmRSS 快照（零三方依赖，供诊断包导出）。 */
+    public static Map<String, Object> captureJvmDualLedger() {
+        MemoryMXBean mem = ManagementFactory.getMemoryMXBean();
+        MemoryUsage heap = mem.getHeapMemoryUsage();
+        MemoryUsage nonHeap = mem.getNonHeapMemoryUsage();
+        long directUsed = 0L;
+        long directCap = 0L;
+        long directCount = 0L;
+        long mappedUsed = 0L;
+        for (BufferPoolMXBean pool : ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class)) {
+            if ("direct".equals(pool.getName())) {
+                directUsed += Math.max(0L, pool.getMemoryUsed());
+                directCap += Math.max(0L, pool.getTotalCapacity());
+                directCount += Math.max(0L, pool.getCount());
+            } else if ("mapped".equals(pool.getName())) {
+                mappedUsed += Math.max(0L, pool.getMemoryUsed());
+            }
+        }
+        List<Map<String, Object>> gcs = new ArrayList<>();
+        long gcCountTotal = 0L;
+        long gcTimeTotal = 0L;
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            long c = Math.max(0L, gc.getCollectionCount());
+            long t = Math.max(0L, gc.getCollectionTime());
+            gcCountTotal += c;
+            gcTimeTotal += t;
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", gc.getName());
+            row.put("collectionCount", c);
+            row.put("collectionTimeMs", t);
+            gcs.add(row);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("heapUsedBytes", Math.max(0L, heap.getUsed()));
+        out.put("heapCommittedBytes", Math.max(0L, heap.getCommitted()));
+        out.put("heapMaxBytes", heap.getMax());
+        out.put("nonHeapUsedBytes", Math.max(0L, nonHeap.getUsed()));
+        out.put("directBufferUsedBytes", directUsed);
+        out.put("directBufferCapacityBytes", directCap);
+        out.put("directBufferCount", directCount);
+        out.put("mappedBufferUsedBytes", mappedUsed);
+        out.put("gcCountTotal", gcCountTotal);
+        out.put("gcTimeMsTotal", gcTimeTotal);
+        out.put("gcCollectors", gcs);
+        out.put("processRssBytes", readProcessRssBytes());
+        out.put("budgetPolicy", "-Xmx + BlockCache + -XX:MaxDirectMemorySize <= 75% container memory limit");
+        return out;
+    }
+
+    static long readProcessRssBytes() {
+        Path status = Path.of("/proc/self/status");
+        if (!Files.isReadable(status)) {
+            return -1L;
+        }
+        try {
+            for (String line : Files.readAllLines(status, StandardCharsets.UTF_8)) {
+                if (line.startsWith("VmRSS:")) {
+                    String[] parts = line.substring("VmRSS:".length()).trim().split("\\s+");
+                    if (parts.length >= 1) {
+                        long kb = Long.parseLong(parts[0]);
+                        return kb >= 0L ? kb * 1024L : -1L;
+                    }
+                }
+            }
+        } catch (IOException | NumberFormatException | SecurityException ignored) {
+            return -1L;
+        }
+        return -1L;
     }
 
     /** 活跃告警数带 5s 短缓存与防惊群刷新，避免高频 Prometheus 抓取同步打爆数据库。 */

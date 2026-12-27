@@ -1156,6 +1156,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ops/diag-bundle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["diagBundle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ops/log-level": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getLogLevels"];
+        put: operations["updateLogLevel"];
+        post?: never;
+        delete: operations["revertLogLevel"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ops/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["logs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/pitr/plans": {
         parameters: {
             query?: never;
@@ -1712,6 +1760,18 @@ export interface components {
             data?: components["schemas"]["TrendPoint"][];
             message?: string;
         };
+        ApiResponseLogLevelOverrideView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["LogLevelOverrideView"];
+            message?: string;
+        };
+        ApiResponseLogLevelStateView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["LogLevelStateView"];
+            message?: string;
+        };
         ApiResponseLoginResponse: {
             /** Format: int32 */
             code?: number;
@@ -1729,6 +1789,12 @@ export interface components {
             /** Format: int32 */
             code?: number;
             data?: components["schemas"]["OidcPublicConfig"];
+            message?: string;
+        };
+        ApiResponseOpsLogPageView: {
+            /** Format: int32 */
+            code?: number;
+            data?: components["schemas"]["OpsLogPageView"];
             message?: string;
         };
         ApiResponseOverviewView: {
@@ -2061,6 +2127,14 @@ export interface components {
             expiresInDays?: number;
             name: string;
             scopes: string[];
+        };
+        DiagBundleRequest: {
+            /** Format: int64 */
+            instanceId?: number;
+            /** Format: int32 */
+            maxLogEntries?: number;
+            /** Format: int32 */
+            slowLogLimit?: number;
         };
         HashFieldRequest: {
             field: string;
@@ -2406,6 +2480,29 @@ export interface components {
             usedMemoryJvm?: number;
             version?: string;
         };
+        LogLevelOverrideView: {
+            activeLevel?: string;
+            expiresAt?: string;
+            logger?: string;
+            originalLevel?: string;
+            /** Format: int64 */
+            remainingSeconds?: number;
+            updatedBy?: string;
+        };
+        LogLevelStateView: {
+            activeOverrides?: components["schemas"]["LogLevelOverrideView"][];
+            allowedPrefixes?: string[];
+            /** Format: int32 */
+            defaultTtlMinutes?: number;
+            /** Format: int32 */
+            maxTtlMinutes?: number;
+        };
+        LogLevelUpdateRequest: {
+            level: string;
+            logger: string;
+            /** Format: int32 */
+            ttlMinutes?: number;
+        };
         LoginRequest: {
             password: string;
             username: string;
@@ -2445,6 +2542,34 @@ export interface components {
             /** Format: int64 */
             userId?: number;
             username?: string;
+        };
+        OpsLogEntry: {
+            connId?: string;
+            ctx?: {
+                [key: string]: unknown;
+            };
+            eventCode?: string;
+            level?: string;
+            module?: string;
+            msg?: string;
+            requestId?: string;
+            service?: string;
+            /** Format: int32 */
+            shardId?: number;
+            ts?: string;
+        };
+        OpsLogPageView: {
+            eventCodes?: string[];
+            items?: components["schemas"]["OpsLogEntry"][];
+            /** Format: int32 */
+            page?: number;
+            /** Format: int32 */
+            scannedLines?: number;
+            /** Format: int32 */
+            size?: number;
+            /** Format: int64 */
+            total?: number;
+            truncated?: boolean;
         };
         OverviewView: {
             /** Format: int64 */
@@ -5021,6 +5146,125 @@ export interface operations {
                 };
                 content: {
                     "*/*": components["schemas"]["ApiResponseVectorSearchResultView"];
+                };
+            };
+        };
+    };
+    diagBundle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["DiagBundleRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": string;
+                };
+            };
+        };
+    };
+    getLogLevels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseLogLevelStateView"];
+                };
+            };
+        };
+    };
+    updateLogLevel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LogLevelUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseLogLevelOverrideView"];
+                };
+            };
+        };
+    };
+    revertLogLevel: {
+        parameters: {
+            query: {
+                logger: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseBoolean"];
+                };
+            };
+        };
+    };
+    logs: {
+        parameters: {
+            query?: {
+                requestId?: string;
+                eventCode?: string;
+                level?: string;
+                module?: string;
+                from?: string;
+                to?: string;
+                page?: number;
+                size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": components["schemas"]["ApiResponseOpsLogPageView"];
                 };
             };
         };

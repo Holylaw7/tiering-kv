@@ -1,17 +1,28 @@
 package io.tieringkv.observability;
 
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 命令慢查询日志（M4-C1）：有界环形缓冲 + 敏感命令参数自动脱敏（AUTH / ACL SETUSER / requirepass）。
  */
 public final class SlowLog {
+
+    private static final Logger LOG = LoggerFactory.getLogger(SlowLog.class);
+    private static final long SLOW_LOG_RATE_LIMIT_NANOS = TimeUnit.SECONDS.toNanos(1L);
+    private final AtomicLong lastWarnNanos = new AtomicLong(0L);
+    private final AtomicLong suppressedWarns = new AtomicLong(0L);
 
     public record Entry(long id, long timestampSeconds, long durationMicros, List<String> arguments) {
     }
@@ -101,6 +112,30 @@ public final class SlowLog {
             while (entries.size() > maxLen) {
                 entries.removeLast();
             }
+        }
+        emitSlowCmdEvent(preview.isEmpty() ? "" : preview.get(0), micros, threshold);
+    }
+
+    private void emitSlowCmdEvent(String cmd, long durationMicros, long thresholdMicros) {
+        if (!LOG.isWarnEnabled()) {
+            return;
+        }
+        long now = System.nanoTime();
+        long prev = lastWarnNanos.get();
+        if (prev != 0L && (now - prev) < SLOW_LOG_RATE_LIMIT_NANOS) {
+            suppressedWarns.incrementAndGet();
+            return;
+        }
+        if (lastWarnNanos.compareAndSet(prev, now)) {
+            long suppressed = suppressedWarns.getAndSet(0L);
+            OpsStructuredLog.warn(LOG, OpsEventCode.NET_SLOW_CMD,
+                    "Slow command recorded",
+                    "cmd", cmd,
+                    "durationMicros", durationMicros,
+                    "thresholdMicros", thresholdMicros,
+                    "suppressed", suppressed);
+        } else {
+            suppressedWarns.incrementAndGet();
         }
     }
 

@@ -1,6 +1,8 @@
 package io.tieringkv.webconsole.config;
 
 import io.tieringkv.webconsole.config.ConsoleProperties;
+import io.tieringkv.webconsole.observability.OpsEventCode;
+import io.tieringkv.webconsole.observability.OpsStructuredLog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.InitializingBean;
@@ -68,6 +70,9 @@ public class ProductionConfigGuard implements InitializingBean {
                 .map(Finding::key)
                 .toList();
         if (!fatalKeys.isEmpty()) {
+            OpsStructuredLog.error(log, OpsEventCode.LIFECYCLE_BOOT_GUARD_FAIL, null,
+                    "生产配置校验失败，拒绝启动",
+                    "fatalKeys", String.join(",", fatalKeys));
             throw new IllegalStateException("生产配置校验失败，拒绝启动：" + String.join(", ", fatalKeys));
         }
         log.info("生产配置校验通过（{} 项）", findings.size());

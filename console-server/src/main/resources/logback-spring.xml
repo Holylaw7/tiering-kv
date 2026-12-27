@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+    <springProperty scope="context" name="LOG_DIR" source="console.ops.log-dir" defaultValue="./logs"/>
+    <springProperty scope="context" name="LOG_MAX_FILE_SIZE" source="console.ops.log-max-file-size" defaultValue="50MB"/>
+    <springProperty scope="context" name="LOG_MAX_HISTORY" source="console.ops.log-max-history-days" defaultValue="7"/>
+    <springProperty scope="context" name="LOG_TOTAL_SIZE_CAP" source="console.ops.log-total-size-cap" defaultValue="1GB"/>
+
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="io.tieringkv.webconsole.observability.ConsoleJsonLinesEncoder">
+            <service>console-server</service>
+        </encoder>
+    </appender>
+
+    <springProfile name="!test">
+        <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+            <file>${LOG_DIR}/console-server.jsonl</file>
+            <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+                <fileNamePattern>${LOG_DIR}/console-server.%d{yyyy-MM-dd}.%i.jsonl.gz</fileNamePattern>
+                <maxFileSize>${LOG_MAX_FILE_SIZE}</maxFileSize>
+                <maxHistory>${LOG_MAX_HISTORY}</maxHistory>
+                <totalSizeCap>${LOG_TOTAL_SIZE_CAP}</totalSizeCap>
+                <cleanHistoryOnStart>true</cleanHistoryOnStart>
+            </rollingPolicy>
+            <encoder class="io.tieringkv.webconsole.observability.ConsoleJsonLinesEncoder">
+                <service>console-server</service>
+            </encoder>
+        </appender>
+
+        <root level="INFO">
+            <appender-ref ref="CONSOLE"/>
+            <appender-ref ref="FILE"/>
+        </root>
+    </springProfile>
+
+    <springProfile name="test">
+        <root level="WARN">
+            <appender-ref ref="CONSOLE"/>
+        </root>
+    </springProfile>
+
+    <logger name="org.hibernate.SQL" level="WARN"/>
+</configuration>

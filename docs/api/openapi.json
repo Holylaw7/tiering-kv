@@ -857,6 +857,36 @@
         },
         "type" : "object"
       },
+      "ApiResponseLogLevelOverrideView" : {
+        "properties" : {
+          "code" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/LogLevelOverrideView"
+          },
+          "message" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "ApiResponseLogLevelStateView" : {
+        "properties" : {
+          "code" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/LogLevelStateView"
+          },
+          "message" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
       "ApiResponseLoginResponse" : {
         "properties" : {
           "code" : {
@@ -896,6 +926,21 @@
           },
           "data" : {
             "$ref" : "#/components/schemas/OidcPublicConfig"
+          },
+          "message" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "ApiResponseOpsLogPageView" : {
+        "properties" : {
+          "code" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "data" : {
+            "$ref" : "#/components/schemas/OpsLogPageView"
           },
           "message" : {
             "type" : "string"
@@ -1718,6 +1763,27 @@
           }
         },
         "required" : [ "name", "scopes" ],
+        "type" : "object"
+      },
+      "DiagBundleRequest" : {
+        "properties" : {
+          "instanceId" : {
+            "format" : "int64",
+            "type" : "integer"
+          },
+          "maxLogEntries" : {
+            "format" : "int32",
+            "maximum" : 2000,
+            "minimum" : 10,
+            "type" : "integer"
+          },
+          "slowLogLimit" : {
+            "format" : "int32",
+            "maximum" : 256,
+            "minimum" : 1,
+            "type" : "integer"
+          }
+        },
         "type" : "object"
       },
       "HashFieldRequest" : {
@@ -2673,6 +2739,77 @@
         },
         "type" : "object"
       },
+      "LogLevelOverrideView" : {
+        "properties" : {
+          "activeLevel" : {
+            "type" : "string"
+          },
+          "expiresAt" : {
+            "type" : "string"
+          },
+          "logger" : {
+            "type" : "string"
+          },
+          "originalLevel" : {
+            "type" : "string"
+          },
+          "remainingSeconds" : {
+            "format" : "int64",
+            "type" : "integer"
+          },
+          "updatedBy" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "LogLevelStateView" : {
+        "properties" : {
+          "activeOverrides" : {
+            "items" : {
+              "$ref" : "#/components/schemas/LogLevelOverrideView"
+            },
+            "type" : "array"
+          },
+          "allowedPrefixes" : {
+            "items" : {
+              "type" : "string"
+            },
+            "type" : "array"
+          },
+          "defaultTtlMinutes" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "maxTtlMinutes" : {
+            "format" : "int32",
+            "type" : "integer"
+          }
+        },
+        "type" : "object"
+      },
+      "LogLevelUpdateRequest" : {
+        "properties" : {
+          "level" : {
+            "maxLength" : 16,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "logger" : {
+            "maxLength" : 128,
+            "minLength" : 0,
+            "type" : "string"
+          },
+          "ttlMinutes" : {
+            "format" : "int32",
+            "maximum" : 60,
+            "minimum" : 1,
+            "type" : "integer"
+          }
+        },
+        "required" : [ "level", "logger" ],
+        "type" : "object"
+      },
       "LoginRequest" : {
         "properties" : {
           "password" : {
@@ -2773,6 +2910,79 @@
           },
           "username" : {
             "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "OpsLogEntry" : {
+        "properties" : {
+          "connId" : {
+            "type" : "string"
+          },
+          "ctx" : {
+            "additionalProperties" : { },
+            "type" : "object"
+          },
+          "eventCode" : {
+            "type" : "string"
+          },
+          "level" : {
+            "type" : "string"
+          },
+          "module" : {
+            "type" : "string"
+          },
+          "msg" : {
+            "type" : "string"
+          },
+          "requestId" : {
+            "type" : "string"
+          },
+          "service" : {
+            "type" : "string"
+          },
+          "shardId" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "ts" : {
+            "type" : "string"
+          }
+        },
+        "type" : "object"
+      },
+      "OpsLogPageView" : {
+        "properties" : {
+          "eventCodes" : {
+            "items" : {
+              "type" : "string"
+            },
+            "type" : "array"
+          },
+          "items" : {
+            "items" : {
+              "$ref" : "#/components/schemas/OpsLogEntry"
+            },
+            "type" : "array"
+          },
+          "page" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "scannedLines" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "size" : {
+            "format" : "int32",
+            "type" : "integer"
+          },
+          "total" : {
+            "format" : "int64",
+            "type" : "integer"
+          },
+          "truncated" : {
+            "type" : "boolean"
           }
         },
         "type" : "object"
@@ -6885,6 +7095,181 @@
           }
         },
         "tags" : [ "multi-model-controller" ]
+      }
+    },
+    "/api/v1/ops/diag-bundle" : {
+      "post" : {
+        "operationId" : "diagBundle",
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "$ref" : "#/components/schemas/DiagBundleRequest"
+              }
+            }
+          }
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "format" : "byte",
+                  "type" : "string"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "ops-controller" ]
+      }
+    },
+    "/api/v1/ops/log-level" : {
+      "delete" : {
+        "operationId" : "revertLogLevel",
+        "parameters" : [ {
+          "in" : "query",
+          "name" : "logger",
+          "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseBoolean"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "ops-controller" ]
+      },
+      "get" : {
+        "operationId" : "getLogLevels",
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseLogLevelStateView"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "ops-controller" ]
+      },
+      "put" : {
+        "operationId" : "updateLogLevel",
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "$ref" : "#/components/schemas/LogLevelUpdateRequest"
+              }
+            }
+          },
+          "required" : true
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseLogLevelOverrideView"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "ops-controller" ]
+      }
+    },
+    "/api/v1/ops/logs" : {
+      "get" : {
+        "operationId" : "logs",
+        "parameters" : [ {
+          "in" : "query",
+          "name" : "requestId",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "eventCode",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "level",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "module",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "from",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "to",
+          "required" : false,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "query",
+          "name" : "page",
+          "required" : false,
+          "schema" : {
+            "default" : 1,
+            "format" : "int32",
+            "type" : "integer"
+          }
+        }, {
+          "in" : "query",
+          "name" : "size",
+          "required" : false,
+          "schema" : {
+            "default" : 50,
+            "format" : "int32",
+            "type" : "integer"
+          }
+        } ],
+        "responses" : {
+          "200" : {
+            "content" : {
+              "*/*" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ApiResponseOpsLogPageView"
+                }
+              }
+            },
+            "description" : "OK"
+          }
+        },
+        "tags" : [ "ops-controller" ]
       }
     },
     "/api/v1/pitr/plans" : {

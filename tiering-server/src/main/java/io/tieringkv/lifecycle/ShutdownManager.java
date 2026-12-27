@@ -1,6 +1,8 @@
 package io.tieringkv.lifecycle;
 
 import io.tieringkv.execution.KeyShardExecutor;
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.network.tcp.TieringKvServer;
 import io.tieringkv.storage.memory.MemTable;
@@ -49,6 +51,12 @@ public final class ShutdownManager implements AutoCloseable {
         }
         boolean[] closedExtra = new boolean[extraCloseables.length];
         try {
+            MetricsRegistry.Snapshot startSnap = metrics.snapshot();
+            OpsStructuredLog.info(log, OpsEventCode.LIFECYCLE_SHUTDOWN_DRAIN_START,
+                    "Graceful shutdown drain started",
+                    "drainTimeoutMs", drainTimeoutMillis,
+                    "activeRequests", startSnap.activeRequests(),
+                    "deferredRequests", metrics.deferredRequests());
             metrics.stopAccepting();
             server.stopAccepting();
             long deadline = System.currentTimeMillis() + drainTimeoutMillis;
@@ -60,6 +68,15 @@ public final class ShutdownManager implements AutoCloseable {
                     Thread.currentThread().interrupt();
                     break;
                 }
+            }
+            long remActive = metrics.snapshot().activeRequests();
+            long remDeferred = metrics.deferredRequests();
+            if (remActive > 0 || remDeferred > 0) {
+                OpsStructuredLog.warn(log, OpsEventCode.LIFECYCLE_SHUTDOWN_DRAIN_TIMEOUT,
+                        "Graceful shutdown request drain timed out",
+                        "drainTimeoutMs", drainTimeoutMillis,
+                        "remainingActive", remActive,
+                        "remainingDeferred", remDeferred);
             }
             try {
                 server.shutdown();
@@ -75,8 +92,9 @@ public final class ShutdownManager implements AutoCloseable {
                     try {
                         if (!executor.closeGracefully(joinBudgetMillis)) {
                             allExecutorsQuiesced = false;
-                            log.warn("KeyShardExecutor did not fully quiesce within {} ms; skipping destructive WAL close",
-                                    joinBudgetMillis);
+                            OpsStructuredLog.warn(log, OpsEventCode.LIFECYCLE_SHUTDOWN_DRAIN_TIMEOUT,
+                                    "KeyShardExecutor did not quiesce before WAL checkpoint",
+                                    "joinBudgetMs", joinBudgetMillis);
                         }
                     } catch (Throwable t) {
                         if (t instanceof VirtualMachineError vme) {

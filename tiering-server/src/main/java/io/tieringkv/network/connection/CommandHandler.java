@@ -9,6 +9,8 @@ import io.netty.handler.timeout.IdleStateEvent;
 import io.tieringkv.command.CommandEngine;
 import io.tieringkv.command.RespCommand;
 import io.tieringkv.command.RespRequestParser;
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
 import io.tieringkv.monitor.MetricsRegistry;
 import io.tieringkv.network.response.ResponseBatcher;
 import io.tieringkv.network.response.ResponseBuffer;
@@ -1003,6 +1005,15 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         if (softLimitTimer != null || !ctx.channel().isActive()) {
             return;
         }
+        long pendingNow = pendingOutboundBytes(ctx);
+        logRateLimited(LAST_SLOW_LOG_NANOS, SUPPRESSED_SLOW_LOGS, suppressed ->
+                OpsStructuredLog.warn(LOG, OpsEventCode.NET_BUDGET_SOFT_EXCEEDED,
+                        "Client output buffer exceeded soft limit; grace timer armed",
+                        OpsStructuredLog.KV_CONN_ID, context == null ? 0L : context.id(),
+                        "pendingBytes", pendingNow,
+                        "softLimitBytes", clientOutputSoftLimitBytes,
+                        "graceMs", clientOutputSoftGraceMillis,
+                        "suppressed", suppressed));
         softLimitTimer = ctx.executor().schedule(() -> {
             softLimitTimer = null;
             if (!accepted || slowDisconnectTriggered || !ctx.channel().isActive()) {
@@ -1039,12 +1050,19 @@ public final class CommandHandler extends ChannelInboundHandlerAdapter {
         singleResponseHardLimitAllowance = 0L;
         cancelSoftLimitTimer();
         metrics.slowClientDisconnected();
+        OpsEventCode budgetCode = "soft-limit".equals(reason)
+                ? OpsEventCode.NET_BUDGET_SOFT_EXCEEDED
+                : OpsEventCode.NET_BUDGET_HARD_KICK;
         logRateLimited(LAST_SLOW_LOG_NANOS, SUPPRESSED_SLOW_LOGS, suppressed ->
-                LOG.warn("Disconnecting slow client ({}) channel={} connId={} pendingBytes={} "
-                                + "limitBytes={} inflight={} deferred={} (suppressed={})",
-                        reason, ctx.channel().remoteAddress(),
-                        context == null ? 0L : context.id(),
-                        pendingBytes, limitBytes, inflight, deferred.size(), suppressed));
+                OpsStructuredLog.warn(LOG, budgetCode,
+                        "Disconnecting slow client (" + reason + ")",
+                        OpsStructuredLog.KV_CONN_ID, context == null ? 0L : context.id(),
+                        "reason", reason,
+                        "pendingBytes", pendingBytes,
+                        "limitBytes", limitBytes,
+                        "inflight", inflight,
+                        "deferred", deferred.size(),
+                        "suppressed", suppressed));
         clearDeferred();
         sequencer.releaseAll();
         if (batcher != null) {

@@ -19,6 +19,7 @@ import {
   Operation,
   Setting,
   Share,
+  Tickets,
   Timer,
   User
 } from '@element-plus/icons-vue'
@@ -39,6 +40,7 @@ const NAV_ICONS: Record<string, Component> = {
   Document,
   Setting,
   Share,
+  Tickets,
   Key,
   User,
   Menu
@@ -67,6 +69,7 @@ const GROUP_OF: Record<string, string> = {
   '/instances': '集群运维',
   '/alerts': '集群运维',
   '/slowlog': '集群运维',
+  '/ops-logs': '集群运维',
   '/backups': '集群运维',
   '/audit': '集群运维',
   '/system': '系统管理',
@@ -77,7 +80,7 @@ const GROUP_OF: Record<string, string> = {
 const navGroups = computed(() => {
   const root = router.getRoutes().find((item) => item.path === '/')
   const children = (root?.children ?? []).filter(
-    (item) => !item.meta?.adminOnly || auth.isAdmin
+    (item) => (!item.meta?.adminOnly || auth.isAdmin) && (!item.meta?.opsOnly || auth.canOperate)
   )
   const groups = new Map<string, Array<{ path: string; title: string; icon: string }>>()
   for (const item of children) {

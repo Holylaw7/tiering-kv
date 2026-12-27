@@ -141,6 +141,8 @@ public enum ApiKeyScope {
                 || lower.startsWith("/api/v1/users/")
                 || lower.equals("/api/v1/api-keys")
                 || lower.startsWith("/api/v1/api-keys/")
+                || lower.equals("/api/v1/ops/log-level")
+                || lower.startsWith("/api/v1/ops/log-level/")
                 || lower.equals("/api/v1/auth/login")
                 || lower.equals("/api/v1/auth/password")
                 || lower.equals("/api/v1/auth/logout")

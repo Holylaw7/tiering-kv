@@ -74,8 +74,12 @@ class LoggingRedactionTest {
     void logbackHasRollingFileAppender() throws Exception {
         String config = Files.readString(LOGBACK);
         assertThat(config).contains("RollingFileAppender");
-        assertThat(config).contains("TimeBasedRollingPolicy");
+        assertThat(config).contains("SizeAndTimeBasedRollingPolicy");
+        assertThat(config).contains("maxFileSize");
         assertThat(config).contains("maxHistory");
+        assertThat(config).contains("totalSizeCap");
+        assertThat(config).contains("cleanHistoryOnStart");
+        assertThat(config).contains("JsonLinesEncoder");
     }
 
     @Test
@@ -83,6 +87,15 @@ class LoggingRedactionTest {
         String config = Files.readString(LOGBACK);
         assertThat(config).contains("ConsoleAppender");
         assertThat(config).contains("LOG_LEVEL");
+    }
+
+    @Test
+    void sanitizeForLogNeutralizesLogInjectionAndRedactsUrl() {
+        String injected = "user=alice password=topsecret\r\n{\"level\":\"INFO\",\"msg\":\"forged\"}";
+        String sanitized = Redactor.sanitizeForLog(injected);
+        assertThat(sanitized).doesNotContain("topsecret").doesNotContain("\r").doesNotContain("\n");
+        assertThat(Redactor.redactUrl("https://u:p@hooks.example.com/secret/path?token=xyz"))
+                .isEqualTo("https://hooks.example.com");
     }
 
     @ParameterizedTest(name = "mask {0}")
@@ -145,11 +158,11 @@ class LoggingRedactionTest {
     }
 
     static Stream<Arguments> logbackTokens() {
-        return Stream.of("LOG_DIR", "LOG_PATTERN", "CONSOLE", "FILE",
-                        "RollingFileAppender", "maxHistory",
-                        "%-5level", "%logger{40}", "%msg%n",
-                        "LOG_LEVEL", "tiering-kv.log",
-                        "TimeBasedRollingPolicy")
+        return Stream.of("LOG_DIR", "CONSOLE", "FILE",
+                        "RollingFileAppender", "SizeAndTimeBasedRollingPolicy",
+                        "maxFileSize", "50MB", "maxHistory", "totalSizeCap", "1GB",
+                        "LOG_LEVEL", "tiering-kv.jsonl", ".jsonl.gz",
+                        "io.tieringkv.logging.JsonLinesEncoder")
                 .map(Arguments::of);
     }
 

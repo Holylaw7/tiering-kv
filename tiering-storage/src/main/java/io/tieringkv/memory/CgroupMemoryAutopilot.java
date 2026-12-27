@@ -1,6 +1,8 @@
 package io.tieringkv.memory;
 
 import io.tieringkv.cache.block.BlockCache;
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -370,11 +372,23 @@ public final class CgroupMemoryAutopilot implements AutoCloseable {
             if (next == PressureLevel.NORMAL) {
                 lastRecoveryStepNanos = now;
             }
-            log.info("Memory Autopilot transition: {} -> {} (workingSetRatio={}, totalRatio={}, limitBytes={})",
-                    prev.label(), next.label(),
-                    String.format(java.util.Locale.ROOT, "%.3f", wsRatio),
-                    String.format(java.util.Locale.ROOT, "%.3f", totalRatio),
-                    cg.effectiveLimitBytes());
+            if (next == PressureLevel.HIGH || next == PressureLevel.CRITICAL) {
+                OpsStructuredLog.warn(log, OpsEventCode.NET_BACKPRESSURE_STATE_CHANGE,
+                        "Memory Autopilot transition: " + prev.label() + " -> " + next.label(),
+                        "from", prev.label(),
+                        "to", next.label(),
+                        "workingSetRatio", Double.parseDouble(String.format(java.util.Locale.ROOT, "%.3f", wsRatio)),
+                        "totalRatio", Double.parseDouble(String.format(java.util.Locale.ROOT, "%.3f", totalRatio)),
+                        "limitBytes", cg.effectiveLimitBytes());
+            } else {
+                OpsStructuredLog.info(log, OpsEventCode.NET_BACKPRESSURE_STATE_CHANGE,
+                        "Memory Autopilot transition: " + prev.label() + " -> " + next.label(),
+                        "from", prev.label(),
+                        "to", next.label(),
+                        "workingSetRatio", Double.parseDouble(String.format(java.util.Locale.ROOT, "%.3f", wsRatio)),
+                        "totalRatio", Double.parseDouble(String.format(java.util.Locale.ROOT, "%.3f", totalRatio)),
+                        "limitBytes", cg.effectiveLimitBytes());
+            }
         }
 
         applyLevelActions(next, cg, wsRatio, totalRatio, now);

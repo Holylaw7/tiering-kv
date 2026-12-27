@@ -159,6 +159,19 @@ console:
     local-login-enabled: ${CONSOLE_OIDC_LOCAL_LOGIN_ENABLED:true}
     allow-insecure-http: ${CONSOLE_OIDC_ALLOW_INSECURE_HTTP:false}
     frontend-callback-url: ${CONSOLE_OIDC_FRONTEND_CALLBACK_URL:/#/dashboard}
+  ops:
+    # 运维结构化日志骨架、防爆盘滚动、只读检索与动态调级护栏（v7.3.4 Phase 1）
+    log-dir: ${CONSOLE_OPS_LOG_DIR:./logs}
+    extra-log-dirs: ${CONSOLE_OPS_EXTRA_LOG_DIRS:}
+    log-max-file-size: ${CONSOLE_OPS_LOG_MAX_FILE_SIZE:50MB}
+    log-max-history-days: ${CONSOLE_OPS_LOG_MAX_HISTORY_DAYS:7}
+    log-total-size-cap: ${CONSOLE_OPS_LOG_TOTAL_SIZE_CAP:1GB}
+    query-max-scan-lines: ${CONSOLE_OPS_QUERY_MAX_SCAN_LINES:20000}
+    query-max-response-bytes: ${CONSOLE_OPS_QUERY_MAX_RESPONSE_BYTES:1048576}
+    diag-max-bundle-bytes: ${CONSOLE_OPS_DIAG_MAX_BUNDLE_BYTES:10485760}
+    diag-max-log-entries: ${CONSOLE_OPS_DIAG_MAX_LOG_ENTRIES:500}
+    log-level-default-ttl-minutes: ${CONSOLE_OPS_LOG_LEVEL_DEFAULT_TTL_MINUTES:15}
+    log-level-max-ttl-minutes: ${CONSOLE_OPS_LOG_LEVEL_MAX_TTL_MINUTES:60}
 
 management:
   endpoints:

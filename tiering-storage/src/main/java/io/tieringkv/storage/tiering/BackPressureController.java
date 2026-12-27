@@ -1,6 +1,10 @@
 package io.tieringkv.storage.tiering;
 
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
 import io.tieringkv.storage.memory.MemoryManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -8,6 +12,8 @@ import java.util.function.LongSupplier;
 
 /** 背压控制（ADR-0021）：CRITICAL 时有界等待，超时由写路径拒绝。 */
 public final class BackPressureController {
+
+    private static final Logger LOG = LoggerFactory.getLogger(BackPressureController.class);
 
     private final WatermarkManager watermark;
     private final MemoryManager memory;
@@ -32,6 +38,12 @@ public final class BackPressureController {
     public void setExternalCritical(boolean critical) {
         boolean prev = this.externalCritical;
         this.externalCritical = critical;
+        if (prev != critical) {
+            OpsStructuredLog.warn(LOG, OpsEventCode.NET_BACKPRESSURE_STATE_CHANGE,
+                    "External memory backpressure state changed",
+                    "from", prev ? "CRITICAL" : "NORMAL",
+                    "to", critical ? "CRITICAL" : "NORMAL");
+        }
         if (prev && !critical) {
             notifyStateChanged();
         }

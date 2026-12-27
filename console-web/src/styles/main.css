@@ -43,6 +43,39 @@ a:hover {
   text-decoration: underline;
 }
 
+.req-err-toast {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.req-err-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  opacity: 0.9;
+}
+
+.req-err-id {
+  font-family: var(--font-mono, monospace);
+}
+
+.req-toast-btn {
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.req-toast-btn:hover {
+  opacity: 0.8;
+}
+
 ::selection {
   background: var(--accent-soft);
   color: var(--text);

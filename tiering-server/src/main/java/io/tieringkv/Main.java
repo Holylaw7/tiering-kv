@@ -15,6 +15,8 @@ import io.tieringkv.config.ServerConfig;
 import io.tieringkv.execution.KeyShardExecutor;
 import io.tieringkv.lifecycle.PhysicalSnapshotCoordinator;
 import io.tieringkv.lifecycle.ShutdownManager;
+import io.tieringkv.logging.OpsEventCode;
+import io.tieringkv.logging.OpsStructuredLog;
 import io.tieringkv.memory.CgroupMemoryAutopilot;
 import io.tieringkv.memory.CgroupMemoryDetector;
 import io.tieringkv.memory.CgroupMemorySnapshot;
@@ -123,7 +125,13 @@ public final class Main {
         CgroupMemorySnapshot startupCgroup = cgroupDetector.sample();
         TieringConfig config = TieringConfig.applyAutopilot(
                 loadedConfig, startupCgroup, autopilotMode, Runtime.getRuntime().maxMemory(), cli);
-        config.validate();
+        try {
+            config.validate();
+        } catch (RuntimeException ex) {
+            OpsStructuredLog.error(log, OpsEventCode.LIFECYCLE_BOOT_GUARD_FAIL, ex,
+                    "Tiering-KV startup configuration validation failed");
+            throw ex;
+        }
         log.info("effective configuration (profile={}, cgroup={} limitBytes={}, autopilot={}): {}",
                 profile.configName(),
                 startupCgroup.version().label(),

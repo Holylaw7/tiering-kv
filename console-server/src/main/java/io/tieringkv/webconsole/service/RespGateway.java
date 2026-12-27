@@ -3,11 +3,16 @@ package io.tieringkv.webconsole.service;
 import io.tieringkv.webconsole.common.BusinessException;
 import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.DbInstance;
+import io.tieringkv.webconsole.observability.OpsEventCode;
+import io.tieringkv.webconsole.observability.OpsStructuredLog;
+import io.tieringkv.webconsole.observability.RequestCorrelationFilter;
 import io.tieringkv.webconsole.resp.RespClient;
 import io.tieringkv.webconsole.resp.RespClientPool;
 import io.tieringkv.webconsole.resp.RespReply;
 import io.tieringkv.webconsole.security.InstanceCredentialCipher;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -17,13 +22,19 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** 按实例维度的 RESP 访问网关（连接池 + 超时 + 口令 + 跨副本配置指纹自动驱逐）。 */
+/** 按实例维度的 RESP 访问网关（连接池 + 超时 + 口令 + 跨副本配置指纹自动驱逐 + 运维命令桥接日志）。 */
 @Service
 public class RespGateway {
+
+    private static final Logger log = LoggerFactory.getLogger(RespGateway.class);
+    private static final Set<String> ALWAYS_INFO_OPS_CMDS = Set.of(
+            "BGSAVE", "LASTSAVE", "PITR.WINDOW", "PITR.PLAN", "SNAPSHOT.VERIFY", "SLOWLOG", "CONFIG");
+    private static final long BATCH_SLOW_LOG_MS = 200L;
 
     private record PooledEntry(String fingerprint, RespClientPool pool) {
     }
@@ -48,11 +59,29 @@ public class RespGateway {
     }
 
     public RespReply execute(DbInstance instance, String... args) throws IOException {
-        return withClient(instance, client -> client.execute(args));
+        String cmd = extractCommandLabel(args);
+        long started = System.nanoTime();
+        try {
+            RespReply reply = withClient(instance, client -> client.execute(args));
+            logBridgeResult(instance, cmd, elapsedMillis(started), reply, null, false);
+            return reply;
+        } catch (IOException | RuntimeException ex) {
+            logBridgeResult(instance, cmd, elapsedMillis(started), null, ex, false);
+            throw ex;
+        }
     }
 
     public RespReply execute(DbInstance instance, List<byte[]> args) throws IOException {
-        return withClient(instance, client -> client.execute(args));
+        String cmd = extractCommandLabel(args);
+        long started = System.nanoTime();
+        try {
+            RespReply reply = withClient(instance, client -> client.execute(args));
+            logBridgeResult(instance, cmd, elapsedMillis(started), reply, null, false);
+            return reply;
+        } catch (IOException | RuntimeException ex) {
+            logBridgeResult(instance, cmd, elapsedMillis(started), null, ex, false);
+            throw ex;
+        }
     }
 
     /** RESP Pipeline 批量执行（O2-A），异常时销毁脏连接确保池隔离。 */
@@ -60,7 +89,99 @@ public class RespGateway {
         if (commands == null || commands.isEmpty()) {
             return List.of();
         }
-        return withClient(instance, client -> client.executeBatch(commands));
+        String cmd = "PIPELINE(" + commands.size() + ")";
+        long started = System.nanoTime();
+        try {
+            List<RespReply> replies = withClient(instance, client -> client.executeBatch(commands));
+            logBridgeResult(instance, cmd, elapsedMillis(started), null, null, true);
+            return replies;
+        } catch (IOException | RuntimeException ex) {
+            logBridgeResult(instance, cmd, elapsedMillis(started), null, ex, true);
+            throw ex;
+        }
+    }
+
+    private static long elapsedMillis(long startedNanos) {
+        return Math.max(0L, (System.nanoTime() - startedNanos) / 1_000_000L);
+    }
+
+    private static String targetNodeLabel(DbInstance instance) {
+        if (instance == null) {
+            return "unknown";
+        }
+        String name = instance.getName() == null ? "instance-" + instance.getId() : instance.getName();
+        return name + "(" + instance.getHost() + ":" + instance.getPort() + ")";
+    }
+
+    /** 仅提取安全命令动词（最多前两段如 {@code SLOWLOG GET} / {@code CONFIG GET}），绝不泄露参数或凭据。 */
+    private static String extractCommandLabel(String... args) {
+        if (args == null || args.length == 0 || args[0] == null) {
+            return "UNKNOWN";
+        }
+        String head = args[0].trim().toUpperCase(Locale.ROOT);
+        if (args.length >= 2 && args[1] != null
+                && ("SLOWLOG".equals(head) || "CONFIG".equals(head) || "INFO".equals(head))) {
+            return head + " " + args[1].trim().toUpperCase(Locale.ROOT);
+        }
+        return head;
+    }
+
+    private static String extractCommandLabel(List<byte[]> args) {
+        if (args == null || args.isEmpty() || args.get(0) == null) {
+            return "UNKNOWN";
+        }
+        return new String(args.get(0), StandardCharsets.UTF_8).trim().toUpperCase(Locale.ROOT);
+    }
+
+    private void logBridgeResult(DbInstance instance,
+                                 String cmd,
+                                 long latencyMs,
+                                 RespReply reply,
+                                 Throwable error,
+                                 boolean batch) {
+        String targetNode = targetNodeLabel(instance);
+        if (error != null) {
+            OpsStructuredLog.warn(log, OpsEventCode.GENERAL, error,
+                    "KV ops bridge command failed",
+                    "bridge", "kv",
+                    "targetNode", targetNode,
+                    "cmd", cmd,
+                    "latencyMs", latencyMs,
+                    "errCode", error.getClass().getSimpleName());
+            return;
+        }
+        if (reply instanceof RespReply.Error respErr) {
+            OpsStructuredLog.warn(log, OpsEventCode.GENERAL,
+                    "KV ops bridge command returned RESP error",
+                    "bridge", "kv",
+                    "targetNode", targetNode,
+                    "cmd", cmd,
+                    "latencyMs", latencyMs,
+                    "errCode", "RESP_ERR",
+                    "detail", respErr.message());
+            return;
+        }
+        boolean hasRequest = RequestCorrelationFilter.currentRequestId() != null;
+        String verb = cmd.indexOf(' ') > 0 ? cmd.substring(0, cmd.indexOf(' ')) : cmd;
+        boolean explicitOps = ALWAYS_INFO_OPS_CMDS.contains(verb);
+        boolean quietBulk = batch || "SCAN".equals(verb);
+        if ((hasRequest && (!quietBulk || latencyMs >= BATCH_SLOW_LOG_MS)) || explicitOps) {
+            OpsStructuredLog.info(log, OpsEventCode.GENERAL,
+                    "KV ops bridge command executed",
+                    "bridge", "kv",
+                    "targetNode", targetNode,
+                    "cmd", cmd,
+                    "latencyMs", latencyMs,
+                    "errCode", "OK");
+        } else {
+            OpsStructuredLog.debug(log, OpsEventCode.GENERAL,
+                    "KV background command executed",
+                    "bridge", "kv",
+                    "targetNode", targetNode,
+                    "cmd", cmd,
+                    "latencyMs", latencyMs,
+                    "errCode", "OK");
+        }
     }
 
     private <T> T withClient(DbInstance instance, ClientAction<T> action) throws IOException {
