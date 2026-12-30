@@ -68,40 +68,44 @@ public class BackupRestoreExecutor {
         long lastProgressFlushAt = System.currentTimeMillis();
         long lastFlushedCount = 0;
         List<BackupService.SnapshotEntry> batch = new ArrayList<>(BackupSnapshotSupport.PIPELINE_BATCH_SIZE);
-        try (BufferedReader reader = BackupSnapshotSupport.openSnapshotReader(storageBackend, record.getFileName())) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (line.isBlank()) {
-                    continue;
-                }
-                BackupService.SnapshotEntry entry;
-                try {
-                    entry = objectMapper.readValue(line, BackupService.SnapshotEntry.class);
-                } catch (Exception parseEx) {
-                    // 先提交此前已解析合法批次，保证部分恢复计数与文件行顺序一致
-                    if (!batch.isEmpty()) {
+        try {
+            // D7-A 严格 Fail-Closed：回放前整卷预检，含 am:v1:*、不支持类型或 base64: 二进制条目直接拒绝且零 DEL
+            preValidateRestorableArchive(record.getFileName());
+            try (BufferedReader reader = BackupSnapshotSupport.openSnapshotReader(storageBackend, record.getFileName())) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.isBlank()) {
+                        continue;
+                    }
+                    BackupService.SnapshotEntry entry;
+                    try {
+                        entry = objectMapper.readValue(line, BackupService.SnapshotEntry.class);
+                    } catch (Exception parseEx) {
+                        // 先提交此前已解析合法批次，保证部分恢复计数与文件行顺序一致
+                        if (!batch.isEmpty()) {
+                            restored += restoreBatch(instance, batch);
+                            batch.clear();
+                        }
+                        throw parseEx;
+                    }
+                    batch.add(entry);
+                    if (batch.size() >= BackupSnapshotSupport.PIPELINE_BATCH_SIZE) {
                         restored += restoreBatch(instance, batch);
                         batch.clear();
+                        long now = System.currentTimeMillis();
+                        if ((restored - lastFlushedCount) >= BackupSnapshotSupport.PROGRESS_FLUSH_KEYS
+                                || (now - lastProgressFlushAt) >= BackupSnapshotSupport.PROGRESS_FLUSH_MS) {
+                            record.setRestoredKeys(restored);
+                            repository.save(record);
+                            lastFlushedCount = restored;
+                            lastProgressFlushAt = now;
+                        }
                     }
-                    throw parseEx;
                 }
-                batch.add(entry);
-                if (batch.size() >= BackupSnapshotSupport.PIPELINE_BATCH_SIZE) {
+                if (!batch.isEmpty()) {
                     restored += restoreBatch(instance, batch);
                     batch.clear();
-                    long now = System.currentTimeMillis();
-                    if ((restored - lastFlushedCount) >= BackupSnapshotSupport.PROGRESS_FLUSH_KEYS
-                            || (now - lastProgressFlushAt) >= BackupSnapshotSupport.PROGRESS_FLUSH_MS) {
-                        record.setRestoredKeys(restored);
-                        repository.save(record);
-                        lastFlushedCount = restored;
-                        lastProgressFlushAt = now;
-                    }
                 }
-            }
-            if (!batch.isEmpty()) {
-                restored += restoreBatch(instance, batch);
-                batch.clear();
             }
         } catch (BatchRestoreFailure failure) {
             restored += failure.succeededInBatch();
@@ -154,6 +158,28 @@ public class BackupRestoreExecutor {
         }
     }
 
+    private void preValidateRestorableArchive(String fileName) throws IOException {
+        try (BufferedReader reader = BackupSnapshotSupport.openSnapshotReader(storageBackend, fileName)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                BackupService.SnapshotEntry entry;
+                try {
+                    entry = objectMapper.readValue(line, BackupService.SnapshotEntry.class);
+                } catch (RuntimeException parseEx) {
+                    // 畸形 JSON 行留交主回放流式处理，确保此前合法批次的进度语义与既有异常路径一致
+                    return;
+                }
+                String reason = BackupSnapshotSupport.validateLogicalEntry(entry);
+                if (reason != null) {
+                    throw new BatchRestoreFailure(0L, reason);
+                }
+            }
+        }
+    }
+
     /** 批次管线回放（O2-A）：将多条键恢复命令合并为单次 executeBatch，并按条目顺序核验应答。 */
     private long restoreBatch(DbInstance instance, List<BackupService.SnapshotEntry> entries) throws IOException {
         List<List<byte[]>> commands = new ArrayList<>(entries.size() * 3);
@@ -188,18 +214,18 @@ public class BackupRestoreExecutor {
     }
 
     @SuppressWarnings("unchecked")
-    private static final java.util.Set<String> SUPPORTED_RESTORE_TYPES = java.util.Set.of(
-            "string", "hash", "list", "set", "zset", "json");
-
     private void appendRestoreCommands(BackupService.SnapshotEntry entry,
                                        List<List<byte[]>> commands,
                                        List<String> ops) throws IOException {
+        String invalidReason = BackupSnapshotSupport.validateLogicalEntry(entry);
+        if (invalidReason != null) {
+            // v6.5.1 P0-15 + v7.4.0 P0-04：严禁对不支持/危险条目发 DEL，并严格 Fail-Closed 拒绝假绿
+            throw new BatchRestoreFailure(0L, invalidReason);
+        }
         String key = entry.key();
         String type = entry.type();
-        if (key == null || entry.value() == null || type == null || !SUPPORTED_RESTORE_TYPES.contains(type)) {
-            // v6.5.1 P0-15：严禁对不支持恢复的键类型（stream/timeseries/vector 等）先发 DEL 后跳过导致静默删库
-            log.debug("跳过不支持的类型恢复（不执行 DEL）：{} ({})", key, type);
-            return;
+        if (entry.value() == null) {
+            throw new BatchRestoreFailure(0L, "归档条目缺少 value（key=" + key + "）");
         }
         commands.add(RespClient.commandBytes("DEL", key));
         ops.add("DEL");

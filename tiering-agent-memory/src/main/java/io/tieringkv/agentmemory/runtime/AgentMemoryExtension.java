@@ -63,7 +63,7 @@ public final class AgentMemoryExtension implements ServerExtension {
         }
         this.config = resolved;
         this.tokenRegistry = tokens;
-        this.store = new DefaultMemoryStore(context.storage(), resolved, tokens);
+        this.store = DefaultMemoryStore.forExtension(context.storage(), resolved, tokens);
         OpsStructuredLog.info(log, OpsEventCode.GENERAL,
                 "Agent memory extension initialized: " + resolved.describe(),
                 OpsStructuredLog.KV_MODULE, "agent-memory",
@@ -79,6 +79,8 @@ public final class AgentMemoryExtension implements ServerExtension {
         if (currentStore == null || currentConfig == null || currentTokens == null) {
             return;
         }
+        // R1：先启动后台头扫描（requireStartupScan=true 已处于 Fail-Closed 503），再暴露 HTTP 监听
+        currentStore.startBackgroundReconcile();
         HttpMemoryServer server = new HttpMemoryServer(currentConfig, currentStore, currentTokens);
         this.httpServer = server;
         try {
@@ -89,7 +91,6 @@ public final class AgentMemoryExtension implements ServerExtension {
             server.close();
             throw t;
         }
-        currentStore.startBackgroundReconcile();
     }
 
     @Override

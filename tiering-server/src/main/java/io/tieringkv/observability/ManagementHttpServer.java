@@ -160,9 +160,11 @@ public final class ManagementHttpServer implements AutoCloseable {
     }
 
     private void handleReady(HttpExchange ex) throws IOException {
-        boolean ready = metrics == null || metrics.accepting();
+        boolean accepting = metrics == null || metrics.accepting();
+        boolean walHealthy = walManager == null || !walManager.hasLatchedWriteError();
+        boolean ready = accepting && walHealthy;
         respond(ex, ready ? 200 : 503, "text/plain; charset=utf-8",
-                ready ? "ready\n" : "not_ready\n");
+                ready ? "ready\n" : (walHealthy ? "not_ready\n" : "wal_write_failed\n"));
     }
 
     private void handleMetrics(HttpExchange ex) throws IOException {

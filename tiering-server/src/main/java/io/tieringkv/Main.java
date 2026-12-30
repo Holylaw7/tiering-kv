@@ -419,6 +419,7 @@ public final class Main {
         ServerExtensionLoader.LoadedExtensions extensions;
         try {
             extensions = ServerExtensionLoader.loadAndInitialize(extensionContext);
+            enforceRequestedAgentMemoryLoaded(extensionContext, extensions);
         } catch (Exception ex) {
             OpsStructuredLog.error(log, OpsEventCode.LIFECYCLE_BOOT_GUARD_FAIL, ex,
                     "Tiering-KV extension initialization failed");
@@ -756,6 +757,79 @@ public final class Main {
             return syncStorage.rehydrateFromStorage();
         }
         return 0;
+    }
+
+    /**
+     * P1-16 Fail-Loud 守卫：当用户显式开启 {@code agent-memory.enabled=true}（CLI / -D / ENV / YAML），
+     * 但当前运行的基础 JAR/镜像 classpath 缺少 {@code tiering-agent-memory} SPI provider 时立即拒绝启动，
+     * 杜绝静默无效果。
+     */
+    static void enforceRequestedAgentMemoryLoaded(
+            ServerExtensionContext context,
+            ServerExtensionLoader.LoadedExtensions extensions) {
+        if (!isAgentMemoryExplicitlyEnabled(context)) {
+            return;
+        }
+        boolean loaded = extensions != null && extensions.activeExtensions().stream()
+                .anyMatch(ext -> "tiering-agent-memory".equals(ext.id()));
+        if (!loaded) {
+            throw new IllegalStateException(
+                    "agent-memory.enabled=true was configured, but the tiering-agent-memory extension "
+                            + "provider is not present on the classpath; run the tiering-agent-memory shaded JAR");
+        }
+    }
+
+    static boolean isAgentMemoryExplicitlyEnabled(ServerExtensionContext context) {
+        if (context == null) {
+            return false;
+        }
+        Map<String, String> cli = context.cliArgs();
+        if (cli != null && cli.containsKey("agent-memory.enabled")) {
+            return parseStrictEnabledFlag(cli.get("agent-memory.enabled"), "--agent-memory.enabled");
+        }
+        String prop = context.sysProps() == null ? null : context.sysProps().apply("tieringkv.agent-memory.enabled");
+        if (prop != null && !prop.isBlank()) {
+            return parseStrictEnabledFlag(prop, "-Dtieringkv.agent-memory.enabled");
+        }
+        String env = context.env() == null ? null : context.env().apply("TIERING_AGENT_MEMORY_ENABLED");
+        if (env != null && !env.isBlank()) {
+            return parseStrictEnabledFlag(env, "TIERING_AGENT_MEMORY_ENABLED");
+        }
+        Path cfgFile = context.configFile();
+        if (cfgFile != null && Files.isRegularFile(cfgFile)) {
+            try {
+                Object parsed = new org.yaml.snakeyaml.Yaml().load(Files.readString(cfgFile));
+                if (parsed instanceof Map<?, ?> root) {
+                    Object section = root.get("agent-memory");
+                    if (section instanceof Map<?, ?> am) {
+                        Object raw = am.get("enabled");
+                        if (raw instanceof Boolean b) {
+                            return b;
+                        }
+                        if (raw != null && !raw.toString().isBlank()) {
+                            return parseStrictEnabledFlag(raw.toString(), "agent-memory.enabled");
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // YAML 畸形将由后续校验或扩展自身报错，此处不吞异常伪造启用
+            }
+        }
+        return false;
+    }
+
+    private static boolean parseStrictEnabledFlag(String raw, String source) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException(source + " must be true or false");
+        }
+        String norm = raw.trim().toLowerCase(Locale.ROOT);
+        if ("true".equals(norm)) {
+            return true;
+        }
+        if ("false".equals(norm)) {
+            return false;
+        }
+        throw new IllegalArgumentException(source + " must be true or false, got: " + raw);
     }
 
     private static boolean hasAnyTvifFile(Path vectorDir) {

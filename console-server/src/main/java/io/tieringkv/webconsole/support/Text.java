@@ -28,4 +28,20 @@ public final class Text {
             return BASE64_PREFIX + Base64.getEncoder().encodeToString(raw);
         }
     }
+
+    /** 严格判断字节数组是否为合法 UTF-8（供逻辑备份 Fail-Closed 检测二进制键/值）。 */
+    public static boolean isValidUtf8(byte[] raw) {
+        if (raw == null) {
+            return true;
+        }
+        try {
+            StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(raw));
+            return true;
+        } catch (CharacterCodingException ex) {
+            return false;
+        }
+    }
 }

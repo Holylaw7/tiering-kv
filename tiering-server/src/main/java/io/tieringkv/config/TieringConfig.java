@@ -497,11 +497,15 @@ public record TieringConfig(
                 Observability.defaults());
     }
 
-    /** 启动前置校验：拒绝明显非法的端口、线程、TLS、水位、内存、WAL 与向量层级配置（v6.5.2 P1-10）。 */
+    /** 启动前置校验：拒绝明显非法的监听地址、端口、线程、TLS、水位、内存、WAL 与向量层级配置（v6.5.2 P1-10 + v7.4.0 P0-03）。 */
     public void validate() {
-        if (server == null || server.port() < 0 || server.port() > 65535) {
+        if (server == null) {
+            throw new IllegalArgumentException("server configuration must not be null");
+        }
+        validateHostLiteral(server.host(), "server.host");
+        if (server.port() < 0 || server.port() > 65535) {
             throw new IllegalArgumentException(
-                    "server.port must be in [0, 65535], got: " + (server == null ? "null" : server.port()));
+                    "server.port must be in [0, 65535], got: " + server.port());
         }
         if (server.maxClients() < 1) {
             throw new IllegalArgumentException("server.max-clients must be >= 1");
@@ -1127,6 +1131,22 @@ public record TieringConfig(
         ExplicitOverrides exp = loaded.explicit() == null ? ExplicitOverrides.none() : loaded.explicit();
         Map<String, String> cliMap = cli == null ? Map.of() : cli;
 
+        Server baseSrv = cfg.server();
+        String resolvedHost = cliMap.containsKey("host")
+                ? validateHostLiteral(cliMap.get("host"), "--host")
+                : baseSrv.host();
+        int resolvedPort = cliMap.containsKey("port")
+                ? parseCliPort(cliMap.get("port"))
+                : baseSrv.port();
+        Server resolvedServer = new Server(
+                resolvedHost,
+                resolvedPort,
+                baseSrv.maxClients(),
+                baseSrv.timeoutSeconds(),
+                baseSrv.password(),
+                baseSrv.tls(),
+                baseSrv.respFastCommand());
+
         String cliMemMb = cliMap.get("memory-limit-mb");
         boolean cliMemExplicit = cliMemMb != null && !cliMemMb.isBlank();
         long memoryLimit = cliMemExplicit ? parsePositiveMb(cliMemMb, "--memory-limit-mb") : cfg.memory().maxBytes();
@@ -1185,7 +1205,7 @@ public record TieringConfig(
         Cache c = cfg.cache();
         Storage s = cfg.storage();
         return new TieringConfig(
-                cfg.server(),
+                resolvedServer,
                 new Workers(workerShards, w.flushWorkers(), migrationWorkers),
                 new Memory(memoryLimit, mode.configName()),
                 new Wal(walCfg.fsyncPolicy(), walMaxSeg, walShards, walCfg.ioMode(),
@@ -1213,6 +1233,58 @@ public record TieringConfig(
             throw new IllegalArgumentException(field + " must be positive MiB, got: " + raw);
         }
         return mb << 20;
+    }
+
+    static String validateHostLiteral(String raw, String field) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException(field + " must be a non-blank host/IP");
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() > 253) {
+            throw new IllegalArgumentException(field + " exceeds max host length (253): " + trimmed);
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            boolean allowed = (ch >= 'a' && ch <= 'z')
+                    || (ch >= 'A' && ch <= 'Z')
+                    || (ch >= '0' && ch <= '9')
+                    || ch == '.' || ch == '-' || ch == ':' || ch == '[' || ch == ']';
+            if (!allowed) {
+                throw new IllegalArgumentException(field + " contains illegal host character: " + raw);
+            }
+        }
+        if (trimmed.chars().allMatch(c -> (c >= '0' && c <= '9') || c == '.')) {
+            String[] parts = trimmed.split("\\.", -1);
+            if (parts.length != 4) {
+                throw new IllegalArgumentException(field + " is not a valid IPv4 address: " + raw);
+            }
+            for (String p : parts) {
+                if (p.isEmpty() || p.length() > 3) {
+                    throw new IllegalArgumentException(field + " is not a valid IPv4 address: " + raw);
+                }
+                int octet = Integer.parseInt(p);
+                if (octet < 0 || octet > 255) {
+                    throw new IllegalArgumentException(field + " IPv4 octet out of [0, 255]: " + raw);
+                }
+            }
+        }
+        return trimmed;
+    }
+
+    private static int parseCliPort(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException("--port must be an integer in [0, 65535]");
+        }
+        final int port;
+        try {
+            port = Integer.parseInt(raw.trim());
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("--port must be an integer in [0, 65535], got: " + raw, ex);
+        }
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("--port must be in [0, 65535], got: " + port);
+        }
+        return port;
     }
 
     public String describe() {
