@@ -65,12 +65,13 @@ public final class DefaultMemoryStore implements MemoryStore {
     // 防暗坑细则 #2：有界 LRU 幂等缓存与已删版本追踪（杜绝无界堆增长）
     private final Map<String, IdempotencyReceipt> idempotencyLru;
     private final Map<String, Long> deletedVersionLru;
+    private volatile boolean closed;
 
     public DefaultMemoryStore(
             StorageEngine storage,
             AgentMemoryConfig config,
             TokenRegistry tokenRegistry) {
-        this(storage, config, tokenRegistry, System::currentTimeMillis);
+        this(storage, config, tokenRegistry, System::currentTimeMillis, false);
     }
 
     public DefaultMemoryStore(
@@ -78,10 +79,30 @@ public final class DefaultMemoryStore implements MemoryStore {
             AgentMemoryConfig config,
             TokenRegistry tokenRegistry,
             LongSupplier clockMillis) {
+        this(storage, config, tokenRegistry, clockMillis, false);
+    }
+
+    /** 生产扩展构造入口（R1）：强制要求启动头扫描成功完成后才放行数据面读写与检索。 */
+    public static DefaultMemoryStore forExtension(
+            StorageEngine storage,
+            AgentMemoryConfig config,
+            TokenRegistry tokenRegistry) {
+        return new DefaultMemoryStore(storage, config, tokenRegistry, System::currentTimeMillis, true);
+    }
+
+    public DefaultMemoryStore(
+            StorageEngine storage,
+            AgentMemoryConfig config,
+            TokenRegistry tokenRegistry,
+            LongSupplier clockMillis,
+            boolean requireStartupScan) {
         this.config = Objects.requireNonNull(config, "config required");
         this.repository = new KvMemoryRepository(storage, clockMillis);
         this.scopeLocks = new ScopeLocks();
-        this.catalog = new NamespaceIndexCatalog(repository, config, tokenRegistry);
+        this.catalog = new NamespaceIndexCatalog(
+                repository, config, tokenRegistry,
+                NamespaceIndexCatalog.DEFAULT_SCAN_AWAIT_TIMEOUT_MILLIS,
+                requireStartupScan);
         this.workingOps = new WorkingMemoryOps(repository, scopeLocks);
         this.episodicOps = new EpisodicMemoryOps(repository, scopeLocks, config);
 
@@ -114,6 +135,7 @@ public final class DefaultMemoryStore implements MemoryStore {
 
     @Override
     public MemoryRecord put(PutMemory request) {
+        requireOpen();
         Objects.requireNonNull(request, "request required");
         MemoryScope scope = request.scope();
         String tenant = scope.tenantId();
@@ -121,7 +143,8 @@ public final class DefaultMemoryStore implements MemoryStore {
         String nsHash = NamespaceKeys.namespaceHash(tenant, agent);
 
         return scopeLocks.withWriteLock(nsHash, () -> {
-            // AM-P1-03 + AM-P2-03: 新建与更新路径均必须在维度与容量校验前完成启动头扫描（Fail-Closed）
+            requireOpen();
+            // R1 + AM-P1-03 + AM-P2-03: 新建与更新路径均必须在维度与容量校验前完成启动头扫描（Fail-Closed）
             catalog.requireHeaderScanComplete();
 
             // AM-P2-08: 读/写/目录更新全程复用同一次时钟读，避免跨 TTL 边界漂移
@@ -182,17 +205,12 @@ public final class DefaultMemoryStore implements MemoryStore {
             }
 
             String delVerKey = nsHash + "\0" + recordId;
-            long version;
-            long createdAt;
-            if (existingOpt.isPresent()) {
-                MemoryRecord existing = existingOpt.get();
-                version = existing.version() + 1L;
-                createdAt = existing.createdAtMillis();
-            } else {
-                Long prevDeletedVer = deletedVersionLru.remove(delVerKey);
-                version = prevDeletedVer == null ? 1L : (prevDeletedVer + 1L);
-                createdAt = now;
-            }
+            long existingVer = existingOpt.map(MemoryRecord::version).orElse(0L);
+            Long prevDeletedVer = existingOpt.isPresent() ? null : deletedVersionLru.remove(delVerKey);
+            // R4：基于 namespace 单调版本下界分配，彻底消除 TTL 过期/删除/LRU 淘汰后的 version=1 ABA
+            long version = catalog.nextMonotonicVersion(
+                    nsHash, existingVer, prevDeletedVer == null ? 0L : prevDeletedVer);
+            long createdAt = existingOpt.map(MemoryRecord::createdAtMillis).orElse(now);
 
             long ttl = request.ttlMillis();
             long expiresAt = ttl == MemoryRecord.NO_EXPIRY
@@ -227,38 +245,49 @@ public final class DefaultMemoryStore implements MemoryStore {
 
     @Override
     public Optional<MemoryRecord> get(MemoryKey key, boolean includeEmbedding) {
+        requireOpen();
         Objects.requireNonNull(key, "key required");
         return repository.getRecord(key, includeEmbedding);
     }
 
     @Override
     public Optional<MemoryRecord> getAndTouch(MemoryKey key, long touchTtlMillis, boolean includeEmbedding) {
+        requireOpen();
         Objects.requireNonNull(key, "key required");
+        catalog.requireHeaderScanComplete();
         return workingOps.getAndTouch(key, touchTtlMillis, includeEmbedding,
                 (updated, nowMillis) -> catalog.onRecordPut(updated, false, nowMillis));
     }
 
     @Override
     public boolean delete(MemoryKey key) {
+        requireOpen();
         Objects.requireNonNull(key, "key required");
         String tenant = key.scope().tenantId();
         String agent = key.scope().agentId();
         String nsHash = NamespaceKeys.namespaceHash(tenant, agent);
         return scopeLocks.withWriteLock(nsHash, () -> {
-            Optional<MemoryRecord> existing = repository.getRecord(key, false);
+            requireOpen();
+            // R1/R2：删除路径同样等待启动头扫描完成，彻底闭合 scan-delta 对账窗口
+            catalog.requireHeaderScanComplete();
+            // R3：读取与目录删除复用同一 nowMillis，杜绝跨 TTL 边界双扣 liveCount
+            long now = repository.nowMillis();
+            Optional<MemoryRecord> existing = repository.getRecord(key, false, now);
             if (existing.isEmpty()) {
                 return false;
             }
             repository.deleteRecord(key);
             deletedVersionLru.put(nsHash + "\0" + key.id(), existing.get().version());
-            catalog.onRecordDelete(tenant, agent, key.id(), true);
+            catalog.onRecordDelete(tenant, agent, key.id(), true, now);
             return true;
         });
     }
 
     @Override
     public SearchResult search(MemoryQuery query) {
+        requireOpen();
         Objects.requireNonNull(query, "query required");
+        catalog.requireHeaderScanComplete();
         String tenant = query.scope().tenantId();
         String agent = query.scope().agentId();
         String nsHash = NamespaceKeys.namespaceHash(tenant, agent);
@@ -275,31 +304,67 @@ public final class DefaultMemoryStore implements MemoryStore {
             return streamingExactSearch(query, false);
         }
 
-        ExactFlatIndex index = catalog.getLoadedIndexIfClean(nsHash);
-        if (index == null) {
-            index = scopeLocks.withWriteLock(nsHash, () -> {
-                ExactFlatIndex again = catalog.getLoadedIndexIfClean(nsHash);
-                if (again != null) {
-                    return again;
-                }
-                return catalog.buildAndRegisterIndex(tenant, agent);
-            });
-            if (index == null) {
-                // 单 namespace 超过全局预算：走严格有界 top_k 小顶堆流式降级扫描
-                return streamingExactSearch(query, true);
-            }
+        // P1-01：启动扫描已完成且目录确认为空 namespace 时 O(1) 返回空结果
+        if (catalog.isKnownEmptyNamespace(nsHash)) {
+            return new SearchResult(List.of(), false, false, null);
+        }
+
+        // R6：单 namespace 已在当前代际证实超预算，直接走有界流式扫描，避免重复构建双扫
+        if (catalog.isKnownOverBudget(nsHash)) {
+            catalog.recordStreamingFallback(tenant, nsHash);
+            return streamingExactSearch(query, true);
         }
 
         long now = repository.nowMillis();
         int topK = query.topK();
         int overfetch = Math.min(topK + Math.min(10, topK), config.maxRecordsPerNamespace());
 
-        List<ExactFlatIndex.Candidate> candidates;
-        try {
-            ExactFlatIndex target = index;
-            candidates = scopeLocks.withReadLock(nsHash, () -> target.search(query, now, overfetch));
-        } catch (IllegalArgumentException ex) {
-            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, ex.getMessage());
+        List<ExactFlatIndex.Candidate> candidates = null;
+        long searchedIndexGeneration = -1L;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            NamespaceIndexCatalog.LoadedIndexHandle handle = catalog.getLoadedIndexHandleIfClean(nsHash);
+            if (handle == null) {
+                handle = scopeLocks.withWriteLock(nsHash, () -> {
+                    requireOpen();
+                    NamespaceIndexCatalog.LoadedIndexHandle again = catalog.getLoadedIndexHandleIfClean(nsHash);
+                    if (again != null) {
+                        return again;
+                    }
+                    if (catalog.isKnownOverBudget(nsHash)) {
+                        catalog.recordStreamingFallback(tenant, nsHash);
+                        return null;
+                    }
+                    return catalog.buildAndRegisterIndexHandle(tenant, agent);
+                });
+                if (handle == null) {
+                    return streamingExactSearch(query, true);
+                }
+                if (handle.empty()) {
+                    return new SearchResult(List.of(), false, false, null);
+                }
+            }
+
+            final NamespaceIndexCatalog.LoadedIndexHandle targetHandle = handle;
+            try {
+                // R5：读锁内复核句柄代际与 dirty 状态，杜绝逐出/脏化后的 TOCTOU
+                candidates = scopeLocks.withReadLock(nsHash, () -> {
+                    if (!catalog.isHandleCurrentAndClean(nsHash, targetHandle.generation())) {
+                        return null;
+                    }
+                    return targetHandle.index().search(query, now, overfetch);
+                });
+            } catch (IllegalArgumentException ex) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, ex.getMessage());
+            }
+            if (candidates != null) {
+                searchedIndexGeneration = targetHandle.generation();
+                break;
+            }
+        }
+        if (candidates == null) {
+            // 极端高并发连续逐出场景直接降级流式精确扫描，绝不使用陈旧索引
+            catalog.recordStreamingFallback(tenant, nsHash);
+            return streamingExactSearch(query, true);
         }
 
         // K1 读命中回查权威记录（放锁后逐条回读校验 live/version/TTL/scope，彻底防过期/已删/旧分复活）
@@ -340,12 +405,13 @@ public final class DefaultMemoryStore implements MemoryStore {
             hits.add(hit);
         }
 
-        // AM-P1-02: stale 清理严格在 namespace 写锁内按 (id, expectedVersion) 条件移除，杜绝数据竞争与误删新槽
+        // AM-P1-02 + R4: stale 清理严格在 namespace 写锁内按 (id, expectedVersion, indexGeneration) 条件移除
         if (staleToRemove != null && !staleToRemove.isEmpty()) {
             List<ExactFlatIndex.Candidate> toClean = staleToRemove;
+            final long cleanupGen = searchedIndexGeneration;
             scopeLocks.withWriteLockVoid(nsHash, () -> {
                 for (ExactFlatIndex.Candidate stale : toClean) {
-                    catalog.removeStaleFromLoadedIndex(tenant, agent, stale.id(), stale.version());
+                    catalog.removeStaleFromLoadedIndex(tenant, agent, stale.id(), stale.version(), cleanupGen);
                 }
             });
         }
@@ -501,27 +567,38 @@ public final class DefaultMemoryStore implements MemoryStore {
 
     @Override
     public MemoryStats statsForTenant(String tenantId) {
+        requireOpen();
         return catalog.statsForTenant(tenantId);
     }
 
     @Override
     public MemoryStats statsForNamespace(MemoryScope namespaceScope) {
+        requireOpen();
         Objects.requireNonNull(namespaceScope, "namespaceScope required");
         return catalog.statsForNamespace(namespaceScope.tenantId(), namespaceScope.agentId());
     }
 
     @Override
     public AppendEventResult appendEvent(MemoryScope sessionScope, String eventJson, Integer maxEventsPerBucket) {
+        requireOpen();
         return episodicOps.appendEvent(sessionScope, eventJson, maxEventsPerBucket);
     }
 
     @Override
     public SessionEventsPage recentEvents(MemoryScope sessionScope, String afterId, int limit) {
+        requireOpen();
         return episodicOps.recentEvents(sessionScope, afterId, limit);
+    }
+
+    private void requireOpen() {
+        if (closed) {
+            throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE, "memory store is closed");
+        }
     }
 
     @Override
     public void close() {
+        closed = true;
         catalog.close();
         idempotencyLru.clear();
         deletedVersionLru.clear();

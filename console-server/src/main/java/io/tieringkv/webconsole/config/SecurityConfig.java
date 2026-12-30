@@ -75,7 +75,8 @@ public class SecurityConfig {
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
                                                    JwtAuthenticationFilter jwtFilter,
                                                    ObjectProvider<AuditService> auditServiceProvider) throws Exception {
-        RequestBodySizeLimitFilter bodySizeLimitFilter = new RequestBodySizeLimitFilter(objectMapper);
+        RequestBodySizeLimitFilter bodySizeLimitFilter =
+                new RequestBodySizeLimitFilter(objectMapper, properties.getRequest().getMaxBodyBytes());
         ApiKeyScopeEnforcementFilter apiKeyScopeFilter =
                 new ApiKeyScopeEnforcementFilter(auditServiceProvider.getIfAvailable(), objectMapper);
         CookieCsrfFilter cookieCsrfFilter = new CookieCsrfFilter(objectMapper);

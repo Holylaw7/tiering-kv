@@ -156,6 +156,8 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             liveSize.incrementAndGet();
             if (entry.expireTimestamp() >= 0) {
                 ttlManager.schedule(entry.expireTimestamp(), versionId, segmentIndex, key);
+            } else if (old != null && old.expireTimestamp() >= 0) {
+                ttlManager.cancel(segmentIndex, key);
             }
             segment.bumpWriteEpoch();
         } finally {
@@ -216,6 +218,8 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                             if (entry.expireTimestamp() >= 0) {
                                 ttlManager.schedule(entry.expireTimestamp(), versionId,
                                         group.getKey(), mutation.key());
+                            } else if (old != null && old.expireTimestamp() >= 0) {
+                                ttlManager.cancel(group.getKey(), mutation.key());
                             }
                         }
                     } else {
@@ -301,6 +305,8 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                         if (entry.expireTimestamp() >= 0) {
                             ttlManager.schedule(entry.expireTimestamp(), versions[i],
                                     s, mutation.key());
+                        } else if (old != null && old.expireTimestamp() >= 0) {
+                            ttlManager.cancel(s, mutation.key());
                         }
                     }
                     applied++;
@@ -323,6 +329,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             removeMemory(segment, current.size());
             addMemory(segment, tombstone.size());
             liveSize.decrementAndGet();
+            if (current.expireTimestamp() >= 0) {
+                ttlManager.cancel(segmentIndex(key), key);
+            }
             segment.bumpWriteEpoch();
         }
     }
@@ -379,6 +388,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             if (wasLive) {
                 liveSize.decrementAndGet();
             }
+            if (current != null && current.expireTimestamp() >= 0) {
+                ttlManager.cancel(segmentIndex(key), key);
+            }
             segment.bumpWriteEpoch();
         } finally {
             segment.lock.writeLock().unlock();
@@ -398,7 +410,8 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     @Override
     public boolean delete(byte[] key) {
         long now = timeSource.nowMillis();
-        Segment segment = segments[segmentIndex(key)];
+        int segIdx = segmentIndex(key);
+        Segment segment = segments[segIdx];
         segment.lock.writeLock().lock();
         try {
             KeyValueEntry current = segment.list.get(key);
@@ -411,6 +424,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             removeMemory(segment, current.size());
             addMemory(segment, tombstone.size());
             liveSize.decrementAndGet();
+            if (current.expireTimestamp() >= 0) {
+                ttlManager.cancel(segIdx, key);
+            }
             segment.bumpWriteEpoch();
             return true;
         } finally {
@@ -425,7 +441,8 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
     @Override
     public boolean removePhysical(byte[] key) {
         long now = timeSource.nowMillis();
-        Segment segment = segments[segmentIndex(key)];
+        int segIdx = segmentIndex(key);
+        Segment segment = segments[segIdx];
         segment.lock.writeLock().lock();
         try {
             KeyValueEntry current = segment.list.get(key);
@@ -436,6 +453,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             segment.list.remove(key);
             removeMemory(segment, current.size());
             liveSize.decrementAndGet();
+            if (current.expireTimestamp() >= 0) {
+                ttlManager.cancel(segIdx, key);
+            }
             segment.bumpWriteEpoch();
             return true;
         } finally {
@@ -467,6 +487,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                     segment.list.remove(key);
                     removeMemory(segment, current.size());
                     liveSize.decrementAndGet();
+                    if (current.expireTimestamp() >= 0) {
+                        ttlManager.cancel(group.getKey(), key);
+                    }
                     removed++;
                     segChanged = true;
                 }
@@ -510,6 +533,7 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             if (reclaimedBytes > 0L) {
                 memoryManager.remove(reclaimedBytes);
             }
+            ttlManager.clear();
             liveSize.set(0L);
             clearEpoch.incrementAndGet();
         } finally {
@@ -544,6 +568,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             segment.list.remove(key);
             removeMemory(segment, current.size());
             liveSize.decrementAndGet();
+            if (current.expireTimestamp() >= 0) {
+                ttlManager.cancel(segmentIndex(key), key);
+            }
             segment.bumpWriteEpoch();
             return true;
         } finally {
@@ -746,6 +773,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             removeMemory(segment, current.size());
             addMemory(segment, tombstone.size());
             liveSize.decrementAndGet();
+            if (current.expireTimestamp() >= 0) {
+                ttlManager.cancel(segmentIndex(key), key);
+            }
             segment.bumpWriteEpoch();
             return old;
         } finally {
@@ -1004,6 +1034,8 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
             ttlManager.schedule(entry.expireTimestamp(),
                     entry.version(), segmentIndex(entry.key()),
                     entry.key());
+        } else if (old != null && old.expireTimestamp() >= 0) {
+            ttlManager.cancel(segmentIndex(entry.key()), entry.key());
         }
         segment.bumpWriteEpoch();
     }
@@ -1118,6 +1150,11 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
         return ttlManager.expireOnce();
     }
 
+    /** 当前 TTLManager 最小堆内待过期条目数（供长稳门禁与监控验证有界性，P0-01）。 */
+    public int scheduledTtlCount() {
+        return ttlManager.size();
+    }
+
     long nowMillis() {
         return timeSource.nowMillis();
     }
@@ -1229,6 +1266,9 @@ public final class MemTable implements StorageEngine, AtomicStringOps, AutoClose
                     segment.list.remove(key);
                 }
                 liveSize.decrementAndGet();
+                if (old.expireTimestamp() >= 0) {
+                    ttlManager.cancel(segmentIndex(key), key);
+                }
                 segment.bumpWriteEpoch();
                 expiryHook.publishExpired(key);
             }

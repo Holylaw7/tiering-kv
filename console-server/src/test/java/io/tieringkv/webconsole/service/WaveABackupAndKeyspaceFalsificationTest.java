@@ -80,21 +80,15 @@ class WaveABackupAndKeyspaceFalsificationTest {
 
         AuditService audit = mock(AuditService.class);
         BackupRestoreExecutor executor = new BackupRestoreExecutor(repo, instSvc, gateway, MAPPER, storage, audit);
-        executor.runRestore(99L);
+        long restored = executor.runRestore(99L);
 
-        assertThat(rec.getRestoreStatus()).isEqualTo(RestoreStatus.SUCCEEDED);
+        // v7.4.0 D7-A：严禁假绿 SUCCEEDED，整卷预检 Fail-Closed 置 FAILED，同时 100% 死守 P0-15 零 DEL 红线
+        assertThat(restored).isZero();
+        assertThat(rec.getRestoreStatus()).isEqualTo(RestoreStatus.FAILED);
+        assertThat(rec.getRestoreMessage()).contains("物理快照");
 
-        ArgumentCaptor<List<List<byte[]>>> batchCaptor = ArgumentCaptor.forClass(List.class);
-        verify(gateway).executeBatch(eq(inst), batchCaptor.capture());
-        List<List<String>> sentCommands = batchCaptor.getValue().stream()
-                .map(cmd -> cmd.stream().map(b -> new String(b, StandardCharsets.UTF_8)).toList())
-                .toList();
-
-        assertThat(sentCommands).containsExactly(
-                List.of("DEL", "k:str"),
-                List.of("SET", "k:str", "hello"));
-        assertThat(sentCommands).noneMatch(cmd -> cmd.contains("k:stream")
-                || cmd.contains("k:ts") || cmd.contains("k:vec") || cmd.contains("k:nulltype"));
+        org.mockito.Mockito.verify(gateway, org.mockito.Mockito.never()).executeBatch(any(), any());
+        org.mockito.Mockito.verifyNoInteractions(gateway);
     }
 
     /** P0-16: KeyspaceService 单键详情与批量导出均须向内核发送 TS.RANGE <key> -inf +inf。 */

@@ -1412,6 +1412,20 @@ public final class WALManager implements AutoCloseable {
         return locks;
     }
 
+    /** 是否存在任意分片已锁存后台 I/O 故障（如 ENOSPC），供管理面 {@code /readyz} 感知写不可用（P1-12）。 */
+    public boolean hasLatchedWriteError() {
+        WALShard[] current = this.shards;
+        if (current == null) {
+            return false;
+        }
+        for (WALShard shard : current) {
+            if (shard != null && shard.hasLatchedBackgroundError()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public CheckpointManager.Checkpoint loadCheckpoint() {
         return CheckpointManager.read(config.directory());
     }
