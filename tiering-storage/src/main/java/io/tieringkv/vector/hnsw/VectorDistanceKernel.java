@@ -6,7 +6,7 @@ import java.lang.reflect.Method;
 /**
  * Pluggable SIMD / FMA vector distance kernel for HNSW graph search (B4).
  *
- * <p>Provides a pure JDK 21 4-way unrolled FMA implementation ({@link ScalarFmaKernel})
+ * <p>Provides a pure JDK 25 4-way unrolled FMA implementation ({@link ScalarFmaKernel})
  * that HotSpot C2 SuperWord auto-vectorizes to AVX2/AVX-512/NEON instructions with zero
  * extra JVM flags, plus a safe runtime probe for the optional JDK Incubator Vector module
  * ({@code --add-modules=jdk.incubator.vector}) modeled after Apache Lucene's
@@ -50,7 +50,7 @@ public interface VectorDistanceKernel {
     }
 
     /**
-     * Pure JDK 21 4-way unrolled {@link Math#fma} kernel.
+     * Pure JDK 25 4-way unrolled {@link Math#fma} kernel.
      *
      * <p>Four independent accumulators break loop-carried FMA latency chains and enable
      * HotSpot C2 SuperWord vectorization without requiring incubator JVM flags.

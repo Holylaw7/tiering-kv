@@ -1,5 +1,6 @@
 package io.tieringkv.agentmemory.config;
 
+import io.tieringkv.agentmemory.index.IndexMode;
 import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
@@ -8,8 +9,10 @@ import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -34,6 +37,14 @@ public final class AgentMemoryConfig {
     public static final int DEFAULT_EPISODIC_MAX_BUCKETS_PER_SESSION = 16;
     public static final long DEFAULT_EPISODIC_BUCKET_TTL_MILLIS = 7L * 24 * 60 * 60 * 1000L;
     public static final long DEFAULT_RECENCY_HALF_LIFE_MILLIS = 7L * 24 * 60 * 60 * 1000L;
+    public static final IndexMode DEFAULT_INDEX_MODE = IndexMode.EXACT;
+    public static final int DEFAULT_HNSW_M = 16;
+    public static final int DEFAULT_HNSW_EF_CONSTRUCTION = 64;
+    public static final int DEFAULT_HNSW_EF_SEARCH = 48;
+    public static final int DEFAULT_HNSW_EXACT_THRESHOLD = 256;
+    public static final int DEFAULT_SEGMENT_MAX_RECORDS = 2_048;
+    public static final boolean DEFAULT_ENFORCE_TENANT_QUOTA = true;
+    public static final boolean DEFAULT_MCP_ENABLED = true;
 
     private final boolean enabled;
     private final String host;
@@ -52,6 +63,15 @@ public final class AgentMemoryConfig {
     private final int episodicMaxBucketsPerSession;
     private final long episodicBucketTtlMillis;
     private final boolean allowInsecureResp;
+    private final IndexMode indexMode;
+    private final int hnswM;
+    private final int hnswEfConstruction;
+    private final int hnswEfSearch;
+    private final int hnswExactThreshold;
+    private final int segmentMaxRecords;
+    private final boolean enforceTenantQuota;
+    private final boolean mcpEnabled;
+    private final Set<String> mcpAllowedOrigins;
 
     public AgentMemoryConfig(
             boolean enabled,
@@ -94,6 +114,42 @@ public final class AgentMemoryConfig {
             int episodicMaxBucketsPerSession,
             long episodicBucketTtlMillis,
             boolean allowInsecureResp) {
+        this(enabled, host, port, tokensFile, portFile, indexBudgetBytes, maxRecordsPerNamespace,
+                maxIdempotencyEntries, httpWorkerThreads, httpMaxConcurrentRequests, maxRequestBytes,
+                maxSearchResponseBytes, snippetMaxChars, episodicMaxEventsPerBucket,
+                episodicMaxBucketsPerSession, episodicBucketTtlMillis, allowInsecureResp,
+                DEFAULT_INDEX_MODE, DEFAULT_HNSW_M, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_EF_SEARCH,
+                DEFAULT_HNSW_EXACT_THRESHOLD, DEFAULT_SEGMENT_MAX_RECORDS,
+                DEFAULT_ENFORCE_TENANT_QUOTA, DEFAULT_MCP_ENABLED, Set.of());
+    }
+
+    public AgentMemoryConfig(
+            boolean enabled,
+            String host,
+            int port,
+            Path tokensFile,
+            Path portFile,
+            long indexBudgetBytes,
+            int maxRecordsPerNamespace,
+            int maxIdempotencyEntries,
+            int httpWorkerThreads,
+            int httpMaxConcurrentRequests,
+            int maxRequestBytes,
+            int maxSearchResponseBytes,
+            int snippetMaxChars,
+            int episodicMaxEventsPerBucket,
+            int episodicMaxBucketsPerSession,
+            long episodicBucketTtlMillis,
+            boolean allowInsecureResp,
+            IndexMode indexMode,
+            int hnswM,
+            int hnswEfConstruction,
+            int hnswEfSearch,
+            int hnswExactThreshold,
+            int segmentMaxRecords,
+            boolean enforceTenantQuota,
+            boolean mcpEnabled,
+            Set<String> mcpAllowedOrigins) {
         this.enabled = enabled;
         this.host = host == null ? DEFAULT_HOST : host.trim();
         this.port = port;
@@ -111,6 +167,16 @@ public final class AgentMemoryConfig {
         this.episodicMaxBucketsPerSession = episodicMaxBucketsPerSession;
         this.episodicBucketTtlMillis = episodicBucketTtlMillis;
         this.allowInsecureResp = allowInsecureResp;
+        this.indexMode = indexMode == null ? DEFAULT_INDEX_MODE : indexMode;
+        this.hnswM = hnswM;
+        this.hnswEfConstruction = hnswEfConstruction;
+        this.hnswEfSearch = hnswEfSearch;
+        this.hnswExactThreshold = hnswExactThreshold;
+        this.segmentMaxRecords = segmentMaxRecords;
+        this.enforceTenantQuota = enforceTenantQuota;
+        this.mcpEnabled = mcpEnabled;
+        this.mcpAllowedOrigins = mcpAllowedOrigins == null || mcpAllowedOrigins.isEmpty()
+                ? Set.of() : Set.copyOf(mcpAllowedOrigins);
     }
 
     public static AgentMemoryConfig disabled() {
@@ -194,6 +260,23 @@ public final class AgentMemoryConfig {
                 cli, yamlSection, sysProps, env);
         boolean allowInsecureResp = resolveBoolean("allow-insecure-resp", false,
                 cli, yamlSection, sysProps, env);
+        IndexMode indexMode = IndexMode.parse(resolveString("index-mode", DEFAULT_INDEX_MODE.configValue(),
+                cli, yamlSection, sysProps, env));
+        int hnswM = resolveInt("hnsw-m", DEFAULT_HNSW_M, cli, yamlSection, sysProps, env);
+        int hnswEfConstruction = resolveInt("hnsw-ef-construction", DEFAULT_HNSW_EF_CONSTRUCTION,
+                cli, yamlSection, sysProps, env);
+        int hnswEfSearch = resolveInt("hnsw-ef-search", DEFAULT_HNSW_EF_SEARCH,
+                cli, yamlSection, sysProps, env);
+        int hnswExactThreshold = resolveInt("hnsw-exact-threshold", DEFAULT_HNSW_EXACT_THRESHOLD,
+                cli, yamlSection, sysProps, env);
+        int segmentMaxRecords = resolveInt("segment-max-records", DEFAULT_SEGMENT_MAX_RECORDS,
+                cli, yamlSection, sysProps, env);
+        boolean enforceTenantQuota = resolveBoolean("enforce-tenant-quota", DEFAULT_ENFORCE_TENANT_QUOTA,
+                cli, yamlSection, sysProps, env);
+        boolean mcpEnabled = resolveBoolean("mcp-enabled", DEFAULT_MCP_ENABLED,
+                cli, yamlSection, sysProps, env);
+        Set<String> mcpAllowedOrigins = parseOriginSet(resolveString("mcp-allowed-origins", "",
+                cli, yamlSection, sysProps, env));
 
         return new AgentMemoryConfig(
                 enabled,
@@ -212,7 +295,16 @@ public final class AgentMemoryConfig {
                 epMaxEvents,
                 epMaxBuckets,
                 epBucketTtlMs,
-                allowInsecureResp);
+                allowInsecureResp,
+                indexMode,
+                hnswM,
+                hnswEfConstruction,
+                hnswEfSearch,
+                hnswExactThreshold,
+                segmentMaxRecords,
+                enforceTenantQuota,
+                mcpEnabled,
+                mcpAllowedOrigins);
     }
 
     /** 仅当 {@code enabled=true} 时执行严格 Fail-Closed 校验。 */
@@ -261,6 +353,21 @@ public final class AgentMemoryConfig {
         }
         if (episodicBucketTtlMillis < 1000L) {
             throw new IllegalArgumentException("agent-memory.episodic-bucket-ttl-ms must be >= 1000");
+        }
+        if (hnswM < 4 || hnswM > 64) {
+            throw new IllegalArgumentException("agent-memory.hnsw-m must be in [4, 64]");
+        }
+        if (hnswEfConstruction < 8 || hnswEfConstruction > 512) {
+            throw new IllegalArgumentException("agent-memory.hnsw-ef-construction must be in [8, 512]");
+        }
+        if (hnswEfSearch < 8 || hnswEfSearch > 512) {
+            throw new IllegalArgumentException("agent-memory.hnsw-ef-search must be in [8, 512]");
+        }
+        if (hnswExactThreshold < 0 || hnswExactThreshold > 10_000) {
+            throw new IllegalArgumentException("agent-memory.hnsw-exact-threshold must be in [0, 10000]");
+        }
+        if (segmentMaxRecords < 16 || segmentMaxRecords > 100_000) {
+            throw new IllegalArgumentException("agent-memory.segment-max-records must be in [16, 100000]");
         }
     }
 
@@ -370,18 +477,89 @@ public final class AgentMemoryConfig {
         return allowInsecureResp;
     }
 
+    public IndexMode indexMode() {
+        return indexMode;
+    }
+
+    public int hnswM() {
+        return hnswM;
+    }
+
+    public int hnswEfConstruction() {
+        return hnswEfConstruction;
+    }
+
+    public int hnswEfSearch() {
+        return hnswEfSearch;
+    }
+
+    public int hnswExactThreshold() {
+        return hnswExactThreshold;
+    }
+
+    public int segmentMaxRecords() {
+        return segmentMaxRecords;
+    }
+
+    public boolean enforceTenantQuota() {
+        return enforceTenantQuota;
+    }
+
+    public boolean mcpEnabled() {
+        return mcpEnabled;
+    }
+
+    public Set<String> mcpAllowedOrigins() {
+        return mcpAllowedOrigins;
+    }
+
+    public AgentMemoryConfig withMvp2Options(
+            IndexMode newIndexMode,
+            int newHnswExactThreshold,
+            int newSegmentMaxRecords,
+            boolean newEnforceTenantQuota,
+            boolean newMcpEnabled,
+            Set<String> newMcpAllowedOrigins) {
+        return new AgentMemoryConfig(
+                enabled, host, port, tokensFile, portFile, indexBudgetBytes, maxRecordsPerNamespace,
+                maxIdempotencyEntries, httpWorkerThreads, httpMaxConcurrentRequests, maxRequestBytes,
+                maxSearchResponseBytes, snippetMaxChars, episodicMaxEventsPerBucket,
+                episodicMaxBucketsPerSession, episodicBucketTtlMillis, allowInsecureResp,
+                newIndexMode, hnswM, hnswEfConstruction, hnswEfSearch,
+                newHnswExactThreshold, newSegmentMaxRecords, newEnforceTenantQuota,
+                newMcpEnabled, newMcpAllowedOrigins);
+    }
+
     /** 脱敏配置摘要（绝不包含 token 明文或完整磁盘敏感路径）。 */
     public String describe() {
         return "enabled=" + enabled
                 + " host=" + host
                 + " port=" + port
                 + " tokensFile=" + (tokensFile == null ? "<none>" : tokensFile.getFileName())
+                + " indexMode=" + indexMode.configValue()
                 + " indexBudgetBytes=" + indexBudgetBytes
+                + " enforceTenantQuota=" + enforceTenantQuota
+                + " segmentMaxRecords=" + segmentMaxRecords
+                + " mcpEnabled=" + mcpEnabled
                 + " maxRecordsPerNamespace=" + maxRecordsPerNamespace
                 + " maxIdempotencyEntries=" + maxIdempotencyEntries
                 + " httpWorkers=" + httpWorkerThreads
                 + " maxConcurrent=" + httpMaxConcurrentRequests
                 + " allowInsecureResp=" + allowInsecureResp;
+    }
+
+    private static Set<String> parseOriginSet(String raw) {
+        if (isBlank(raw)) {
+            return Set.of();
+        }
+        Set<String> origins = new LinkedHashSet<>();
+        for (String part : raw.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                origins.add(trimmed);
+            }
+        }
+        return origins.isEmpty() ? Set.of() : Set.copyOf(origins);
     }
 
     @SuppressWarnings("unchecked")

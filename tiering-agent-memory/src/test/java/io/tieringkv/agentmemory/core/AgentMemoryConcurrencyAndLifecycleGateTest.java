@@ -207,11 +207,12 @@ class AgentMemoryConcurrencyAndLifecycleGateTest {
                 store.put(new PutMemory(smallNs, "s-0", MemoryKind.SEMANTIC, "small",
                         new float[]{1f, 0f}, Map.of(), 0.5, MemoryRecord.NO_EXPIRY, null));
 
-                // 首次搜索 bigNs：build 触发超预算（1 次扫）+ streaming fallback（1 次扫）= 2 次
+                // S2 + R6：首次搜索 bigNs 在分配前预留直接识别超预算，零无效建索引扫描，仅 1 次 streaming fallback
                 iteratorScans.set(0);
                 SearchResult r1 = store.search(query(bigNs, bigVec));
                 assertThat(r1.degraded()).isTrue();
-                assertThat(iteratorScans.get()).isEqualTo(2);
+                assertThat(iteratorScans.get()).isEqualTo(1);
+                assertThat(store.catalog().budgetManager().budgetRejectionsTotal()).isGreaterThanOrEqualTo(1L);
 
                 // R6：第二次搜索 bigNs 命中超预算缓存，仅 1 次 streaming 扫描（不再先 build 浪费内存）
                 iteratorScans.set(0);

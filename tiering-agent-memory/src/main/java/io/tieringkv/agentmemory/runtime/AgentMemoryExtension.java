@@ -4,7 +4,9 @@ import io.tieringkv.agentmemory.config.AgentMemoryConfig;
 import io.tieringkv.agentmemory.config.TokenRegistry;
 import io.tieringkv.agentmemory.core.DefaultMemoryStore;
 import io.tieringkv.agentmemory.http.HttpMemoryServer;
+import io.tieringkv.agentmemory.index.IndexBudgetManager;
 import io.tieringkv.agentmemory.index.NamespaceIndexCatalog;
+import io.tieringkv.agentmemory.index.SegmentCatalog;
 import io.tieringkv.config.TieringConfig;
 import io.tieringkv.extension.ServerExtension;
 import io.tieringkv.extension.ServerExtensionContext;
@@ -150,6 +152,32 @@ public final class AgentMemoryExtension implements ServerExtension {
                 "Total LRU namespace index evictions", catalog.evictionsTotal());
         counter(sb, "tieringkv_agent_memory_streaming_fallbacks_total",
                 "Total budget-triggered streaming exact fallback searches", catalog.fallbackScansTotal());
+        IndexBudgetManager budget = catalog.budgetManager();
+        SegmentCatalog.Summary segSummary = catalog.segmentCatalog().summaryForTenant(null);
+        gauge(sb, "tieringkv_agent_memory_index_peak_bytes",
+                "Peak accounted heap bytes in IndexBudgetManager", budget.peakAccountedBytes());
+        gauge(sb, "tieringkv_agent_memory_index_hot_bytes",
+                "Accounted HOT index bytes", budget.categoryBytes(IndexBudgetManager.BudgetCategory.HOT));
+        gauge(sb, "tieringkv_agent_memory_index_delta_bytes",
+                "Accounted DELTA index bytes", budget.categoryBytes(IndexBudgetManager.BudgetCategory.DELTA));
+        gauge(sb, "tieringkv_agent_memory_index_segment_bytes",
+                "Accounted sealed SEGMENT index bytes", budget.categoryBytes(IndexBudgetManager.BudgetCategory.SEGMENT));
+        gauge(sb, "tieringkv_agent_memory_index_tombstone_bytes",
+                "Accounted segment TOMBSTONE bytes", budget.categoryBytes(IndexBudgetManager.BudgetCategory.TOMBSTONE));
+        gauge(sb, "tieringkv_agent_memory_resident_segments",
+                "Currently resident sealed memory segments", segSummary.residentSegments());
+        gauge(sb, "tieringkv_agent_memory_cold_evicted_namespaces",
+                "Namespaces currently evicted to cold state", segSummary.coldEvictedNamespaces());
+        counter(sb, "tieringkv_agent_memory_budget_rejections_total",
+                "Total index budget allocation/commit rejections", budget.budgetRejectionsTotal());
+        counter(sb, "tieringkv_agent_memory_pinned_eviction_deferrals_total",
+                "Total evictions deferred until active IndexLease pins reached zero", budget.pinnedDeferralsTotal());
+        counter(sb, "tieringkv_agent_memory_consolidate_runs_total",
+                "Total consolidate apply executions", catalog.consolidateRunsTotal());
+        counter(sb, "tieringkv_agent_memory_consolidate_merged_records_total",
+                "Total duplicate records merged by consolidate", catalog.consolidateMergedTotal());
+        counter(sb, "tieringkv_agent_memory_consolidate_deleted_records_total",
+                "Total loser records deleted by consolidate", catalog.consolidateDeletedTotal());
         if (server != null) {
             counter(sb, "tieringkv_agent_memory_http_requests_total",
                     "Total agent memory HTTP requests", server.requestsTotal());

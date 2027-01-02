@@ -9,6 +9,7 @@ import io.tieringkv.agentmemory.codec.NamespaceKeys;
 import io.tieringkv.agentmemory.config.AgentMemoryConfig;
 import io.tieringkv.agentmemory.config.TokenRegistry;
 import io.tieringkv.agentmemory.core.DefaultMemoryStore;
+import io.tieringkv.agentmemory.mcp.McpStdioBridge;
 import io.tieringkv.logging.JsonLinesEncoder;
 import io.tieringkv.observability.SlowLog;
 import io.tieringkv.storage.memory.MemTable;
@@ -16,6 +17,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -167,6 +171,56 @@ class AgentMemoryCanaryLeakTest {
                     "AUTH".getBytes(StandardCharsets.UTF_8),
                     "default".getBytes(StandardCharsets.UTF_8),
                     canaryToken.getBytes(StandardCharsets.UTF_8)), 50_000L);
+
+            // 7. PR #10 增量金丝雀覆盖：POST /v1/memory/consolidate（含哨兵重复正文与错误路径）
+            HttpResponse<String> dupPut = send("POST", base + "/v1/memory/records", canaryToken,
+                    "{\"id\":\"c2\",\"agent_id\":\"agent-a\",\"kind\":\"semantic\",\"text\":\""
+                            + canaryBody + "\",\"embedding\":[1.0,0.0,0.0]}");
+            assertThat(dupPut.statusCode()).isEqualTo(201);
+            HttpResponse<String> consOk = send("POST", base + "/v1/memory/consolidate", canaryToken,
+                    "{\"agent_id\":\"agent-a\",\"dry_run\":false}");
+            assertThat(consOk.statusCode()).isEqualTo(200);
+            assertHeadersZeroCanary("consolidate-headers", consOk, allCanaries);
+            assertZeroCanary("consolidate-body", consOk.body(), allCanaries);
+            assertErrorHasZeroCanary("consolidate-403", send("POST", base + "/v1/memory/consolidate", canaryToken,
+                    "{\"tenant_id\":\"other\",\"agent_id\":\"agent-a\",\"dry_run\":true}"), 403, allCanaries);
+
+            // 8. PR #10 增量金丝雀覆盖：POST /mcp（401、403 bad Origin、403 tenant_id、畸形 JSON、正常工具调用）
+            String mcpPutCanary = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_put\","
+                    + "\"arguments\":{\"id\":\"c-mcp\",\"agent_id\":\"agent-a\",\"kind\":\"semantic\",\"text\":\""
+                    + canaryBody + "\",\"embedding\":[1.0,0.0,0.0]}}}";
+            assertErrorHasZeroCanary("mcp-401", send("POST", base + "/mcp", canaryWrongToken, mcpPutCanary), 401, allCanaries);
+            HttpRequest badOriginReq = HttpRequest.newBuilder(URI.create(base + "/mcp"))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Authorization", "Bearer " + canaryToken)
+                    .header("Origin", "https://attacker.example.com")
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(mcpPutCanary, StandardCharsets.UTF_8))
+                    .build();
+            assertErrorHasZeroCanary("mcp-403-origin",
+                    HTTP.send(badOriginReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)), 403, allCanaries);
+            assertErrorHasZeroCanary("mcp-403-tenant", send("POST", base + "/mcp", canaryToken,
+                    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_put\","
+                            + "\"arguments\":{\"tenant_id\":\"other\",\"agent_id\":\"agent-a\",\"kind\":\"semantic\",\"text\":\""
+                            + canaryBody + "\"}}}"), 403, allCanaries);
+            assertErrorHasZeroCanary("mcp-400-bad-json", send("POST", base + "/mcp", canaryToken,
+                    "{\"jsonrpc\":\"2.0\",\"text\":\"" + canaryBody), 400, allCanaries);
+            HttpResponse<String> mcpPutOk = send("POST", base + "/mcp", canaryToken, mcpPutCanary);
+            assertThat(mcpPutOk.statusCode()).isEqualTo(200);
+            assertHeadersZeroCanary("mcp-put-headers", mcpPutOk, allCanaries);
+            assertZeroCanary("mcp-put-body", mcpPutOk.body(), allCanaries);
+
+            // 9. PR #10 增量金丝雀覆盖：McpStdioBridge 错误/鉴权失败路径 stderr 零秘密、stdout 纯协议
+            ByteArrayOutputStream bridgeOut = new ByteArrayOutputStream();
+            ByteArrayOutputStream bridgeErr = new ByteArrayOutputStream();
+            McpStdioBridge badTokenBridge = new McpStdioBridge(URI.create(base + "/mcp"), canaryWrongToken, 3_000L);
+            String stdioInput = mcpPutCanary + "\n";
+            badTokenBridge.runLoop(
+                    new ByteArrayInputStream(stdioInput.getBytes(StandardCharsets.UTF_8)),
+                    new PrintStream(bridgeOut, true, StandardCharsets.UTF_8),
+                    new PrintStream(bridgeErr, true, StandardCharsets.UTF_8));
+            assertZeroCanary("mcp-stdio-stdout", bridgeOut.toString(StandardCharsets.UTF_8), allCanaries);
+            assertZeroCanary("mcp-stdio-stderr", bridgeErr.toString(StandardCharsets.UTF_8), allCanaries);
         } finally {
             amLogger.detachAppender(fileAppender);
             slowLogger.detachAppender(fileAppender);

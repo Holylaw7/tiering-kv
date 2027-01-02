@@ -27,6 +27,11 @@ public interface MemoryStore extends AutoCloseable {
 
     SessionEventsPage recentEvents(MemoryScope sessionScope, String afterId, int limit);
 
+    /** 确定性去重合并（S5 / D3）；默认抛出 {@link UnsupportedOperationException} 保持测试代理桩兼容。 */
+    default ConsolidateResult consolidate(ConsolidateRequest request) {
+        throw new UnsupportedOperationException("consolidate is not implemented");
+    }
+
     @Override
     void close();
 }

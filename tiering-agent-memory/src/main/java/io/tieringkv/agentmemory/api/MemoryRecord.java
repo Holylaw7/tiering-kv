@@ -1,8 +1,11 @@
 package io.tieringkv.agentmemory.api;
 
+import io.tieringkv.agentmemory.codec.RecordTlv;
+
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -25,6 +28,7 @@ public final class MemoryRecord {
     private final long expiresAtMillis;
     private final long version;
     private final String idempotencyKey;
+    private final List<RecordTlv.Entry> extTlvEntries;
 
     public MemoryRecord(
             MemoryKey key,
@@ -39,18 +43,26 @@ public final class MemoryRecord {
             long expiresAtMillis,
             long version,
             String idempotencyKey) {
-        this.key = Objects.requireNonNull(key, "key required");
-        this.kind = Objects.requireNonNull(kind, "kind required");
-        this.text = Objects.requireNonNull(text, "text required");
-        this.embedding = embedding == null ? null : embedding.clone();
-        this.embeddingNorm = embeddingNorm;
-        this.metadata = immutableOrderedCopy(metadata);
-        this.importance = importance;
-        this.createdAtMillis = createdAtMillis;
-        this.updatedAtMillis = updatedAtMillis;
-        this.expiresAtMillis = expiresAtMillis;
-        this.version = version;
-        this.idempotencyKey = idempotencyKey;
+        this(key, kind, text, embedding, embeddingNorm, metadata, importance,
+                createdAtMillis, updatedAtMillis, expiresAtMillis, version, idempotencyKey, List.of(), false);
+    }
+
+    public MemoryRecord(
+            MemoryKey key,
+            MemoryKind kind,
+            String text,
+            float[] embedding,
+            double embeddingNorm,
+            Map<String, String> metadata,
+            double importance,
+            long createdAtMillis,
+            long updatedAtMillis,
+            long expiresAtMillis,
+            long version,
+            String idempotencyKey,
+            List<RecordTlv.Entry> extTlvEntries) {
+        this(key, kind, text, embedding, embeddingNorm, metadata, importance,
+                createdAtMillis, updatedAtMillis, expiresAtMillis, version, idempotencyKey, extTlvEntries, false);
     }
 
     /** 内部所有权转移构造（解码器已分配独占数组时零二次拷贝）。 */
@@ -69,7 +81,29 @@ public final class MemoryRecord {
             String idempotencyKey) {
         return new MemoryRecord(
                 key, kind, text, ownedEmbedding, embeddingNorm, metadata,
-                importance, createdAtMillis, updatedAtMillis, expiresAtMillis, version, idempotencyKey, true);
+                importance, createdAtMillis, updatedAtMillis, expiresAtMillis, version, idempotencyKey,
+                List.of(), true);
+    }
+
+    /** 内部所有权转移构造（含保序无损往返 TLV 扩展条目，E1）。 */
+    public static MemoryRecord fromOwnedEmbedding(
+            MemoryKey key,
+            MemoryKind kind,
+            String text,
+            float[] ownedEmbedding,
+            double embeddingNorm,
+            Map<String, String> metadata,
+            double importance,
+            long createdAtMillis,
+            long updatedAtMillis,
+            long expiresAtMillis,
+            long version,
+            String idempotencyKey,
+            List<RecordTlv.Entry> extTlvEntries) {
+        return new MemoryRecord(
+                key, kind, text, ownedEmbedding, embeddingNorm, metadata,
+                importance, createdAtMillis, updatedAtMillis, expiresAtMillis, version, idempotencyKey,
+                extTlvEntries, true);
     }
 
     private MemoryRecord(
@@ -85,6 +119,7 @@ public final class MemoryRecord {
             long expiresAtMillis,
             long version,
             String idempotencyKey,
+            List<RecordTlv.Entry> extTlvEntries,
             boolean owned) {
         this.key = Objects.requireNonNull(key, "key required");
         this.kind = Objects.requireNonNull(kind, "kind required");
@@ -98,6 +133,8 @@ public final class MemoryRecord {
         this.expiresAtMillis = expiresAtMillis;
         this.version = version;
         this.idempotencyKey = idempotencyKey;
+        this.extTlvEntries = (extTlvEntries == null || extTlvEntries.isEmpty())
+                ? List.of() : List.copyOf(extTlvEntries);
     }
 
     private static Map<String, String> immutableOrderedCopy(Map<String, String> metadata) {
@@ -187,5 +224,14 @@ public final class MemoryRecord {
 
     public String idempotencyKey() {
         return idempotencyKey;
+    }
+
+    public boolean hasExtTlv() {
+        return !extTlvEntries.isEmpty();
+    }
+
+    /** 有序不可变 TLV 扩展条目列表（E1 往返通道；空列表时绝不写 {@code FLAG_HAS_EXT_TLV}）。 */
+    public List<RecordTlv.Entry> extTlvEntries() {
+        return extTlvEntries;
     }
 }

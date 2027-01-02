@@ -7,6 +7,8 @@ import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.tieringkv.agentmemory.api.AppendEventResult;
+import io.tieringkv.agentmemory.api.ConsolidateRequest;
+import io.tieringkv.agentmemory.api.ConsolidateResult;
 import io.tieringkv.agentmemory.api.MemoryException;
 import io.tieringkv.agentmemory.api.MemoryKey;
 import io.tieringkv.agentmemory.api.MemoryLimits;
@@ -21,6 +23,8 @@ import io.tieringkv.agentmemory.api.SessionEventsPage;
 import io.tieringkv.agentmemory.config.AgentMemoryConfig;
 import io.tieringkv.agentmemory.config.TokenPrincipal;
 import io.tieringkv.agentmemory.config.TokenRegistry;
+import io.tieringkv.agentmemory.mcp.McpHttpHandler;
+import io.tieringkv.agentmemory.mcp.McpProtocol;
 import io.tieringkv.logging.LogSanitizer;
 import io.tieringkv.logging.OpsEventCode;
 import io.tieringkv.logging.OpsStructuredLog;
@@ -47,6 +51,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -56,16 +61,71 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * 独立 Loopback HTTP/JSON 数据面（基于 JDK 内置 {@link HttpServer}，零三方依赖）：
+ * 独立 Loopback HTTP/JSON 与 MCP Streamable HTTP 数据面（基于 JDK 内置 {@link HttpServer}，零三方依赖）：
  * <ul>
+ *   <li>全部端点声明式收敛至唯一事实源 {@link #ROUTES}，除 {@code GET /v1/healthz} 外一律前置执行
+ *       {@link #authenticate(HttpExchange)} 与 {@code checkQueryTenantNotOverridden}；</li>
  *   <li>严格校验 loopback 绑定地址，绝不复用 {@code management-port}；</li>
  *   <li>独立有界工作线程池 + 并发信号量限流，不占用 Netty IO 或 RESP {@code KeyShardExecutor}；</li>
- *   <li>全程复用 {@link OpsStructuredLog} 与 {@code X-Request-Id}，严禁打印 token、记忆正文或向量。</li>
+ *   <li>全程复用 {@link OpsStructuredLog} 与 {@code X-Request-Id}，严禁打印 token、记忆正文或向量，绝不接入慢日志。</li>
  * </ul>
  */
 public final class HttpMemoryServer implements AutoCloseable {
 
     public static final String SERVICE_NAME = "tiering-agent-memory";
+
+    public enum RouteAuth {
+        PUBLIC,
+        BEARER_PRINCIPAL
+    }
+
+    public record RouteSpec(
+            String id,
+            String pathPattern,
+            boolean prefix,
+            String suffix,
+            Set<String> allowedMethods,
+            String allowHeader,
+            RouteAuth auth) {
+
+        public boolean matches(String rawPath) {
+            if (!prefix) {
+                return pathPattern.equals(rawPath);
+            }
+            if (!rawPath.startsWith(pathPattern)) {
+                return false;
+            }
+            if (suffix != null && !suffix.isEmpty()) {
+                if (!rawPath.endsWith(suffix) || rawPath.length() <= pathPattern.length() + suffix.length()) {
+                    return false;
+                }
+                String middle = rawPath.substring(pathPattern.length(), rawPath.length() - suffix.length());
+                return !middle.isEmpty() && middle.indexOf('/') < 0;
+            }
+            String tail = rawPath.substring(pathPattern.length());
+            return !tail.isEmpty() && tail.indexOf('/') < 0;
+        }
+
+        public String extractSegment(String rawPath) {
+            int end = (suffix != null && !suffix.isEmpty())
+                    ? rawPath.length() - suffix.length() : rawPath.length();
+            return rawPath.substring(pathPattern.length(), end);
+        }
+    }
+
+    /** 唯一声明式路由事实源（D5-A）：新增路由必须显式登记并受 {@code AgentMemoryRouteAuthInvariantTest} 门禁锁定。 */
+    public static final List<RouteSpec> ROUTES = List.of(
+            new RouteSpec("healthz", "/v1/healthz", false, "", Set.of("GET"), "GET", RouteAuth.PUBLIC),
+            new RouteSpec("records_put", "/v1/memory/records", false, "", Set.of("POST"), "POST", RouteAuth.BEARER_PRINCIPAL),
+            new RouteSpec("records_batch", "/v1/memory/batch", false, "", Set.of("POST"), "POST", RouteAuth.BEARER_PRINCIPAL),
+            new RouteSpec("records_search", "/v1/memory/search", false, "", Set.of("POST"), "POST", RouteAuth.BEARER_PRINCIPAL),
+            new RouteSpec("stats", "/v1/memory/stats", false, "", Set.of("GET"), "GET", RouteAuth.BEARER_PRINCIPAL),
+            new RouteSpec("consolidate", "/v1/memory/consolidate", false, "", Set.of("POST"), "POST", RouteAuth.BEARER_PRINCIPAL),
+            new RouteSpec("record_item", "/v1/memory/records/", true, "", Set.of("GET", "DELETE"), "GET, DELETE", RouteAuth.BEARER_PRINCIPAL),
+            new RouteSpec("session_events", "/v1/memory/sessions/", true, "/events", Set.of("GET", "POST"), "GET, POST", RouteAuth.BEARER_PRINCIPAL),
+            new RouteSpec("mcp", "/mcp", false, "", Set.of("POST"), "POST", RouteAuth.BEARER_PRINCIPAL)
+    );
+
     private static final Logger log = LoggerFactory.getLogger(HttpMemoryServer.class);
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final char[] HEX = "0123456789abcdef".toCharArray();
@@ -81,6 +141,7 @@ public final class HttpMemoryServer implements AutoCloseable {
     private final AgentMemoryConfig config;
     private final MemoryStore store;
     private final TokenRegistry tokenRegistry;
+    private final McpHttpHandler mcpHandler;
     private final HttpServer server;
     private final ThreadPoolExecutor executor;
     private final Semaphore concurrencyLimiter;
@@ -91,7 +152,7 @@ public final class HttpMemoryServer implements AutoCloseable {
     private final AtomicLong requestsTotal = new AtomicLong();
     private final AtomicLong authDeniedTotal = new AtomicLong();
     private final AtomicLong errorsTotal = new AtomicLong();
-    // O-05: 401/403 WARN 日志 1s CAS 限频器
+    // O-05: 401/403 WARN 日志 1s CAS 限频器（覆盖全部 /v1 与 /mcp 认证/鉴权/Origin 拒绝）
     private final AtomicLong lastAuthWarnNanos = new AtomicLong(0L);
     private final AtomicLong suppressedAuthWarns = new AtomicLong(0L);
 
@@ -102,6 +163,7 @@ public final class HttpMemoryServer implements AutoCloseable {
         this.config = Objects.requireNonNull(config, "config required");
         this.store = Objects.requireNonNull(store, "store required");
         this.tokenRegistry = Objects.requireNonNull(tokenRegistry, "tokenRegistry required");
+        this.mcpHandler = new McpHttpHandler(config, store);
 
         InetAddress bindAddress = AgentMemoryConfig.validateLoopbackHost(config.host());
         this.server = HttpServer.create(new InetSocketAddress(bindAddress, config.port()), 128);
@@ -133,7 +195,6 @@ public final class HttpMemoryServer implements AutoCloseable {
                 writePortFileAtomically(portFile, boundPort());
             }
         } catch (Throwable t) {
-            // AM-P1-04: port-file 失败时立即完整回滚 HTTP 监听与线程池，杜绝 HTTP-Dispatcher 线程与端口泄漏
             close();
             if (t instanceof IOException ioe) {
                 throw ioe;
@@ -169,10 +230,6 @@ public final class HttpMemoryServer implements AutoCloseable {
         return errorsTotal.get();
     }
 
-    /**
-     * 预 checkpoint 停接与排空（IB-1 + AM-P1-05）：
-     * 拒绝新请求并等待在途请求完成，再停止监听；返回是否已在超时前完全排空。
-     */
     public boolean stopAcceptingAndDrain(long drainTimeoutMillis) {
         accepting.set(false);
         long deadline = System.currentTimeMillis() + Math.max(0L, drainTimeoutMillis);
@@ -198,7 +255,6 @@ public final class HttpMemoryServer implements AutoCloseable {
         server.stop(0);
         executor.shutdown();
         try {
-            // AM-P1-05: 仿 KeyShardExecutor，绝不调用 shutdownNow() 中断可能正处于 WAL FileChannel I/O 中的 daemon worker
             if (!executor.awaitTermination(3L, TimeUnit.SECONDS)) {
                 OpsStructuredLog.warn(log, OpsEventCode.LIFECYCLE_SHUTDOWN_DRAIN_TIMEOUT,
                         "Agent memory HTTP executor still has active tasks on close; skipping interrupt to protect WAL I/O",
@@ -264,16 +320,20 @@ public final class HttpMemoryServer implements AutoCloseable {
         String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
         Map<String, List<String>> query = parseQuery(uri.getRawQuery());
 
-        if ("/v1/healthz".equals(rawPath)) {
-            if (!"GET".equals(method)) {
-                sendMethodNotAllowed(exchange, "GET", requestId);
-                return;
-            }
-            ObjectNode health = JsonApiCodec.newObject();
-            boolean ok = accepting.get();
-            health.put("status", ok ? "ok" : "draining");
-            health.put("service", SERVICE_NAME);
-            sendJson(exchange, ok ? 200 : 503, JsonApiCodec.toJsonBytes(health), requestId, false);
+        RouteSpec matched = matchRoute(rawPath);
+        if (matched == null) {
+            throw new MemoryException(MemoryException.Code.NOT_FOUND, "endpoint not found");
+        }
+        if ("mcp".equals(matched.id()) && !config.mcpEnabled()) {
+            throw new MemoryException(MemoryException.Code.NOT_FOUND, "endpoint not found");
+        }
+        if (!matched.allowedMethods().contains(method)) {
+            sendMethodNotAllowed(exchange, matched.allowHeader(), requestId);
+            return;
+        }
+
+        if (matched.auth() == RouteAuth.PUBLIC) {
+            handleHealthz(exchange, requestId);
             return;
         }
 
@@ -282,196 +342,220 @@ public final class HttpMemoryServer implements AutoCloseable {
                     "server is shutting down", true);
         }
 
-        if ("/v1/memory/records".equals(rawPath)) {
-            if (!"POST".equals(method)) {
-                sendMethodNotAllowed(exchange, "POST", requestId);
-                return;
+        // 统一不可绕过前置门禁：所有非 PUBLIC 路由必先通过 Bearer 鉴权与 query tenant_id 防伪造校验，再读请求体
+        TokenPrincipal principal = authenticate(exchange);
+        checkQueryTenantNotOverridden(query, principal.tenantId());
+
+        switch (matched.id()) {
+            case "records_put" -> handlePutRecord(exchange, principal, requestId);
+            case "records_batch" -> handleBatchPut(exchange, principal, requestId);
+            case "records_search" -> handleSearch(exchange, principal, requestId);
+            case "stats" -> handleStats(exchange, query, principal, requestId);
+            case "consolidate" -> handleConsolidate(exchange, principal, requestId);
+            case "record_item" -> handleRecordItem(exchange, method, matched.extractSegment(rawPath),
+                    query, principal, requestId);
+            case "session_events" -> handleSessionEvents(exchange, method, matched.extractSegment(rawPath),
+                    query, principal, requestId);
+            case "mcp" -> handleMcp(exchange, principal, requestId);
+            default -> throw new MemoryException(MemoryException.Code.NOT_FOUND, "endpoint not found");
+        }
+    }
+
+    private static RouteSpec matchRoute(String rawPath) {
+        for (RouteSpec spec : ROUTES) {
+            if (spec.matches(rawPath)) {
+                return spec;
             }
-            // AM-P1-07: 先鉴权后读请求体，杜绝未认证慢连接占用 worker
-            TokenPrincipal principal = authenticate(exchange);
-            checkQueryTenantNotOverridden(query, principal.tenantId());
+        }
+        return null;
+    }
+
+    private void handleHealthz(HttpExchange exchange, String requestId) throws IOException {
+        ObjectNode health = JsonApiCodec.newObject();
+        boolean ok = accepting.get();
+        health.put("status", ok ? "ok" : "draining");
+        health.put("service", SERVICE_NAME);
+        health.put("api_version", JsonApiCodec.API_VERSION);
+        health.set("features", JsonApiCodec.featuresObject(config.mcpEnabled()));
+        sendJson(exchange, ok ? 200 : 503, JsonApiCodec.toJsonBytes(health), requestId, false);
+    }
+
+    private void handlePutRecord(HttpExchange exchange, TokenPrincipal principal, String requestId) throws IOException {
+        byte[] rawBody = readBoundedBody(exchange, true);
+        ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
+        PutMemory put = JsonApiCodec.parsePutMemory(json, principal);
+        MemoryRecord stored = store.put(put);
+        sendJson(exchange, 201, JsonApiCodec.toJsonBytes(JsonApiCodec.recordPutResponse(stored)),
+                requestId, false);
+    }
+
+    private void handleBatchPut(HttpExchange exchange, TokenPrincipal principal, String requestId) throws IOException {
+        byte[] rawBody = readBoundedBody(exchange, true);
+        ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
+        List<JsonNode> items = JsonApiCodec.parseBatchItems(json, principal);
+        ObjectNode resp = JsonApiCodec.newObject();
+        ArrayNode results = resp.putArray("results");
+        for (int i = 0; i < items.size(); i++) {
+            JsonNode rawItem = items.get(i);
+            try {
+                if (rawItem == null || !rawItem.isObject()) {
+                    throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                            "each batch record must be a JSON object");
+                }
+                PutMemory put = JsonApiCodec.parsePutMemory((ObjectNode) rawItem, principal);
+                MemoryRecord stored = store.put(put);
+                ObjectNode itemOut = JsonApiCodec.recordPutResponse(stored);
+                itemOut.put("index", i);
+                itemOut.put("status", 201);
+                results.add(itemOut);
+            } catch (MemoryException itemEx) {
+                appendBatchError(results, i, itemEx);
+            } catch (IllegalArgumentException argEx) {
+                appendBatchError(results, i, new MemoryException(
+                        MemoryException.Code.VALIDATION_ERROR, argEx.getMessage()));
+            }
+        }
+        resp.put("atomic", false);
+        sendJson(exchange, 200, JsonApiCodec.toJsonBytes(resp), requestId, false);
+    }
+
+    private void handleSearch(HttpExchange exchange, TokenPrincipal principal, String requestId) throws IOException {
+        byte[] rawBody = readBoundedBody(exchange, true);
+        ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
+        MemoryQuery searchQuery = JsonApiCodec.parseSearchQuery(json, principal);
+        SearchResult result = store.search(searchQuery);
+        byte[] payload = JsonApiCodec.encodeSearchResponseBounded(result, config.maxSearchResponseBytes());
+        sendJson(exchange, 200, payload, requestId, false);
+    }
+
+    private void handleStats(
+            HttpExchange exchange,
+            Map<String, List<String>> query,
+            TokenPrincipal principal,
+            String requestId) throws IOException {
+        String agentId = firstParam(query, "agent_id");
+        MemoryStats stats;
+        if (agentId != null && !agentId.isEmpty()) {
+            validateAuthorizedQueryAgent(agentId, principal);
+            MemoryScope nsScope = JsonApiCodec.createValidatedScope(principal.tenantId(), agentId, null);
+            drainOptionalBody(exchange);
+            stats = store.statsForNamespace(nsScope);
+        } else {
+            if (!principal.wildcardAgents()) {
+                throw new MemoryException(MemoryException.Code.FORBIDDEN,
+                        "agent_id query parameter is required for agent-scoped tokens");
+            }
+            drainOptionalBody(exchange);
+            stats = store.statsForTenant(principal.tenantId());
+        }
+        sendJson(exchange, 200,
+                JsonApiCodec.toJsonBytes(JsonApiCodec.statsResponse(stats, config.mcpEnabled())),
+                requestId, true);
+    }
+
+    private void handleConsolidate(
+            HttpExchange exchange,
+            TokenPrincipal principal,
+            String requestId) throws IOException {
+        byte[] rawBody = readBoundedBody(exchange, true);
+        ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
+        ConsolidateRequest req = JsonApiCodec.parseConsolidateRequest(json, principal);
+        ConsolidateResult res = store.consolidate(req);
+        byte[] payload = JsonApiCodec.encodeConsolidateResponseBounded(res, config.maxSearchResponseBytes());
+        sendJson(exchange, 200, payload, requestId, false);
+    }
+
+    private void handleRecordItem(
+            HttpExchange exchange,
+            String method,
+            String rawId,
+            Map<String, List<String>> query,
+            TokenPrincipal principal,
+            String requestId) throws IOException {
+        drainOptionalBody(exchange);
+        String recordId = urlDecodeStrict(rawId);
+        String agentId = requireAuthorizedQueryAgent(query, principal);
+        String sessionId = optionalQuerySession(query);
+        MemoryScope scope = JsonApiCodec.createValidatedScope(principal.tenantId(), agentId, sessionId);
+        MemoryKey key;
+        try {
+            key = new MemoryKey(scope, recordId);
+        } catch (IllegalArgumentException ex) {
+            throw new MemoryException(MemoryException.Code.NOT_FOUND, "record not found");
+        }
+        if ("GET".equals(method)) {
+            boolean includeEmbedding = parseBooleanFlag(firstParam(query, "include_embedding"));
+            String touchRaw = firstParam(query, "touch_ttl_ms");
+            Optional<MemoryRecord> found;
+            if (touchRaw != null && !touchRaw.isBlank()) {
+                long touchTtl = parsePositiveLongParam(touchRaw, "touch_ttl_ms");
+                found = store.getAndTouch(key, touchTtl, includeEmbedding);
+            } else {
+                found = store.get(key, includeEmbedding);
+            }
+            if (found.isEmpty()) {
+                throw new MemoryException(MemoryException.Code.NOT_FOUND, "record not found");
+            }
+            sendJson(exchange, 200,
+                    JsonApiCodec.toJsonBytes(JsonApiCodec.recordGetResponse(found.get(), includeEmbedding)),
+                    requestId, false);
+        } else {
+            boolean deleted = store.delete(key);
+            ObjectNode out = JsonApiCodec.newObject();
+            out.put("deleted", deleted ? 1 : 0);
+            sendJson(exchange, 200, JsonApiCodec.toJsonBytes(out), requestId, false);
+        }
+    }
+
+    private void handleSessionEvents(
+            HttpExchange exchange,
+            String method,
+            String rawSession,
+            Map<String, List<String>> query,
+            TokenPrincipal principal,
+            String requestId) throws IOException {
+        String sessionId = urlDecodeStrict(rawSession);
+        if ("POST".equals(method)) {
             byte[] rawBody = readBoundedBody(exchange, true);
             ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
-            PutMemory put = JsonApiCodec.parsePutMemory(json, principal);
-            MemoryRecord stored = store.put(put);
-            sendJson(exchange, 201, JsonApiCodec.toJsonBytes(JsonApiCodec.recordPutResponse(stored)),
+            JsonApiCodec.ParsedEventInput input = JsonApiCodec.parseAppendEvent(json, principal);
+            MemoryScope scope = JsonApiCodec.createValidatedScope(
+                    principal.tenantId(), input.agentId(), sessionId);
+            AppendEventResult res = store.appendEvent(scope, input.eventJson(), input.maxEventsPerBucket());
+            sendJson(exchange, 201, JsonApiCodec.toJsonBytes(JsonApiCodec.appendEventResponse(res)),
                     requestId, false);
             return;
         }
+        drainOptionalBody(exchange);
+        String agentId = requireAuthorizedQueryAgent(query, principal);
+        String afterId = firstParam(query, "after_id");
+        String limitRaw = firstParam(query, "limit");
+        int limit = limitRaw == null || limitRaw.isBlank()
+                ? MemoryLimits.DEFAULT_RECENT_EVENTS_LIMIT
+                : parseBoundedIntParam(limitRaw, "limit", 1, MemoryLimits.MAX_RECENT_EVENTS_LIMIT);
+        MemoryScope scope = JsonApiCodec.createValidatedScope(principal.tenantId(), agentId, sessionId);
+        SessionEventsPage page = store.recentEvents(scope, afterId, limit);
+        byte[] payload = JsonApiCodec.encodeSessionEventsResponseBounded(
+                page, config.maxSearchResponseBytes());
+        sendJson(exchange, 200, payload, requestId, false);
+    }
 
-        if ("/v1/memory/batch".equals(rawPath)) {
-            if (!"POST".equals(method)) {
-                sendMethodNotAllowed(exchange, "POST", requestId);
-                return;
-            }
-            TokenPrincipal principal = authenticate(exchange);
-            checkQueryTenantNotOverridden(query, principal.tenantId());
-            byte[] rawBody = readBoundedBody(exchange, true);
-            ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
-            List<JsonNode> items = JsonApiCodec.parseBatchItems(json, principal);
-            ObjectNode resp = JsonApiCodec.newObject();
-            ArrayNode results = resp.putArray("results");
-            for (int i = 0; i < items.size(); i++) {
-                JsonNode rawItem = items.get(i);
-                try {
-                    if (rawItem == null || !rawItem.isObject()) {
-                        throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
-                                "each batch record must be a JSON object");
-                    }
-                    PutMemory put = JsonApiCodec.parsePutMemory((ObjectNode) rawItem, principal);
-                    MemoryRecord stored = store.put(put);
-                    ObjectNode itemOut = JsonApiCodec.recordPutResponse(stored);
-                    itemOut.put("index", i);
-                    itemOut.put("status", 201);
-                    results.add(itemOut);
-                } catch (MemoryException itemEx) {
-                    appendBatchError(results, i, itemEx);
-                } catch (IllegalArgumentException argEx) {
-                    // AM-P2-13: 捕获 MemoryScope 等校验 IAE 转为单条 422，绝不中途逃逸返回 500
-                    appendBatchError(results, i, new MemoryException(
-                            MemoryException.Code.VALIDATION_ERROR, argEx.getMessage()));
-                }
-            }
-            resp.put("atomic", false);
-            sendJson(exchange, 200, JsonApiCodec.toJsonBytes(resp), requestId, false);
+    private void handleMcp(
+            HttpExchange exchange,
+            TokenPrincipal principal,
+            String requestId) throws IOException {
+        byte[] rawBody = readBoundedBody(exchange, true);
+        McpHttpHandler.McpResponse resp = mcpHandler.handlePost(exchange, principal, rawBody, requestId);
+        Headers headers = exchange.getResponseHeaders();
+        if (resp.negotiatedProtocolVersion() != null) {
+            headers.set(McpProtocol.HEADER_PROTOCOL_VERSION, resp.negotiatedProtocolVersion());
+        }
+        if (resp.httpStatus() == 202 && resp.body().length == 0) {
+            headers.set("X-Request-Id", requestId);
+            exchange.sendResponseHeaders(202, -1);
             return;
         }
-
-        if ("/v1/memory/search".equals(rawPath)) {
-            if (!"POST".equals(method)) {
-                sendMethodNotAllowed(exchange, "POST", requestId);
-                return;
-            }
-            TokenPrincipal principal = authenticate(exchange);
-            checkQueryTenantNotOverridden(query, principal.tenantId());
-            byte[] rawBody = readBoundedBody(exchange, true);
-            ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
-            MemoryQuery searchQuery = JsonApiCodec.parseSearchQuery(json, principal);
-            SearchResult result = store.search(searchQuery);
-            byte[] payload = JsonApiCodec.encodeSearchResponseBounded(result, config.maxSearchResponseBytes());
-            sendJson(exchange, 200, payload, requestId, false);
-            return;
-        }
-
-        if ("/v1/memory/stats".equals(rawPath)) {
-            if (!"GET".equals(method)) {
-                sendMethodNotAllowed(exchange, "GET", requestId);
-                return;
-            }
-            TokenPrincipal principal = authenticate(exchange);
-            checkQueryTenantNotOverridden(query, principal.tenantId());
-            String agentId = firstParam(query, "agent_id");
-            MemoryStats stats;
-            if (agentId != null && !agentId.isEmpty()) {
-                validateAuthorizedQueryAgent(agentId, principal);
-                MemoryScope nsScope = JsonApiCodec.createValidatedScope(principal.tenantId(), agentId, null);
-                drainOptionalBody(exchange);
-                stats = store.statsForNamespace(nsScope);
-            } else {
-                // AM-P2-15: 受限于特定 agent 集合的非 wildcard token 禁止读取全租户聚合 stats
-                if (!principal.wildcardAgents()) {
-                    throw new MemoryException(MemoryException.Code.FORBIDDEN,
-                            "agent_id query parameter is required for agent-scoped tokens");
-                }
-                drainOptionalBody(exchange);
-                stats = store.statsForTenant(principal.tenantId());
-            }
-            // 诊断/统计端点采用短连接，避免压测或长批量写入后客户端复用已超 JDK 30s idleInterval 的空闲长连接触发 RemoteDisconnected
-            sendJson(exchange, 200, JsonApiCodec.toJsonBytes(JsonApiCodec.statsResponse(stats)),
-                    requestId, true);
-            return;
-        }
-
-        String recordsPrefix = "/v1/memory/records/";
-        if (rawPath.startsWith(recordsPrefix)) {
-            String rawId = rawPath.substring(recordsPrefix.length());
-            if (!rawId.isEmpty() && rawId.indexOf('/') < 0) {
-                if (!"GET".equals(method) && !"DELETE".equals(method)) {
-                    sendMethodNotAllowed(exchange, "GET, DELETE", requestId);
-                    return;
-                }
-                TokenPrincipal principal = authenticate(exchange);
-                checkQueryTenantNotOverridden(query, principal.tenantId());
-                drainOptionalBody(exchange);
-                String recordId = urlDecodeStrict(rawId);
-                String agentId = requireAuthorizedQueryAgent(query, principal);
-                String sessionId = optionalQuerySession(query);
-                MemoryScope scope = JsonApiCodec.createValidatedScope(principal.tenantId(), agentId, sessionId);
-                MemoryKey key;
-                try {
-                    key = new MemoryKey(scope, recordId);
-                } catch (IllegalArgumentException ex) {
-                    throw new MemoryException(MemoryException.Code.NOT_FOUND, "record not found");
-                }
-                if ("GET".equals(method)) {
-                    boolean includeEmbedding = parseBooleanFlag(firstParam(query, "include_embedding"));
-                    String touchRaw = firstParam(query, "touch_ttl_ms");
-                    Optional<MemoryRecord> found;
-                    if (touchRaw != null && !touchRaw.isBlank()) {
-                        long touchTtl = parsePositiveLongParam(touchRaw, "touch_ttl_ms");
-                        found = store.getAndTouch(key, touchTtl, includeEmbedding);
-                    } else {
-                        found = store.get(key, includeEmbedding);
-                    }
-                    if (found.isEmpty()) {
-                        throw new MemoryException(MemoryException.Code.NOT_FOUND, "record not found");
-                    }
-                    sendJson(exchange, 200,
-                            JsonApiCodec.toJsonBytes(JsonApiCodec.recordGetResponse(found.get(), includeEmbedding)),
-                            requestId, false);
-                } else {
-                    boolean deleted = store.delete(key);
-                    ObjectNode out = JsonApiCodec.newObject();
-                    out.put("deleted", deleted ? 1 : 0);
-                    sendJson(exchange, 200, JsonApiCodec.toJsonBytes(out), requestId, false);
-                }
-                return;
-            }
-        }
-
-        String sessionsPrefix = "/v1/memory/sessions/";
-        String eventsSuffix = "/events";
-        if (rawPath.startsWith(sessionsPrefix) && rawPath.endsWith(eventsSuffix)) {
-            String rawSession = rawPath.substring(sessionsPrefix.length(), rawPath.length() - eventsSuffix.length());
-            if (!rawSession.isEmpty() && rawSession.indexOf('/') < 0) {
-                String sessionId = urlDecodeStrict(rawSession);
-                if ("POST".equals(method)) {
-                    TokenPrincipal principal = authenticate(exchange);
-                    checkQueryTenantNotOverridden(query, principal.tenantId());
-                    byte[] rawBody = readBoundedBody(exchange, true);
-                    ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
-                    JsonApiCodec.ParsedEventInput input = JsonApiCodec.parseAppendEvent(json, principal);
-                    MemoryScope scope = JsonApiCodec.createValidatedScope(
-                            principal.tenantId(), input.agentId(), sessionId);
-                    AppendEventResult res = store.appendEvent(scope, input.eventJson(), input.maxEventsPerBucket());
-                    sendJson(exchange, 201, JsonApiCodec.toJsonBytes(JsonApiCodec.appendEventResponse(res)),
-                            requestId, false);
-                    return;
-                }
-                if ("GET".equals(method)) {
-                    TokenPrincipal principal = authenticate(exchange);
-                    checkQueryTenantNotOverridden(query, principal.tenantId());
-                    drainOptionalBody(exchange);
-                    String agentId = requireAuthorizedQueryAgent(query, principal);
-                    String afterId = firstParam(query, "after_id");
-                    String limitRaw = firstParam(query, "limit");
-                    // O-02: 严格 int 范围校验，杜绝 long -> int 窄化回绕
-                    int limit = limitRaw == null || limitRaw.isBlank()
-                            ? MemoryLimits.DEFAULT_RECENT_EVENTS_LIMIT
-                            : parseBoundedIntParam(limitRaw, "limit", 1, MemoryLimits.MAX_RECENT_EVENTS_LIMIT);
-                    MemoryScope scope = JsonApiCodec.createValidatedScope(principal.tenantId(), agentId, sessionId);
-                    SessionEventsPage page = store.recentEvents(scope, afterId, limit);
-                    byte[] payload = JsonApiCodec.encodeSessionEventsResponseBounded(
-                            page, config.maxSearchResponseBytes());
-                    sendJson(exchange, 200, payload, requestId, false);
-                    return;
-                }
-                sendMethodNotAllowed(exchange, "GET, POST", requestId);
-                return;
-            }
-        }
-
-        throw new MemoryException(MemoryException.Code.NOT_FOUND, "endpoint not found");
+        sendJson(exchange, resp.httpStatus(), resp.body(), requestId, resp.closeConnection());
     }
 
     private TokenPrincipal authenticate(HttpExchange exchange) {
@@ -481,7 +565,6 @@ public final class HttpMemoryServer implements AutoCloseable {
                     "missing or invalid bearer token", true);
         }
         String rawHeader = authHeaders.get(0);
-        // AM-P1-07 + O-05: 限制 Authorization header 长度 ≤ 4 KiB
         if (rawHeader == null || rawHeader.length() > TokenRegistry.MAX_AUTHORIZATION_HEADER_CHARS) {
             throw new MemoryException(MemoryException.Code.UNAUTHENTICATED,
                     "missing or invalid bearer token", true);
