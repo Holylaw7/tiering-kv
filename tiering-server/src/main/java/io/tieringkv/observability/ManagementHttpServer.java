@@ -2,6 +2,7 @@ package io.tieringkv.observability;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.tieringkv.Main;
 import io.tieringkv.cache.block.BlockCache;
 import io.tieringkv.cache.block.CacheStatistics;
 import io.tieringkv.memory.AllocationTracker;
@@ -29,6 +30,12 @@ import java.util.function.Supplier;
  * 暴露 K8s 探针 {@code /healthz}、{@code /readyz} 与 Prometheus {@code /metrics}。
  */
 public final class ManagementHttpServer implements AutoCloseable {
+
+    static {
+        // 防止独立构造 ManagementHttpServer 时抢先触发 sun.net.httpserver.ServerConfig 以默认 noDelay=false 初始化；
+        // 仅当用户未显式设置 -Dsun.net.httpserver.nodelay 时设为 true。
+        Main.ensureHttpServerNoDelayDefault();
+    }
 
     private final HttpServer server;
     private final ExecutorService executor;

@@ -90,13 +90,31 @@ public final class Main {
 
     public static final String SYSPROP_VECTOR_REHYDRATE_COLD = "tieringkv.vector.rehydrate-cold";
     public static final String ENV_VECTOR_REHYDRATE_COLD = "TIERING_VECTOR_REHYDRATE_COLD";
+    public static final String SYSPROP_HTTP_SERVER_NODELAY = "sun.net.httpserver.nodelay";
 
     private static final Logger log = LoggerFactory.getLogger(Main.class);
+
+    static {
+        ensureHttpServerNoDelayDefault();
+    }
 
     private Main() {
     }
 
+    /**
+     * 在任意 JDK {@code HttpServer} 类初始化前默认开启 {@code sun.net.httpserver.nodelay=true}，
+     * 防止 {@link ManagementHttpServer} 抢先触发 {@code sun.net.httpserver.ServerConfig} 静态初始化将
+     * {@code noDelay} 固定为 {@code false}（导致 HTTP/1.1 keep-alive 命中 40 ms TCP Delayed ACK）；
+     * 若用户已通过 {@code -D} 显式指定，则严格保留用户值。
+     */
+    public static void ensureHttpServerNoDelayDefault() {
+        if (System.getProperty(SYSPROP_HTTP_SERVER_NODELAY) == null) {
+            System.setProperty(SYSPROP_HTTP_SERVER_NODELAY, "true");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        ensureHttpServerNoDelayDefault();
         Map<String, String> cli = parseArgs(args);
         String mode = cli.getOrDefault("mode", "standalone");
         if (!"standalone".equals(mode)) {
