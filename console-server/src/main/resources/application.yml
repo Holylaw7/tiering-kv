@@ -173,6 +173,9 @@ console:
     diag-max-log-entries: ${CONSOLE_OPS_DIAG_MAX_LOG_ENTRIES:500}
     log-level-default-ttl-minutes: ${CONSOLE_OPS_LOG_LEVEL_DEFAULT_TTL_MINUTES:15}
     log-level-max-ttl-minutes: ${CONSOLE_OPS_LOG_LEVEL_MAX_TTL_MINUTES:60}
+  request:
+    # 控制台 HTTP 请求体大小硬上限（字节，默认 2 MiB；P2-08）
+    max-body-bytes: ${CONSOLE_REQUEST_MAX_BODY_BYTES:2097152}
 
 management:
   endpoints:

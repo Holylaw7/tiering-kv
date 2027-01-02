@@ -14,13 +14,15 @@
 ## 备份 / 恢复
 
 - 备份：快照 + WAL + MVCC 索引（docs/operations/
-  upgrade-backup-drills.md）；
-- 演练：`./scripts/restore-drill.sh <backup-dir>`。
+  upgrade-backup-drills.md）；启用 `tiering-agent-memory` 时统一采用物理快照 / PITR；
+- 演练：`./scripts/restore-drill.sh <backup-dir>` 或全量门禁
+  `./scripts/upgrade-recovery-gate.sh`。
 
 ## 升级
 
 - 逐节点滚动升级 + 追平等待 + 数据奇偶校验：
-  `./scripts/upgrade-drill.sh <nodes>`。
+  `OLD_SERVER_JAR=<old.jar> NEW_SERVER_JAR=<new.jar> ./scripts/upgrade-drill.sh <nodes>`
+  （底层由 `./scripts/upgrade-recovery-gate.sh` 执行 G0–G6 双通道真实门禁）。
 
 ## 故障排查
 

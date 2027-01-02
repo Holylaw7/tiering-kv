@@ -365,7 +365,8 @@ public class OidcClient {
         try (HttpClient client = newHttpClient(oidc)) {
             HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                throw BusinessException.upstream("OIDC 上游请求失败：" + url + " (HTTP " + resp.statusCode() + ")");
+                throw BusinessException.upstream("OIDC 上游请求失败："
+                        + SensitiveValueRedactor.redactUrl(url) + " (HTTP " + resp.statusCode() + ")");
             }
             return resp.body();
         } catch (BusinessException ex) {
@@ -374,7 +375,8 @@ public class OidcClient {
             Thread.currentThread().interrupt();
             throw BusinessException.upstream("OIDC 上游请求被中断");
         } catch (Exception ex) {
-            throw BusinessException.upstream("OIDC 上游请求异常：" + ex.getMessage());
+            throw BusinessException.upstream("OIDC 上游请求异常："
+                    + SensitiveValueRedactor.sanitizeField(ex.getMessage(), 200));
         }
     }
 

@@ -14,30 +14,106 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
+import java.util.Collection;
+import java.util.Map;
+import java.util.Set;
 import java.util.zip.GZIPInputStream;
 
-/** 备份/恢复/校验共享的无状态 I/O 与格式辅助工具（Wave 3B M2 拆分）。 */
+/** 备份/恢复/校验共享的无状态 I/O 与格式辅助工具（Wave 3B M2 拆分 + v7.4.0 P0-04 / P2-05）。 */
 final class BackupSnapshotSupport {
 
     static final long PROGRESS_FLUSH_KEYS = 500L;
     static final long PROGRESS_FLUSH_MS = 1_000L;
     static final int PIPELINE_BATCH_SIZE = 100;
+    static final String AGENT_MEMORY_KEY_PREFIX = "am:v1:";
+    static final Set<String> SUPPORTED_LOGICAL_TYPES = Set.of(
+            "string", "hash", "list", "set", "zset", "json");
+    static final String PHYSICAL_SNAPSHOT_GUIDANCE =
+            "请改用物理快照（BGSAVE / SNAPSHOT）或 PITR 进行无损备份与恢复";
 
     private BackupSnapshotSupport() {
     }
 
-    /** 自动识别 GZIP 魔数（0x1F 0x8B），兼容明文 .jsonl 与压缩 .jsonl.gz。 */
+    static boolean isAgentMemoryKey(String key) {
+        return key != null && key.startsWith(AGENT_MEMORY_KEY_PREFIX);
+    }
+
+    static boolean isSupportedLogicalType(String type) {
+        return type != null && SUPPORTED_LOGICAL_TYPES.contains(type);
+    }
+
+    static boolean containsLossyBase64Text(Object value) {
+        if (value instanceof String s) {
+            return s.startsWith(Text.BASE64_PREFIX);
+        }
+        if (value instanceof Collection<?> col) {
+            for (Object item : col) {
+                if (containsLossyBase64Text(item)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (value instanceof Map<?, ?> map) {
+            for (Map.Entry<?, ?> e : map.entrySet()) {
+                if (containsLossyBase64Text(e.getKey()) || containsLossyBase64Text(e.getValue())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * D7-A 严格 Fail-Closed 逻辑条目校验：拒绝 Agent Memory 前缀键、不支持逻辑恢复的类型
+     * （stream/timeseries/vector 等）及非 UTF-8 退化为 {@code base64:} 的二进制条目，杜绝毁损或假绿。
+     *
+     * @return 合法可无损逻辑往返时返回 {@code null}；否则返回阻断原因
+     */
+    static String validateLogicalEntry(BackupService.SnapshotEntry entry) {
+        if (entry == null || entry.key() == null || entry.key().isBlank()) {
+            return "归档条目缺少必填字段 key";
+        }
+        if (entry.type() == null || entry.type().isBlank()) {
+            return "归档条目缺少必填字段 type（key=" + entry.key() + "）";
+        }
+        if (isAgentMemoryKey(entry.key())) {
+            return "检测到 Agent Memory 内部键（" + entry.key()
+                    + "），逻辑备份/恢复不支持无损往返，" + PHYSICAL_SNAPSHOT_GUIDANCE;
+        }
+        if (!isSupportedLogicalType(entry.type())) {
+            return "检测到不支持逻辑恢复的键类型 " + entry.type()
+                    + "（key=" + entry.key() + "），" + PHYSICAL_SNAPSHOT_GUIDANCE;
+        }
+        if (entry.key().startsWith(Text.BASE64_PREFIX) || containsLossyBase64Text(entry.value())) {
+            return "检测到非 UTF-8 二进制退化编码（base64:）条目（key=" + entry.key()
+                    + "），逻辑备份/恢复会破坏原始字节，" + PHYSICAL_SNAPSHOT_GUIDANCE;
+        }
+        return null;
+    }
+
+    /** 自动识别 GZIP 魔数（0x1F 0x8B），兼容明文 .jsonl 与压缩 .jsonl.gz；异常路径保证关闭底层流（P2-05）。 */
     static BufferedReader openSnapshotReader(BackupStorageBackend storageBackend, String fileName)
             throws IOException {
-        InputStream raw = new BufferedInputStream(storageBackend.openInput(fileName));
-        PushbackInputStream pb = new PushbackInputStream(raw, 2);
-        byte[] header = new byte[2];
-        int read = pb.read(header);
-        if (read > 0) {
-            pb.unread(header, 0, read);
+        InputStream raw = storageBackend.openInput(fileName);
+        try {
+            PushbackInputStream pb = new PushbackInputStream(new BufferedInputStream(raw), 2);
+            byte[] header = new byte[2];
+            int read = pb.read(header);
+            if (read > 0) {
+                pb.unread(header, 0, read);
+            }
+            InputStream decoded = isGzipHeader(header, read) ? new GZIPInputStream(pb, 8192) : pb;
+            return new BufferedReader(new InputStreamReader(decoded, StandardCharsets.UTF_8));
+        } catch (IOException | RuntimeException ex) {
+            try {
+                raw.close();
+            } catch (IOException closeEx) {
+                ex.addSuppressed(closeEx);
+            }
+            throw ex;
         }
-        InputStream decoded = isGzipHeader(header, read) ? new GZIPInputStream(pb, 8192) : pb;
-        return new BufferedReader(new InputStreamReader(decoded, StandardCharsets.UTF_8));
     }
 
     static boolean isGzipHeader(byte[] header, int read) {

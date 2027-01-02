@@ -12,7 +12,7 @@
 | :---: | :---: | :---: | :---: |
 | cgroup v2/v1 Autopilot 自动推导 `-Xmx` 与引擎配额（`Swap=0`） | `1C1G` 混跑 72 万次校验零丢零损零孤儿 `.sst`，`ERROR=0` | `2C2G` 预热稳态 `P99 1.19 ms`；`P=1 SET 63.6K` / `GET 79.7K` | 纯 JDK 25 FFM，无原生编译依赖；配套 Web 管控台与 Operator |
 
-> **当前正式版本**：**`v7.3.5`**（发布于 2026-12-27，详见 [v7.3.5 发布说明](docs/release/v7.3.5-release-notes.md)），在 `v7.3.4` 轻量运维日志骨架与全链路关联基础上完成全部 11 项运维可观测安全/并发/脱敏/边界加固热修复与 WAL 慢 fsync 热路径零查找收口（`tiering-cluster` 维持 `Experimental`）。下文所有性能与长稳数据均严格标注实测口径与对应 commit。
+> **当前正式版本**：**`v7.4.0`**（详见 [v7.4.0 发布说明](docs/release/v7.4.0-release-notes.md)），在 `v7.3.5` 极低内存冷热分层底座之上交付可选 AI Agent Memory 适配层（`tiering-agent-memory`：K1 生命周期、K2 分段 HNSW/SQ8、K3 租户硬预算冷段、确定性 `consolidate`、无状态 `/mcp` 与回环 stdio 桥接）与全栈安全/长稳/发布演练门禁闭环（`tiering-cluster` 维持 `Experimental`）。下文所有性能与长稳数据均严格标注实测口径与对应 commit。
 
 ---
 
@@ -49,7 +49,7 @@ docker run -d --name tiering-kv \
   --cpus=1 --memory=512m --memory-swap=512m \
   -p 6379:6379 -p 9100:9100 \
   -v "$(pwd)/data:/app/data" \
-  ghcr.io/holylaw7/tiering-kv:v7.3.5
+  ghcr.io/holylaw7/tiering-kv:v7.4.0
 ```
 
 <details>
@@ -79,7 +79,7 @@ mvn -pl tiering-server -am -DskipTests package
 
 # 或直接运行单 JAR（启用 Linux FFM posix_fadvise 需传 --enable-native-access=ALL-UNNAMED）
 java --enable-native-access=ALL-UNNAMED \
-  -jar tiering-server/target/tiering-server-7.3.5-shaded.jar \
+  -jar tiering-server/target/tiering-server-7.4.0-shaded.jar \
   --profile=compact --config config/application.yaml
 ```
 

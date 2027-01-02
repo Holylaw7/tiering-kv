@@ -139,9 +139,23 @@ public class BackupExportExecutor {
                 if (array.items().get(1) instanceof RespReply.Array keyArray && !keyArray.isNil()) {
                     List<String> pageKeys = new ArrayList<>(keyArray.items().size());
                     for (RespReply item : keyArray.items()) {
-                        String key = Text.decode(
-                                item instanceof RespReply.Bulk bulk ? bulk.value() : null);
+                        byte[] rawKey = item instanceof RespReply.Bulk bulk ? bulk.value() : null;
+                        if (rawKey == null) {
+                            continue;
+                        }
+                        if (!Text.isValidUtf8(rawKey)) {
+                            throw new IllegalStateException(
+                                    "检测到非 UTF-8 二进制键名，逻辑备份不支持无损导出，"
+                                            + BackupSnapshotSupport.PHYSICAL_SNAPSHOT_GUIDANCE);
+                        }
+                        String key = Text.decode(rawKey);
                         if (key != null) {
+                            if (BackupSnapshotSupport.isAgentMemoryKey(key)) {
+                                throw new IllegalStateException(
+                                        "检测到 Agent Memory 内部键（" + key
+                                                + "），逻辑备份不支持无损导出，"
+                                                + BackupSnapshotSupport.PHYSICAL_SNAPSHOT_GUIDANCE);
+                            }
                             pageKeys.add(key);
                         }
                     }
@@ -162,8 +176,13 @@ public class BackupExportExecutor {
                                         "备份键数超过配置上限 " + maxKeys + "，已中止以避免生成不完整备份");
                             }
                             Object val = i < values.size() ? values.get(i) : null;
-                            writer.write(objectMapper.writeValueAsString(
-                                    new BackupService.SnapshotEntry(meta.key(), meta.type(), meta.ttl(), val)));
+                            BackupService.SnapshotEntry entry =
+                                    new BackupService.SnapshotEntry(meta.key(), meta.type(), meta.ttl(), val);
+                            String unsupportedReason = BackupSnapshotSupport.validateLogicalEntry(entry);
+                            if (unsupportedReason != null) {
+                                throw new IllegalStateException(unsupportedReason);
+                            }
+                            writer.write(objectMapper.writeValueAsString(entry));
                             writer.newLine();
                             count++;
                         }

@@ -1,13 +1,18 @@
 package io.tieringkv.webconsole.service;
 
 import io.tieringkv.webconsole.common.BusinessException;
+import io.tieringkv.webconsole.common.PageBounds;
 import io.tieringkv.webconsole.config.ConsoleProperties;
 import io.tieringkv.webconsole.domain.OpLog;
 import io.tieringkv.webconsole.observability.ConsoleMetricsBinder;
+import io.tieringkv.webconsole.observability.LogRateLimiter;
+import io.tieringkv.webconsole.observability.OpsEventCode;
+import io.tieringkv.webconsole.observability.OpsStructuredLog;
 import io.tieringkv.webconsole.observability.RequestCorrelationFilter;
 import io.tieringkv.webconsole.repository.OpLogRepository;
 import io.tieringkv.webconsole.security.ClientIpResolver;
 import io.tieringkv.webconsole.security.SecurityUtils;
+import io.tieringkv.webconsole.security.SensitiveValueRedactor;
 import io.tieringkv.webconsole.security.UserPrincipal;
 import jakarta.persistence.criteria.Predicate;
 import jakarta.servlet.http.HttpServletRequest;
@@ -19,8 +24,11 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
@@ -43,6 +51,8 @@ public class AuditService {
     private final OpLogRepository repository;
     private final ConsoleMetricsBinder metricsBinder;
     private final ConsoleProperties properties;
+    private final LogRateLimiter failureWarnLimiter = new LogRateLimiter();
+    private TransactionTemplate requiresNewTxTemplate;
 
     public AuditService(OpLogRepository repository) {
         this(repository, null, null);
@@ -61,12 +71,23 @@ public class AuditService {
         this.properties = properties;
     }
 
+    @Autowired(required = false)
+    void setTransactionManager(PlatformTransactionManager transactionManager) {
+        if (transactionManager == null) {
+            this.requiresNewTxTemplate = null;
+            return;
+        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.requiresNewTxTemplate = template;
+    }
+
     /**
-     * 写审计（TD-102 + v6.5.2 P1-18）。
+     * 默认强一致审计写入（TD-102 + v6.5.2 P1-18 + 安全不变量门禁收紧）：
      *
-     * <p>必须用 REQUIRES_NEW：失败操作往往伴随业务异常，若加入调用方事务会被一起回滚，
-     * 导致"失败操作不留痕"。同时对所有定长列做防御性截断并统一经 {@link ClientIpResolver} 解析来源 IP，
-     * 防止伪造超长 XFF 触发列长溢出静默丢审计。
+     * <p>使用 {@code REQUIRES_NEW} 确保失败操作不被外层业务事务回滚；持久化异常直接上抛（fail-closed），
+     * 杜绝高危写/配置变更/安全拒绝静默无痕放行。仅极少数只读校验/不可逆外部测试可显式调用
+     * {@link #recordBestEffort(String, String, String, boolean)}。
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void record(String action, String target, String detail, boolean success) {
@@ -74,17 +95,11 @@ public class AuditService {
         if (metricsBinder != null) {
             metricsBinder.recordAudit(action, success);
         }
-        try {
-            repository.save(entry);
-        } catch (RuntimeException ex) {
-            // 审计失败不影响主流程，但必须可观测
-            log.warn("审计日志写入失败 action={} target={}", action, target, ex);
-        }
+        repository.save(entry);
     }
 
     /**
-     * 强一致审计写入（v7.3.4 Hotfix F-08）：适用于诊断包导出等要求强制落盘留痕的敏感操作，
-     * 持久化异常直接上抛，绝不静默吞掉导致无痕放行。
+     * 强一致审计写入（v7.3.4 Hotfix F-08）：与默认严格 {@link #record} 语义等价，保留显式入口以兼容既有调用与测试。
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void recordStrict(String action, String target, String detail, boolean success) {
@@ -93,6 +108,41 @@ public class AuditService {
             metricsBinder.recordAudit(action, success);
         }
         repository.save(entry);
+    }
+
+    /**
+     * 显式最佳努力审计写入：仅限白名单只读校验/预览或不可撤回外部测试。
+     *
+     * <p>刻意不标注 {@code @Transactional}，而是通过独立 {@code REQUIRES_NEW} {@link TransactionTemplate}
+     * 在事务提交边界外捕获持久化异常，避免 Spring 代理下内层 {@code save} 抛错标 {@code rollbackOnly}
+     * 后于提交时触发 {@code UnexpectedRollbackException}；同时保留既有失败指标计数与 1s CAS WARN 日志。
+     */
+    public void recordBestEffort(String action, String target, String detail, boolean success) {
+        OpLog entry = buildEntry(action, target, detail, success);
+        if (metricsBinder != null) {
+            metricsBinder.recordAudit(action, success);
+        }
+        try {
+            if (requiresNewTxTemplate != null) {
+                requiresNewTxTemplate.executeWithoutResult(status -> repository.save(entry));
+            } else {
+                repository.save(entry);
+            }
+        } catch (RuntimeException ex) {
+            long suppressed = failureWarnLimiter.tryAcquire();
+            if (suppressed >= 0L) {
+                OpsStructuredLog.warn(log, OpsEventCode.GENERAL, ex,
+                        "最佳努力审计日志写入失败",
+                        "action", SensitiveValueRedactor.sanitizeField(action, 64),
+                        "target", SensitiveValueRedactor.sanitizeField(target, 128),
+                        "suppressed", suppressed);
+            } else {
+                OpsStructuredLog.debug(log, OpsEventCode.GENERAL,
+                        "最佳努力审计日志写入失败（已节流）",
+                        "action", SensitiveValueRedactor.sanitizeField(action, 64),
+                        "target", SensitiveValueRedactor.sanitizeField(target, 128));
+            }
+        }
     }
 
     private OpLog buildEntry(String action, String target, String detail, boolean success) {
@@ -104,9 +154,11 @@ public class AuditService {
         } catch (BusinessException ignored) {
             entry.setUsername("anonymous");
         }
+        String safeTarget = target == null ? null : SensitiveValueRedactor.maskSecrets(target);
+        String safeDetail = detail == null ? null : SensitiveValueRedactor.maskSecrets(detail);
         entry.setAction(clamp(action == null ? "UNKNOWN" : action, 64));
-        entry.setTarget(clamp(target, 255));
-        entry.setDetail(detail);
+        entry.setTarget(clamp(safeTarget, 255));
+        entry.setDetail(safeDetail);
         entry.setIp(clamp(clientIp(), 64));
         entry.setSuccess(success);
         entry.setRequestId(clamp(RequestCorrelationFilter.currentRequestId(), 64));
@@ -114,7 +166,10 @@ public class AuditService {
     }
 
     public Page<OpLog> page(String action, int page, int size) {
-        PageRequest request = PageRequest.of(Math.max(0, page - 1), Math.min(200, Math.max(1, size)));
+        if (PageBounds.isOffsetOverflow(page, size)) {
+            return Page.empty(PageRequest.of(0, PageBounds.safeSize(size)));
+        }
+        PageRequest request = PageBounds.of(page, size);
         return action == null || action.isBlank()
                 ? repository.findAllByOrderByCreatedAtDesc(request)
                 : repository.findByActionContainingOrderByCreatedAtDesc(action, request);
@@ -129,8 +184,10 @@ public class AuditService {
     /** 多条件查询（v6.4.0 D2 扩展：支持按 requestId 精确/模糊追踪）。 */
     public Page<OpLog> search(String action, String username, Boolean success, String requestId,
                               LocalDateTime from, LocalDateTime to, int page, int size) {
-        PageRequest request = PageRequest.of(Math.max(0, page - 1), Math.min(200, Math.max(1, size)),
-                Sort.by(Sort.Direction.DESC, "createdAt"));
+        if (PageBounds.isOffsetOverflow(page, size)) {
+            return Page.empty(PageRequest.of(0, PageBounds.safeSize(size)));
+        }
+        PageRequest request = PageBounds.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"));
         return repository.findAll(specification(action, username, success, requestId, from, to), request);
     }
 

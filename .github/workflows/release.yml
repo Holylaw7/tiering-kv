@@ -93,8 +93,19 @@ jobs:
           cache: maven
       - name: Configure CI Maven mirror
         run: mkdir -p ~/.m2 && cp .github/maven-ci-settings.xml ~/.m2/settings.xml
+      - name: Module sync check
+        run: |
+          bash -n scripts/module-sync-check.sh
+          bash scripts/module-sync-check.sh
       - name: Version consistency check
-        run: bash scripts/version-check.sh
+        run: |
+          set -euo pipefail
+          bash -n scripts/version-check.sh
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            bash scripts/version-check.sh --expect-tag "${GITHUB_REF_NAME}"
+          else
+            bash scripts/version-check.sh
+          fi
       - name: Console server tests, JaCoCo & SpotBugs High gate
         working-directory: console-server
         run: |
@@ -136,6 +147,20 @@ jobs:
           cache: maven
       - name: Configure CI Maven mirror
         run: mkdir -p ~/.m2 && cp .github/maven-ci-settings.xml ~/.m2/settings.xml
+      - name: Release tag and version gate
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            POM_REV="$(sed -n 's/.*<revision>\(.*\)<\/revision>.*/\1/p' pom.xml | head -n 1)"
+            if [[ "${GITHUB_REF_NAME}" != "v${POM_REV}" ]]; then
+              echo "release-gate: tag mismatch (GITHUB_REF_NAME=${GITHUB_REF_NAME} != v${POM_REV})" >&2
+              exit 1
+            fi
+            bash scripts/version-check.sh --expect-tag "${GITHUB_REF_NAME}"
+          else
+            bash scripts/version-check.sh
+          fi
+          bash scripts/module-sync-check.sh
       - name: Benchmark
         # 显式覆盖 excludedGroups 为空并列出全部 @Tag("benchmark") 类（71 个），
         # 确保 benchmark 仍在发布门禁执行；允许偶发抖动重试 1 次（ADR-0385）。
@@ -185,10 +210,44 @@ jobs:
           helm package deploy/helm/tiering-kv --destination target/charts
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm push target/charts/tiering-kv-*.tgz oci://ghcr.io/holylaw7/charts
+      - name: Package runtime artifacts
+        run: |
+          set -euo pipefail
+          POM_REV="$(sed -n 's/.*<revision>\(.*\)<\/revision>.*/\1/p' pom.xml | head -n 1)"
+          mvn -B -q -DskipTests package
+          (cd console-server && mvn -B -q -DskipTests package)
+          for artifact in \
+            "tiering-server/target/tiering-server-${POM_REV}-shaded.jar" \
+            "tiering-cluster/target/tiering-cluster-${POM_REV}-shaded.jar" \
+            "tiering-operator/target/tiering-operator-${POM_REV}-shaded.jar" \
+            "tiering-agent-memory/target/tiering-agent-memory-${POM_REV}-shaded.jar" \
+            "console-server/target/tiering-kv-console-${POM_REV}.jar"; do
+            if [[ ! -s "${artifact}" ]]; then
+              echo "release-gate: missing runtime artifact ${artifact}" >&2
+              exit 1
+            fi
+          done
+          jar tf "tiering-agent-memory/target/tiering-agent-memory-${POM_REV}-shaded.jar" \
+            | grep -Fxq "META-INF/services/io.tieringkv.extension.ServerExtension"
       - name: Checksums and CycloneDX SBOM
         run: |
-          find . -path '*/target/*.jar' ! -path './console-web/*' ! -name 'original-*' -exec sha256sum {} + > target-checksums.sha256
+          set -euo pipefail
+          POM_REV="$(sed -n 's/.*<revision>\(.*\)<\/revision>.*/\1/p' pom.xml | head -n 1)"
+          find . -path '*/target/*.jar' ! -path './console-web/*' ! -name 'original-*' ! -name '*-tests.jar' -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > target-checksums.sha256
           mkdir -p target && mv target-checksums.sha256 target/checksums.sha256
+          for required in \
+            "tiering-server-${POM_REV}-shaded.jar" \
+            "tiering-cluster-${POM_REV}-shaded.jar" \
+            "tiering-operator-${POM_REV}-shaded.jar" \
+            "tiering-agent-memory-${POM_REV}-shaded.jar" \
+            "tiering-kv-console-${POM_REV}.jar"; do
+            if ! grep -Fq "${required}" target/checksums.sha256; then
+              echo "release-gate: checksums.sha256 missing ${required}" >&2
+              exit 1
+            fi
+          done
           cat target/checksums.sha256
           chmod +x scripts/sbom.sh
           bash scripts/sbom.sh --cdx target/tiering-kv-sbom.cdx.json
@@ -204,3 +263,4 @@ jobs:
             target/checksums.sha256
             target/tiering-kv-sbom.cdx.json
             target/charts/tiering-kv-*.tgz
+            tiering-agent-memory/target/tiering-agent-memory-*-shaded.jar

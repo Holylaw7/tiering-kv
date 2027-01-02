@@ -99,6 +99,7 @@ class BoundedVirtualKeyExecutorTest {
 
             release.countDown();
             assertThat(allDone.await(5, TimeUnit.SECONDS)).isTrue();
+            awaitIdle(executor, 2_000L);
             assertThat(executor.activeCount()).isZero();
             assertThat(executor.queuedCount()).isZero();
         }
@@ -205,6 +206,7 @@ class BoundedVirtualKeyExecutorTest {
             assertThat(writeRan.await(3, TimeUnit.SECONDS)).isTrue();
             assertThat(trailingReadRan.await(3, TimeUnit.SECONDS)).isTrue();
             assertThat(events).containsExactly("WRITE", "READ_AFTER_WRITE");
+            awaitIdle(executor, 2_000L);
             assertThat(executor.activeCount()).isZero();
             assertThat(executor.queuedCount()).isZero();
         }
@@ -317,6 +319,20 @@ class BoundedVirtualKeyExecutorTest {
                     .isEqualTo("ok".getBytes(StandardCharsets.UTF_8));
             assertThat(executor.activeCount()).isZero();
             assertThat(executor.queuedCount()).isZero();
+        }
+    }
+
+    /**
+     * 任务回调内部的 {@code latch.countDown()} 发生在 {@code executeWithPermit} 的
+     * {@code finally}（递减 {@code activeTasks} / {@code queuedTasks}）之前；
+     * 在 2-vCPU CI 环境需短等最后虚拟线程退出 {@code finally} 再做零计数强断言。
+     */
+    private static void awaitIdle(BoundedVirtualKeyExecutor executor, long timeoutMillis)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while ((executor.activeCount() > 0 || executor.queuedCount() > 0)
+                && System.nanoTime() < deadline) {
+            Thread.sleep(1L);
         }
     }
 }

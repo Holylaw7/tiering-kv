@@ -21,6 +21,7 @@ public class ConsoleProperties {
     private final Stream stream = new Stream();
     private final Oidc oidc = new Oidc();
     private final Ops ops = new Ops();
+    private final Request request = new Request();
 
     public Jwt getJwt() {
         return jwt;
@@ -68,6 +69,10 @@ public class ConsoleProperties {
 
     public Ops getOps() {
         return ops;
+    }
+
+    public Request getRequest() {
+        return request;
     }
 
     /** 启动引导：{@code name@host:port}，为空则沿用数据库中的实例；可选口令与 TLS/CA 仅在显式提供时同步（ADR-0383）。 */
@@ -727,6 +732,19 @@ public class ConsoleProperties {
         public int getLogLevelMaxTtlMinutes() { return logLevelMaxTtlMinutes; }
         public void setLogLevelMaxTtlMinutes(int logLevelMaxTtlMinutes) {
             this.logLevelMaxTtlMinutes = logLevelMaxTtlMinutes;
+        }
+    }
+
+    /** 控制面 HTTP 请求保护配置（P2-08：可配置的请求体字节上限，默认 2 MiB）。 */
+    public static class Request {
+        private long maxBodyBytes = io.tieringkv.webconsole.security.RequestBodySizeLimitFilter.DEFAULT_MAX_BODY_BYTES;
+
+        public long getMaxBodyBytes() {
+            return maxBodyBytes;
+        }
+
+        public void setMaxBodyBytes(long maxBodyBytes) {
+            this.maxBodyBytes = maxBodyBytes;
         }
     }
 }

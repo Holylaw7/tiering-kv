@@ -5,6 +5,29 @@
 
 ## [Unreleased]
 
+## [7.4.0] - 2027-01-02
+
+### Added（Innovation B · AI Agent Memory 统一冷热记忆层、升级恢复门禁与发布闭环）
+
+- **可选单进程 AI Agent Memory 适配层（`tiering-agent-memory-7.4.0-shaded.jar`，PR #7 / PR #9 / PR #10）**：
+  - `tiering-server` 新增启动期 `ServerExtension` SPI（默认 `agent-memory.enabled=false` 零额外线程/端口/索引与零 RESP 热路径开销；基础 `ghcr.io/holylaw7/tiering-kv` 镜像与 `tiering-server` shaded JAR 保持纯净，不打包扩展模块；显式开启却缺失 SPI 实现时 Fail-Loud 拒绝启动）；
+  - 交付 K1 单 KV 二进制编码（`am:v1:rec:<nsHash>:<id>`，CRC32C + 尾置 `float32` 向量 + 前向兼容 `HAS_EXT_TLV`）、Working Memory `touch_ttl_ms` 原子只延不缩滑动 TTL、分桶 Episodic `ValueType.STREAM`、回环-only HTTP/JSON 数据面（先鉴权后读体、Bearer Token 租户/Agent 隔离、非回环/无口令 RESP Fail-Closed 门禁、统一 `<= 32 KiB` 响应硬顶）及纯标准库 Python 适配层（`integrations/python/tiering_agent_memory/`）；
+  - 交付分段 HNSW/SQ8（`hnsw_sq8_rerank` / `hnsw_sq8` / `hnsw` / 默认 `exact`，复用 `tiering-storage` 4 路 `Math.fma` 距离核与 SQ8 量化，小段/过滤/混合权重/`> 30%` 墓碑自动回退精确评分并回检权威 K1）、7 分类全局与按租户硬预算账本（`IndexBudgetManager` + `IndexLease` 钉住保护 + `COLD_EVICTED` 冷段驱逐 + `include_cold=false` 跳过提示）、确定性幂等 `POST /v1/memory/consolidate`、无状态 MCP Streamable HTTP（`POST /mcp`，`2025-03-26` + `2025-06-18` 协商，8 工具）及回环-only `McpStdioBridge`，并冻结 `v7.4.1` E1–E5 契约（[mvp2-and-v741-contracts.md](docs/agent-memory/mvp2-and-v741-contracts.md)）。
+- **真实 R1 / R2 双臂基准验收（[v7.4.0-agent-memory-r1-r2-report.md](docs/benchmark/v7.4.0-agent-memory-r1-r2-report.md)，PR #12）**：
+  - R1 紧凑档（`100k × 384d`，`-Xmx512m` vs RAM `-Xmx4g`）**11/11 门禁全过**：`VmRSS peak -20.0% / steady -13.0%`、`index_resident -70.0%`、`recall@10 = 0.9996`（纯 ANN `0.9992` / 过滤回退 `1.0000`）；
+  - R2 全量 100 万条（`1,000,000 × 384d`，`Swap = 0 MiB`，零外推）**11/11 门禁全过**：`VmRSS peak 5,317.79 → 2,466.63 MiB (-53.6%)`、`steady 5,141.97 → 2,329.04 MiB (-54.7%)`、`index_resident 2,618.61 → 785.58 MiB (-70.0%)`、Hot Working GET `5,885.84 → 6,372.73 QPS (+8.3%，P99 -8.0%)`、`recall@10 = 1.0000`，优雅与 `kill -9` 重启及 Phase 6（`consolidate` + `/mcp` + `McpStdioBridge` + 实网 `include_cold=false`）全部通过。
+- **真实 `v7.3.5 → v7.4.0` 升级/回滚/PITR 恢复门禁与发布闭环（PR #12）**：
+  - 新增 `scripts/upgrade-recovery-gate.sh`（G0–G6，Lane A Off + Lane B On）替换占位脚本 `scripts/upgrade-drill.sh` 与 `scripts/restore-drill.sh`，配套 `ReleaseAndUpgradeGateTest`；
+  - 升级 `scripts/version-check.sh`（结构化精确防假通过 + `--expect-tag` / `GITHUB_REF_NAME == v<revision>` 强一致校验）、`scripts/module-sync-check.sh`（R1–R4）与 `.github/workflows/release.yml`（生成 `checksums.sha256` 前完整打包全部运行时 JAR 并随 Release 交付 `tiering-agent-memory-7.4.0-shaded.jar`）。
+
+### Fixed & Hardened
+
+- **安全不变量门禁、基础可靠性与依赖清零（PR #8 / PR #9 / PR #11 / PR #12）**：落地控制面安全不变量测试套件、`AuditService.record` 默认 Fail-Closed 与 `block-device-chaos` 真实 EROFS 校验；加固 TTL 过期堆、WAL `/readyz`、逻辑备份与 `DefaultMemoryStore` 并发边界；修复 `JsonApiCodec.buildNotice()` 在非降级/非截断路径遗漏 `include_cold=false` 提示的 HTTP 契约缺陷并补回归测试；升级 `console-web/package-lock.json` `js-yaml` `4.3.2 → 4.3.3` 修复 `GHSA-2xrw-5p2q-h55j`（`npm audit --audit-level=high` 零漏洞）。
+
+### Verification
+
+- 全仓 7 个 Java 模块累计 **16,052 项非基准单测（0 失败 / 0 错误）+ 5 项 Python 适配层契约单测 + 95 项前端 Vitest（行覆盖 `88.77%`）** 全绿、**7/7 JaCoCo 达标（合计 LINE `87.81%` / BRANCH `72.95%`）** 与 **7/7 `SpotBugs High = 0`**、`npm audit --audit-level=high` 0 高危、`OpenApiSnapshotTest`/`gen:api` 0 漂移、`scripts/version-check.sh` 18 文件与 tag 强一致校验及 `scripts/module-sync-check.sh` R1–R4 全绿、真实 `v7.3.5 → v7.4.0` 双通道升级/回滚/物理恢复门禁 G0–G6 全绿、真实 R1（11/11）与全量 1M R2（11/11）基准验收通过、`.trivyignore = 0`；**`tiering-cluster` 核心协议代码零改动，维持 `Experimental`**，100% 向前兼容 `v7.3.5`。
+
 ## [7.3.5] - 2026-12-27
 
 ### Fixed & Hardened（`v7.3.4` 运维可观测安全与边界加固热修复）

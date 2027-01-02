@@ -9,6 +9,7 @@ import io.tieringkv.webconsole.domain.AlertStatus;
 import io.tieringkv.webconsole.domain.DbInstance;
 import io.tieringkv.webconsole.domain.MetricPoint;
 import io.tieringkv.webconsole.repository.AlertEventRepository;
+import io.tieringkv.webconsole.security.SensitiveValueRedactor;
 import io.tieringkv.webconsole.service.RespGateway;
 import org.springframework.stereotype.Component;
 
@@ -308,7 +309,8 @@ public class ConsoleMetricsBinder {
                 }
             }
             InstanceMetricState created = new InstanceMetricState(name);
-            Tags tags = Tags.of("instance_id", String.valueOf(id), "instance_name", name);
+            String safeInstanceName = safeTag(SensitiveValueRedactor.sanitizeField(name, 48));
+            Tags tags = Tags.of("instance_id", String.valueOf(id), "instance_name", safeInstanceName);
             created.registeredIds.add(Gauge.builder("tieringkv_instance_up", created, s -> s.up.get())
                     .description("Whether the managed Tiering-KV instance is reachable (1=UP, 0=DOWN)")
                     .tags(tags).register(registry).getId());

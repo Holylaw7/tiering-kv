@@ -1,6 +1,7 @@
 package io.tieringkv.webconsole.service;
 
 import io.tieringkv.webconsole.common.BusinessException;
+import io.tieringkv.webconsole.common.PageBounds;
 import io.tieringkv.webconsole.common.PageResult;
 import io.tieringkv.webconsole.domain.AlertEvent;
 import io.tieringkv.webconsole.domain.AlertRule;
@@ -111,7 +112,10 @@ public class AlertService {
     }
 
     public PageResult<AlertEvent> events(String status, int page, int size) {
-        PageRequest request = PageRequest.of(Math.max(0, page - 1), Math.min(200, Math.max(1, size)));
+        if (PageBounds.isOffsetOverflow(page, size)) {
+            return PageResult.of(List.of(), 0L, PageBounds.safePage(page), PageBounds.safeSize(size));
+        }
+        PageRequest request = PageBounds.of(page, size);
         Page<AlertEvent> result;
         if (status == null || status.isBlank()) {
             result = eventRepository.findAllByOrderByFiredAtDesc(request);
@@ -123,7 +127,8 @@ public class AlertService {
                 throw BusinessException.badRequest("非法状态：" + status);
             }
         }
-        return PageResult.of(result.getContent(), result.getTotalElements(), page, size);
+        return PageResult.of(result.getContent(), result.getTotalElements(),
+                PageBounds.safePage(page), PageBounds.safeSize(size));
     }
 
     @Transactional

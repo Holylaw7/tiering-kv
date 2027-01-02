@@ -118,7 +118,7 @@ public class BackupVerificationService {
         record.setVerifiedAt(now);
         repository.save(record);
         boolean ok = status == BackupVerifyStatus.VERIFIED;
-        auditService.record("VERIFY_BACKUP", BackupSnapshotSupport.instanceName(instanceService, record.getInstanceId()),
+        auditService.recordBestEffort("VERIFY_BACKUP", BackupSnapshotSupport.instanceName(instanceService, record.getInstanceId()),
                 "file=" + fileName + " status=" + status + " entries=" + validEntries, ok);
         return new BackupService.BackupVerifyResult(
                 record.getId(), fileName, status,
@@ -147,6 +147,8 @@ public class BackupVerificationService {
         long conflictKeys = 0L;
         long newKeys = 0L;
         long expiredKeys = 0L;
+        long unsupportedKeys = 0L;
+        String firstUnsupportedReason = null;
         Map<String, Long> typeBreakdown = new LinkedHashMap<>();
         List<String> sampleConflicts = new ArrayList<>(MAX_SAMPLE_CONFLICTS);
         List<String> batchKeys = new ArrayList<>(BackupSnapshotSupport.PIPELINE_BATCH_SIZE);
@@ -162,6 +164,13 @@ public class BackupVerificationService {
                 if (entry.key() == null || entry.value() == null || entry.ttl() == -2L) {
                     expiredKeys++;
                     continue;
+                }
+                String unsupportedReason = BackupSnapshotSupport.validateLogicalEntry(entry);
+                if (unsupportedReason != null) {
+                    unsupportedKeys++;
+                    if (firstUnsupportedReason == null) {
+                        firstUnsupportedReason = unsupportedReason;
+                    }
                 }
                 String type = entry.type() == null || entry.type().isBlank() ? "unknown" : entry.type();
                 typeBreakdown.merge(type, 1L, Long::sum);
@@ -193,6 +202,11 @@ public class BackupVerificationService {
             warning = "该归档完整性状态为 CORRUPTED，强烈建议重新校验或更换正常备份后再恢复";
         } else if (conflictKeys > 0) {
             warning = "目标实例已存在 " + conflictKeys + " 个同名键将被覆盖，建议勾选「恢复前自动创建保护快照」";
+        }
+        if (unsupportedKeys > 0) {
+            String blockWarn = "归档包含 " + unsupportedKeys + " 条不支持逻辑恢复的条目（"
+                    + firstUnsupportedReason + "）";
+            warning = warning == null ? blockWarn : warning + "；" + blockWarn;
         }
         return new BackupService.RestorePreviewView(
                 record.getId(), fileName, record.getVerifyStatus(), true,
@@ -244,8 +258,9 @@ public class BackupVerificationService {
                     continue;
                 }
                 BackupService.SnapshotEntry entry = objectMapper.readValue(line, BackupService.SnapshotEntry.class);
-                if (entry.key() == null || entry.type() == null || entry.type().isBlank()) {
-                    throw new IOException("归档条目缺少必填字段 key/type");
+                String invalidReason = BackupSnapshotSupport.validateLogicalEntry(entry);
+                if (invalidReason != null) {
+                    throw new IOException(invalidReason);
                 }
                 validEntries++;
             }

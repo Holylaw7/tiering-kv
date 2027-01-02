@@ -940,12 +940,14 @@ final class WALShard implements AutoCloseable {
                         writer.appendBuffer(buf);
                         writer.rotateIfNeeded(config.maxSegmentBytes());
                         syncStageBaseFromWriterLocked();
+                        latchedBgError = null;
                         writeBatches.increment();
                         writeRecords.add(batch.size());
                         logicalBytesWritten.add(batchBytes);
                     } catch (IOException e) {
                         rollbackUnackedAppendBestEffortLocked(startSegSeq, startOffset, e);
                         syncStageBaseFromWriterLocked();
+                        latchedBgError = e;
                         for (int i = 0; i < batch.size(); i++) {
                             long tok = batch.get(i).applyToken;
                             if (tok != 0L) {

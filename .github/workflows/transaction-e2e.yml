@@ -166,8 +166,8 @@ jobs:
         run: |
           mvn -q -DskipTests package
           for i in 1 2 3; do
-            if docker build -t ghcr.io/holylaw7/tiering-kv:v7.3.5 -f deploy/Dockerfile .; then
-              kind load docker-image ghcr.io/holylaw7/tiering-kv:v7.3.5 --name tiering-kv
+            if docker build -t ghcr.io/holylaw7/tiering-kv:v7.4.0 -f deploy/Dockerfile .; then
+              kind load docker-image ghcr.io/holylaw7/tiering-kv:v7.4.0 --name tiering-kv
               exit 0
             fi
             echo "docker build attempt ${i}/3 failed, retrying in 10s..." >&2
@@ -269,8 +269,43 @@ jobs:
           # 再 start（只读挂载上 txn-meta 不可用，单键 SET 与跨 Region 2PC MSET 均必须失败）。
           docker compose -f deploy/docker-compose.transaction.yml stop metadata
           sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readonly
+          findmnt -no OPTIONS "$TIERINGKV_BLOCK_MOUNT" | tr ',' '\n' | grep -qx 'ro' \
+            || { echo "expected ro mount on $TIERINGKV_BLOCK_MOUNT" >&2; findmnt -no TARGET,OPTIONS "$TIERINGKV_BLOCK_MOUNT" >&2 || true; exit 1; }
           docker compose -f deploy/docker-compose.transaction.yml start metadata \
             || true
+          # 确认只读期内 txn-meta 确实退出或未进入 healthy（不被 || true 掩盖假故障）
+          META_RO_VERIFIED=false
+          for _ in $(seq 1 15); do
+            META_STATE="$(docker inspect -f '{{.State.Status}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' txn-meta 2>/dev/null || echo 'missing|1|none')"
+            case "$META_STATE" in
+              running\|*\|healthy)
+                echo "txn-meta unexpectedly became healthy under readonly mount ($META_STATE)" >&2
+                docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 metadata >&2 || true
+                exit 1
+                ;;
+              exited\|0\|*)
+                echo "txn-meta exited with code 0 unexpectedly under readonly mount ($META_STATE)" >&2
+                docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 metadata >&2 || true
+                exit 1
+                ;;
+              exited\|*\|*|dead\|*\|*)
+                echo "txn-meta readonly failure verified ($META_STATE)"
+                META_RO_VERIFIED=true
+                break
+                ;;
+            esac
+            sleep 1
+          done
+          if [ "$META_RO_VERIFIED" != "true" ]; then
+            META_STATE="$(docker inspect -f '{{.State.Status}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' txn-meta 2>/dev/null || echo 'missing|1|none')"
+            case "$META_STATE" in
+              running\|*\|healthy)
+                echo "txn-meta unexpectedly healthy after readonly window ($META_STATE)" >&2
+                exit 1
+                ;;
+            esac
+            echo "txn-meta not healthy under readonly mount ($META_STATE)"
+          fi
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=failure \
             mvn -q -Dtest='RealContainerDiskChaosTest#setMustFailUnderDiskFault+crossRegionMsetMustFailUnderDiskFault' \
             -DfailIfNoTests=false test
@@ -279,7 +314,34 @@ jobs:
           docker compose -f deploy/docker-compose.transaction.yml stop metadata \
             || true
           sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readwrite
+          findmnt -no OPTIONS "$TIERINGKV_BLOCK_MOUNT" | tr ',' '\n' | grep -qx 'rw' \
+            || { echo "expected rw mount on $TIERINGKV_BLOCK_MOUNT" >&2; findmnt -no TARGET,OPTIONS "$TIERINGKV_BLOCK_MOUNT" >&2 || true; exit 1; }
           docker compose -f deploy/docker-compose.transaction.yml start metadata
+          # 有界等待 txn-meta 完成冷启恢复并通过镜像 HEALTHCHECK（7300 端口就绪），消除重启探活竞态
+          META_READY=false
+          for i in $(seq 1 120); do
+            META_STATE="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' txn-meta 2>/dev/null || echo 'missing|none')"
+            if [ "$META_STATE" = "running|healthy" ]; then
+              echo "txn-meta healthy after ${i}s"
+              META_READY=true
+              break
+            fi
+            case "$META_STATE" in
+              exited\|*|dead\|*|*\|unhealthy)
+                echo "txn-meta failed to recover ($META_STATE)" >&2
+                docker compose -f deploy/docker-compose.transaction.yml ps -a >&2 || true
+                docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 metadata >&2 || true
+                exit 1
+                ;;
+            esac
+            sleep 1
+          done
+          if [ "$META_READY" != "true" ]; then
+            echo "txn-meta did not become healthy within 120s" >&2
+            docker compose -f deploy/docker-compose.transaction.yml ps -a >&2 || true
+            docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 metadata >&2 || true
+            exit 1
+          fi
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=recovered \
             mvn -q -Dtest=RealContainerDiskChaosTest#setGetSucceedsAfterRecovery \
             -DfailIfNoTests=false test
@@ -298,9 +360,41 @@ jobs:
           env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
             docker compose -f deploy/docker-compose.transaction.yml stop participant-a
           sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readonly
+          findmnt -no OPTIONS "$TIERINGKV_BLOCK_MOUNT" | tr ',' '\n' | grep -qx 'ro' \
+            || { echo "expected ro mount on $TIERINGKV_BLOCK_MOUNT" >&2; findmnt -no TARGET,OPTIONS "$TIERINGKV_BLOCK_MOUNT" >&2 || true; exit 1; }
           env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
-            docker compose -f deploy/docker-compose.transaction.yml start participant-a \
-            || true
+            docker compose -f deploy/docker-compose.transaction.yml start participant-a
+          # ADR-0395 语义：participant-a 只读挂载下允许重放并监听 7100，
+          # 须先就绪（避免 Connection refused 造成假失败）且容器内 /data 严格不可写（EROFS），
+          # 从而确保后续 1PC/2PC 写请求真正命中 RegionCommitLog EROFS Fail-Closed。
+          PART_RO_READY=false
+          for i in $(seq 1 60); do
+            PART_STATE="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' txn-participant-a 2>/dev/null || echo 'missing|none')"
+            if [ "$PART_STATE" = "running|healthy" ]; then
+              echo "txn-participant-a ready for live readonly 1PC/2PC EROFS test after ${i}s"
+              PART_RO_READY=true
+              break
+            fi
+            case "$PART_STATE" in
+              exited\|*|dead\|*|*\|unhealthy)
+                echo "txn-participant-a failed to start under readonly mount ($PART_STATE)" >&2
+                docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 participant-a >&2 || true
+                exit 1
+                ;;
+            esac
+            sleep 1
+          done
+          if [ "$PART_RO_READY" != "true" ]; then
+            echo "txn-participant-a did not become ready within 60s under readonly mount" >&2
+            docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 participant-a >&2 || true
+            exit 1
+          fi
+          if docker exec txn-participant-a sh -c 'touch /data/.ro-probe 2>/dev/null'; then
+            echo "txn-participant-a /data unexpectedly writable under readonly mount" >&2
+            docker exec txn-participant-a sh -c 'rm -f /data/.ro-probe' 2>/dev/null || true
+            exit 1
+          fi
+          echo "txn-participant-a container /data readonly (EROFS) verified"
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=failure \
             mvn -q -Dtest='RealContainerDiskChaosTest#singleRegion1pcSetMustFailUnderParticipantDiskFault+crossRegionMsetMustFailUnderParticipantDiskFault' \
             -DfailIfNoTests=false test
@@ -308,12 +402,54 @@ jobs:
             docker compose -f deploy/docker-compose.transaction.yml stop participant-a \
             || true
           sudo TIERINGKV_BLOCK_WORKDIR="$TIERINGKV_BLOCK_WORKDIR" scripts/block-device-chaos.sh readwrite
+          findmnt -no OPTIONS "$TIERINGKV_BLOCK_MOUNT" | tr ',' '\n' | grep -qx 'rw' \
+            || { echo "expected rw mount on $TIERINGKV_BLOCK_MOUNT" >&2; findmnt -no TARGET,OPTIONS "$TIERINGKV_BLOCK_MOUNT" >&2 || true; exit 1; }
           env -u TIERINGKV_BLOCK_MOUNT TIERINGKV_PARTICIPANT_A_BLOCK_MOUNT="$TIERINGKV_BLOCK_MOUNT" \
             docker compose -f deploy/docker-compose.transaction.yml start participant-a
+          # 对称修复：有界等待 participant-a 恢复并通过 HEALTHCHECK（7100 端口就绪）
+          PART_READY=false
+          for i in $(seq 1 120); do
+            PART_STATE="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' txn-participant-a 2>/dev/null || echo 'missing|none')"
+            if [ "$PART_STATE" = "running|healthy" ]; then
+              echo "txn-participant-a healthy after ${i}s"
+              PART_READY=true
+              break
+            fi
+            case "$PART_STATE" in
+              exited\|*|dead\|*|*\|unhealthy)
+                echo "txn-participant-a failed to recover ($PART_STATE)" >&2
+                docker compose -f deploy/docker-compose.transaction.yml ps -a >&2 || true
+                docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 participant-a >&2 || true
+                exit 1
+                ;;
+            esac
+            sleep 1
+          done
+          if [ "$PART_READY" != "true" ]; then
+            echo "txn-participant-a did not become healthy within 120s" >&2
+            docker compose -f deploy/docker-compose.transaction.yml ps -a >&2 || true
+            docker compose -f deploy/docker-compose.transaction.yml logs --tail=200 participant-a >&2 || true
+            exit 1
+          fi
           TIERINGKV_CONTAINER_CHAOS=true TIERINGKV_BLOCK_EXPECT=recovered \
             mvn -q -Dtest=RealContainerDiskChaosTest#setGetSucceedsAfterRecovery \
             -DfailIfNoTests=false test
           timeout 45 scripts/container-smoke.sh
+      - name: Collect block-device-chaos diagnostics
+        if: always()
+        run: |
+          echo "=== docker compose ps -a ==="
+          docker compose -f deploy/docker-compose.transaction.yml ps -a || true
+          echo "=== container health & exit state ==="
+          for c in txn-meta txn-participant-a txn-participant-b txn-coordinator txn-gateway; do
+            docker inspect -f "{{.Name}} status={{.State.Status}} exit={{.State.ExitCode}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" "$c" 2>/dev/null || true
+          done
+          echo "=== block mount options ==="
+          if [ -n "${TIERINGKV_BLOCK_MOUNT:-}" ]; then
+            findmnt -no TARGET,OPTIONS "$TIERINGKV_BLOCK_MOUNT" || true
+          fi
+          echo "=== tail logs (metadata, participant-a, gateway) ==="
+          docker compose -f deploy/docker-compose.transaction.yml logs --tail=150 metadata participant-a gateway || true
       - name: Cleanup
         if: always()
         run: |

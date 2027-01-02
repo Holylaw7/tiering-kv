@@ -73,12 +73,12 @@ groups:
           description: "近 15 分钟内存在状态为 FAILED 的恢复任务，请检查目标实例状态及预恢复保护快照。"
 
       - alert: TieringKVBackupArchiveCorrupted
-        expr: increase(tieringkv_console_audit_events_total{action="BACKUP_VERIFY",success="false"}[15m]) > 0
+        expr: increase(tieringkv_console_audit_events_total{action="VERIFY_BACKUP",success="false"}[15m]) > 0
         labels:
           severity: critical
         annotations:
           summary: "检测到备份归档完整性校验失败（CORRUPTED）"
-          description: "近 15 分钟内发生 BACKUP_VERIFY 失败事件，备份归档可能已被篡改或静默损坏。"
+          description: "近 15 分钟内发生 VERIFY_BACKUP 失败事件，备份归档可能已被篡改或静默损坏。"
 
       - alert: TieringKVActiveAlertsSpike
         expr: tieringkv_console_alerts_firing >= 5

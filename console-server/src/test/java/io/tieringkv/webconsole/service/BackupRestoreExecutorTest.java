@@ -57,15 +57,13 @@ class BackupRestoreExecutorTest {
         props.getBackup().setDir(dir.toString());
         LocalBackupStorageBackend storage = new LocalBackupStorageBackend(props);
         String multiTypeData = "\n"
-                + "{\"key\":null,\"type\":\"string\",\"ttl\":-1,\"value\":\"skip\"}\n"
                 + "{\"key\":\"s1\",\"type\":\"string\",\"ttl\":30,\"value\":\"v1\"}\n"
                 + "{\"key\":\"h1\",\"type\":\"hash\",\"ttl\":-1,\"value\":{\"f\":\"1\"}}\n"
                 + "{\"key\":\"h0\",\"type\":\"hash\",\"ttl\":-1,\"value\":{}}\n"
                 + "{\"key\":\"l1\",\"type\":\"list\",\"ttl\":-1,\"value\":[\"a\"]}\n"
                 + "{\"key\":\"st1\",\"type\":\"set\",\"ttl\":-1,\"value\":[\"b\"]}\n"
                 + "{\"key\":\"z1\",\"type\":\"zset\",\"ttl\":-1,\"value\":[{\"member\":\"m\",\"score\":\"1.5\"}]}\n"
-                + "{\"key\":\"j1\",\"type\":\"json\",\"ttl\":-1,\"value\":{\"x\":1}}\n"
-                + "{\"key\":\"u1\",\"type\":\"unknown\",\"ttl\":-1,\"value\":\"ignored\"}\n";
+                + "{\"key\":\"j1\",\"type\":\"json\",\"ttl\":-1,\"value\":{\"x\":1}}\n";
         publish(storage, "multi.jsonl", multiTypeData.getBytes(StandardCharsets.UTF_8));
 
         BackupRecord rec = new BackupRecord();
@@ -83,10 +81,25 @@ class BackupRestoreExecutorTest {
 
         long restored = executor.runRestore(27L);
 
-        assertThat(restored).isEqualTo(9L);
+        assertThat(restored).isEqualTo(7L);
         assertThat(rec.getRestoreStatus()).isEqualTo(RestoreStatus.SUCCEEDED);
         verify(binder).recordRestore("SUCCEEDED");
-        verify(audit).record(eq("RESTORE_BACKUP"), eq("restore-node"), contains("restored=9"), eq(true));
+        verify(audit).record(eq("RESTORE_BACKUP"), eq("restore-node"), contains("restored=7"), eq(true));
+
+        // D7-A 严格 Fail-Closed：含未知类型或空 key 的归档拒绝假绿，且绝不触发任何写命令
+        RespGateway strictGateway = mock(RespGateway.class);
+        String unsupportedData = "{\"key\":null,\"type\":\"string\",\"ttl\":-1,\"value\":\"skip\"}\n"
+                + "{\"key\":\"u1\",\"type\":\"unknown\",\"ttl\":-1,\"value\":\"ignored\"}\n";
+        publish(storage, "unsupported.jsonl", unsupportedData.getBytes(StandardCharsets.UTF_8));
+        BackupRecord badRec = new BackupRecord();
+        badRec.setId(29L);
+        badRec.setInstanceId(1L);
+        badRec.setFileName("unsupported.jsonl");
+        when(repo.findById(29L)).thenReturn(Optional.of(badRec));
+        BackupRestoreExecutor strictExec = new BackupRestoreExecutor(repo, instSvc, strictGateway, MAPPER, storage, audit);
+        assertThat(strictExec.runRestore(29L)).isZero();
+        assertThat(badRec.getRestoreStatus()).isEqualTo(RestoreStatus.FAILED);
+        org.mockito.Mockito.verifyNoInteractions(strictGateway);
     }
 
     @Test
