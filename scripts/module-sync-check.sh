@@ -6,6 +6,8 @@ set -euo pipefail
 #   R2: .github/workflows/test.yml 每处 mvn -pl/--projects 清单 == 根模块去掉唯一排除项 console-server，
 #       且必须至少覆盖 1 处 JaCoCo check 与 1 处 SpotBugs check
 #   R3: deploy/Dockerfile 与 deploy/Dockerfile.operator 的 COPY <mod>/pom.xml == 根全部模块（无排除/无重复）
+#   R4: .github/workflows/release.yml 接入 module-sync-check.sh、tag==v<revision> 强校验、
+#       mvn package 产出全部 shaded 模块 JAR 并纳入 checksums.sha256，且 Release 资产交付 tiering-agent-memory shaded JAR
 #
 # 退出码：
 #   0 = 全部一致
@@ -17,6 +19,7 @@ ROOT="${TIERINGKV_REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 
 ROOT_POM="${ROOT}/pom.xml"
 TEST_YML="${ROOT}/.github/workflows/test.yml"
+RELEASE_YML="${ROOT}/.github/workflows/release.yml"
 DOCKERFILE_CORE="${ROOT}/deploy/Dockerfile"
 DOCKERFILE_OP="${ROOT}/deploy/Dockerfile.operator"
 KERNEL_PL_EXCLUSION="console-server"
@@ -33,7 +36,7 @@ drift() {
   DRIFT_COUNT=$((DRIFT_COUNT + 1))
 }
 
-for req in "$ROOT_POM" "$TEST_YML" "$DOCKERFILE_CORE" "$DOCKERFILE_OP"; do
+for req in "$ROOT_POM" "$TEST_YML" "$RELEASE_YML" "$DOCKERFILE_CORE" "$DOCKERFILE_OP"; do
   if [ ! -f "$req" ]; then
     fatal "required file missing: ${req}"
   fi
@@ -307,6 +310,52 @@ check_dockerfile_poms() {
 check_dockerfile_poms "$DOCKERFILE_CORE" "deploy/Dockerfile"
 check_dockerfile_poms "$DOCKERFILE_OP" "deploy/Dockerfile.operator"
 
+# ==================== R4: .github/workflows/release.yml 制品打包、校验与 tag 一致性 ====================
+
+RELEASE_YML_NORM="$(tr -d '\r' < "$RELEASE_YML")"
+
+if ! printf '%s\n' "$RELEASE_YML_NORM" | grep -Fq "scripts/module-sync-check.sh"; then
+  drift "R4 .github/workflows/release.yml missing scripts/module-sync-check.sh gate"
+fi
+if ! printf '%s\n' "$RELEASE_YML_NORM" | grep -Fq "scripts/version-check.sh"; then
+  drift "R4 .github/workflows/release.yml missing scripts/version-check.sh gate"
+fi
+if ! printf '%s\n' "$RELEASE_YML_NORM" | grep -Eq '(--expect-tag|GITHUB_REF_NAME.*v\$\{?POM_REV\}?)'; then
+  drift "R4 .github/workflows/release.yml missing GITHUB_REF_NAME == v<revision> tag identity check"
+fi
+
+PKG_LINE="$(printf '%s\n' "$RELEASE_YML_NORM" | grep -nE 'mvn[[:space:]].*[[:space:]]package([[:space:]]|$)' | head -n 1 | cut -d: -f1 || true)"
+SUM_LINE="$(printf '%s\n' "$RELEASE_YML_NORM" | grep -nF 'target/checksums.sha256' | head -n 1 | cut -d: -f1 || true)"
+if [ -z "$PKG_LINE" ]; then
+  drift "R4 .github/workflows/release.yml missing mvn package step for runtime shaded JARs"
+elif [ -n "$SUM_LINE" ] && [ "$PKG_LINE" -ge "$SUM_LINE" ]; then
+  drift "R4 .github/workflows/release.yml must run mvn package (line ${PKG_LINE}) before checksums.sha256 (line ${SUM_LINE})"
+fi
+
+if ! printf '%s\n' "$RELEASE_YML_NORM" | grep -Fq "tiering-agent-memory/target/tiering-agent-memory-*-shaded.jar"; then
+  drift "R4 .github/workflows/release.yml missing tiering-agent-memory shaded JAR in GitHub Release assets"
+fi
+
+SHADED_MODULES_RAW=""
+while IFS= read -r mod; do
+  [ -z "$mod" ] && continue
+  mod_pom="${ROOT}/${mod}/pom.xml"
+  if [ -f "$mod_pom" ] && grep -Fq "<artifactId>maven-shade-plugin</artifactId>" "$mod_pom"; then
+    SHADED_MODULES_RAW="${SHADED_MODULES_RAW}${mod}
+"
+    if ! printf '%s\n' "$RELEASE_YML_NORM" | grep -Fq "${mod}-\${POM_REV}-shaded.jar"; then
+      drift "R4 .github/workflows/release.yml missing shaded artifact verification for module '${mod}'"
+    fi
+  fi
+done <<EOF
+$ROOT_MODULES_SORTED
+EOF
+
+SHADED_COUNT="$(printf '%s' "$SHADED_MODULES_RAW" | normalize_lines | awk 'NF>0 { c++ } END { print c+0 }')"
+if [ "$SHADED_COUNT" -lt 1 ]; then
+  fatal "failed to discover any maven-shade-plugin modules under ${ROOT}"
+fi
+
 if [ "$DRIFT_COUNT" -gt 0 ]; then
   echo "module-sync-check: FAILED (${DRIFT_COUNT} drift item(s))" >&2
   exit 1
@@ -314,4 +363,4 @@ fi
 
 ROOT_COUNT="$(printf '%s\n' "$ROOT_MODULES_SORTED" | awk 'NF>0 { c++ } END { print c+0 }')"
 KERNEL_COUNT="$(printf '%s\n' "$KERNEL_MODULES_SORTED" | awk 'NF>0 { c++ } END { print c+0 }')"
-echo "module-sync-check: OK (root=${ROOT_COUNT}, kernel-pl=${KERNEL_COUNT}, jacoco-pl=${JACOCO_PL_COUNT}, spotbugs-pl=${SPOTBUGS_PL_COUNT}, dockerfiles=2)"
+echo "module-sync-check: OK (root=${ROOT_COUNT}, kernel-pl=${KERNEL_COUNT}, jacoco-pl=${JACOCO_PL_COUNT}, spotbugs-pl=${SPOTBUGS_PL_COUNT}, dockerfiles=2, release-shaded=${SHADED_COUNT})"

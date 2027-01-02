@@ -876,6 +876,6 @@ public final class JsonApiCodec {
         if (truncated) {
             return "search results truncated";
         }
-        return null;
+        return (baseNotice != null && !baseNotice.isBlank()) ? baseNotice : null;
     }
 }
