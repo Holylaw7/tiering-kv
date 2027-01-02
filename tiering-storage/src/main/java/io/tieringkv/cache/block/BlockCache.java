@@ -506,7 +506,12 @@ public final class BlockCache {
                 R missSentinel,
                 boolean countMiss) {
             int stripe = readStripeIndex();
-            long stamp = readStripes[stripe].lock.readLock();
+            long stamp = countMiss
+                    ? readStripes[stripe].lock.readLock()
+                    : readStripes[stripe].lock.tryReadLock();
+            if (stamp == 0L) {
+                return missSentinel;
+            }
             try {
                 Node node = index.get(tableId, blockOffset);
                 if (node == null) {
