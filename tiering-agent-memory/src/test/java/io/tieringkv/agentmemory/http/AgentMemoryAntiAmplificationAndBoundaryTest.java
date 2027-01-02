@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -263,6 +264,93 @@ class AgentMemoryAntiAmplificationAndBoundaryTest {
                     .isLessThanOrEqualTo(32 * 1024);
             JsonNode mcpSearchJson = MAPPER.readTree(mcpBigSearch.body());
             assertThat(mcpSearchJson.path("result").path("structuredContent").path("truncated").asBoolean()).isTrue();
+        }
+    }
+
+    @Test
+    void oversized413EarlyCloseDelivers413ReliablyWithoutTcpResetOrAmplification(@TempDir Path dir) throws Exception {
+        Path tokensFile = dir.resolve("tokens.json");
+        Files.writeString(tokensFile, """
+                {
+                  "tokens": [
+                    {"token": "tok-413", "tenant": "t-413", "agents": ["*"]}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+
+        AgentMemoryConfig cfg = new AgentMemoryConfig(
+                true, "127.0.0.1", 0, tokensFile, null,
+                16L << 20, 10_000, 1_000,
+                4, 32, AgentMemoryConfig.DEFAULT_MAX_REQUEST_BYTES,
+                AgentMemoryConfig.DEFAULT_MAX_SEARCH_RESPONSE_BYTES, 512,
+                64, 8, 60_000L, true);
+        TokenRegistry tokens = TokenRegistry.fromFile(tokensFile);
+
+        try (MemTable mem = MemTable.create();
+             DefaultMemoryStore store = new DefaultMemoryStore(mem, cfg, tokens);
+             HttpMemoryServer server = new HttpMemoryServer(cfg, store, tokens)) {
+            server.start();
+            String base = "http://127.0.0.1:" + server.boundPort();
+            int over2MiB = AgentMemoryConfig.DEFAULT_MAX_REQUEST_BYTES + 2048;
+            String hugeRecordBody = "{\"agent_id\":\"a0\",\"kind\":\"semantic\",\"text\":\""
+                    + "a".repeat(over2MiB) + "\"}";
+            String hugeMcpBody = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\""
+                    + "b".repeat(over2MiB) + "\"}";
+
+            // 1. 连续多轮超 2 MiB POST（含 /v1/memory/records 与 /mcp，涵盖复用连接与全新连接）均稳定返回 413，零 TCP RST 异常
+            for (int i = 0; i < 4; i++) {
+                HttpResponse<String> r1 = send("POST", base + "/v1/memory/records", "tok-413", hugeRecordBody);
+                assertThat(r1.statusCode()).isEqualTo(413);
+                assertThat(MAPPER.readTree(r1.body()).path("error").path("code").asText())
+                        .isEqualTo("payload_too_large");
+
+                HttpResponse<String> r2 = send("POST", base + "/mcp", "tok-413", hugeMcpBody);
+                assertThat(r2.statusCode()).isEqualTo(413);
+                assertThat(MAPPER.readTree(r2.body()).path("error").path("code").asText())
+                        .isEqualTo("payload_too_large");
+            }
+            try (HttpClient freshClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()) {
+                HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/v1/memory/records"))
+                        .timeout(Duration.ofSeconds(5))
+                        .header("Authorization", "Bearer tok-413")
+                        .header("Content-Type", "application/json; charset=utf-8")
+                        .POST(HttpRequest.BodyPublishers.ofString(hugeRecordBody, StandardCharsets.UTF_8))
+                        .build();
+                HttpResponse<String> freshResp = freshClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                assertThat(freshResp.statusCode()).isEqualTo(413);
+            }
+
+            // 2. 防带宽/内存放大与防 Slowloris：声明 100 MiB Content-Length 但发送 0 字节正文，立即返回 413 且绝不阻塞或全量排空
+            long startNs = System.nanoTime();
+            int raw413 = sendRawHttpStatus(
+                    server.boundPort(),
+                    "POST /v1/memory/records HTTP/1.1\r\n"
+                            + "Host: 127.0.0.1\r\n"
+                            + "Authorization: Bearer tok-413\r\n"
+                            + "Content-Type: application/json\r\n"
+                            + "Content-Length: 104857600\r\n"
+                            + "\r\n");
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            assertThat(raw413).isEqualTo(413);
+            assertThat(elapsedMs).as("100 MiB 0-byte 413 必须毫秒级返回响应头，不得阻塞等待正文").isLessThan(2_000L);
+
+            // 3. 流式 Transfer-Encoding: chunked 超 2 MiB 请求也稳定返回 413 且零 TCP RST 异常
+            byte[] hugeBytes = hugeRecordBody.getBytes(StandardCharsets.UTF_8);
+            HttpRequest chunkedReq = HttpRequest.newBuilder(URI.create(base + "/v1/memory/records"))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Authorization", "Bearer tok-413")
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .POST(HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(hugeBytes)))
+                    .build();
+            HttpResponse<String> chunkedResp = HTTP.send(chunkedReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            assertThat(chunkedResp.statusCode()).isEqualTo(413);
+            assertThat(MAPPER.readTree(chunkedResp.body()).path("error").path("code").asText())
+                    .isEqualTo("payload_too_large");
+
+            // 4. 全部 413 早断后服务端正常处理合法请求且无并发许可/inFlight 泄漏
+            HttpResponse<String> okAfter = send("POST", base + "/v1/memory/records", "tok-413",
+                    "{\"id\":\"after-413\",\"agent_id\":\"a0\",\"kind\":\"semantic\",\"text\":\"healthy\"}");
+            assertThat(okAfter.statusCode()).isEqualTo(201);
         }
     }
 
