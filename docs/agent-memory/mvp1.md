@@ -11,7 +11,7 @@
   - **Episodic Memory**: Bucketed `ValueType.STREAM` (`StreamCodec`) per session (`am:v1:ep:<nsHash>:<sessHash>:<bucket>`) with bounded bucket length (request override cannot exceed server config), bucket cap, whole-bucket TTL, normalized `after_id` cursor (≤ 64 chars), and strict ≤ 32 KiB JSON-serialized response enforcement.
   - **Loopback HTTP/JSON Data Plane** (JDK built-in `HttpServer`, independent port, strict loopback bind, authenticate-before-body with 4 KiB `Authorization` header cap and bounded request/response timeouts, Bearer token -> tenant + allowed agents binding, 2 MiB request cap, 32 KiB search/events response cap, `top_k <= 20`, structured `OpsStructuredLog` with `X-Request-Id`, 1s CAS rate-limited auth WARN logs, and zero plaintext token/memory logging).
   - **Thin Python Adapter** (`integrations/python/tiering_agent_memory/`, stdlib-only).
-- **Explicitly Deferred to MVP-2 / v7.4.1+**: HNSW/SQ8 index segments, `consolidate`, MCP server, RESP `MEM.*` commands, `slot_key`/`supersedes_id` fact evolution, Console Memory UI.
+- **Explicitly Deferred to v7.4.1+**: RESP `MEM.*` commands, `slot_key`/`supersedes_id` fact evolution, explainable scoring, `max_context_bytes`, Console Memory UI (see [mvp2-and-v741-contracts.md](mvp2-and-v741-contracts.md) for the v7.4.0 MVP-2 implementation of HNSW/SQ8, hard-budget segments, `consolidate`, stateless `/mcp`, and frozen E1–E5 contracts).
 
 ## 2. Threat Model & Semantic Notes
 
@@ -42,7 +42,7 @@ Recommended production/local loopback setup (RESP bound to `127.0.0.1` with `TIE
 
 ```bash
 TIERING_PASSWORD="replace-with-strong-admin-password" \
-java -jar tiering-agent-memory/target/tiering-agent-memory-7.3.5-shaded.jar \
+java -jar tiering-agent-memory/target/tiering-agent-memory-7.4.0-shaded.jar \
   --config config/application.yaml \
   --host 127.0.0.1 \
   --agent-memory.enabled=true \

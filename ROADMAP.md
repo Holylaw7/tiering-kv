@@ -3,21 +3,22 @@
 > 实时版本、活跃分支、最新 ADR 与门禁状态统一维护于单一动态状态源 [PROJECT_STATE.md](PROJECT_STATE.md)；
 > 协作流程与三层审查边界见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 当前基线核心能力（`v7.3.x` · JDK 25 LTS）
+## 当前基线核心能力（`v7.4.x` · JDK 25 LTS）
 
-| 能力域 | 当前生产就绪能力（截至 `v7.3.5`） | 关键指标 / 依据 |
+| 能力域 | 当前生产就绪能力（截至 `v7.4.0`） | 关键指标 / 依据 |
 | :--- | :--- | :--- |
 | **协议与执行管线** | RESP2/RESP3 完整类型、`FastRespCommand` 零分配无损回卷（`GET/SET/DEL/MSET`）、`FastThreadLocalThread` 分片 + 空闲分片 EventLoop 内联直写、单连接流水线 `autoRead` 反压、Pub/Sub、Redis Cluster 网关 | 单机热读 `6.35M ops/s`、`P=1` `14 µs`（`ADR-0401`） |
 | **冷热分层存储引擎** | 16 分片 WAL（纯 Java 25 FFM 集中式 `O_DIRECT` `io_uring` + Checkpoint 安全裁剪含归档水位与快照 Pin 守卫）、无锁 `writeEpoch` 热缓存 + 128 KiB HeavyKeeper、SSTable v2（64B Blocked Bloom + 纯 Java LZ4 + 前缀差分/SWAR）+ 16 分条悲观 `StampedLock` BlockCache 零拷贝冷直写、3 阶段无锁 64 KiB 令牌桶限速 Compaction | 单机冷读 `3.44M ops/s`（分配 `-99.8%`/op）、冷盘 `-87.4%`、合并期冷读 P99 `0.006 ms`（`ADR-0393/0396/0397/0401/0402`） |
 | **分布式集群与事务** | 16384 HashSlot、Multi-Raft、原生 Epoll 内部 RPC + `CoalescingFlushHandler` + 二进制安全 `TXN_GET` + 异步无冲突读、单 Region 1PC + 跨 Region 2PC Presumed Abort & 异步合批 Finalize、O(1) 不可变 MVCC 版本链 + 物理清零预分配 `TKCL v1`/`TKML v2` WAL | 集群读 `344.7K–462.8K ops/s`、2PC `4.51K–11.9K ops/s`、1PC `25.3K ops/s`（`ADR-0394/0395/0398/0399/0400`） |
 | **灾难恢复与多模型** | 一致物理快照（`L3` 写屏障零 I/O）+ WAL 连续归档 + 零依赖 SigV4 S3 单机 & 跨 Region 集群 PITR；JSONPath、TimeSeries、Vector HNSW（SQ8 + FMA 核）、SQL | 真实 RustFS + `kind` PITR E2E & 双盘 `block-device-chaos` 门禁（`ADR-0376–0378/0386–0388`） |
-| **企业控制面与云原生** | `console-server`（Spring Boot 4.2 / Jackson 3 / OIDC PKCE + `tkv_` API Key + SSE + 多 K8s 联邦）、`console-web`（Warm Studio Enterprise UI）、K8s Operator + Helm v3 + 双架构 `amd64/arm64` GHCR + OCI Chart + CycloneDX SBOM + 便携纯 JDK 25 长稳态浸泡套件 | 26/26 远端 Linux CI、Trivy 零例外 0-CVE、`release.yml` 5/5（`ADR-0381–0392/0402`） |
+| **企业控制面与云原生** | `console-server`（Spring Boot 4.2 / Jackson 3 / OIDC PKCE + `tkv_` API Key + SSE + 多 K8s 联邦）、`console-web`（Warm Studio Enterprise UI）、K8s Operator + Helm v3 + 双架构 `amd64/arm64` GHCR + OCI Chart + CycloneDX SBOM + 便携纯 JDK 25 长稳态浸泡套件 | 28/28 远端 Linux CI、Trivy 零例外 0-CVE、`release.yml` 全运行时 JAR 校验和交付（`ADR-0381–0392/0402`） |
+| **AI Agent 记忆层（可选独立 JAR）** | `tiering-agent-memory-7.4.0-shaded.jar`（启动期 `ServerExtension` SPI、K1 + `HAS_EXT_TLV`、Working 滑动 TTL、分桶 Episodic Stream、分段 HNSW/SQ8 + 全局/按租户硬预算冷段驱逐、确定性 `consolidate`、无状态 `POST /mcp` + `McpStdioBridge`、纯 stdlib Python 适配层） | R2 `1M×384d` `VmRSS -53.6%~-54.7%`、`index_resident -70.0%`、Hot GET `+8.3%`、`recall@10 = 1.0000`（[R1/R2 报告](docs/benchmark/v7.4.0-agent-memory-r1-r2-report.md)） |
 
 > **编号与波次对照说明**：
 > - **`Phase 74 → 76` 跨度说明**：`Phase 75` 对应 `v5.0.0 → v5.0.2` Web 运维管理平台首版，历史上曾追加于总览表末尾；本次已按时间序归位至 `Phase 76` 之前以便连续检索。
 > - **Wave 与 Phase 对应关系**：`Wave 10（10A–10E）` 对应 **Phase 95 · `v7.1.0`**（`ADR-0394–0398`）；`Wave 11（11A–11D）` 对应 **Phase 96 · `v7.2.0`**（`ADR-0399–0402`）及长稳态补丁 **Phase 97 · `v7.2.1`**。
 
-## 演进总览（`v5.0.0 – v7.3.5`）
+## 演进总览（`v5.0.0 – v7.4.0`）
 
 | Phase | 目标 | 状态 |
 | --- | --- | --- |
@@ -48,6 +49,7 @@
 | 99 | 全仓非集群安全与可靠性纵深加固（Wave 1–3 · v7.3.3） | ✅ 完成（2026-12-25）：基于全仓源码级交叉审计分三波彻底清零 86 项非集群缺陷（5 大统一收口面：单连接全链路字节预算与渐进解帧、`CommandMetadata` 173 命令单一事实源 + 64 条带 `PaddedStampedLock` `TxnBarrier`、存储 WAL/SSTable/Manifest v3/Checkpoint v2/BlockCache/Autopilot 与停机静默门、控制台 URI/脱敏/弱口令/OIDC/登录限流/SSE 吊销/CSV/PITR/Nginx/Webhook/Azure WireServer 防护、Operator `OperatorWriteGuard` fencing/单射命名/Helm NetworkPolicy/脚本严格门禁），补齐命令注册表反射不变量与对抗边界回归套件；全仓 6 模块 **15,917 项 Java 单测 + 94 项前端单测**、6/6 JaCoCo 与 SpotBugs High=0、`.trivyignore = 0`、双 VPS 热路径 13/13 吞吐正提升（`+0.06%` 至 `+23.84%`）、双云 `cloud-gate --quick` 9/9 与远端 26/26 CI 全绿发布 `v7.3.3`；`tiering-cluster` 核心协议代码零改动并明确维持 `Experimental`（留作 Stage 4–5 专项清零） |
 | 100 | 轻量运维日志骨架与 `X-Request-Id` 全链路关联（Phase 1 · v7.3.4） | ✅ 完成（2026-12-27）：零三方 JSON/ELK 依赖交付数据面/控制面统一 JSONL 编码器（`JsonLinesEncoder` / `ConsoleJsonLinesEncoder`）、脱敏防注入与 50 MiB/7d/1 GiB 防爆盘滚动；贯通 `console-web` 拦截器与失败 Toast 一键跳转、`RequestCorrelationFilter` MDC、`op_log.request_id` 复用与 `RespGateway` 单点 KV 桥接日志；接入 `STORAGE_*` / `NET_BUDGET_*` / `AUTH_*` / `LIFECYCLE_*` 4 大类事件（常规 `SET/GET` 热路径零 `INFO`、零分配）；新增 `GET /api/v1/ops/logs`（`toRealPath()` 边界）、`POST /api/v1/ops/diag-bundle`（纯 JDK 脱敏 `.zip <= 10 MiB` + 审计）、`GET/PUT/DELETE /api/v1/ops/log-level`（`ADMIN` 专属、API Key 硬禁、`daemon=true` TTL 自动回落）与 `OpsLogsView.vue`；落地 `JvmDualLedgerSnapshot` 堆内/堆外/GC/RSS 双账本透明化与 `deploy/resolve-jvm-opts.sh` 75% 容器预算 + G1GC/ZGC 分档预设及 Helm `/app/logs` `emptyDir`；全仓 6 模块 **15,939 项 Java 单测 + 95 项前端 Vitest**、6/6 JaCoCo 与 SpotBugs High=0、OpenAPI 0 漂移、同机 A/B 证零热路径退化与远端 26/26 CI 全绿发布 `v7.3.4`；`tiering-cluster` 零改动维持 `Experimental` |
 | 101 | 运维可观测安全与边界加固热修复（Hotfix · v7.3.5） | ✅ 完成（2026-12-27）：一次性清零 `v7.3.4` 复查全部 11 项安全/并发/脱敏/边界问题与 2 处残余防护——`DynamicLogLevelService` 串行锁 + 递增 `generation` + `closed` 标志 + 先调度后改级、`DiagBundleService` SlowLog 默认拒绝全脱敏/完整边界裁剪/真实 `manifest.json` 截断原因与 `AuditService.recordStrict` 强一致审计、`HelloCommand`/`AuthCommand` 共享 1s CAS 限频与控制台限流/4xx 降噪、`SensitiveValueRedactor` 与 `ConsoleJsonLinesEncoder` key-aware/JSON/引号/路径令牌脱敏、`OpsLogQueryService` `JsonNode` 字段级脱敏/`long` 分页防溢出/`16 MiB` 扫描硬顶、`WALWriter` 慢 fsync 阈值缓存零属性查找、`RequestCorrelationFilter` `MDC.put` 全包裹 `try/finally` 及纯常量兜底行；全仓 6 模块 **15,955 项 Java 单测（净增 16 例）+ 95 项前端 Vitest**、6/6 JaCoCo（`88.09%`）与 SpotBugs High=0、OpenAPI 0 漂移发布 `v7.3.5`；`tiering-cluster` 零改动维持 `Experimental` |
+| 102 | AI Agent 统一冷热记忆层、升级恢复门禁与发布闭环（Innovation B · v7.4.0） | ✅ 完成（2027-01-02，PR #7 – PR #12）：通过 `ServerExtension` 启动期 SPI 以可选独立 `tiering-agent-memory-7.4.0-shaded.jar` 交付单进程 AI Agent 记忆层（基础内核镜像保持纯净，默认 `enabled=false` 零 RESP 热路径开销），依次落地 MVP-1（K1 二进制编码 + `HAS_EXT_TLV`、Working 滑动 TTL、分桶 Episodic Stream、回环 HTTP/JSON 数据面、Fail-Closed RESP 隔离守卫与 stdlib Python 适配层）、安全不变量门禁与严格审计（PR #8）、TTL/WAL/并发基础加固（PR #9）、MVP-2（分段 HNSW/SQ8 与自动精确回退、7 分类全局与按租户硬预算冷段驱逐及 `include_cold=false` 跳过提示、确定性幂等 `consolidate`、无状态 `POST /mcp` 8 工具与 `McpStdioBridge`、冻结 `v7.4.1` E1–E5 契约，PR #10）、前端 `js-yaml` `GHSA-2xrw-5p2q-h55j` 修复（PR #11）及发布收口（PR #12：真实 R1 紧凑档与全量 100 万条 `1M×384d` `Swap=0` 双臂 11/11 全绿、`scripts/upgrade-recovery-gate.sh` 真实 `v7.3.5 → v7.4.0` G0–G6 双通道升级/回滚/PITR 门禁替换占位演练脚本、`.github/workflows/release.yml` 全运行时 JAR 打包校验和与 `tiering-agent-memory-7.4.0-shaded.jar` 资产闭环及 `version-check.sh --expect-tag` / `module-sync-check.sh` R4）；全仓 7 模块 **16,052 项 Java 单测 + 5 项 Python 单测 + 95 项前端 Vitest**、7/7 JaCoCo（`87.81% / 72.95%`）与 SpotBugs High=0、OpenAPI 0 漂移；`tiering-cluster` 零改动维持 `Experimental` |
 
 <details>
 <summary>展开早期阶段历史总览（Phase 0–74 · v1.0 – v4.1.0 GA）</summary>

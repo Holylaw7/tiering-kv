@@ -146,7 +146,7 @@ class CanarySecretLeakGateTest {
                 return "+PONG\r\n";
             }
             if ("INFO".equals(cmd)) {
-                return bulkReply("# Server\r\ntieringkv_version:7.3.5\r\nrequirepass:" + canaryRedisPw
+                return bulkReply("# Server\r\ntieringkv_version:7.4.0\r\nrequirepass:" + canaryRedisPw
                         + "\r\nwebhook_url:" + canaryBasicUrl + "\r\n");
             }
             if ("CONFIG".equals(cmd) && args.size() >= 2 && "GET".equalsIgnoreCase(args.get(1))) {

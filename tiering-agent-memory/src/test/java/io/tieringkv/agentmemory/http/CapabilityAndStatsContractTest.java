@@ -117,6 +117,17 @@ class CapabilityAndStatsContractTest {
             assertThat(send("POST", base + "/v1/memory/search", "tok-cap",
                     "{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"max_context_bytes\":4096}").statusCode())
                     .isEqualTo(422);
+
+            // 4. K3 include_cold=false HTTP notice 透传回归：冷逐出后 HTTP 必须返回明确 notice
+            assertThat(store.catalog().evictNamespaceIfLoaded(
+                    io.tieringkv.agentmemory.codec.NamespaceKeys.namespaceHash("t0", "a0"))).isTrue();
+            HttpResponse<String> coldSkip = send("POST", base + "/v1/memory/search", "tok-cap",
+                    "{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"top_k\":5,\"include_cold\":false}");
+            assertThat(coldSkip.statusCode()).isEqualTo(200);
+            JsonNode coldSkipJson = MAPPER.readTree(coldSkip.body());
+            assertThat(coldSkipJson.path("items").size()).isZero();
+            assertThat(coldSkipJson.path("degraded").asBoolean()).isFalse();
+            assertThat(coldSkipJson.path("notice").asText()).isEqualTo("cold segments skipped (include_cold=false)");
         }
     }
 
