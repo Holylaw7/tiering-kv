@@ -18,6 +18,10 @@ public final class MemoryQuery {
     private final Long sinceMillis;
     private final boolean includeCold;
     private final ScoringWeights weights;
+    private final String slotKey;
+    private final boolean includeSuperseded;
+    private final boolean explain;
+    private final Integer maxContextBytes;
 
     public MemoryQuery(
             MemoryScope scope,
@@ -30,6 +34,25 @@ public final class MemoryQuery {
             Long sinceMillis,
             boolean includeCold,
             ScoringWeights weights) {
+        this(scope, queryEmbedding, topK, kinds, metadataEquals, requiredTags,
+                minImportance, sinceMillis, includeCold, weights, null, false, false, null);
+    }
+
+    public MemoryQuery(
+            MemoryScope scope,
+            float[] queryEmbedding,
+            int topK,
+            Set<MemoryKind> kinds,
+            Map<String, String> metadataEquals,
+            Set<String> requiredTags,
+            Double minImportance,
+            Long sinceMillis,
+            boolean includeCold,
+            ScoringWeights weights,
+            String slotKey,
+            boolean includeSuperseded,
+            boolean explain,
+            Integer maxContextBytes) {
         this.scope = Objects.requireNonNull(scope, "scope required");
         float[] validated = MemoryLimits.validateEmbedding(queryEmbedding, "query_embedding");
         this.queryEmbedding = Arrays.copyOf(validated, validated.length);
@@ -44,6 +67,10 @@ public final class MemoryQuery {
         this.sinceMillis = sinceMillis;
         this.includeCold = includeCold;
         this.weights = weights == null ? ScoringWeights.PURE_COSINE : weights;
+        this.slotKey = MemoryLimits.validateSlotKey(slotKey);
+        this.includeSuperseded = includeSuperseded;
+        this.explain = explain;
+        this.maxContextBytes = MemoryLimits.validateMaxContextBytes(maxContextBytes);
     }
 
     public MemoryScope scope() {
@@ -92,5 +119,21 @@ public final class MemoryQuery {
 
     public ScoringWeights weights() {
         return weights;
+    }
+
+    public String slotKey() {
+        return slotKey;
+    }
+
+    public boolean includeSuperseded() {
+        return includeSuperseded;
+    }
+
+    public boolean explain() {
+        return explain;
+    }
+
+    public Integer maxContextBytes() {
+        return maxContextBytes;
     }
 }

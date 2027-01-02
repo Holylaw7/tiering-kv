@@ -242,7 +242,7 @@ final class HnswSegmentGraph {
     }
 
     /**
-     * 无过滤纯余弦 HNSW/SQ8 近似召回；自动跳过墓碑与过期槽位，{@code HNSW_SQ8_RERANK} 阶段二精确重排。
+     * 无过滤纯余弦 HNSW/SQ8 近似召回；自动跳过墓碑、被覆盖记录与过期槽位，{@code HNSW_SQ8_RERANK} 阶段二精确重排。
      */
     ScoredSlot[] searchUnfiltered(
             float[] queryUnit,
@@ -251,6 +251,17 @@ final class HnswSegmentGraph {
             long[] expiresAtMs,
             long nowMillis,
             int tombstoneCount) {
+        return searchUnfiltered(queryUnit, limit, tombstones, null, expiresAtMs, nowMillis, tombstoneCount);
+    }
+
+    ScoredSlot[] searchUnfiltered(
+            float[] queryUnit,
+            int limit,
+            BitSet tombstones,
+            BitSet excludedSlots,
+            long[] expiresAtMs,
+            long nowMillis,
+            int skippedCount) {
         if (count == 0 || entryPoint < 0 || limit <= 0 || queryUnit == null) {
             return new ScoredSlot[0];
         }
@@ -275,8 +286,8 @@ final class HnswSegmentGraph {
         }
 
         int baseEf = Math.max(efSearchDefault, mode == IndexMode.HNSW_SQ8_RERANK ? limit * 4 : limit * 2);
-        if (tombstoneCount > 0) {
-            baseEf = Math.min(count, baseEf + Math.min(tombstoneCount * 2, baseEf));
+        if (skippedCount > 0) {
+            baseEf = Math.min(count, baseEf + Math.min(skippedCount * 2, baseEf));
         }
         int effEf = Math.min(count, Math.max(baseEf, limit));
 
@@ -317,12 +328,15 @@ final class HnswSegmentGraph {
             }
         }
 
-        // 过滤墓碑/过期并按需要执行 Stage-2 FP32 重排
+        // 过滤墓碑/被覆盖/过期并按需要执行 Stage-2 FP32 重排
         ScoredSlot[] collected = new ScoredSlot[topResults.size()];
         int outCount = 0;
         for (NodeScore ns : topResults) {
             int slot = ns.node;
             if (tombstones != null && tombstones.get(slot)) {
+                continue;
+            }
+            if (excludedSlots != null && excludedSlots.get(slot)) {
                 continue;
             }
             long exp = expiresAtMs[slot];

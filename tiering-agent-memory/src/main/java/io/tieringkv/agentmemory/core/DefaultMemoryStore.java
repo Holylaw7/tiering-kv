@@ -22,6 +22,7 @@ import io.tieringkv.agentmemory.config.AgentMemoryConfig;
 import io.tieringkv.agentmemory.config.TokenRegistry;
 import io.tieringkv.agentmemory.index.ExactFlatIndex;
 import io.tieringkv.agentmemory.index.HybridScorer;
+import io.tieringkv.agentmemory.index.IndexBudgetManager;
 import io.tieringkv.agentmemory.index.NamespaceIndexBundle;
 import io.tieringkv.agentmemory.index.NamespaceIndexCatalog;
 import io.tieringkv.agentmemory.store.KvMemoryRepository;
@@ -176,6 +177,8 @@ public final class DefaultMemoryStore implements MemoryStore {
                 }
             }
 
+            String slotKey = request.slotKey();
+            String requestedSupersedes = request.supersedesId();
             String recordId = request.id() != null
                     ? request.id()
                     : ("mem-" + UUID.randomUUID().toString().replace("-", ""));
@@ -198,60 +201,124 @@ public final class DefaultMemoryStore implements MemoryStore {
                 }
             }
 
-            if (existingOpt.isEmpty() && catalog.namespaceLiveCount(nsHash) >= config.maxRecordsPerNamespace()) {
-                throw new MemoryException(MemoryException.Code.CAPACITY_EXCEEDED,
-                        "namespace record count exceeds limit " + config.maxRecordsPerNamespace());
-            }
-
             if (existingOpt.isPresent()) {
                 MemoryRecord existing = existingOpt.get();
                 if (!Objects.equals(existing.scope().sessionId(), scope.sessionId())) {
                     throw new MemoryException(MemoryException.Code.FORBIDDEN,
                             "record id is not available in this scope");
                 }
+                if (slotKey != null) {
+                    throw new MemoryException(MemoryException.Code.CONFLICT,
+                            "slot_key writes must create a new record id; cannot overwrite existing record in place");
+                }
+                if (existing.isSuperseded() || catalog.isSuperseded(nsHash, existing.id())) {
+                    throw new MemoryException(MemoryException.Code.CONFLICT,
+                            "cannot overwrite a superseded historical record");
+                }
             }
 
-            String delVerKey = nsHash + "\0" + recordId;
-            long existingVer = existingOpt.map(MemoryRecord::version).orElse(0L);
-            Long prevDeletedVer = existingOpt.isPresent() ? null : deletedVersionLru.remove(delVerKey);
-            // R4：基于 namespace 单调版本下界分配，彻底消除 TTL 过期/删除/LRU 淘汰后的 version=1 ABA
-            long version = catalog.nextMonotonicVersion(
-                    nsHash, existingVer, prevDeletedVer == null ? 0L : prevDeletedVer);
-            long createdAt = existingOpt.map(MemoryRecord::createdAtMillis).orElse(now);
-
-            long ttl = request.ttlMillis();
-            long expiresAt = ttl == MemoryRecord.NO_EXPIRY
-                    ? MemoryRecord.NO_EXPIRY
-                    : ExpirationMath.saturatingDeadline(now, ttl);
-            double norm = emb == null ? 0.0 : MemoryLimits.computeNorm(emb);
-
-            List<RecordTlv.Entry> preservedExtTlv = existingOpt
-                    .map(MemoryRecord::extTlvEntries)
-                    .orElse(List.of());
-
-            MemoryRecord toStore = MemoryRecord.fromOwnedEmbedding(
-                    new MemoryKey(scope, recordId),
-                    request.kind(),
-                    request.text(),
-                    emb,
-                    norm,
-                    request.metadata(),
-                    request.importance(),
-                    createdAt,
-                    now,
-                    expiresAt,
-                    version,
-                    idemKey,
-                    preservedExtTlv);
-
-            // K1 写序铁律：先写权威 KV/WAL，再更新派生索引
-            repository.putRecord(toStore, ttl);
-            catalog.onRecordPut(toStore, existingOpt.isEmpty(), now);
-
-            if (idemSlotKey != null) {
-                idempotencyLru.put(idemSlotKey, new IdempotencyReceipt(recordId, fingerprint));
+            // E4 槽位演化（不可变头链模型）：在写锁内解析当前活跃头、校验 supersedes_id 乐观并发并预留槽位预算
+            String effectiveSupersedesId = null;
+            MemoryRecord priorHeadToMark = null;
+            if (slotKey != null) {
+                String currentHeadId = catalog.currentSlotHead(nsHash, slotKey, now);
+                if (currentHeadId != null) {
+                    Optional<MemoryRecord> headOpt = repository.getRecord(
+                            new MemoryKey(scope.withoutSession(), currentHeadId), true, now);
+                    if (headOpt.isEmpty() || headOpt.get().isSuperseded()) {
+                        catalog.clearSlotHeadIfMatches(nsHash, slotKey, currentHeadId);
+                        currentHeadId = null;
+                    } else {
+                        priorHeadToMark = headOpt.get();
+                    }
+                }
+                if (requestedSupersedes != null) {
+                    if (currentHeadId == null || !currentHeadId.equals(requestedSupersedes)) {
+                        throw new MemoryException(MemoryException.Code.CONFLICT,
+                                "supersedes_id does not match current active head for slot_key");
+                    }
+                    effectiveSupersedesId = requestedSupersedes;
+                } else {
+                    effectiveSupersedesId = currentHeadId;
+                }
             }
-            return toStore;
+
+            if (existingOpt.isEmpty() && catalog.namespaceLiveCount(nsHash) >= config.maxRecordsPerNamespace()) {
+                throw new MemoryException(MemoryException.Code.CAPACITY_EXCEEDED,
+                        "namespace record count exceeds limit " + config.maxRecordsPerNamespace());
+            }
+
+            try (IndexBudgetManager.Reservation slotRes = catalog.reserveSlotMetadataBudget(
+                    tenant, agent, slotKey, recordId, effectiveSupersedesId)) {
+                String delVerKey = nsHash + "\0" + recordId;
+                long existingVer = existingOpt.map(MemoryRecord::version).orElse(0L);
+                Long prevDeletedVer = existingOpt.isPresent() ? null : deletedVersionLru.remove(delVerKey);
+                // R4：基于 namespace 单调版本下界分配，彻底消除 TTL 过期/删除/LRU 淘汰后的 version=1 ABA
+                long version = catalog.nextMonotonicVersion(
+                        nsHash, existingVer, prevDeletedVer == null ? 0L : prevDeletedVer);
+                long createdAt = existingOpt.map(MemoryRecord::createdAtMillis).orElse(now);
+
+                long ttl = request.ttlMillis();
+                long expiresAt = ttl == MemoryRecord.NO_EXPIRY
+                        ? MemoryRecord.NO_EXPIRY
+                        : ExpirationMath.saturatingDeadline(now, ttl);
+                double norm = emb == null ? 0.0 : MemoryLimits.computeNorm(emb);
+
+                List<RecordTlv.Entry> extTlv = slotKey != null
+                        ? RecordTlv.withIdentityTags(List.of(), slotKey, effectiveSupersedesId, null)
+                        : existingOpt.map(MemoryRecord::extTlvEntries).orElse(List.of());
+
+                MemoryRecord toStore = MemoryRecord.fromOwnedEmbedding(
+                        new MemoryKey(scope, recordId),
+                        request.kind(),
+                        request.text(),
+                        emb,
+                        norm,
+                        request.metadata(),
+                        request.importance(),
+                        createdAt,
+                        now,
+                        expiresAt,
+                        version,
+                        idemKey,
+                        extTlv);
+
+                // K1 写序铁律：先写新头权威 KV/WAL（崩溃恢复可凭 0x0102 识别旧头已覆盖），再标记旧头 0x0103 并同步索引
+                repository.putRecord(toStore, ttl);
+                if (priorHeadToMark != null) {
+                    List<RecordTlv.Entry> priorMarkedTlv = RecordTlv.withIdentityTags(
+                            priorHeadToMark.extTlvEntries(),
+                            priorHeadToMark.slotKey() != null ? priorHeadToMark.slotKey() : slotKey,
+                            priorHeadToMark.supersedesId(),
+                            recordId);
+                    long priorNextVersion = catalog.nextMonotonicVersion(nsHash, priorHeadToMark.version(), 0L);
+                    long priorRemainingTtl = priorHeadToMark.expiresAtMillis() == MemoryRecord.NO_EXPIRY
+                            ? MemoryRecord.NO_EXPIRY
+                            : Math.max(1L, ExpirationMath.remainingMillis(priorHeadToMark.expiresAtMillis(), now));
+                    MemoryRecord priorMarked = MemoryRecord.fromOwnedEmbedding(
+                            priorHeadToMark.key(),
+                            priorHeadToMark.kind(),
+                            priorHeadToMark.text(),
+                            priorHeadToMark.embeddingCopy(),
+                            priorHeadToMark.embeddingNorm(),
+                            priorHeadToMark.metadata(),
+                            priorHeadToMark.importance(),
+                            priorHeadToMark.createdAtMillis(),
+                            priorHeadToMark.updatedAtMillis(),
+                            priorHeadToMark.expiresAtMillis(),
+                            priorNextVersion,
+                            priorHeadToMark.idempotencyKey(),
+                            priorMarkedTlv);
+                    repository.putRecord(priorMarked, priorRemainingTtl);
+                    catalog.onRecordPut(priorMarked, false, now);
+                }
+                catalog.onRecordPut(toStore, existingOpt.isEmpty(), now, slotRes);
+
+                if (idemSlotKey != null) {
+                    idempotencyLru.put(idemSlotKey, new IdempotencyReceipt(recordId, fingerprint));
+                }
+                return toStore;
+            }
         });
     }
 
@@ -421,7 +488,8 @@ public final class DefaultMemoryStore implements MemoryStore {
             if (live.version() != cand.version()) {
                 continue;
             }
-            if (live.isExpiredAt(now) || !matchesNonVectorFilters(live, query, now)) {
+            boolean liveSuperseded = live.isSuperseded() || catalog.isSuperseded(nsHash, live.id());
+            if (live.isExpiredAt(now) || !matchesNonVectorFilters(live, query, now, liveSuperseded)) {
                 if (live.isExpiredAt(now)) {
                     if (staleToRemove == null) {
                         staleToRemove = new ArrayList<>();
@@ -430,7 +498,8 @@ public final class DefaultMemoryStore implements MemoryStore {
                 }
                 continue;
             }
-            SearchHit hit = toSearchHit(live, cand.score(), cand.similarity());
+            SearchHit hit = toSearchHit(live, cand.score(), cand.similarity(), cand.source(),
+                    liveSuperseded, now, query);
             if (hit.textTruncated()) {
                 anyTextTruncated = true;
             }
@@ -472,6 +541,7 @@ public final class DefaultMemoryStore implements MemoryStore {
             return b.record.id().compareTo(a.record.id());
         });
 
+        String nsHash = NamespaceKeys.namespaceHash(tenant, agent);
         repository.scanNamespaceRecords(tenant, agent, true, rec -> {
             if (!rec.hasEmbedding() || rec.isExpiredAt(now)) {
                 return;
@@ -481,7 +551,8 @@ public final class DefaultMemoryStore implements MemoryStore {
                         "query_embedding length " + qDim
                                 + " does not match established dimension " + rec.embeddingDim());
             }
-            if (!matchesNonVectorFilters(rec, query, now)) {
+            boolean recSuperseded = rec.isSuperseded() || catalog.isSuperseded(nsHash, rec.id());
+            if (!matchesNonVectorFilters(rec, query, now, recSuperseded)) {
                 return;
             }
             float[] vec = rec.embeddingCopy();
@@ -490,7 +561,7 @@ public final class DefaultMemoryStore implements MemoryStore {
                     sim, rec.importance(), rec.updatedAtMillis(), now, query.weights());
             // 释放向量数组引用后再入有界小顶堆，保证堆内仅存最多 topK 条轻记录
             MemoryRecord light = stripEmbedding(rec);
-            StreamingHit candidate = new StreamingHit(light, score, sim);
+            StreamingHit candidate = new StreamingHit(light, score, sim, recSuperseded);
             if (heap.size() < topK) {
                 heap.offer(candidate);
             } else {
@@ -512,7 +583,8 @@ public final class DefaultMemoryStore implements MemoryStore {
         List<SearchHit> hits = new ArrayList<>(ordered.size());
         boolean anyTextTruncated = false;
         for (StreamingHit sh : ordered) {
-            SearchHit hit = toSearchHit(sh.record, sh.score, sh.similarity);
+            SearchHit hit = toSearchHit(sh.record, sh.score, sh.similarity, "streaming_exact",
+                    sh.superseded, now, query);
             if (hit.textTruncated()) {
                 anyTextTruncated = true;
             }
@@ -522,8 +594,15 @@ public final class DefaultMemoryStore implements MemoryStore {
         return new SearchResult(hits, anyTextTruncated, degradedBudget, notice);
     }
 
-    private boolean matchesNonVectorFilters(MemoryRecord rec, MemoryQuery query, long now) {
+    private boolean matchesNonVectorFilters(
+            MemoryRecord rec, MemoryQuery query, long now, boolean isSuperseded) {
         if (rec.isExpiredAt(now)) {
+            return false;
+        }
+        if (!query.includeSuperseded() && isSuperseded) {
+            return false;
+        }
+        if (query.slotKey() != null && !query.slotKey().equals(rec.slotKey())) {
             return false;
         }
         if (query.scope().sessionId() != null
@@ -556,11 +635,30 @@ public final class DefaultMemoryStore implements MemoryStore {
         return true;
     }
 
-    private SearchHit toSearchHit(MemoryRecord rec, double score, double similarity) {
+    private SearchHit toSearchHit(
+            MemoryRecord rec,
+            double score,
+            double similarity,
+            String source,
+            boolean superseded,
+            long nowMillis,
+            MemoryQuery query) {
         String text = rec.text();
         int snippetMax = config.snippetMaxChars();
         boolean truncated = text.length() > snippetMax;
         String snippet = truncated ? text.substring(0, snippetMax) : text;
+        SearchHit.Explain explain = null;
+        if (query.explain()) {
+            HybridScorer.ScoreBreakdown bd = HybridScorer.scoreBreakdown(
+                    similarity, rec.importance(), rec.updatedAtMillis(), nowMillis, query.weights());
+            explain = new SearchHit.Explain(
+                    bd.similarity(),
+                    bd.similarityTerm(),
+                    bd.importanceTerm(),
+                    bd.recencyTerm(),
+                    bd.totalScore(),
+                    source == null ? "exact_index" : source);
+        }
         return new SearchHit(
                 rec.id(),
                 score,
@@ -571,7 +669,11 @@ public final class DefaultMemoryStore implements MemoryStore {
                 rec.metadata(),
                 rec.importance(),
                 rec.createdAtMillis(),
-                rec.updatedAtMillis());
+                rec.updatedAtMillis(),
+                rec.slotKey(),
+                rec.supersedesId(),
+                superseded,
+                explain);
     }
 
     private static MemoryRecord stripEmbedding(MemoryRecord rec) {
@@ -650,6 +752,8 @@ public final class DefaultMemoryStore implements MemoryStore {
             updateStr(md, req.scope().agentId());
             updateStr(md, req.scope().sessionId());
             updateStr(md, req.id());
+            updateStr(md, req.slotKey());
+            updateStr(md, req.supersedesId());
             md.update(req.kind().code());
             updateStr(md, req.text());
             ByteBuffer num = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN);
@@ -700,6 +804,6 @@ public final class DefaultMemoryStore implements MemoryStore {
     private record IdempotencyReceipt(String recordId, String fingerprint) {
     }
 
-    private record StreamingHit(MemoryRecord record, double score, double similarity) {
+    private record StreamingHit(MemoryRecord record, double score, double similarity, boolean superseded) {
     }
 }

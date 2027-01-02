@@ -174,6 +174,15 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                 if (header.version() > sn.maxVersion) {
                     sn.maxVersion = header.version();
                 }
+                if (header.slotKey() != null) {
+                    sn.slottedRecords.put(header.recordId(), new ScannedSlotMeta(header.version(), header.slotKey()));
+                }
+                if (header.isSuperseded()) {
+                    sn.supersededIds.add(header.recordId());
+                }
+                if (header.supersedesId() != null) {
+                    sn.supersededIds.add(header.supersedesId());
+                }
                 if (header.hasEmbedding() && header.embeddingDim() > 0) {
                     if (sn.establishedDim == 0) {
                         sn.establishedDim = header.embeddingDim();
@@ -223,12 +232,26 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                             if (delta.deleted) {
                                 sn.liveIds.remove(delta.recordId);
                                 sn.expiring.remove(delta.recordId);
+                                sn.slottedRecords.remove(delta.recordId);
+                                sn.supersededIds.remove(delta.recordId);
                             } else {
                                 sn.liveIds.add(delta.recordId);
                                 if (delta.expiresAtMillis != MemoryRecord.NO_EXPIRY) {
                                     sn.expiring.put(delta.recordId, delta.expiresAtMillis);
                                 } else {
                                     sn.expiring.remove(delta.recordId);
+                                }
+                                if (delta.slotKey != null) {
+                                    sn.slottedRecords.put(delta.recordId,
+                                            new ScannedSlotMeta(delta.version, delta.slotKey));
+                                } else {
+                                    sn.slottedRecords.remove(delta.recordId);
+                                }
+                                if (delta.supersededById != null) {
+                                    sn.supersededIds.add(delta.recordId);
+                                }
+                                if (delta.supersedesId != null) {
+                                    sn.supersededIds.add(delta.supersedesId);
                                 }
                             }
                         }
@@ -241,6 +264,8 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                             Map.Entry<String, Long> e = it.next();
                             if (e.getValue() <= now) {
                                 sn.liveIds.remove(e.getKey());
+                                sn.slottedRecords.remove(e.getKey());
+                                sn.supersededIds.remove(e.getKey());
                                 it.remove();
                             }
                         }
@@ -262,6 +287,8 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                         state.expiringDeadlines.clear();
                         state.expiringDeadlines.putAll(sn.expiring);
                         state.recomputeEarliestExpiry();
+                        state.rebuildSlotTracking(sn.liveIds, sn.slottedRecords, sn.supersededIds);
+                        syncSlotMetaBudgetLocked(state);
                         liveNamespaceCount++;
                     }
                     scanInProgress = false;
@@ -346,22 +373,135 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         }
     }
 
+    /**
+     * E4：写入带 {@code slot_key} 的记录前在 {@link IndexBudgetManager} 预留增量槽位元数据字节
+     * （不足时逐出同租户未 Pin 索引句柄，仍不足则抛 {@code CAPACITY_EXCEEDED} 绝不绕过全局/租户硬预算）。
+     */
+    public IndexBudgetManager.Reservation reserveSlotMetadataBudget(
+            String tenantId,
+            String agentId,
+            String slotKey,
+            String recordId,
+            String supersedesId) {
+        if (slotKey == null) {
+            return null;
+        }
+        String nsHash = NamespaceKeys.namespaceHash(tenantId, agentId);
+        long needed = NamespaceState.estimateSlotWriteDeltaBytes(slotKey, recordId, supersedesId);
+        synchronized (lock) {
+            if (closed) {
+                throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE, "agent memory catalog is closed");
+            }
+            NamespaceState state = namespaces.get(nsHash);
+            if (state != null && state.recordSlotKey.size() >= config.maxRecordsPerNamespace()
+                    && !state.recordSlotKey.containsKey(recordId)) {
+                throw new MemoryException(MemoryException.Code.CAPACITY_EXCEEDED,
+                        "namespace slot metadata count exceeds limit " + config.maxRecordsPerNamespace());
+            }
+            IndexBudgetManager.Reservation res = reserveWithEvictionLocked(
+                    tenantId, nsHash, IndexBudgetManager.BudgetCategory.MANIFEST, needed);
+            if (res == null) {
+                budgetManager.recordBudgetRejection();
+                throw new MemoryException(MemoryException.Code.CAPACITY_EXCEEDED,
+                        "index budget exceeded for slot metadata");
+            }
+            return res;
+        }
+    }
+
+    /** 查询某 namespace 下指定 {@code slot_key} 当前存活的活跃头记录 ID（无或已过期返回 {@code null}）。 */
+    public String currentSlotHead(String nsHash, String slotKey, long nowMillis) {
+        if (slotKey == null) {
+            return null;
+        }
+        synchronized (lock) {
+            if (closed) {
+                return null;
+            }
+            NamespaceState state = namespaces.get(nsHash);
+            if (state == null) {
+                return null;
+            }
+            state.purgeExpired(nowMillis);
+            syncSlotMetaBudgetLocked(state);
+            String head = state.slotHeads.get(slotKey);
+            pruneIfEmptyLocked(nsHash);
+            return head;
+        }
+    }
+
+    /** 判断某记录是否已被更新的槽位头覆盖（superseded）。 */
+    public boolean isSuperseded(String nsHash, String recordId) {
+        if (recordId == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (closed) {
+                return false;
+            }
+            NamespaceState state = namespaces.get(nsHash);
+            return state != null && state.supersededIds.contains(recordId);
+        }
+    }
+
+    /** 当 K1 回读发现槽位头已不存在或过期时，清理陈旧头指针并归还预算字节（绝不复活旧版本）。 */
+    public void clearSlotHeadIfMatches(String nsHash, String slotKey, String expectedHeadId) {
+        if (slotKey == null || expectedHeadId == null) {
+            return;
+        }
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            NamespaceState state = namespaces.get(nsHash);
+            if (state == null) {
+                return;
+            }
+            if (expectedHeadId.equals(state.slotHeads.get(slotKey))) {
+                state.slotHeads.remove(slotKey);
+                state.recordSlotKey.remove(expectedHeadId);
+                syncSlotMetaBudgetLocked(state);
+                pruneIfEmptyLocked(nsHash);
+            }
+        }
+    }
+
+    /** 仅测试与诊断使用：返回指定 namespace 当前由 {@link IndexBudgetManager} 记账的槽位元数据字节。 */
+    public long slotMetadataAccountedBytes(String nsHash) {
+        synchronized (lock) {
+            NamespaceState state = namespaces.get(nsHash);
+            return state == null ? 0L : state.accountedSlotMetaBytes;
+        }
+    }
+
     public void onRecordPut(MemoryRecord record, boolean wasNewRecord) {
-        onRecordPut(record, wasNewRecord, repository.nowMillis());
+        onRecordPut(record, wasNewRecord, repository.nowMillis(), null);
     }
 
     public void onRecordPut(MemoryRecord record, boolean wasNewRecord, long nowMillis) {
+        onRecordPut(record, wasNewRecord, nowMillis, null);
+    }
+
+    public void onRecordPut(
+            MemoryRecord record,
+            boolean wasNewRecord,
+            long nowMillis,
+            IndexBudgetManager.Reservation slotReservation) {
         String tenant = record.scope().tenantId();
         String agent = record.scope().agentId();
         String nsHash = NamespaceKeys.namespaceHash(tenant, agent);
         synchronized (lock) {
+            if (slotReservation != null) {
+                slotReservation.rollback();
+            }
             if (closed) {
                 return;
             }
             if (scanInProgress && scanDelta != null) {
                 scanDelta.put(nsHash + "\0" + record.id(),
                         new DeltaMutation(tenant, agent, nsHash, record.id(),
-                                record.expiresAtMillis(), record.version(), false));
+                                record.expiresAtMillis(), record.version(), false,
+                                record.slotKey(), record.supersedesId(), record.supersededById()));
             } else {
                 NamespaceState state = getOrCreateNamespaceLocked(nsHash, tenant, agent);
                 boolean purgedSelf = state.purgeExpired(nowMillis, record.id());
@@ -379,6 +519,8 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                     state.expiringDeadlines.remove(record.id());
                 }
                 state.recomputeEarliestExpiry();
+                state.applyRecordSlotMetadata(record);
+                syncSlotMetaBudgetLocked(state);
             }
             if (record.hasEmbedding()) {
                 NamespaceState state = getOrCreateNamespaceLocked(nsHash, tenant, agent);
@@ -434,18 +576,20 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
             if (scanInProgress && scanDelta != null) {
                 scanDelta.put(nsHash + "\0" + recordId,
                         new DeltaMutation(tenantId, agentId, nsHash, recordId,
-                                MemoryRecord.NO_EXPIRY, 0L, true));
+                                MemoryRecord.NO_EXPIRY, 0L, true, null, null, null));
             } else if (existed) {
                 NamespaceState state = namespaces.get(nsHash);
                 if (state != null) {
                     boolean purgedSelf = state.purgeExpired(nowMillis, recordId);
                     state.expiringDeadlines.remove(recordId);
+                    state.removeRecordSlotMetadata(recordId);
                     if (!purgedSelf && state.liveCount > 0) {
                         state.liveCount--;
                     }
                     state.mutationGeneration++;
                     state.overBudgetAtMutationGen = -1L;
                     state.recomputeEarliestExpiry();
+                    syncSlotMetaBudgetLocked(state);
                 }
             }
             NamespaceIndexBundle bundle = bundleLookup.get(nsHash);
@@ -494,6 +638,7 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                 for (String loserId : deletedLoserIds) {
                     boolean purged = state.purgeExpired(nowMillis, loserId);
                     state.expiringDeadlines.remove(loserId);
+                    state.removeRecordSlotMetadata(loserId);
                     if (!purged && state.liveCount > 0) {
                         state.liveCount--;
                     }
@@ -510,8 +655,10 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                     if (winner.hasEmbedding() && state.establishedDim == 0) {
                         state.establishedDim = winner.embeddingDim();
                     }
+                    state.applyRecordSlotMetadata(winner);
                 }
                 state.recomputeEarliestExpiry();
+                syncSlotMetaBudgetLocked(state);
                 state.namespaceGeneration++;
                 state.mutationGeneration++;
                 state.overBudgetAtMutationGen = -1L;
@@ -574,6 +721,7 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                 return 0L;
             }
             state.purgeExpired(now);
+            syncSlotMetaBudgetLocked(state);
             long live = state.liveCount;
             pruneIfEmptyLocked(nsHash);
             return live;
@@ -713,6 +861,9 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
             long now = repository.nowMillis();
             List<MemoryRecord> withEmbeddings = new ArrayList<>();
             Map<String, Long> rebuiltExpiring = new HashMap<>();
+            Set<String> rebuiltLiveIds = new HashSet<>();
+            Map<String, ScannedSlotMeta> rebuiltSlotted = new HashMap<>();
+            Set<String> rebuiltSuperseded = new HashSet<>();
             int[] liveScanned = new int[1];
             int[] foundDim = new int[1];
             long[] maxVerScanned = new long[1];
@@ -720,8 +871,18 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
 
             repository.scanNamespaceRecords(tenantId, agentId, true, record -> {
                 liveScanned[0]++;
+                rebuiltLiveIds.add(record.id());
                 if (record.version() > maxVerScanned[0]) {
                     maxVerScanned[0] = record.version();
+                }
+                if (record.slotKey() != null) {
+                    rebuiltSlotted.put(record.id(), new ScannedSlotMeta(record.version(), record.slotKey()));
+                }
+                if (record.isSuperseded()) {
+                    rebuiltSuperseded.add(record.id());
+                }
+                if (record.supersedesId() != null) {
+                    rebuiltSuperseded.add(record.supersedesId());
                 }
                 if (record.expiresAtMillis() != MemoryRecord.NO_EXPIRY) {
                     rebuiltExpiring.put(record.id(), record.expiresAtMillis());
@@ -845,6 +1006,8 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                     state.expiringDeadlines.clear();
                     state.expiringDeadlines.putAll(rebuiltExpiring);
                     state.recomputeEarliestExpiry();
+                    state.rebuildSlotTracking(rebuiltLiveIds, rebuiltSlotted, rebuiltSuperseded);
+                    syncSlotMetaBudgetLocked(state);
                 }
                 if (foundDim[0] > 0) {
                     state.establishedDim = foundDim[0];
@@ -929,10 +1092,12 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                 }
                 state.purgeExpired(now);
                 if (state.liveCount > 0) {
+                    syncSlotMetaBudgetLocked(state);
                     records += state.liveCount;
                     activeNamespaces++;
                 } else if (state.expiringDeadlines.isEmpty()) {
                     String nsHash = mapEntry.getKey();
+                    releaseSlotMetaBudgetLocked(state);
                     recordEvictedVersionLocked(nsHash, state.maxVersion);
                     it.remove();
                     evictBundleLocked(nsHash, false);
@@ -978,6 +1143,7 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
             long records = 0L;
             if (state != null) {
                 state.purgeExpired(now);
+                syncSlotMetaBudgetLocked(state);
                 records = state.liveCount;
                 pruneIfEmptyLocked(nsHash);
             }
@@ -1068,12 +1234,14 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                 state.purgeExpired(now);
                 if (state.liveCount == 0 && state.expiringDeadlines.isEmpty()) {
                     String nsHash = e.getKey();
+                    releaseSlotMetaBudgetLocked(state);
                     recordEvictedVersionLocked(nsHash, state.maxVersion);
                     it.remove();
                     evictBundleLocked(nsHash, false);
                     segmentCatalog.removeNamespace(nsHash);
                     degradedNamespaces.remove(nsHash);
                 } else {
+                    syncSlotMetaBudgetLocked(state);
                     sum += state.liveCount;
                 }
             }
@@ -1228,9 +1396,49 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         return created;
     }
 
+    private void syncSlotMetaBudgetLocked(NamespaceState state) {
+        long target = state.computeSlotMetaBytes();
+        long delta = target - state.accountedSlotMetaBytes;
+        if (delta == 0L) {
+            return;
+        }
+        if (delta < 0L) {
+            budgetManager.tryAdjustDelta(state.tenantId, IndexBudgetManager.BudgetCategory.MANIFEST, delta);
+            state.accountedSlotMetaBytes = target;
+            return;
+        }
+        if (budgetManager.tryAdjustDelta(state.tenantId, IndexBudgetManager.BudgetCategory.MANIFEST, delta)) {
+            state.accountedSlotMetaBytes = target;
+            return;
+        }
+        while (evictOneUnpinnedVictimLocked(state.tenantId, state.nsHash)) {
+            if (budgetManager.tryAdjustDelta(state.tenantId, IndexBudgetManager.BudgetCategory.MANIFEST, delta)) {
+                state.accountedSlotMetaBytes = target;
+                return;
+            }
+        }
+        // 若极端预算下仍无法计入新增量，尝试将已加载的自身索引退化以优先保障槽位元数据记账不越硬上限
+        if (evictBundleLocked(state.nsHash, true)
+                && budgetManager.tryAdjustDelta(state.tenantId, IndexBudgetManager.BudgetCategory.MANIFEST, delta)) {
+            state.accountedSlotMetaBytes = target;
+        }
+    }
+
+    private void releaseSlotMetaBudgetLocked(NamespaceState state) {
+        if (state.accountedSlotMetaBytes > 0L) {
+            budgetManager.tryAdjustDelta(
+                    state.tenantId, IndexBudgetManager.BudgetCategory.MANIFEST, -state.accountedSlotMetaBytes);
+            state.accountedSlotMetaBytes = 0L;
+        }
+        state.slotHeads.clear();
+        state.recordSlotKey.clear();
+        state.supersededIds.clear();
+    }
+
     private void pruneIfEmptyLocked(String nsHash) {
         NamespaceState state = namespaces.get(nsHash);
         if (state != null && state.liveCount == 0 && state.expiringDeadlines.isEmpty()) {
+            releaseSlotMetaBudgetLocked(state);
             recordEvictedVersionLocked(nsHash, state.maxVersion);
             namespaces.remove(nsHash);
             evictBundleLocked(nsHash, false);
@@ -1300,6 +1508,10 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
     }
 
     private static final class NamespaceState {
+        private static final long MAP_ENTRY_BYTES = 64L;
+        private static final long SET_ENTRY_BYTES = 48L;
+        private static final long STRING_OVERHEAD_BYTES = 40L;
+
         final String tenantId;
         final String agentId;
         final String nsHash;
@@ -1311,11 +1523,119 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         long overBudgetAtMutationGen = -1L;
         final Map<String, Long> expiringDeadlines = new HashMap<>();
         long earliestExpiryMs = Long.MAX_VALUE;
+        /** E4：slotKey -> 当前唯一活跃头记录 ID；受 maxRecordsPerNamespace 约束并计入 IndexBudgetManager.MANIFEST。 */
+        final Map<String, String> slotHeads = new HashMap<>();
+        /** E4：recordId -> slotKey（仅含槽位记录，便于删/过期 O(1) 反查与释放）。 */
+        final Map<String, String> recordSlotKey = new HashMap<>();
+        /** E4：已被更新头覆盖的历史链记录 ID 集合。 */
+        final Set<String> supersededIds = new HashSet<>();
+        long accountedSlotMetaBytes;
 
         NamespaceState(String tenantId, String agentId, String nsHash) {
             this.tenantId = tenantId;
             this.agentId = agentId;
             this.nsHash = nsHash;
+        }
+
+        void applyRecordSlotMetadata(MemoryRecord record) {
+            String recId = record.id();
+            String sk = record.slotKey();
+            String sup = record.supersedesId();
+            if (sup != null) {
+                supersededIds.add(sup);
+                if (sk != null && sup.equals(slotHeads.get(sk))) {
+                    slotHeads.remove(sk);
+                }
+            }
+            if (record.isSuperseded()) {
+                supersededIds.add(recId);
+                if (sk != null) {
+                    recordSlotKey.put(recId, sk);
+                    if (recId.equals(slotHeads.get(sk))) {
+                        slotHeads.remove(sk);
+                    }
+                }
+                return;
+            }
+            if (sk != null) {
+                recordSlotKey.put(recId, sk);
+                // 仅当本记录未被标记 superseded 时才提升为活跃头（防 getAndTouch 误复活历史链节点）
+                if (!supersededIds.contains(recId)) {
+                    slotHeads.put(sk, recId);
+                }
+            }
+        }
+
+        void removeRecordSlotMetadata(String recordId) {
+            supersededIds.remove(recordId);
+            String sk = recordSlotKey.remove(recordId);
+            if (sk != null && recordId.equals(slotHeads.get(sk))) {
+                // 删除或过期当前活跃头后绝不回退复活历史 superseded 记录
+                slotHeads.remove(sk);
+            }
+        }
+
+        void rebuildSlotTracking(
+                Set<String> liveIds,
+                Map<String, ScannedSlotMeta> slottedRecords,
+                Set<String> scannedSuperseded) {
+            slotHeads.clear();
+            recordSlotKey.clear();
+            supersededIds.clear();
+            for (String supId : scannedSuperseded) {
+                if (liveIds.contains(supId)) {
+                    supersededIds.add(supId);
+                }
+            }
+            Map<String, Long> headVersions = new HashMap<>();
+            for (Map.Entry<String, ScannedSlotMeta> e : slottedRecords.entrySet()) {
+                String recId = e.getKey();
+                if (!liveIds.contains(recId)) {
+                    continue;
+                }
+                ScannedSlotMeta meta = e.getValue();
+                recordSlotKey.put(recId, meta.slotKey);
+                if (supersededIds.contains(recId)) {
+                    continue;
+                }
+                Long prevVer = headVersions.get(meta.slotKey);
+                String prevId = slotHeads.get(meta.slotKey);
+                if (prevVer == null
+                        || meta.version > prevVer
+                        || (meta.version == prevVer && prevId != null && recId.compareTo(prevId) > 0)) {
+                    headVersions.put(meta.slotKey, meta.version);
+                    slotHeads.put(meta.slotKey, recId);
+                }
+            }
+        }
+
+        long computeSlotMetaBytes() {
+            if (slotHeads.isEmpty() && recordSlotKey.isEmpty() && supersededIds.isEmpty()) {
+                return 0L;
+            }
+            long bytes = 0L;
+            for (Map.Entry<String, String> e : slotHeads.entrySet()) {
+                bytes += MAP_ENTRY_BYTES + estStr(e.getKey()) + estStr(e.getValue());
+            }
+            for (Map.Entry<String, String> e : recordSlotKey.entrySet()) {
+                bytes += MAP_ENTRY_BYTES + estStr(e.getKey()) + estStr(e.getValue());
+            }
+            for (String id : supersededIds) {
+                bytes += SET_ENTRY_BYTES + estStr(id);
+            }
+            return bytes;
+        }
+
+        static long estimateSlotWriteDeltaBytes(String slotKey, String recordId, String supersedesId) {
+            long delta = (MAP_ENTRY_BYTES + estStr(slotKey) + estStr(recordId)) * 2L;
+            if (supersedesId != null) {
+                delta += SET_ENTRY_BYTES + estStr(supersedesId);
+            }
+            return delta;
+        }
+
+        private static long estStr(String s) {
+            return s == null ? 0L : (STRING_OVERHEAD_BYTES + (long) s.length() * 2L);
         }
 
         void purgeExpired(long nowMillis) {
@@ -1333,10 +1653,12 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                 Map.Entry<String, Long> entry = it.next();
                 long exp = entry.getValue();
                 if (exp <= nowMillis) {
-                    if (targetRecordId != null && targetRecordId.equals(entry.getKey())) {
+                    String expiredId = entry.getKey();
+                    if (targetRecordId != null && targetRecordId.equals(expiredId)) {
                         removedTarget = true;
                     }
                     it.remove();
+                    removeRecordSlotMetadata(expiredId);
                     if (liveCount > 0) {
                         liveCount--;
                     }
@@ -1364,6 +1686,9 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
     private record DegradedEntry(String tenantId, String reason) {
     }
 
+    private record ScannedSlotMeta(long version, String slotKey) {
+    }
+
     private static final class ScannedNamespace {
         final String tenantId;
         final String agentId;
@@ -1372,6 +1697,8 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         long maxVersion;
         final Set<String> liveIds = new HashSet<>();
         final Map<String, Long> expiring = new HashMap<>();
+        final Map<String, ScannedSlotMeta> slottedRecords = new HashMap<>();
+        final Set<String> supersededIds = new HashSet<>();
 
         ScannedNamespace(String tenantId, String agentId, String nsHash) {
             this.tenantId = tenantId;
@@ -1387,6 +1714,9 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
             String recordId,
             long expiresAtMillis,
             long version,
-            boolean deleted) {
+            boolean deleted,
+            String slotKey,
+            String supersedesId,
+            String supersededById) {
     }
 }

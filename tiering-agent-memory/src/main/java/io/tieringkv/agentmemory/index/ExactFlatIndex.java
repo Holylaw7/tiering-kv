@@ -30,15 +30,18 @@ import java.util.Set;
 public final class ExactFlatIndex {
 
     private static final int INITIAL_CAPACITY = 16;
-    // 5*i64/f64(40B) + 2*byte/bool(2B) + 3*ref(ids/sessionIds/tags, 24B保守按8B计) + 1*int(slotObjBytes, 4B) = 70B/slot
-    private static final long PER_SLOT_ARRAY_BYTES = 70L;
+    // 5*i64/f64(40B) + 3*byte/bool(3B) + 4*ref(ids/sessionIds/tags/slotKeys, 32B) + 1*int(slotObjBytes, 4B) = 79B/slot
+    private static final long PER_SLOT_ARRAY_BYTES = 79L;
     private static final long PER_ENTRY_MAP_ESTIMATE_BYTES = 64L;
     private static final long ARRAY_HEADER_BYTES = 16L;
     private static final long STRING_OVERHEAD_BYTES = 40L;
     private static final long TAG_SET_BASE_BYTES = 64L;
     private static final long TAG_SET_ENTRY_OVERHEAD_BYTES = 40L;
 
-    public record Candidate(String id, double score, double similarity, long version) {
+    public record Candidate(String id, double score, double similarity, long version, String source) {
+        public Candidate(String id, double score, double similarity, long version) {
+            this(id, score, similarity, version, "exact_index");
+        }
     }
 
     /** 小顶堆比较器：堆顶为最差元素（低分优先出堆；同分时字典序大的 id 优先出堆以保留 id 更小者）。 */
@@ -71,6 +74,8 @@ public final class ExactFlatIndex {
     private byte[] kinds;
     private String[] sessionIds;
     private Set<String>[] tags;
+    private String[] slotKeys;
+    private boolean[] superseded;
     private double[] importances;
     private long[] updatedAtMs;
     private long[] expiresAtMs;
@@ -97,6 +102,8 @@ public final class ExactFlatIndex {
         this.kinds = new byte[0];
         this.sessionIds = new String[0];
         this.tags = (Set<String>[]) new Set<?>[0];
+        this.slotKeys = new String[0];
+        this.superseded = new boolean[0];
         this.importances = new double[0];
         this.updatedAtMs = new long[0];
         this.expiresAtMs = new long[0];
@@ -201,7 +208,8 @@ public final class ExactFlatIndex {
         }
 
         Set<String> parsedTags = parseTagSet(record.metadata());
-        int objBytes = estimateSlotObjectBytes(record.id(), record.scope().sessionId(), parsedTags);
+        String slotKey = record.slotKey();
+        int objBytes = estimateSlotObjectBytes(record.id(), record.scope().sessionId(), parsedTags, slotKey);
 
         record.copyEmbeddingInto(vectors, slot * dim);
         norms[slot] = record.embeddingNorm();
@@ -209,6 +217,8 @@ public final class ExactFlatIndex {
         kinds[slot] = record.kind().code();
         sessionIds[slot] = record.scope().sessionId();
         tags[slot] = parsedTags;
+        slotKeys[slot] = slotKey;
+        superseded[slot] = record.isSuperseded();
         importances[slot] = record.importance();
         updatedAtMs[slot] = record.updatedAtMillis();
         expiresAtMs[slot] = record.expiresAtMillis();
@@ -269,6 +279,8 @@ public final class ExactFlatIndex {
         ids[slot] = null;
         sessionIds[slot] = null;
         tags[slot] = null;
+        slotKeys[slot] = null;
+        superseded[slot] = false;
         liveCount--;
         if (freeTop >= freeSlots.length) {
             int nextFreeLen = Math.min(maxCapacity, Math.max(16, freeSlots.length * 2));
@@ -295,6 +307,8 @@ public final class ExactFlatIndex {
             kinds = new byte[0];
             sessionIds = new String[0];
             tags = (Set<String>[]) new Set<?>[0];
+            slotKeys = new String[0];
+            superseded = new boolean[0];
             importances = new double[0];
             updatedAtMs = new long[0];
             expiresAtMs = new long[0];
@@ -314,6 +328,8 @@ public final class ExactFlatIndex {
         byte[] newKinds = new byte[newCap];
         String[] newSessions = new String[newCap];
         Set<String>[] newTags = (Set<String>[]) new Set<?>[newCap];
+        String[] newSlotKeys = new String[newCap];
+        boolean[] newSuperseded = new boolean[newCap];
         double[] newImps = new double[newCap];
         long[] newUpdated = new long[newCap];
         long[] newExpires = new long[newCap];
@@ -334,6 +350,8 @@ public final class ExactFlatIndex {
             newKinds[dst] = kinds[src];
             newSessions[dst] = sessionIds[src];
             newTags[dst] = tags[src];
+            newSlotKeys[dst] = slotKeys[src];
+            newSuperseded[dst] = superseded[src];
             newImps[dst] = importances[src];
             newUpdated[dst] = updatedAtMs[src];
             newExpires[dst] = expiresAtMs[src];
@@ -352,6 +370,8 @@ public final class ExactFlatIndex {
         this.kinds = newKinds;
         this.sessionIds = newSessions;
         this.tags = newTags;
+        this.slotKeys = newSlotKeys;
+        this.superseded = newSuperseded;
         this.importances = newImps;
         this.updatedAtMs = newUpdated;
         this.expiresAtMs = newExpires;
@@ -375,6 +395,8 @@ public final class ExactFlatIndex {
                     "query_embedding length " + query.embeddingDim() + " does not match established dimension " + dim);
         }
         String filterSession = query.scope().sessionId();
+        String filterSlotKey = query.slotKey();
+        boolean includeSuperseded = query.includeSuperseded();
         int kindMask = buildKindMask(query.kinds());
         boolean hasMinImp = query.minImportance() != null;
         double minImp = hasMinImp ? query.minImportance() : 0.0;
@@ -391,11 +413,17 @@ public final class ExactFlatIndex {
             if (!occupied[slot] || slotId == null) {
                 continue;
             }
+            if (!includeSuperseded && superseded[slot]) {
+                continue;
+            }
             long exp = expiresAtMs[slot];
             if (exp != MemoryRecord.NO_EXPIRY && exp <= nowMillis) {
                 continue;
             }
             if (filterSession != null && !filterSession.equals(sessionIds[slot])) {
+                continue;
+            }
+            if (filterSlotKey != null && !filterSlotKey.equals(slotKeys[slot])) {
                 continue;
             }
             if (kindMask != 0 && (kindMask & (1 << kinds[slot])) == 0) {
@@ -413,7 +441,7 @@ public final class ExactFlatIndex {
 
             double sim = HybridScorer.cosineFlat(query, qNorm, vectors, slot * dim, dim, norms[slot]);
             double score = HybridScorer.combinedScore(sim, importances[slot], updatedAtMs[slot], nowMillis, weights);
-            Candidate cand = new Candidate(slotId, score, sim, versions[slot]);
+            Candidate cand = new Candidate(slotId, score, sim, versions[slot], "exact_index");
             if (heap.size() < candidateLimit) {
                 heap.offer(cand);
             } else if (MIN_HEAP_COMPARATOR.compare(cand, heap.peek()) > 0) {
@@ -489,8 +517,8 @@ public final class ExactFlatIndex {
         return mask;
     }
 
-    private static int estimateSlotObjectBytes(String id, String sessionId, Set<String> tagSet) {
-        long total = estimateStringBytes(id) + estimateStringBytes(sessionId);
+    private static int estimateSlotObjectBytes(String id, String sessionId, Set<String> tagSet, String slotKey) {
+        long total = estimateStringBytes(id) + estimateStringBytes(sessionId) + estimateStringBytes(slotKey);
         if (tagSet != null && !tagSet.isEmpty()) {
             total += TAG_SET_BASE_BYTES + (long) tagSet.size() * TAG_SET_ENTRY_OVERHEAD_BYTES;
             for (String tag : tagSet) {
@@ -525,6 +553,8 @@ public final class ExactFlatIndex {
         kinds = Arrays.copyOf(kinds, nextCap);
         sessionIds = Arrays.copyOf(sessionIds, nextCap);
         tags = Arrays.copyOf(tags, nextCap);
+        slotKeys = Arrays.copyOf(slotKeys, nextCap);
+        superseded = Arrays.copyOf(superseded, nextCap);
         importances = Arrays.copyOf(importances, nextCap);
         updatedAtMs = Arrays.copyOf(updatedAtMs, nextCap);
         expiresAtMs = Arrays.copyOf(expiresAtMs, nextCap);

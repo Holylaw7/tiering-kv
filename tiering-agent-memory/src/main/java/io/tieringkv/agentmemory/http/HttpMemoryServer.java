@@ -553,7 +553,8 @@ public final class HttpMemoryServer implements AutoCloseable {
         ObjectNode json = JsonApiCodec.parseJsonObject(rawBody);
         MemoryQuery searchQuery = JsonApiCodec.parseSearchQuery(json, principal);
         SearchResult result = store.search(searchQuery);
-        byte[] payload = JsonApiCodec.encodeSearchResponseBounded(result, config.maxSearchResponseBytes());
+        byte[] payload = JsonApiCodec.encodeSearchResponseBounded(
+                result, config.maxSearchResponseBytes(), searchQuery.maxContextBytes());
         sendJson(exchange, 200, payload, requestId, false);
     }
 

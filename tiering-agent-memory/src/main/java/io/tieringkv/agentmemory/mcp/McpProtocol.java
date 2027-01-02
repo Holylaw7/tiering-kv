@@ -89,6 +89,8 @@ public final class McpProtocol {
         prop(putProps, "importance", "number");
         prop(putProps, "ttl_ms", "integer");
         prop(putProps, "idempotency_key", "string");
+        prop(putProps, "slot_key", "string");
+        prop(putProps, "supersedes_id", "string");
         addTool(tools, TOOL_PUT, "Store or update a memory record (tenant derived from bearer token)",
                 putProps, List.of("agent_id", "kind", "text"));
 
@@ -123,6 +125,10 @@ public final class McpProtocol {
         prop(searchProps, "since_ms", "integer");
         prop(searchProps, "include_cold", "boolean");
         prop(searchProps, "scoring", "object");
+        prop(searchProps, "slot_key", "string");
+        prop(searchProps, "include_superseded", "boolean");
+        prop(searchProps, "explain", "boolean");
+        prop(searchProps, "max_context_bytes", "integer");
         addTool(tools, TOOL_SEARCH, "Vector similarity and hybrid memory search (bounded <= 32 KiB)",
                 searchProps, List.of("agent_id", "query_embedding"));
 

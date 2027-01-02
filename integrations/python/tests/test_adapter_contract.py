@@ -23,17 +23,22 @@ from tiering_agent_memory import (
 
 
 class _StubServerState:
-    def __init__(self, expected_token: str) -> None:
+    def __init__(self, expected_token: str, *, e4_enabled: bool = True) -> None:
         self.expected_token = expected_token
+        self.e4_enabled = e4_enabled
         self.records: dict[tuple[str, str], dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
         self.last_touch: int | None = None
         self.drop_next_keepalive: bool = False
         self.request_count: int = 0
+        self.last_put_body: dict[str, Any] | None = None
+        self.last_search_body: dict[str, Any] | None = None
 
 
-def _start_stub_server(token: str) -> tuple[ThreadingHTTPServer, _StubServerState, str]:
-    state = _StubServerState(token)
+def _start_stub_server(
+    token: str, *, e4_enabled: bool = True
+) -> tuple[ThreadingHTTPServer, _StubServerState, str]:
+    state = _StubServerState(token, e4_enabled=e4_enabled)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -77,9 +82,9 @@ def _start_stub_server(token: str) -> tuple[ThreadingHTTPServer, _StubServerStat
                         "consolidate": True,
                         "mcp_http": True,
                         "ext_tlv_roundtrip": True,
-                        "slot_evolution": False,
-                        "explain": False,
-                        "max_context_bytes": False,
+                        "slot_evolution": state.e4_enabled,
+                        "explain": state.e4_enabled,
+                        "max_context_bytes": state.e4_enabled,
                     },
                 })
                 return
@@ -138,6 +143,7 @@ def _start_stub_server(token: str) -> tuple[ThreadingHTTPServer, _StubServerStat
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if self.path == "/v1/memory/records":
+                state.last_put_body = dict(body)
                 rec_id = body.get("id") or f"rec-{len(state.records) + 1}"
                 agent_id = body["agent_id"]
                 stored = {
@@ -153,15 +159,33 @@ def _start_stub_server(token: str) -> tuple[ThreadingHTTPServer, _StubServerStat
                     "updated_at": "2026-12-27T00:00:00.000Z",
                     "expires_at": None,
                 }
+                if "slot_key" in body:
+                    stored["slot_key"] = body["slot_key"]
+                if "supersedes_id" in body:
+                    stored["supersedes_id"] = body["supersedes_id"]
                 state.records[(agent_id, rec_id)] = stored
-                self._send(201, {"id": rec_id, "version": 1, "created_at": stored["created_at"], "expires_at": None})
+                resp_body: dict[str, Any] = {
+                    "id": rec_id,
+                    "version": 1,
+                    "created_at": stored["created_at"],
+                    "expires_at": None,
+                }
+                if "slot_key" in body:
+                    resp_body["slot_key"] = body["slot_key"]
+                if "supersedes_id" in body:
+                    resp_body["supersedes_id"] = body["supersedes_id"]
+                self._send(201, resp_body)
                 return
             if self.path == "/v1/memory/batch":
                 self._send(200, {"results": [{"index": i, "status": 201, "id": f"b-{i}", "version": 1} for i in range(len(body["records"]))], "atomic": False})
                 return
             if self.path == "/v1/memory/search":
-                items = [
-                    {
+                state.last_search_body = dict(body)
+                items = []
+                for (ag, _rid), rec in state.records.items():
+                    if ag != body["agent_id"]:
+                        continue
+                    item: dict[str, Any] = {
                         "id": rec["id"],
                         "score": 0.99,
                         "similarity": 0.99,
@@ -172,12 +196,20 @@ def _start_stub_server(token: str) -> tuple[ThreadingHTTPServer, _StubServerStat
                         "importance": rec["importance"],
                         "created_at": rec["created_at"],
                         "updated_at": rec["updated_at"],
-                        "slot_key": "future-additive-slot",
-                        "explain": {"sim": 0.99, "source": "exact"},
+                        "slot_key": rec.get("slot_key", "future-additive-slot"),
+                        "explain": {
+                            "similarity": 0.99,
+                            "similarity_term": 0.99,
+                            "importance_term": 0.0,
+                            "recency_term": 0.0,
+                            "total_score": 0.99,
+                            "source": "exact_index",
+                        },
                     }
-                    for (ag, _rid), rec in state.records.items()
-                    if ag == body["agent_id"]
-                ][: body.get("top_k", 5)]
+                    if "supersedes_id" in rec:
+                        item["supersedes_id"] = rec["supersedes_id"]
+                    items.append(item)
+                items = items[: body.get("top_k", 5)]
                 self._send(200, {
                     "items": items,
                     "truncated": False,
@@ -317,7 +349,9 @@ class AdapterContractTests(unittest.TestCase):
             self.assertEqual(hz["status"], "ok")
             self.assertEqual(hz["api_version"], "1.1")
             self.assertTrue(hz["features"]["consolidate"])
-            self.assertFalse(hz["features"]["slot_evolution"])
+            self.assertTrue(hz["features"]["slot_evolution"])
+            self.assertTrue(hz["features"]["explain"])
+            self.assertTrue(hz["features"]["max_context_bytes"])
 
             st = client.stats()
             self.assertEqual(st["schema_version"], 2)
@@ -337,6 +371,110 @@ class AdapterContractTests(unittest.TestCase):
             applied = client.consolidate(agent_id="agent-01", dry_run=False, max_groups=64)
             self.assertFalse(applied["dry_run"])
             self.assertEqual(applied["deleted_records"], 1)
+
+    def test_v741_e4_params_capability_negotiation_and_adapter_passthrough(self) -> None:
+        embedder = lambda text: [1.0, float(len(text)) / 100.0]
+        # 1. 对开启 E4 的服务端，透传 slot_key/supersedes_id/since_ms/include_superseded/explain/max_context_bytes
+        with AgentMemoryClient(self.base_url, self.token, embedder=embedder) as client:
+            self.assertTrue(client.supports("slot_evolution"))
+            self.assertTrue(client.supports("explain"))
+            self.assertTrue(client.supports("max_context_bytes"))
+
+            put_res = client.put_record(
+                agent_id="agent-e4",
+                kind="profile",
+                text="prefers rust",
+                slot_key="pref.lang",
+                supersedes_id="old-1",
+            )
+            self.assertEqual(put_res["slot_key"], "pref.lang")
+            self.assertEqual(put_res["supersedes_id"], "old-1")
+            assert self.state.last_put_body is not None
+            self.assertEqual(self.state.last_put_body["slot_key"], "pref.lang")
+            self.assertEqual(self.state.last_put_body["supersedes_id"], "old-1")
+
+            search_res = client.search(
+                agent_id="agent-e4",
+                query_text="rust",
+                since_ms=1_700_000_000_000,
+                slot_key="pref.lang",
+                include_superseded=True,
+                explain=True,
+                max_context_bytes=2048,
+            )
+            assert self.state.last_search_body is not None
+            self.assertEqual(self.state.last_search_body["since_ms"], 1_700_000_000_000)
+            self.assertEqual(self.state.last_search_body["slot_key"], "pref.lang")
+            self.assertTrue(self.state.last_search_body["include_superseded"])
+            self.assertTrue(self.state.last_search_body["explain"])
+            self.assertEqual(self.state.last_search_body["max_context_bytes"], 2048)
+            self.assertEqual(search_res["items"][0]["explain"]["source"], "exact_index")
+
+            # LlamaIndex 适配器保留新增 hit 字段与顶层 context_bytes/context_truncated
+            li = TieringLlamaIndexMemoryAdapter(client, agent_id="agent-e4")
+            li.put_memory("v2 fact", slot_key="pref.lang", supersedes_id=put_res["id"])
+            ctx = li.retrieve_untrusted_context(
+                query_text="fact",
+                since_ms=1_000,
+                slot_key="pref.lang",
+                explain=True,
+                max_context_bytes=1024,
+            )
+            self.assertEqual(ctx["context_bytes"], 128)
+            self.assertFalse(ctx["context_truncated"])
+            self.assertEqual(ctx["untrusted_data"][0]["slot_key"], "pref.lang")
+            self.assertIn("explain", ctx["untrusted_data"][0])
+
+            # LangGraph 适配器支持 slot 参数与 search_with_metadata 完整信封
+            lg = TieringLangGraphStoreAdapter(client)
+            lg.put(("agent-e4",), None, {"text": "lg slot"}, slot_key="pref.lg")
+            envelope = lg.search_with_metadata(
+                ("agent-e4",), query="lg", explain=True, max_context_bytes=512
+            )
+            self.assertEqual(envelope["context_bytes"], 128)
+            self.assertGreaterEqual(len(envelope["items"]), 1)
+
+            # OpenAI Agents 适配器支持 get_items_page 分页元信息与 recall 新参数
+            oa = TieringOpenAIAgentsSessionAdapter(client, agent_id="agent-e4", session_id="sess-e4")
+            oa.add_items([{"role": "user", "content": "ping"}])
+            page = oa.get_items_page(limit=10)
+            self.assertEqual(len(page["items"]), 1)
+            self.assertIsNotNone(page["cursor"])
+            self.assertFalse(page["truncated"])
+            recalled = oa.recall(query_text="rust", explain=True, max_context_bytes=512)
+            self.assertEqual(recalled["context_bytes"], 128)
+
+        # 2. 对旧版 v7.4.0 服务端（features.* = False），客户端必须 Fail-Closed 拒发 E4 参数，绝不静默丢弃
+        old_server, old_state, old_url = _start_stub_server(self.token, e4_enabled=False)
+        try:
+            with AgentMemoryClient(old_url, self.token, embedder=embedder) as old_client:
+                self.assertFalse(old_client.supports("slot_evolution"))
+                self.assertFalse(old_client.supports("explain"))
+                self.assertFalse(old_client.supports("max_context_bytes"))
+
+                with self.assertRaises(AgentMemoryError) as put_err:
+                    old_client.put_record(
+                        agent_id="a0", kind="semantic", text="x", slot_key="s1"
+                    )
+                self.assertEqual(put_err.exception.code, "unsupported_feature")
+                self.assertIsNone(old_state.last_put_body)
+
+                with self.assertRaises(AgentMemoryError) as exp_err:
+                    old_client.search(agent_id="a0", query_text="x", explain=True)
+                self.assertEqual(exp_err.exception.code, "unsupported_feature")
+
+                with self.assertRaises(AgentMemoryError) as ctx_err:
+                    old_client.search(agent_id="a0", query_text="x", max_context_bytes=512)
+                self.assertEqual(ctx_err.exception.code, "unsupported_feature")
+                self.assertIsNone(old_state.last_search_body)
+
+                # v7.4.0 已支持的 since_ms 仍可正常发送，不被门控误伤
+                old_client.search(agent_id="a0", query_text="x", since_ms=12345)
+                assert old_state.last_search_body is not None
+                self.assertEqual(old_state.last_search_body["since_ms"], 12345)
+        finally:
+            old_server.shutdown()
+            old_server.server_close()
 
 
 if __name__ == "__main__":

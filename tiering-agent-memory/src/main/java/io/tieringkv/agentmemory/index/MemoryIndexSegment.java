@@ -24,7 +24,7 @@ import java.util.Set;
 public final class MemoryIndexSegment {
 
     private static final double HIGH_TOMBSTONE_FALLBACK_RATIO = 0.30;
-    private static final long PER_SLOT_META_BYTES = 56L; // norms/imps/updated/expires/versions/kinds/refs
+    private static final long PER_SLOT_META_BYTES = 64L; // norms/imps/updated/expires/versions/kinds/refs+slotKeys
     private static final long PER_MAP_ENTRY_BYTES = 64L;
     private static final long ARRAY_HEADER_BYTES = 16L;
     private static final long STRING_OVERHEAD_BYTES = 40L;
@@ -42,6 +42,9 @@ public final class MemoryIndexSegment {
     private final byte[] kinds;
     private final String[] sessionIds;
     private final Set<String>[] tags;
+    private final String[] slotKeys;
+    private final BitSet superseded;
+    private int liveSupersededCount;
     private final double[] importances;
     private final long[] updatedAtMs;
     private final long[] expiresAtMs;
@@ -77,6 +80,9 @@ public final class MemoryIndexSegment {
         byte[] kinds = new byte[n];
         String[] sessionIds = new String[n];
         Set<String>[] tags = (Set<String>[]) new Set<?>[n];
+        String[] slotKeys = new String[n];
+        BitSet superseded = new BitSet(n);
+        int supersededCount = 0;
         double[] importances = new double[n];
         long[] updatedAtMs = new long[n];
         long[] expiresAtMs = new long[n];
@@ -93,6 +99,11 @@ public final class MemoryIndexSegment {
             sessionIds[i] = rec.scope().sessionId();
             Set<String> tagSet = ExactFlatIndex.parseTagSet(rec.metadata());
             tags[i] = tagSet;
+            slotKeys[i] = rec.slotKey();
+            if (rec.isSuperseded()) {
+                superseded.set(i);
+                supersededCount++;
+            }
             importances[i] = rec.importance();
             updatedAtMs[i] = rec.updatedAtMillis();
             expiresAtMs[i] = rec.expiresAtMillis();
@@ -100,7 +111,7 @@ public final class MemoryIndexSegment {
             idToSlot.put(rec.id(), i);
             rec.copyEmbeddingInto(flatVec, i * dim);
             flatNorm[i] = rec.embeddingNorm();
-            objBytes += estimateObjBytes(ids[i], sessionIds[i], tagSet);
+            objBytes += estimateObjBytes(ids[i], sessionIds[i], tagSet, slotKeys[i]);
         }
 
         boolean buildGraph = mode.isAnnEnabled() && n > hnswExactThreshold;
@@ -118,13 +129,17 @@ public final class MemoryIndexSegment {
                     + ARRAY_HEADER_BYTES + (long) flatNorm.length * 8L;
         }
 
-        long metaBytes = (long) n * PER_SLOT_META_BYTES + (long) n * PER_MAP_ENTRY_BYTES + objBytes;
+        long supersededBitSetBytes = supersededCount == 0
+                ? 0L : (ARRAY_HEADER_BYTES + ((long) ((n + 63) / 64) * 8L));
+        long metaBytes = (long) n * PER_SLOT_META_BYTES + (long) n * PER_MAP_ENTRY_BYTES
+                + objBytes + supersededBitSetBytes;
         long segBytes = vecAndGraphBytes + metaBytes;
         long manifestBytes = BASE_MANIFEST_BYTES;
 
         return new MemoryIndexSegment(
                 segmentId, namespaceGeneration, mode, dim, n,
-                ids, kinds, sessionIds, tags, importances, updatedAtMs, expiresAtMs, versions,
+                ids, kinds, sessionIds, tags, slotKeys, superseded, supersededCount,
+                importances, updatedAtMs, expiresAtMs, versions,
                 idToSlot, retainedFlat, retainedNorms, graph, segBytes, manifestBytes);
     }
 
@@ -138,6 +153,9 @@ public final class MemoryIndexSegment {
             byte[] kinds,
             String[] sessionIds,
             Set<String>[] tags,
+            String[] slotKeys,
+            BitSet superseded,
+            int supersededCount,
             double[] importances,
             long[] updatedAtMs,
             long[] expiresAtMs,
@@ -157,6 +175,9 @@ public final class MemoryIndexSegment {
         this.kinds = kinds;
         this.sessionIds = sessionIds;
         this.tags = tags;
+        this.slotKeys = slotKeys;
+        this.superseded = superseded;
+        this.liveSupersededCount = supersededCount;
         this.importances = importances;
         this.updatedAtMs = updatedAtMs;
         this.expiresAtMs = expiresAtMs;
@@ -239,6 +260,9 @@ public final class MemoryIndexSegment {
         }
         tombstones.set(idx);
         tombstoneCount++;
+        if (superseded.get(idx) && liveSupersededCount > 0) {
+            liveSupersededCount--;
+        }
         return true;
     }
 
@@ -254,6 +278,9 @@ public final class MemoryIndexSegment {
         }
         tombstones.set(idx);
         tombstoneCount++;
+        if (superseded.get(idx) && liveSupersededCount > 0) {
+            liveSupersededCount--;
+        }
         return true;
     }
 
@@ -274,17 +301,23 @@ public final class MemoryIndexSegment {
         }
         boolean hasFilter = hasNonVectorFilter(query);
         boolean pureCosine = query.weights().isPureCosine();
-        if (hnswGraph != null && !hasFilter && pureCosine && tombstoneRatio() <= HIGH_TOMBSTONE_FALLBACK_RATIO) {
+        boolean includeSuperseded = query.includeSuperseded();
+        int effectiveSkipped = tombstoneCount + (includeSuperseded ? 0 : liveSupersededCount);
+        double skipRatio = (double) effectiveSkipped / (double) recordCount;
+        if (hnswGraph != null && !hasFilter && pureCosine && skipRatio <= HIGH_TOMBSTONE_FALLBACK_RATIO) {
             float[] queryUnit = HnswSegmentGraph.normalizeQuery(query.queryEmbeddingCopy());
             HnswSegmentGraph.ScoredSlot[] hits = hnswGraph.searchUnfiltered(
-                    queryUnit, candidateLimit, tombstones, expiresAtMs, nowMillis, tombstoneCount);
+                    queryUnit, candidateLimit, tombstones,
+                    includeSuperseded ? null : superseded,
+                    expiresAtMs, nowMillis, effectiveSkipped);
             if (hits.length == 0) {
                 return List.of();
             }
+            String source = mode.configValue();
             List<ExactFlatIndex.Candidate> out = new ArrayList<>(hits.length);
             for (HnswSegmentGraph.ScoredSlot ss : hits) {
                 int slot = ss.slot();
-                out.add(new ExactFlatIndex.Candidate(ids[slot], ss.similarity(), ss.similarity(), versions[slot]));
+                out.add(new ExactFlatIndex.Candidate(ids[slot], ss.similarity(), ss.similarity(), versions[slot], source));
             }
             out.sort(ExactFlatIndex.DESC_COMPARATOR);
             return out;
@@ -292,6 +325,7 @@ public final class MemoryIndexSegment {
 
         // 精确扫描分支（EXACT / 小段 / 过滤 / 混合权重 / 高墓碑率回退）
         String filterSession = query.scope().sessionId();
+        String filterSlotKey = query.slotKey();
         int kindMask = ExactFlatIndex.buildKindMask(query.kinds());
         boolean hasMinImp = query.minImportance() != null;
         double minImp = hasMinImp ? query.minImportance() : 0.0;
@@ -302,6 +336,7 @@ public final class MemoryIndexSegment {
         ScoringWeights weights = query.weights();
         double qNorm = HybridScorer.queryNorm(query);
         float[] queryUnit = (hnswGraph != null) ? HnswSegmentGraph.normalizeQuery(query.queryEmbeddingCopy()) : null;
+        String exactSource = (hnswGraph != null) ? "segment_exact_fallback" : "exact_index";
 
         PriorityQueue<ExactFlatIndex.Candidate> heap =
                 new PriorityQueue<>(candidateLimit + 1, ExactFlatIndex.MIN_HEAP_COMPARATOR);
@@ -309,11 +344,17 @@ public final class MemoryIndexSegment {
             if (tombstones.get(slot)) {
                 continue;
             }
+            if (!includeSuperseded && superseded.get(slot)) {
+                continue;
+            }
             long exp = expiresAtMs[slot];
             if (exp != MemoryRecord.NO_EXPIRY && exp <= nowMillis) {
                 continue;
             }
             if (filterSession != null && !filterSession.equals(sessionIds[slot])) {
+                continue;
+            }
+            if (filterSlotKey != null && !filterSlotKey.equals(slotKeys[slot])) {
                 continue;
             }
             if (kindMask != 0 && (kindMask & (1 << kinds[slot])) == 0) {
@@ -332,7 +373,8 @@ public final class MemoryIndexSegment {
                     ? HybridScorer.cosineFlat(query, qNorm, flatVectors, slot * dim, dim, flatNorms[slot])
                     : hnswGraph.exactCosineForSlot(queryUnit, slot);
             double score = HybridScorer.combinedScore(sim, importances[slot], updatedAtMs[slot], nowMillis, weights);
-            ExactFlatIndex.Candidate cand = new ExactFlatIndex.Candidate(ids[slot], score, sim, versions[slot]);
+            ExactFlatIndex.Candidate cand = new ExactFlatIndex.Candidate(
+                    ids[slot], score, sim, versions[slot], exactSource);
             if (heap.size() < candidateLimit) {
                 heap.offer(cand);
             } else if (ExactFlatIndex.MIN_HEAP_COMPARATOR.compare(cand, heap.peek()) > 0) {
@@ -350,6 +392,7 @@ public final class MemoryIndexSegment {
 
     static boolean hasNonVectorFilter(MemoryQuery query) {
         return query.scope().sessionId() != null
+                || query.slotKey() != null
                 || (query.kinds() != null && !query.kinds().isEmpty())
                 || query.minImportance() != null
                 || query.sinceMillis() != null
@@ -357,8 +400,8 @@ public final class MemoryIndexSegment {
                 || !query.metadataEquals().isEmpty();
     }
 
-    private static long estimateObjBytes(String id, String sessionId, Set<String> tagSet) {
-        long total = estimateStr(id) + estimateStr(sessionId);
+    private static long estimateObjBytes(String id, String sessionId, Set<String> tagSet, String slotKey) {
+        long total = estimateStr(id) + estimateStr(sessionId) + estimateStr(slotKey);
         if (tagSet != null && !tagSet.isEmpty()) {
             total += TAG_SET_BASE_BYTES + (long) tagSet.size() * TAG_SET_ENTRY_BYTES;
             for (String t : tagSet) {

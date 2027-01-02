@@ -221,6 +221,30 @@ class AgentMemoryCanaryLeakTest {
                     new PrintStream(bridgeErr, true, StandardCharsets.UTF_8));
             assertZeroCanary("mcp-stdio-stdout", bridgeOut.toString(StandardCharsets.UTF_8), allCanaries);
             assertZeroCanary("mcp-stdio-stderr", bridgeErr.toString(StandardCharsets.UTF_8), allCanaries);
+
+            // 10. v7.4.1 E4 增量金丝雀覆盖：slot 演化、409 冲突、explain=true 与 max_context_bytes（REST & MCP）零泄密
+            HttpResponse<String> slotPut1 = send("POST", base + "/v1/memory/records", canaryToken,
+                    "{\"agent_id\":\"agent-a\",\"kind\":\"profile\",\"slot_key\":\"pref.canary\",\"text\":\""
+                            + canaryBody + "\",\"embedding\":[1.0,0.0,0.0]}");
+            assertThat(slotPut1.statusCode()).isEqualTo(201);
+            assertZeroCanary("slot-put-body", slotPut1.body(), allCanaries);
+            assertErrorHasZeroCanary("slot-409-conflict", send("POST", base + "/v1/memory/records", canaryToken,
+                    "{\"agent_id\":\"agent-a\",\"kind\":\"profile\",\"slot_key\":\"pref.canary\","
+                            + "\"supersedes_id\":\"wrong-head\",\"text\":\"" + canaryBody + "\"}"), 409, allCanaries);
+            HttpResponse<String> explainResp = send("POST", base + "/v1/memory/search", canaryToken,
+                    "{\"agent_id\":\"agent-a\",\"query_embedding\":[1.0,0.0,0.0],\"top_k\":5,"
+                            + "\"slot_key\":\"pref.canary\",\"explain\":true,\"max_context_bytes\":128}");
+            assertThat(explainResp.statusCode()).isEqualTo(200);
+            assertHeadersZeroCanary("explain-headers", explainResp, allCanaries);
+            assertZeroCanary("explain-no-token-no-tenant", explainResp.body(),
+                    List.of(canaryToken, canaryWrongToken, "t-canary"));
+            HttpResponse<String> mcpExplain = send("POST", base + "/mcp", canaryToken,
+                    "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\","
+                            + "\"arguments\":{\"agent_id\":\"agent-a\",\"query_embedding\":[1.0,0.0,0.0],"
+                            + "\"slot_key\":\"pref.canary\",\"explain\":true,\"max_context_bytes\":128}}}");
+            assertThat(mcpExplain.statusCode()).isEqualTo(200);
+            assertZeroCanary("mcp-explain-no-token-no-tenant", mcpExplain.body(),
+                    List.of(canaryToken, canaryWrongToken, "t-canary"));
         } finally {
             amLogger.detachAppender(fileAppender);
             slowLogger.detachAppender(fileAppender);

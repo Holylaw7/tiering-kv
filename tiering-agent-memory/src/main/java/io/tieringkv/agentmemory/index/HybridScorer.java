@@ -83,22 +83,41 @@ public final class HybridScorer {
         return Double.isFinite(res) ? res : 0.0;
     }
 
-    public static double combinedScore(
+    public record ScoreBreakdown(
+            double similarity,
+            double similarityTerm,
+            double importanceTerm,
+            double recencyTerm,
+            double totalScore) {
+    }
+
+    public static ScoreBreakdown scoreBreakdown(
             double similarity,
             double importance,
             long updatedAtMillis,
             long nowMillis,
             ScoringWeights weights) {
         if (weights == null || weights.isPureCosine()) {
-            return similarity;
+            return new ScoreBreakdown(similarity, similarity, 0.0, 0.0, similarity);
         }
-        double score = weights.similarityWeight() * similarity
-                + weights.importanceWeight() * importance;
+        double simTerm = weights.similarityWeight() * similarity;
+        double impTerm = weights.importanceWeight() * importance;
+        double recTerm = 0.0;
         if (weights.recencyWeight() > 0.0) {
             long age = Math.max(0L, nowMillis - updatedAtMillis);
             double recency = Math.exp(-((double) age) / (double) weights.recencyHalfLifeMillis());
-            score += weights.recencyWeight() * recency;
+            recTerm = weights.recencyWeight() * recency;
         }
-        return score;
+        double total = simTerm + impTerm + recTerm;
+        return new ScoreBreakdown(similarity, simTerm, impTerm, recTerm, total);
+    }
+
+    public static double combinedScore(
+            double similarity,
+            double importance,
+            long updatedAtMillis,
+            long nowMillis,
+            ScoringWeights weights) {
+        return scoreBreakdown(similarity, importance, updatedAtMillis, nowMillis, weights).totalScore();
     }
 }

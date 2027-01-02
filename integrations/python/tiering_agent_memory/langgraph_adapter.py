@@ -34,11 +34,13 @@ class TieringLangGraphStoreAdapter:
     def put(
         self,
         namespace: Sequence[str],
-        key: str,
+        key: str | None,
         value: Mapping[str, Any],
         *,
         embedding: Sequence[float] | None = None,
         ttl_ms: int | None = None,
+        slot_key: str | None = None,
+        supersedes_id: str | None = None,
     ) -> dict[str, Any]:
         agent_id, session_id = self._parse_namespace(namespace)
         text = str(value["text"]) if "text" in value else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -56,6 +58,8 @@ class TieringLangGraphStoreAdapter:
             metadata=metadata,
             importance=importance,
             ttl_ms=ttl_ms,
+            slot_key=slot_key,
+            supersedes_id=supersedes_id,
         )
 
     def get(
@@ -79,13 +83,49 @@ class TieringLangGraphStoreAdapter:
         query_embedding: Sequence[float] | None = None,
         query: str | None = None,
         limit: int = 5,
+        since_ms: int | None = None,
+        slot_key: str | None = None,
+        include_superseded: bool = False,
+        explain: bool = False,
+        max_context_bytes: int | None = None,
     ) -> list[dict[str, Any]]:
+        resp = self.search_with_metadata(
+            namespace_prefix,
+            query_embedding=query_embedding,
+            query=query,
+            limit=limit,
+            since_ms=since_ms,
+            slot_key=slot_key,
+            include_superseded=include_superseded,
+            explain=explain,
+            max_context_bytes=max_context_bytes,
+        )
+        return list(resp.get("items") or [])
+
+    def search_with_metadata(
+        self,
+        namespace_prefix: Sequence[str],
+        *,
+        query_embedding: Sequence[float] | None = None,
+        query: str | None = None,
+        limit: int = 5,
+        since_ms: int | None = None,
+        slot_key: str | None = None,
+        include_superseded: bool = False,
+        explain: bool = False,
+        max_context_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Return the full search envelope (preserving truncated, degraded, context_bytes, notice)."""
         agent_id, session_id = self._parse_namespace(namespace_prefix)
-        resp = self._client.search(
+        return self._client.search(
             agent_id=agent_id,
             session_id=session_id,
             query_embedding=query_embedding,
             query_text=query,
             top_k=limit,
+            since_ms=since_ms,
+            slot_key=slot_key,
+            include_superseded=include_superseded,
+            explain=explain,
+            max_context_bytes=max_context_bytes,
         )
-        return list(resp.get("items", []))
