@@ -53,6 +53,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -144,7 +145,9 @@ public final class HttpMemoryServer implements AutoCloseable {
     private final McpHttpHandler mcpHandler;
     private final HttpServer server;
     private final ThreadPoolExecutor executor;
+    private final ThreadPoolExecutor heavyExecutor;
     private final Semaphore concurrencyLimiter;
+    private final Semaphore heavyConcurrencyLimiter;
     private final AtomicBoolean accepting = new AtomicBoolean(true);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicInteger inFlight = new AtomicInteger(0);
@@ -167,22 +170,43 @@ public final class HttpMemoryServer implements AutoCloseable {
 
         InetAddress bindAddress = AgentMemoryConfig.validateLoopbackHost(config.host());
         this.server = HttpServer.create(new InetSocketAddress(bindAddress, config.port()), 128);
-        int workers = config.httpWorkerThreads();
-        int maxQueue = Math.max(16, config.httpMaxConcurrentRequests() * 2);
-        AtomicInteger tid = new AtomicInteger(1);
+        int heavyWorkers = config.httpWorkerThreads();
+        int lightWorkers = Math.max(2, Math.min(4, heavyWorkers));
+        int maxConcurrent = config.httpMaxConcurrentRequests();
+        int lightReserve = maxConcurrent <= 1
+                ? 0
+                : Math.min(lightWorkers, Math.max(1, maxConcurrent / 4));
+        int heavyMaxConcurrent = Math.max(1, maxConcurrent - lightReserve);
+        int lightMaxQueue = Math.max(16, maxConcurrent * 2);
+        int heavyMaxQueue = Math.max(16, heavyMaxConcurrent * 2);
+        AtomicInteger lightTid = new AtomicInteger(1);
         this.executor = new ThreadPoolExecutor(
-                workers,
-                workers,
+                lightWorkers,
+                lightWorkers,
                 0L,
                 TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(maxQueue),
+                new ArrayBlockingQueue<>(lightMaxQueue),
                 r -> {
-                    Thread t = new Thread(r, "agent-memory-http-" + tid.getAndIncrement());
+                    Thread t = new Thread(r, "agent-memory-http-" + lightTid.getAndIncrement());
                     t.setDaemon(true);
                     return t;
                 },
                 new ThreadPoolExecutor.AbortPolicy());
-        this.concurrencyLimiter = new Semaphore(config.httpMaxConcurrentRequests());
+        AtomicInteger heavyTid = new AtomicInteger(1);
+        this.heavyExecutor = new ThreadPoolExecutor(
+                heavyWorkers,
+                heavyWorkers,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(heavyMaxQueue),
+                r -> {
+                    Thread t = new Thread(r, "agent-memory-http-heavy-" + heavyTid.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+        this.concurrencyLimiter = new Semaphore(maxConcurrent);
+        this.heavyConcurrencyLimiter = new Semaphore(heavyMaxConcurrent);
         this.server.setExecutor(executor);
         this.server.createContext("/", this::handleExchange);
     }
@@ -230,6 +254,26 @@ public final class HttpMemoryServer implements AutoCloseable {
         return errorsTotal.get();
     }
 
+    int lightWorkerThreads() {
+        return executor.getMaximumPoolSize();
+    }
+
+    int heavyWorkerThreads() {
+        return heavyExecutor.getMaximumPoolSize();
+    }
+
+    int availableGlobalPermits() {
+        return concurrencyLimiter.availablePermits();
+    }
+
+    int availableHeavyPermits() {
+        return heavyConcurrencyLimiter.availablePermits();
+    }
+
+    int inFlightCount() {
+        return inFlight.get();
+    }
+
     public boolean stopAcceptingAndDrain(long drainTimeoutMillis) {
         accepting.set(false);
         long deadline = System.currentTimeMillis() + Math.max(0L, drainTimeoutMillis);
@@ -254,22 +298,44 @@ public final class HttpMemoryServer implements AutoCloseable {
         accepting.set(false);
         server.stop(0);
         executor.shutdown();
+        heavyExecutor.shutdown();
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
         try {
-            if (!executor.awaitTermination(3L, TimeUnit.SECONDS)) {
+            boolean lightDone = awaitPoolTermination(executor, deadlineNanos);
+            boolean heavyDone = awaitPoolTermination(heavyExecutor, deadlineNanos);
+            if (!lightDone || !heavyDone) {
                 OpsStructuredLog.warn(log, OpsEventCode.LIFECYCLE_SHUTDOWN_DRAIN_TIMEOUT,
                         "Agent memory HTTP executor still has active tasks on close; skipping interrupt to protect WAL I/O",
                         OpsStructuredLog.KV_MODULE, "agent-memory",
-                        "activeCount", executor.getActiveCount());
+                        "activeCount", executor.getActiveCount() + heavyExecutor.getActiveCount(),
+                        "lightActiveCount", executor.getActiveCount(),
+                        "heavyActiveCount", heavyExecutor.getActiveCount());
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
         }
     }
 
+    private static boolean awaitPoolTermination(ThreadPoolExecutor pool, long deadlineNanos)
+            throws InterruptedException {
+        if (pool.isTerminated()) {
+            return true;
+        }
+        long remainingNanos = Math.max(0L, deadlineNanos - System.nanoTime());
+        return pool.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS);
+    }
+
+    @FunctionalInterface
+    private interface IoExchangeTask {
+        void run() throws IOException;
+    }
+
     private void handleExchange(HttpExchange exchange) {
         String requestId = resolveRequestId(exchange.getRequestHeaders());
         requestsTotal.incrementAndGet();
         boolean acquired = false;
+        boolean countedInFlight = false;
+        boolean[] handedOff = new boolean[1];
         try {
             if (!concurrencyLimiter.tryAcquire()) {
                 errorsTotal.incrementAndGet();
@@ -279,39 +345,92 @@ public final class HttpMemoryServer implements AutoCloseable {
             }
             acquired = true;
             inFlight.incrementAndGet();
-            try {
-                dispatch(exchange, requestId);
-            } finally {
-                inFlight.decrementAndGet();
-            }
+            countedInFlight = true;
+            dispatch(exchange, requestId, handedOff);
         } catch (MemoryException ex) {
-            errorsTotal.incrementAndGet();
-            if (ex.httpStatus() == 401 || ex.httpStatus() == 403) {
-                authDeniedTotal.incrementAndGet();
-                logAuthDeniedRateLimited(exchange, requestId, ex);
-            }
-            sendError(exchange, ex, requestId, null);
+            handleRequestFailure(exchange, requestId, ex);
         } catch (Throwable t) {
-            if (t instanceof VirtualMachineError vme) {
-                throw vme;
-            }
-            errorsTotal.incrementAndGet();
-            OpsStructuredLog.error(log, OpsEventCode.GENERAL, t,
-                    "Unexpected error handling agent memory HTTP request",
-                    OpsStructuredLog.KV_MODULE, "agent-memory",
-                    OpsStructuredLog.KV_REQUEST_ID, requestId,
-                    "path", safeLogPath(exchange.getRequestURI()));
-            sendError(exchange, new MemoryException(MemoryException.Code.INTERNAL_ERROR,
-                    "internal server error"), requestId, null);
+            handleUnexpectedFailure(exchange, requestId, t);
         } finally {
-            if (acquired) {
-                concurrencyLimiter.release();
+            if (!handedOff[0]) {
+                if (countedInFlight) {
+                    inFlight.decrementAndGet();
+                }
+                if (acquired) {
+                    concurrencyLimiter.release();
+                }
+                exchange.close();
             }
+        }
+    }
+
+    private void offloadHeavy(
+            HttpExchange exchange,
+            String requestId,
+            boolean[] handedOff,
+            IoExchangeTask task) {
+        if (!heavyConcurrencyLimiter.tryAcquire()) {
+            throw new MemoryException(MemoryException.Code.RATE_LIMITED,
+                    "too many concurrent heavy requests");
+        }
+        boolean submitted = false;
+        try {
+            heavyExecutor.execute(() -> runHeavyTask(exchange, requestId, task));
+            submitted = true;
+            handedOff[0] = true;
+        } catch (RejectedExecutionException ex) {
+            if (!accepting.get()) {
+                throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE,
+                        "server is shutting down", true);
+            }
+            throw new MemoryException(MemoryException.Code.RATE_LIMITED,
+                    "too many concurrent heavy requests");
+        } finally {
+            if (!submitted) {
+                heavyConcurrencyLimiter.release();
+            }
+        }
+    }
+
+    private void runHeavyTask(HttpExchange exchange, String requestId, IoExchangeTask task) {
+        try {
+            task.run();
+        } catch (MemoryException ex) {
+            handleRequestFailure(exchange, requestId, ex);
+        } catch (Throwable t) {
+            handleUnexpectedFailure(exchange, requestId, t);
+        } finally {
+            inFlight.decrementAndGet();
+            heavyConcurrencyLimiter.release();
+            concurrencyLimiter.release();
             exchange.close();
         }
     }
 
-    private void dispatch(HttpExchange exchange, String requestId) throws IOException {
+    private void handleRequestFailure(HttpExchange exchange, String requestId, MemoryException ex) {
+        errorsTotal.incrementAndGet();
+        if (ex.httpStatus() == 401 || ex.httpStatus() == 403) {
+            authDeniedTotal.incrementAndGet();
+            logAuthDeniedRateLimited(exchange, requestId, ex);
+        }
+        sendError(exchange, ex, requestId, null);
+    }
+
+    private void handleUnexpectedFailure(HttpExchange exchange, String requestId, Throwable t) {
+        if (t instanceof VirtualMachineError vme) {
+            throw vme;
+        }
+        errorsTotal.incrementAndGet();
+        OpsStructuredLog.error(log, OpsEventCode.GENERAL, t,
+                "Unexpected error handling agent memory HTTP request",
+                OpsStructuredLog.KV_MODULE, "agent-memory",
+                OpsStructuredLog.KV_REQUEST_ID, requestId,
+                "path", safeLogPath(exchange.getRequestURI()));
+        sendError(exchange, new MemoryException(MemoryException.Code.INTERNAL_ERROR,
+                "internal server error"), requestId, null);
+    }
+
+    private void dispatch(HttpExchange exchange, String requestId, boolean[] handedOff) throws IOException {
         URI uri = exchange.getRequestURI();
         String rawPath = uri.getRawPath();
         if (rawPath == null) {
@@ -348,15 +467,19 @@ public final class HttpMemoryServer implements AutoCloseable {
 
         switch (matched.id()) {
             case "records_put" -> handlePutRecord(exchange, principal, requestId);
-            case "records_batch" -> handleBatchPut(exchange, principal, requestId);
-            case "records_search" -> handleSearch(exchange, principal, requestId);
+            case "records_batch" -> offloadHeavy(exchange, requestId, handedOff,
+                    () -> handleBatchPut(exchange, principal, requestId));
+            case "records_search" -> offloadHeavy(exchange, requestId, handedOff,
+                    () -> handleSearch(exchange, principal, requestId));
             case "stats" -> handleStats(exchange, query, principal, requestId);
-            case "consolidate" -> handleConsolidate(exchange, principal, requestId);
+            case "consolidate" -> offloadHeavy(exchange, requestId, handedOff,
+                    () -> handleConsolidate(exchange, principal, requestId));
             case "record_item" -> handleRecordItem(exchange, method, matched.extractSegment(rawPath),
                     query, principal, requestId);
             case "session_events" -> handleSessionEvents(exchange, method, matched.extractSegment(rawPath),
                     query, principal, requestId);
-            case "mcp" -> handleMcp(exchange, principal, requestId);
+            case "mcp" -> offloadHeavy(exchange, requestId, handedOff,
+                    () -> handleMcp(exchange, principal, requestId));
             default -> throw new MemoryException(MemoryException.Code.NOT_FOUND, "endpoint not found");
         }
     }
