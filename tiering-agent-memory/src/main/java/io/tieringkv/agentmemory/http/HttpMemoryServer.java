@@ -131,6 +131,12 @@ public final class HttpMemoryServer implements AutoCloseable {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final char[] HEX = "0123456789abcdef".toCharArray();
     private static final long AUTH_DENIED_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(1L);
+    // RFC 9112 §9.6 413 早断优雅收尾：仅在 flush 413 响应后做极小有界窗口排空（32 KiB，绝不全量排空超大请求体）
+    // 与短宽限等待（100 ms），避免 Linux 内核因接收队列非空立即 close(fd) 发出 TCP RST 冲掉客户端尚未读走的 413 响应头。
+    private static final int EARLY_CLOSE_DRAIN_LIMIT_BYTES = 32 * 1024;
+    private static final int EARLY_CLOSE_DRAIN_CHUNK_BYTES = 8 * 1024;
+    private static final long EARLY_CLOSE_LINGER_MS = 100L;
+    private static final long EARLY_CLOSE_LINGER_SLICE_MS = 10L;
 
     static {
         // AM-P1-07: 为 JDK 内置 HttpServer 配置默认有界请求/响应超时（用户显式指定时保持其值），防未认证慢连接耗尽 worker
@@ -902,6 +908,51 @@ public final class HttpMemoryServer implements AutoCloseable {
         exchange.sendResponseHeaders(status, body.length);
         try (OutputStream out = exchange.getResponseBody()) {
             out.write(body);
+            out.flush();
+            if (forceClose && status == 413) {
+                gracefulEarlyCloseBeforeSocketTeardown(exchange);
+            }
+        }
+    }
+
+    private void gracefulEarlyCloseBeforeSocketTeardown(HttpExchange exchange) {
+        boolean clientClosed = false;
+        try {
+            InputStream reqBody = exchange.getRequestBody();
+            byte[] discard = new byte[EARLY_CLOSE_DRAIN_CHUNK_BYTES];
+            int drained = 0;
+            while (drained < EARLY_CLOSE_DRAIN_LIMIT_BYTES) {
+                int toRead = Math.min(discard.length, EARLY_CLOSE_DRAIN_LIMIT_BYTES - drained);
+                int n = reqBody.read(discard, 0, toRead);
+                if (n < 0) {
+                    clientClosed = true;
+                    break;
+                }
+                drained += n;
+            }
+        } catch (IOException ex) {
+            // 流式/chunked 超限时 readBoundedBody 已提前关闭 LeftOverInputStream，不视为对端已读完关闭，继续短宽限；
+            // 其余网络 I/O 异常表明对端已断开，可立即结束宽限。
+            String msg = ex.getMessage();
+            if (msg == null || !msg.toLowerCase(Locale.ROOT).contains("closed")) {
+                clientClosed = true;
+            }
+        }
+        if (clientClosed || !accepting.get()) {
+            return;
+        }
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(EARLY_CLOSE_LINGER_MS);
+        while (accepting.get()) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            if (remainingMs <= 0L) {
+                break;
+            }
+            try {
+                Thread.sleep(Math.min(EARLY_CLOSE_LINGER_SLICE_MS, remainingMs));
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
+            }
         }
     }
 
