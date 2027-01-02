@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.tieringkv.agentmemory.api.AppendEventResult;
+import io.tieringkv.agentmemory.api.ConsolidateRequest;
+import io.tieringkv.agentmemory.api.ConsolidateResult;
 import io.tieringkv.agentmemory.api.MemoryException;
 import io.tieringkv.agentmemory.api.MemoryKey;
 import io.tieringkv.agentmemory.api.MemoryKind;
@@ -22,6 +24,7 @@ import io.tieringkv.agentmemory.api.SessionEvent;
 import io.tieringkv.agentmemory.api.SessionEventsPage;
 import io.tieringkv.agentmemory.config.AgentMemoryConfig;
 import io.tieringkv.agentmemory.config.TokenPrincipal;
+import io.tieringkv.agentmemory.index.IndexBudgetManager;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +52,9 @@ public final class JsonApiCodec {
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT)
                     .withZone(ZoneOffset.UTC);
 
+    public static final String API_VERSION = "1.1";
+    public static final int STATS_SCHEMA_VERSION = 2;
+
     private static final Set<String> RECORD_ALLOWED_FIELDS = Set.of(
             "tenant_id", "agent_id", "session_id", "id", "kind", "text",
             "embedding", "metadata", "importance", "ttl_ms", "idempotency_key");
@@ -63,6 +69,8 @@ public final class JsonApiCodec {
             "sim_weight", "importance_weight", "recency_weight", "half_life_ms");
     private static final Set<String> EVENT_ALLOWED_FIELDS = Set.of(
             "tenant_id", "agent_id", "event", "max_events_per_bucket");
+    private static final Set<String> CONSOLIDATE_ALLOWED_FIELDS = Set.of(
+            "tenant_id", "agent_id", "session_id", "kinds", "dry_run", "max_groups");
 
     private static final int MAX_UNKNOWN_SHOWN = 8;
 
@@ -217,7 +225,80 @@ public final class JsonApiCodec {
         return new ParsedEventInput(agentId, eventJson, maxEvents);
     }
 
+    public static ConsolidateRequest parseConsolidateRequest(ObjectNode body, TokenPrincipal principal) {
+        checkTenantNotOverridden(body, principal.tenantId());
+        rejectUnknownFields(body, CONSOLIDATE_ALLOWED_FIELDS, "request body");
+
+        String agentId = requireAuthorizedAgent(body.get("agent_id"), principal);
+        String sessionId = optionalNullableString(body.get("session_id"), "session_id", MemoryScope.MAX_ID_LENGTH);
+        Set<MemoryKind> kinds = parseOptionalKinds(body.get("kinds"));
+        boolean dryRun = parseOptionalBoolean(body.get("dry_run"), "dry_run", false);
+        int maxGroups = parseOptionalIntRange(body.get("max_groups"), "max_groups",
+                ConsolidateRequest.DEFAULT_MAX_GROUPS,
+                ConsolidateRequest.MIN_MAX_GROUPS,
+                ConsolidateRequest.MAX_MAX_GROUPS);
+        MemoryScope scope = createValidatedScope(principal.tenantId(), agentId, sessionId);
+        return new ConsolidateRequest(scope, kinds, dryRun, maxGroups);
+    }
+
     // ---------- 响应序列化 ----------
+
+    public static ObjectNode featuresObject(boolean mcpEnabled) {
+        ObjectNode f = MAPPER.createObjectNode();
+        f.put("hnsw_sq8", true);
+        f.put("segmented_budget", true);
+        f.put("consolidate", true);
+        f.put("mcp_http", mcpEnabled);
+        f.put("ext_tlv_roundtrip", true);
+        // E2/E4：未实现语义前严格声明 false 且维持请求白名单 422 拒收
+        f.put("slot_evolution", false);
+        f.put("explain", false);
+        f.put("max_context_bytes", false);
+        return f;
+    }
+
+    public static ObjectNode consolidateResponse(ConsolidateResult res, int maxGroupsShown) {
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("dry_run", res.dryRun());
+        out.put("scanned_records", res.scannedRecords());
+        out.put("duplicate_groups", res.duplicateGroups());
+        out.put("merged_records", res.mergedRecords());
+        out.put("deleted_records", res.deletedRecords());
+        out.put("namespace_generation", res.namespaceGeneration());
+        ArrayNode groupsArr = out.putArray("groups");
+        int limit = Math.min(res.groups().size(), Math.max(0, maxGroupsShown));
+        for (int i = 0; i < limit; i++) {
+            ConsolidateResult.MergedGroup g = res.groups().get(i);
+            ObjectNode item = groupsArr.addObject();
+            item.put("winner_id", g.winnerId());
+            ArrayNode losers = item.putArray("loser_ids");
+            for (String lid : g.loserIds()) {
+                losers.add(lid);
+            }
+            item.put("kind", g.kind().apiName());
+            if (g.sessionId() == null) {
+                item.putNull("session_id");
+            } else {
+                item.put("session_id", g.sessionId());
+            }
+            item.put("winner_version", g.winnerVersion());
+            item.put("merged_importance", g.mergedImportance());
+        }
+        out.put("truncated", limit < res.groups().size());
+        return out;
+    }
+
+    public static byte[] encodeConsolidateResponseBounded(ConsolidateResult res, int maxResponseBytes) {
+        int limit = res.groups().size();
+        while (limit >= 0) {
+            byte[] encoded = toJsonBytes(consolidateResponse(res, limit));
+            if (encoded.length <= maxResponseBytes) {
+                return encoded;
+            }
+            limit = limit == 0 ? -1 : limit / 2;
+        }
+        throw new MemoryException(MemoryException.Code.INTERNAL_ERROR, "internal server error");
+    }
 
     public static ObjectNode recordPutResponse(MemoryRecord rec) {
         ObjectNode out = MAPPER.createObjectNode();
@@ -322,12 +403,61 @@ public final class JsonApiCodec {
     }
 
     public static ObjectNode statsResponse(MemoryStats stats) {
+        return statsResponse(stats, true);
+    }
+
+    public static ObjectNode statsResponse(MemoryStats stats, boolean mcpEnabled) {
         ObjectNode out = MAPPER.createObjectNode();
+        // 严格保留既有 5 个顶层字段名与语义（向后 100% 兼容）
         out.put("records", stats.records());
         out.put("index_resident_bytes", stats.indexResidentBytes());
         out.put("index_budget_bytes", stats.indexBudgetBytes());
         out.put("namespaces", stats.namespaces());
         out.put("degraded", stats.degraded());
+        // E2/E3 additive 观测扩展（仅真实可计算指标）
+        MemoryStats.Details d = stats.details();
+        if (d != null) {
+            out.put("schema_version", STATS_SCHEMA_VERSION);
+            out.put("as_of", formatUtcMs(d.asOfMillis()));
+            out.put("scope", d.scope());
+            out.put("index_mode", d.indexMode());
+            out.put("index_scan_state", d.indexScanState());
+            out.set("features", featuresObject(mcpEnabled));
+
+            IndexBudgetManager.Snapshot b = d.budget();
+            if (b != null) {
+                ObjectNode budgetObj = out.putObject("budget");
+                budgetObj.put("global_budget_bytes", b.globalBudgetBytes());
+                budgetObj.put("global_accounted_bytes", b.globalAccountedBytes());
+                budgetObj.put("peak_accounted_bytes", b.peakAccountedBytes());
+                budgetObj.put("tenant_quota_bytes", b.tenantQuotaBytes());
+                budgetObj.put("tenant_accounted_bytes", b.tenantAccountedBytes());
+                budgetObj.put("enforce_tenant_quota", b.enforceTenantQuota());
+                ObjectNode byCat = budgetObj.putObject("by_category");
+                for (IndexBudgetManager.BudgetCategory cat : IndexBudgetManager.BudgetCategory.values()) {
+                    byCat.put(cat.apiName(), b.byCategory().getOrDefault(cat, 0L));
+                }
+
+                ObjectNode evictionObj = out.putObject("eviction");
+                evictionObj.put("evictions_total", b.evictionsTotal());
+                evictionObj.put("budget_rejections_total", b.budgetRejectionsTotal());
+                evictionObj.put("pinned_deferrals_total", b.pinnedDeferralsTotal());
+                evictionObj.put("streaming_fallbacks_total", d.streamingFallbacksTotal());
+            }
+
+            ObjectNode segObj = out.putObject("segments");
+            segObj.put("loaded_namespaces", d.loadedNamespaces());
+            segObj.put("tracked_namespaces", d.trackedNamespaces());
+            segObj.put("resident_segments", d.residentSegments());
+            segObj.put("cold_evicted_namespaces", d.coldEvictedNamespaces());
+            segObj.put("tombstone_entries", d.tombstoneEntries());
+
+            ObjectNode consObj = out.putObject("consolidate");
+            consObj.put("supported", true);
+            consObj.put("runs_total", d.consolidateRunsTotal());
+            consObj.put("merged_records_total", d.consolidateMergedTotal());
+            consObj.put("deleted_records_total", d.consolidateDeletedTotal());
+        }
         return out;
     }
 
@@ -406,6 +536,25 @@ public final class JsonApiCodec {
         return MAPPER.createObjectNode();
     }
 
+    public static JsonNode parseRawJson(byte[] raw) {
+        if (raw == null || raw.length == 0) {
+            return null;
+        }
+        try {
+            return MAPPER.readTree(new String(raw, StandardCharsets.UTF_8));
+        } catch (IOException ex) {
+            return null;
+        }
+    }
+
+    public static String toJsonString(JsonNode node) {
+        try {
+            return MAPPER.writeValueAsString(node);
+        } catch (JsonProcessingException ex) {
+            throw new MemoryException(MemoryException.Code.INTERNAL_ERROR, "internal server error");
+        }
+    }
+
     public static byte[] toJsonBytes(JsonNode node) {
         try {
             return MAPPER.writeValueAsBytes(node);
@@ -430,7 +579,7 @@ public final class JsonApiCodec {
         }
     }
 
-    private static void rejectUnknownFields(ObjectNode obj, Set<String> allowed, String context) {
+    public static void rejectUnknownFields(ObjectNode obj, Set<String> allowed, String context) {
         TreeSet<String> unknown = new TreeSet<>();
         Iterator<String> names = obj.fieldNames();
         while (names.hasNext()) {
@@ -459,7 +608,7 @@ public final class JsonApiCodec {
                 "unknown field(s) in " + context + ": " + sb);
     }
 
-    private static String requireAuthorizedAgent(JsonNode node, TokenPrincipal principal) {
+    public static String requireAuthorizedAgent(JsonNode node, TokenPrincipal principal) {
         if (node == null || !node.isTextual()) {
             throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
                     "agent_id must be a non-empty string of at most " + MemoryScope.MAX_ID_LENGTH + " characters");
@@ -476,7 +625,7 @@ public final class JsonApiCodec {
         return agentId;
     }
 
-    private static String optionalNullableString(JsonNode node, String field, int maxLen) {
+    public static String optionalNullableString(JsonNode node, String field, int maxLen) {
         if (node == null || node.isNull()) {
             return null;
         }
@@ -487,7 +636,7 @@ public final class JsonApiCodec {
         return node.asText();
     }
 
-    private static String optionalNullableRecordId(JsonNode node) {
+    public static String optionalNullableRecordId(JsonNode node) {
         if (node == null || node.isNull()) {
             return null;
         }
@@ -591,7 +740,7 @@ public final class JsonApiCodec {
         return MemoryLimits.validateImportance(node.asDouble(), field);
     }
 
-    private static long parseOptionalTtl(JsonNode node) {
+    public static long parseOptionalTtl(JsonNode node) {
         if (node == null || node.isNull()) {
             return MemoryRecord.NO_EXPIRY;
         }
@@ -610,7 +759,7 @@ public final class JsonApiCodec {
         return node.asInt();
     }
 
-    private static int parseOptionalIntRange(JsonNode node, String field, int fallback, int min, int max) {
+    public static int parseOptionalIntRange(JsonNode node, String field, int fallback, int min, int max) {
         if (node == null || node.isNull()) {
             return fallback;
         }
@@ -633,7 +782,7 @@ public final class JsonApiCodec {
         return node.asLong();
     }
 
-    private static boolean parseOptionalBoolean(JsonNode node, String field, boolean fallback) {
+    public static boolean parseOptionalBoolean(JsonNode node, String field, boolean fallback) {
         if (node == null || node.isNull()) {
             return fallback;
         }

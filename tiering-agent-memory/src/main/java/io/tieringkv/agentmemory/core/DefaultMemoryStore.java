@@ -1,6 +1,8 @@
 package io.tieringkv.agentmemory.core;
 
 import io.tieringkv.agentmemory.api.AppendEventResult;
+import io.tieringkv.agentmemory.api.ConsolidateRequest;
+import io.tieringkv.agentmemory.api.ConsolidateResult;
 import io.tieringkv.agentmemory.api.MemoryException;
 import io.tieringkv.agentmemory.api.MemoryKey;
 import io.tieringkv.agentmemory.api.MemoryKind;
@@ -15,10 +17,12 @@ import io.tieringkv.agentmemory.api.SearchHit;
 import io.tieringkv.agentmemory.api.SearchResult;
 import io.tieringkv.agentmemory.api.SessionEventsPage;
 import io.tieringkv.agentmemory.codec.NamespaceKeys;
+import io.tieringkv.agentmemory.codec.RecordTlv;
 import io.tieringkv.agentmemory.config.AgentMemoryConfig;
 import io.tieringkv.agentmemory.config.TokenRegistry;
 import io.tieringkv.agentmemory.index.ExactFlatIndex;
 import io.tieringkv.agentmemory.index.HybridScorer;
+import io.tieringkv.agentmemory.index.NamespaceIndexBundle;
 import io.tieringkv.agentmemory.index.NamespaceIndexCatalog;
 import io.tieringkv.agentmemory.store.KvMemoryRepository;
 import io.tieringkv.storage.ExpirationMath;
@@ -54,6 +58,7 @@ public final class DefaultMemoryStore implements MemoryStore {
     private static final int MAX_DELETED_VERSION_ENTRIES = 16_384;
     private static final String DEGRADED_NOTICE = "index budget exceeded; streaming exact fallback";
     private static final String TRUNCATED_NOTICE = "search results truncated";
+    private static final String COLD_SKIPPED_NOTICE = "cold segments skipped (include_cold=false)";
 
     private final AgentMemoryConfig config;
     private final KvMemoryRepository repository;
@@ -61,6 +66,7 @@ public final class DefaultMemoryStore implements MemoryStore {
     private final NamespaceIndexCatalog catalog;
     private final WorkingMemoryOps workingOps;
     private final EpisodicMemoryOps episodicOps;
+    private final MemoryConsolidator consolidator;
 
     // 防暗坑细则 #2：有界 LRU 幂等缓存与已删版本追踪（杜绝无界堆增长）
     private final Map<String, IdempotencyReceipt> idempotencyLru;
@@ -119,6 +125,7 @@ public final class DefaultMemoryStore implements MemoryStore {
                 return size() > MAX_DELETED_VERSION_ENTRIES;
             }
         });
+        this.consolidator = new MemoryConsolidator(repository, scopeLocks, catalog, deletedVersionLru);
     }
 
     public void startBackgroundReconcile() {
@@ -218,6 +225,10 @@ public final class DefaultMemoryStore implements MemoryStore {
                     : ExpirationMath.saturatingDeadline(now, ttl);
             double norm = emb == null ? 0.0 : MemoryLimits.computeNorm(emb);
 
+            List<RecordTlv.Entry> preservedExtTlv = existingOpt
+                    .map(MemoryRecord::extTlvEntries)
+                    .orElse(List.of());
+
             MemoryRecord toStore = MemoryRecord.fromOwnedEmbedding(
                     new MemoryKey(scope, recordId),
                     request.kind(),
@@ -230,7 +241,8 @@ public final class DefaultMemoryStore implements MemoryStore {
                     now,
                     expiresAt,
                     version,
-                    idemKey);
+                    idemKey,
+                    preservedExtTlv);
 
             // K1 写序铁律：先写权威 KV/WAL，再更新派生索引
             repository.putRecord(toStore, ttl);
@@ -311,6 +323,9 @@ public final class DefaultMemoryStore implements MemoryStore {
 
         // R6：单 namespace 已在当前代际证实超预算，直接走有界流式扫描，避免重复构建双扫
         if (catalog.isKnownOverBudget(nsHash)) {
+            if (!query.includeCold()) {
+                return new SearchResult(List.of(), false, false, COLD_SKIPPED_NOTICE);
+            }
             catalog.recordStreamingFallback(tenant, nsHash);
             return streamingExactSearch(query, true);
         }
@@ -322,46 +337,63 @@ public final class DefaultMemoryStore implements MemoryStore {
         List<ExactFlatIndex.Candidate> candidates = null;
         long searchedIndexGeneration = -1L;
         for (int attempt = 0; attempt < 2; attempt++) {
-            NamespaceIndexCatalog.LoadedIndexHandle handle = catalog.getLoadedIndexHandleIfClean(nsHash);
-            if (handle == null) {
-                handle = scopeLocks.withWriteLock(nsHash, () -> {
+            NamespaceIndexBundle.IndexLease acquired = catalog.acquireLoadedLeaseIfClean(nsHash);
+            if (acquired == null) {
+                // K3：include_cold=false 时跳过已被内存预算逐出进入冷态的 namespace，不触发冷重建
+                if (!query.includeCold() && catalog.isColdEvicted(nsHash)) {
+                    return new SearchResult(List.of(), false, false, COLD_SKIPPED_NOTICE);
+                }
+                acquired = scopeLocks.withWriteLock(nsHash, () -> {
                     requireOpen();
-                    NamespaceIndexCatalog.LoadedIndexHandle again = catalog.getLoadedIndexHandleIfClean(nsHash);
+                    NamespaceIndexBundle.IndexLease again = catalog.acquireLoadedLeaseIfClean(nsHash);
                     if (again != null) {
                         return again;
+                    }
+                    if (!query.includeCold() && catalog.isColdEvicted(nsHash)) {
+                        return null;
                     }
                     if (catalog.isKnownOverBudget(nsHash)) {
                         catalog.recordStreamingFallback(tenant, nsHash);
                         return null;
                     }
-                    return catalog.buildAndRegisterIndexHandle(tenant, agent);
+                    return catalog.buildAndRegisterLease(tenant, agent);
                 });
-                if (handle == null) {
+                if (acquired == null) {
+                    if (!query.includeCold() && catalog.isColdEvicted(nsHash)) {
+                        return new SearchResult(List.of(), false, false, COLD_SKIPPED_NOTICE);
+                    }
                     return streamingExactSearch(query, true);
                 }
-                if (handle.empty()) {
+                if (acquired.isEmpty()) {
                     return new SearchResult(List.of(), false, false, null);
                 }
             }
 
-            final NamespaceIndexCatalog.LoadedIndexHandle targetHandle = handle;
-            try {
-                // R5：读锁内复核句柄代际与 dirty 状态，杜绝逐出/脏化后的 TOCTOU
-                candidates = scopeLocks.withReadLock(nsHash, () -> {
-                    if (!catalog.isHandleCurrentAndClean(nsHash, targetHandle.generation())) {
-                        return null;
-                    }
-                    return targetHandle.index().search(query, now, overfetch);
-                });
-            } catch (IllegalArgumentException ex) {
-                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, ex.getMessage());
-            }
-            if (candidates != null) {
-                searchedIndexGeneration = targetHandle.generation();
-                break;
+            try (NamespaceIndexBundle.IndexLease lease = acquired) {
+                if (lease.bundle().requiresStreamingExactFor(query)) {
+                    return streamingExactSearch(query, false);
+                }
+                try {
+                    // R5 + S4：在 Pin 租约保护下获取读锁并复核句柄代际与 dirty 状态
+                    candidates = scopeLocks.withReadLock(nsHash, () -> {
+                        if (!catalog.isHandleCurrentAndClean(nsHash, lease.generation())) {
+                            return null;
+                        }
+                        return lease.bundle().search(query, now, overfetch);
+                    });
+                } catch (IllegalArgumentException ex) {
+                    throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, ex.getMessage());
+                }
+                if (candidates != null) {
+                    searchedIndexGeneration = lease.generation();
+                    break;
+                }
             }
         }
         if (candidates == null) {
+            if (!query.includeCold()) {
+                return new SearchResult(List.of(), false, false, COLD_SKIPPED_NOTICE);
+            }
             // 极端高并发连续逐出场景直接降级流式精确扫描，绝不使用陈旧索引
             catalog.recordStreamingFallback(tenant, nsHash);
             return streamingExactSearch(query, true);
@@ -549,7 +581,8 @@ public final class DefaultMemoryStore implements MemoryStore {
         return MemoryRecord.fromOwnedEmbedding(
                 rec.key(), rec.kind(), rec.text(), null, rec.embeddingNorm(),
                 rec.metadata(), rec.importance(), rec.createdAtMillis(),
-                rec.updatedAtMillis(), rec.expiresAtMillis(), rec.version(), rec.idempotencyKey());
+                rec.updatedAtMillis(), rec.expiresAtMillis(), rec.version(), rec.idempotencyKey(),
+                rec.extTlvEntries());
     }
 
     private static String buildNotice(boolean degraded, boolean truncated) {
@@ -588,6 +621,12 @@ public final class DefaultMemoryStore implements MemoryStore {
     public SessionEventsPage recentEvents(MemoryScope sessionScope, String afterId, int limit) {
         requireOpen();
         return episodicOps.recentEvents(sessionScope, afterId, limit);
+    }
+
+    @Override
+    public ConsolidateResult consolidate(ConsolidateRequest request) {
+        requireOpen();
+        return consolidator.consolidate(request, this::requireOpen);
     }
 
     private void requireOpen() {

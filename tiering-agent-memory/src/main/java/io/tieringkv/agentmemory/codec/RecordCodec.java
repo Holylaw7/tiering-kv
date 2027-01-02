@@ -10,6 +10,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.zip.CRC32C;
 
@@ -76,13 +77,24 @@ public final class RecordCodec {
     }
 
     public static byte[] encode(MemoryRecord record) {
-        return encodeWithExtension(record, null);
+        if (record == null) {
+            throw new IllegalArgumentException("record required");
+        }
+        // E1 护栏 2：extTlvEntries 为空时绝不设置 FLAG_HAS_EXT_TLV，确保与 AM v1 黄金字节 100% 字节级一致
+        byte[] ext = record.hasExtTlv() ? RecordTlv.encode(record.extTlvEntries()) : null;
+        return encodeWithExtension(record, ext);
     }
 
-    /** 支持写入可选 TLV 扩展块（MVP-1 传 null；预留供 v7.4.1 测试与演进）。 */
+    /** 支持写入可选结构化 TLV 扩展块（E1；非空时校验 TLV 帧格式）。 */
     public static byte[] encodeWithExtension(MemoryRecord record, byte[] extTlvBytes) {
         if (record == null) {
             throw new IllegalArgumentException("record required");
+        }
+        if (extTlvBytes != null && extTlvBytes.length > 0) {
+            if (extTlvBytes.length > MAX_EXT_BYTES) {
+                throw new IllegalArgumentException("extension block exceeds max bytes: " + extTlvBytes.length);
+            }
+            RecordTlv.validateFraming(extTlvBytes, 0, extTlvBytes.length);
         }
         byte[] tenantBytes = record.scope().tenantId().getBytes(StandardCharsets.UTF_8);
         byte[] agentBytes = record.scope().agentId().getBytes(StandardCharsets.UTF_8);
@@ -249,6 +261,7 @@ public final class RecordCodec {
             metadata.put(k, v);
         }
 
+        List<RecordTlv.Entry> extTlvEntries = List.of();
         if ((flags & FLAG_HAS_EXT_TLV) != 0) {
             requireRemaining(buf, 4);
             int extLen = buf.getInt();
@@ -256,7 +269,8 @@ public final class RecordCodec {
                 throw new CorruptRecordException("invalid extension block length: " + extLen);
             }
             requireRemaining(buf, extLen);
-            // MVP-1 向后兼容：跳过未知非关键扩展段
+            // E1：解析结构化 TLV，按原顺序无损保留非关键条目，遇未知 critical tag (>= 0x8000) Fail-Closed 拒收
+            extTlvEntries = RecordTlv.decode(raw, buf.arrayOffset() + buf.position(), extLen);
             buf.position(buf.position() + extLen);
         }
 
@@ -320,7 +334,7 @@ public final class RecordCodec {
 
         return MemoryRecord.fromOwnedEmbedding(
                 key, kind, text, embedding, embeddingNorm, metadata,
-                importance, createdAtMs, updatedAtMs, expiresAtMs, version, idemKey);
+                importance, createdAtMs, updatedAtMs, expiresAtMs, version, idemKey, extTlvEntries);
     }
 
     /**

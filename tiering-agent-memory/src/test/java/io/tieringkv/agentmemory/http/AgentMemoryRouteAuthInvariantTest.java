@@ -3,12 +3,15 @@ package io.tieringkv.agentmemory.http;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tieringkv.agentmemory.config.AgentMemoryConfig;
+import io.tieringkv.agentmemory.config.TokenPrincipal;
 import io.tieringkv.agentmemory.config.TokenRegistry;
 import io.tieringkv.agentmemory.core.DefaultMemoryStore;
+import io.tieringkv.agentmemory.mcp.McpHttpHandler;
 import io.tieringkv.storage.memory.MemTable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.Method;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -17,6 +20,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -151,49 +156,149 @@ class AgentMemoryRouteAuthInvariantTest {
             JsonNode eventsB = MAPPER.readTree(send("GET",
                     base + "/v1/memory/sessions/s-auth-1/events?agent_id=ag1", tokenB, null).body());
             assertThat(eventsB.path("items")).isEmpty();
+
+            // 8. PR #10 增量动态门禁：POST /v1/memory/consolidate 完整 401/403/隔离矩阵
+            String consBody = "{\"agent_id\":\"ag1\",\"dry_run\":true}";
+            assertThat(send("POST", base + "/v1/memory/consolidate", null, consBody).statusCode()).isEqualTo(401);
+            assertThat(send("POST", base + "/v1/memory/consolidate", "invalid-token", consBody).statusCode()).isEqualTo(401);
+            assertThat(send("POST", base + "/v1/memory/consolidate?tenant_id=tenant-b", tokenA, consBody).statusCode()).isEqualTo(403);
+            assertThat(send("POST", base + "/v1/memory/consolidate", tokenA,
+                    "{\"tenant_id\":\"tenant-b\",\"agent_id\":\"ag1\",\"dry_run\":true}").statusCode()).isEqualTo(403);
+            assertThat(send("POST", base + "/v1/memory/consolidate", tokenA, consBody).statusCode()).isEqualTo(200);
+
+            // 9. PR #10 增量动态门禁：POST /mcp 完整 401/403/405/406/415 与工具参数禁 tenant_id 矩阵
+            String mcpInit = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}";
+            String mcpPutA = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_put\","
+                    + "\"arguments\":{\"id\":\"r-mcp-a\",\"agent_id\":\"ag1\",\"kind\":\"semantic\",\"text\":\"mcp secret a\",\"embedding\":[1.0,0.0]}}}";
+            String mcpForgedArgTenant = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_stats\","
+                    + "\"arguments\":{\"tenant_id\":\"tenant-b\",\"agent_id\":\"ag1\"}}}";
+            String mcpOwnArgTenant = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_stats\","
+                    + "\"arguments\":{\"tenant_id\":\"tenant-a\",\"agent_id\":\"ag1\"}}}";
+
+            assertThat(send("POST", base + "/mcp", null, mcpInit).statusCode()).isEqualTo(401);
+            assertThat(send("POST", base + "/mcp", "invalid-token", mcpInit).statusCode()).isEqualTo(401);
+            assertThat(send("POST", base + "/mcp?tenant_id=tenant-b", tokenA, mcpInit).statusCode()).isEqualTo(403);
+            assertThat(send("POST", base + "/mcp", tokenA, mcpForgedArgTenant).statusCode()).isEqualTo(403);
+            assertThat(send("POST", base + "/mcp", tokenA, mcpOwnArgTenant).statusCode()).isEqualTo(403);
+
+            // GET /mcp -> 405 Allow: POST; 非 loopback Origin -> 403; 非 JSON Content-Type -> 415; SSE-only Accept -> 406
+            HttpResponse<String> mcpGet = send("GET", base + "/mcp", tokenA, null);
+            assertThat(mcpGet.statusCode()).isEqualTo(405);
+            assertThat(mcpGet.headers().firstValue("Allow")).contains("POST");
+            assertThat(sendWithHeaders(base + "/mcp", tokenA, mcpInit, "https://evil.example.com", "application/json", "application/json").statusCode())
+                    .isEqualTo(403);
+            assertThat(sendWithHeaders(base + "/mcp", tokenA, mcpInit, null, "text/plain", "application/json").statusCode())
+                    .isEqualTo(415);
+            assertThat(sendWithHeaders(base + "/mcp", tokenA, mcpInit, null, "application/json", "text/event-stream").statusCode())
+                    .isEqualTo(406);
+
+            // 合法 tokenA 经 /mcp 写入后，租户 B 经 /mcp 与 /v1 均完全不可见
+            assertThat(send("POST", base + "/mcp", tokenA, mcpPutA).statusCode()).isEqualTo(200);
+            HttpResponse<String> mcpSearchB = send("POST", base + "/mcp", tokenB,
+                    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\","
+                            + "\"arguments\":{\"agent_id\":\"ag1\",\"query_embedding\":[1.0,0.0],\"top_k\":5}}}");
+            assertThat(mcpSearchB.statusCode()).isEqualTo(200);
+            assertThat(MAPPER.readTree(mcpSearchB.body()).path("result").path("structuredContent").path("items")).isEmpty();
         }
     }
 
     @Test
     void sourceInvariantLocksEveryMemoryRouteToAuthenticateAndPrincipalTenantId() throws Exception {
-        Path serverSource = Files.exists(Path.of("src/main/java/io/tieringkv/agentmemory/http/HttpMemoryServer.java"))
-                ? Path.of("src/main/java/io/tieringkv/agentmemory/http/HttpMemoryServer.java")
-                : Path.of("tiering-agent-memory/src/main/java/io/tieringkv/agentmemory/http/HttpMemoryServer.java");
-        assertThat(serverSource).exists();
+        // 1. 反射锁定 HttpMemoryServer.ROUTES 唯一事实源：仅 /v1/healthz 公开，其余 8 路由一律 BEARER_PRINCIPAL
+        List<HttpMemoryServer.RouteSpec> publicRoutes = HttpMemoryServer.ROUTES.stream()
+                .filter(r -> r.auth() == HttpMemoryServer.RouteAuth.PUBLIC)
+                .toList();
+        assertThat(publicRoutes).extracting(HttpMemoryServer.RouteSpec::pathPattern)
+                .containsExactly("/v1/healthz");
 
-        String src = Files.readString(serverSource, StandardCharsets.UTF_8);
-        int dispatchStart = src.indexOf("private void dispatch(");
-        int authStart = src.indexOf("private TokenPrincipal authenticate(");
-        assertThat(dispatchStart).isPositive();
+        List<HttpMemoryServer.RouteSpec> protectedSpecs = HttpMemoryServer.ROUTES.stream()
+                .filter(r -> r.auth() == HttpMemoryServer.RouteAuth.BEARER_PRINCIPAL)
+                .toList();
+        assertThat(protectedSpecs).extracting(HttpMemoryServer.RouteSpec::pathPattern)
+                .containsExactlyInAnyOrder(
+                        "/v1/memory/records",
+                        "/v1/memory/batch",
+                        "/v1/memory/search",
+                        "/v1/memory/stats",
+                        "/v1/memory/consolidate",
+                        "/v1/memory/records/",
+                        "/v1/memory/sessions/",
+                        "/mcp"
+                );
+
+        // 2. 双文件静态源码门禁：HttpMemoryServer.java + McpHttpHandler.java
+        Path serverSource = resolveSource("src/main/java/io/tieringkv/agentmemory/http/HttpMemoryServer.java");
+        Path mcpSource = resolveSource("src/main/java/io/tieringkv/agentmemory/mcp/McpHttpHandler.java");
+        assertThat(serverSource).exists();
+        assertThat(mcpSource).exists();
+
+        String serverSrc = Files.readString(serverSource, StandardCharsets.UTF_8);
+        String mcpSrc = Files.readString(mcpSource, StandardCharsets.UTF_8);
+
+        // HttpMemoryServer 全部 /v1/ 与 /mcp 路径字面量必须全部且仅在 ROUTES 中声明（零旁路影子路由）
+        int routesStart = serverSrc.indexOf("public static final List<RouteSpec> ROUTES");
+        int dispatchStart = serverSrc.indexOf("private void dispatch(");
+        int authStart = serverSrc.indexOf("private TokenPrincipal authenticate(");
+        assertThat(routesStart).isPositive();
+        assertThat(dispatchStart).isGreaterThan(routesStart);
         assertThat(authStart).isGreaterThan(dispatchStart);
 
-        String dispatchBody = src.substring(dispatchStart, authStart);
-        // 枚举 dispatch 内所有 /v1/ 路径字面量
-        Matcher pathMatcher = Pattern.compile("\"(/v1/[^\"]+)\"").matcher(dispatchBody);
-        List<String> routeLiterals = new java.util.ArrayList<>();
-        while (pathMatcher.find()) {
-            routeLiterals.add(pathMatcher.group(1));
+        String afterRoutes = serverSrc.substring(dispatchStart, authStart);
+        Matcher shadowMatcher = Pattern.compile("\"(/v1/[^\"]+|/mcp[^\"]*)\"").matcher(afterRoutes);
+        List<String> shadowPaths = new ArrayList<>();
+        while (shadowMatcher.find()) {
+            shadowPaths.add(shadowMatcher.group(1));
         }
-        assertThat(routeLiterals).containsExactlyInAnyOrder(
-                "/v1/healthz",
-                "/v1/memory/records",
-                "/v1/memory/batch",
-                "/v1/memory/search",
-                "/v1/memory/stats",
-                "/v1/memory/records/",
-                "/v1/memory/sessions/"
-        );
+        assertThat(shadowPaths)
+                .as("HttpMemoryServer.dispatch 及其处理方法内严禁硬编码旁路路由字面量，全部须归口 ROUTES")
+                .isEmpty();
 
-        // 7 个数据面分支（records POST、batch POST、search POST、stats GET、records/{id} GET/DELETE、sessions POST、sessions GET）
-        // 必须逐一调用 authenticate(exchange) 与 checkQueryTenantNotOverridden
-        int authCalls = dispatchBody.split("authenticate\\(exchange\\)", -1).length - 1;
-        int tenantChecks = dispatchBody.split("checkQueryTenantNotOverridden\\(", -1).length - 1;
-        assertThat(authCalls).isEqualTo(7);
-        assertThat(tenantChecks).isEqualTo(7);
+        // dispatch 统一前置门禁必须调用 authenticate(exchange) 与 checkQueryTenantNotOverridden
+        int dispatchEnd = serverSrc.indexOf("private static RouteSpec matchRoute(");
+        String dispatchOnly = serverSrc.substring(dispatchStart, dispatchEnd);
+        assertThat(dispatchOnly).contains("authenticate(exchange)");
+        assertThat(dispatchOnly).contains("checkQueryTenantNotOverridden(query, principal.tenantId())");
+        assertThat(dispatchOnly.indexOf("authenticate(exchange)"))
+                .as("authenticate(exchange) 必须位于 switch (matched.id()) 分发之前")
+                .isLessThan(dispatchOnly.indexOf("switch (matched.id())"));
 
-        // 禁止把 query 中的 tenant_id 直接作为权威租户传给 store 或 createValidatedScope
-        assertThat(dispatchBody).doesNotContain("firstParam(query, \"tenant_id\")");
-        assertThat(dispatchBody).contains("principal.tenantId()");
+        // 两文件均严禁将用户输入 tenant_id 直接作权威租户，且均强绑 principal.tenantId()
+        assertThat(serverSrc).doesNotContain("firstParam(query, \"tenant_id\")");
+        assertThat(mcpSrc).doesNotContain("firstParam(query, \"tenant_id\")");
+        assertThat(serverSrc).contains("principal.tenantId()");
+        assertThat(mcpSrc).contains("principal.tenantId()");
+        assertThat(mcpSrc).as("McpHttpHandler 绝不得接入 SlowLog").doesNotContain("SlowLog");
+
+        // 3. 反射锁定 McpHttpHandler.handlePost 强类型要求 TokenPrincipal 入口参数
+        Method handlePost = Arrays.stream(McpHttpHandler.class.getDeclaredMethods())
+                .filter(m -> "handlePost".equals(m.getName()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(Arrays.asList(handlePost.getParameterTypes())).contains(TokenPrincipal.class);
+    }
+
+    private static Path resolveSource(String relFromModule) {
+        Path direct = Path.of(relFromModule);
+        return Files.exists(direct) ? direct : Path.of("tiering-agent-memory").resolve(relFromModule);
+    }
+
+    private static HttpResponse<String> sendWithHeaders(
+            String url, String token, String body, String origin, String contentType, String accept) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(5));
+        if (token != null) {
+            b.header("Authorization", "Bearer " + token);
+        }
+        if (origin != null) {
+            b.header("Origin", origin);
+        }
+        if (contentType != null) {
+            b.header("Content-Type", contentType);
+        }
+        if (accept != null) {
+            b.header("Accept", accept);
+        }
+        b.POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        return HTTP.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
     private static HttpResponse<String> send(String method, String url, String token, String body) throws Exception {

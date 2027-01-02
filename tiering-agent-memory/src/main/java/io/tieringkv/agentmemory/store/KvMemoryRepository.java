@@ -99,6 +99,18 @@ public final class KvMemoryRepository {
     }
 
     /**
+     * 版本条件删除（S5 consolidate 专用，调用方须持有对应 namespace 写锁）：
+     * 仅当底层权威记录存活且 {@code version == expectedVersion} 时执行删除，防止误删并发更新的新版本。
+     */
+    public boolean deleteRecordIfVersionMatches(MemoryKey key, long expectedVersion, long nowMillis) {
+        Optional<MemoryRecord> current = getRecord(key, false, nowMillis);
+        if (current.isEmpty() || current.get().version() != expectedVersion) {
+            return false;
+        }
+        return deleteRecord(key);
+    }
+
+    /**
      * 按字典序前缀扫描单个 namespace 的全部存活 K1 记录（越过前缀上界即提前结束迭代）。
      */
     public void scanNamespaceRecords(

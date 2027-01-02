@@ -63,7 +63,8 @@ public final class WorkingMemoryOps {
                     now,
                     candidateExpires,
                     existing.version() + 1L,
-                    existing.idempotencyKey());
+                    existing.idempotencyKey(),
+                    existing.extTlvEntries());
             repository.putRecord(updated, effectiveTtl);
             if (onUpdated != null) {
                 onUpdated.accept(updated, now);
@@ -88,6 +89,7 @@ public final class WorkingMemoryOps {
                 record.updatedAtMillis(),
                 record.expiresAtMillis(),
                 record.version(),
-                record.idempotencyKey());
+                record.idempotencyKey(),
+                record.extTlvEntries());
     }
 }

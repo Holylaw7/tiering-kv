@@ -12,10 +12,12 @@ import io.tieringkv.logging.OpsStructuredLog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -25,28 +27,27 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Per-namespace 懒加载索引目录、预算账本与启动轻量头扫描协调器（IB-2 + IB-3 + v7.4.0 S1 竞态与长稳收口）：
+ * 全局 Namespace 元数据与 K2/K3 分段内存索引目录（PR #9 R1–R8 + PR #10 S2/S3/S4/S5）：
  * <ul>
- *   <li><strong>R1/R2 Fail-Closed 启动屏障</strong>：生产扩展路径以 {@code requireStartupScan=true} 构造，
- *       启动头扫描成功前全路径 Fail-Closed（503），且 VME/异常均准确置位失败并释放等待者；</li>
- *   <li><strong>R3/R4 精确 TTL 与防 ABA</strong>：{@link #onRecordDelete} 复用调用方统一 {@code nowMillis} 与
- *       {@code purgedSelf} 杜绝双扣；每 namespace 单调最大版本（配合有界卸载版本表与兜底水位）+ 索引代际号杜绝版本 ABA；</li>
- *   <li><strong>R5/R6/R7/R8 并发与生命周期闭环</strong>：返回带代际号的 {@link LoadedIndexHandle} 支持读锁内复核；
- *       缓存超预算代际避免重复构建双扫；全入口检查 {@code closed}；按 {@code nsHash} 细粒度记录降级状态；</li>
- *   <li><strong>Session 3 LRU 读零副作用 + P1-01 空 namespace 零泄漏</strong>：维护只读 {@code indexLookup} 供统计读取不扰动 LRU；
- *       零存活记录不注册空索引且归零即回收 {@code NamespaceState}。</li>
+ *   <li>严格单向锁序：{@code ScopeLocks -> NamespaceIndexCatalog.lock -> IndexBudgetManager.lock -> SegmentCatalog.lock}；</li>
+ *   <li>所有 K1 扫描与段/HNSW 图构建均在锁外执行，并通过 {@link IndexBudgetManager} 先做分配前预留与异常自动回滚；</li>
+ *   <li>读路径经 {@link NamespaceIndexBundle.IndexLease} Pin 保护；逐出遇在途读进入 {@code EVICTING_PINNED}，
+ *       其字节继续计入账本直至最后一次 {@code lease.close()} 使 {@code pin -> 0} 才释放（护栏 1）；</li>
+ *   <li>保留全部 PR #9 不变量：生产强制启动头扫描 Fail-Closed（R1/R2）、单调版本防 ABA（R4）、
+ *       读锁代际校验（R5）、超预算代际缓存（R6）、close 二次校验（R7）、按 {@code nsHash} 降级追踪（R8）、
+ *       只读 {@code indexLookup} 零 LRU 扰动（Session 3）与空 namespace 零登记回收（P1-01）。</li>
  * </ul>
  */
 public final class NamespaceIndexCatalog implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(NamespaceIndexCatalog.class);
+    public static final long DEFAULT_SCAN_AWAIT_TIMEOUT_MILLIS = 30_000L;
+    private static final int MAX_EVICTED_NS_VERSION_ENTRIES = 16_384;
+    private static final double REBUILD_TOMBSTONE_THRESHOLD = 0.50;
 
-    public static final long DEFAULT_SCAN_AWAIT_TIMEOUT_MILLIS = 60_000L;
-    private static final int MAX_EVICTED_NS_VERSION_ENTRIES = 4_096;
-
-    /** 带单调代际号的索引句柄（R4/R5：支持读锁内复核与代际条件 stale 清理）。 */
+    /** 兼容既有调用点的句柄视图。 */
     public record LoadedIndexHandle(ExactFlatIndex index, long generation, boolean empty) {
-        public static final LoadedIndexHandle EMPTY = new LoadedIndexHandle(null, 0L, true);
+        public static final LoadedIndexHandle EMPTY = new LoadedIndexHandle(null, -1L, true);
     }
 
     private final KvMemoryRepository repository;
@@ -54,31 +55,36 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
     private final TokenRegistry tokenRegistry;
     private final long scanAwaitTimeoutMillis;
     private final boolean requireStartupScan;
+    private final IndexBudgetManager budgetManager;
+    private final SegmentCatalog segmentCatalog;
 
     private final Object lock = new Object();
     private final Map<String, NamespaceState> namespaces = new HashMap<>();
-    private final LinkedHashMap<String, LoadedIndex> lruIndexes = new LinkedHashMap<>(32, 0.75f, true);
-    /** 并行只读索引查找表（Session 3：供 statsForNamespace 与代际复核使用，绝不扰动 lruIndexes 访问序）。 */
-    private final Map<String, LoadedIndex> indexLookup = new HashMap<>();
-    private final Map<String, Long> tenantResidentBytes = new HashMap<>();
-    /** 按 nsHash 细粒度记录降级原因（R8：避免同租户另一 namespace 成功掩盖当前降级）。 */
+    /** 仅数据面检索/构建访问，{@code accessOrder=true} 严格维护淘汰顺序。 */
+    private final LinkedHashMap<String, NamespaceIndexBundle> lruBundles = new LinkedHashMap<>(64, 0.75f, true);
+    /** 只读统计、代际核验与删除/stale 清理专用伴随表，绝不扰动 LRU 淘汰序（Session 3）。 */
+    private final Map<String, NamespaceIndexBundle> bundleLookup = new HashMap<>();
+    /** R8：按 nsHash 粒度追踪降级原因，杜绝同租户小 namespace 抹除大 namespace 降级态。 */
     private final Map<String, DegradedEntry> degradedNamespaces = new HashMap<>();
-    /** 有界记录已回收空 namespace 的历史最大版本（R4 + P1-01 兼顾防 ABA 与堆有界）。 */
+    /** R4：有界 LRU 记住已回收空 namespace 的历史最大版本号，防删除/过期后重建回落 version=1 ABA。 */
     private final LinkedHashMap<String, Long> evictedNsMaxVersions = new LinkedHashMap<>(64, 0.75f, true);
     private long evictedOverflowVersionFloor;
-    private final AtomicLong nextIndexGeneration = new AtomicLong(1L);
-    private long totalResidentBytes;
-    private long evictionsTotal;
-    private long fallbackScansTotal;
 
-    private boolean scanInProgress;
-    private boolean scanCompleted;
-    private Map<String, DeltaMutation> scanDelta;
-    private final CountDownLatch startupScanDone = new CountDownLatch(1);
+    private final AtomicLong nextIndexGeneration = new AtomicLong(0L);
+    private final AtomicLong nextSegmentId = new AtomicLong(0L);
+    private long fallbackScansTotal;
+    private long consolidateRunsTotal;
+    private long consolidateMergedTotal;
+    private long consolidateDeletedTotal;
+
     private final AtomicBoolean scanStarted = new AtomicBoolean(false);
+    private final CountDownLatch startupScanDone = new CountDownLatch(1);
     private volatile boolean scanFailed;
-    private volatile boolean closed;
+    private volatile boolean scanCompleted;
     private volatile Thread scanThread;
+    private boolean scanInProgress;
+    private Map<String, DeltaMutation> scanDelta;
+    private volatile boolean closed;
 
     public NamespaceIndexCatalog(
             KvMemoryRepository repository,
@@ -104,13 +110,24 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         this.repository = Objects.requireNonNull(repository, "repository required");
         this.config = Objects.requireNonNull(config, "config required");
         this.tokenRegistry = Objects.requireNonNull(tokenRegistry, "tokenRegistry required");
-        this.scanAwaitTimeoutMillis = Math.max(1L, scanAwaitTimeoutMillis);
+        this.scanAwaitTimeoutMillis = Math.max(100L, scanAwaitTimeoutMillis);
         this.requireStartupScan = requireStartupScan;
+        this.budgetManager = new IndexBudgetManager(
+                config.indexBudgetBytes(), config.enforceTenantQuota(), tokenRegistry);
+        this.segmentCatalog = new SegmentCatalog();
     }
 
-    /** 异步触发启动期轻量头扫描（不阻塞 /v1/healthz，且不加载任何 float[] 向量）。 */
+    public IndexBudgetManager budgetManager() {
+        return budgetManager;
+    }
+
+    public SegmentCatalog segmentCatalog() {
+        return segmentCatalog;
+    }
+
+    /** 异步启动轻量头扫描（IB-2），绝不阻塞节点端口开放。 */
     public void startBackgroundHeaderScan() {
-        if (closed || !scanStarted.compareAndSet(false, true)) {
+        if (!scanStarted.compareAndSet(false, true)) {
             return;
         }
         synchronized (lock) {
@@ -127,11 +144,8 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         t.start();
     }
 
-    /** 同步完成轻量头扫描（单测或直接调用时使用）。 */
+    /** 同步执行一次轻量头扫描（单测或显式对账使用）。 */
     public void runHeaderScanSync() {
-        if (closed) {
-            return;
-        }
         if (!scanStarted.compareAndSet(false, true)) {
             awaitHeaderScan();
             return;
@@ -266,7 +280,6 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         }
     }
 
-    /** 等待启动头扫描完成（R1 + AM-P2-03）：超时、中断、异常、未启且强制要求扫描或已关闭时返回 {@code false}。 */
     public boolean awaitHeaderScan() {
         if (closed) {
             return false;
@@ -283,7 +296,6 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         }
     }
 
-    /** Fail-Closed 门禁（R1 + AM-P1-03 + AM-P2-03）：全部读写/搜索/统计路径前确认启动头扫描成功完成。 */
     public void requireHeaderScanComplete() {
         if (!awaitHeaderScan()) {
             throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE,
@@ -292,10 +304,19 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         }
     }
 
-    /**
-     * 分配当前 namespace 严格单调递增版本号（R4：消除 TTL 过期/删除/LRU 淘汰/空 ns 回收后的 version=1 ABA）。
-     * 调用方持有对应 namespace 写锁。
-     */
+    public String indexScanState() {
+        if (scanFailed) {
+            return "failed";
+        }
+        if (scanCompleted) {
+            return "completed";
+        }
+        if (scanStarted.get()) {
+            return "in_progress";
+        }
+        return requireStartupScan ? "pending" : "completed";
+    }
+
     public long nextMonotonicVersion(String nsHash, long existingVersion, long deletedVersion) {
         synchronized (lock) {
             long floor = Math.max(existingVersion, deletedVersion);
@@ -318,12 +339,17 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         }
     }
 
-    /** 写入成功后更新目录计数、TTL 账本、维度与（若已加载的）内存索引。 */
+    public long currentNamespaceGeneration(String nsHash) {
+        synchronized (lock) {
+            NamespaceState state = namespaces.get(nsHash);
+            return state == null ? 0L : state.namespaceGeneration;
+        }
+    }
+
     public void onRecordPut(MemoryRecord record, boolean wasNewRecord) {
         onRecordPut(record, wasNewRecord, repository.nowMillis());
     }
 
-    /** 使用调用方统一 {@code nowMillis} 的目录更新（AM-P2-08 + R4/R6/R7/R8）。 */
     public void onRecordPut(MemoryRecord record, boolean wasNewRecord, long nowMillis) {
         String tenant = record.scope().tenantId();
         String agent = record.scope().agentId();
@@ -360,24 +386,30 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                     state.establishedDim = record.embeddingDim();
                 }
             }
-            LoadedIndex loaded = lruIndexes.get(nsHash);
-            if (loaded != null) {
-                long oldBytes = loaded.residentBytes;
+            NamespaceIndexBundle bundle = lruBundles.get(nsHash);
+            if (bundle != null) {
+                IndexBudgetManager.BytesBreakdown oldBreakdown = bundle.accountedBreakdown();
                 try {
-                    loaded.index.upsert(record, nowMillis);
-                    long newBytes = loaded.index.residentBytes();
-                    applyBytesDeltaLocked(tenant, loaded, oldBytes, newBytes);
-                    evictIfOverBudgetLocked(nsHash);
-                    if (totalResidentBytes > config.indexBudgetBytes()) {
-                        evictNamespaceLocked(nsHash);
+                    bundle.upsertRecord(record, nowMillis);
+                    IndexBudgetManager.BytesBreakdown newBreakdown = bundle.computeCurrentBreakdown();
+                    if (!applyBundleBreakdownDeltaLocked(bundle, oldBreakdown, newBreakdown)) {
+                        evictBundleLocked(nsHash, true);
                         markDegradedLocked(nsHash, tenant, "index_budget_exceeded");
                         NamespaceState state = namespaces.get(nsHash);
                         if (state != null) {
                             state.overBudgetAtMutationGen = state.mutationGeneration;
                         }
+                    } else {
+                        if (!bundle.sealedSegments().isEmpty()) {
+                            segmentCatalog.updateTombstones(nsHash, bundle.sealedSegments());
+                            if (bundle.hotDelta().liveCount() >= config.segmentMaxRecords()
+                                    || maxTombstoneRatio(bundle.sealedSegments()) > REBUILD_TOMBSTONE_THRESHOLD) {
+                                bundle.markDirty();
+                            }
+                        }
                     }
                 } catch (RuntimeException ex) {
-                    loaded.index.markDirty();
+                    bundle.markDirty();
                     markDegradedLocked(nsHash, tenant, "incremental_update_failed");
                     OpsStructuredLog.warn(log, OpsEventCode.GENERAL, ex,
                             "Failed incremental index update; marked dirty for lazy rebuild",
@@ -389,12 +421,10 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         }
     }
 
-    /** 删除成功后更新目录计数、TTL 账本与（若已加载的）内存索引。 */
     public void onRecordDelete(String tenantId, String agentId, String recordId, boolean existed) {
         onRecordDelete(tenantId, agentId, recordId, existed, repository.nowMillis());
     }
 
-    /** 使用调用方统一 {@code nowMillis} 的删除目录更新（R3 杜绝跨 TTL 双扣 + R7 close 检查 + P1-01 空 ns 回收）。 */
     public void onRecordDelete(String tenantId, String agentId, String recordId, boolean existed, long nowMillis) {
         String nsHash = NamespaceKeys.namespaceHash(tenantId, agentId);
         synchronized (lock) {
@@ -418,24 +448,90 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                     state.recomputeEarliestExpiry();
                 }
             }
-            LoadedIndex loaded = indexLookup.get(nsHash);
-            if (loaded != null) {
-                long oldBytes = loaded.residentBytes;
-                if (loaded.index.remove(recordId)) {
-                    long newBytes = loaded.index.residentBytes();
-                    applyBytesDeltaLocked(tenantId, loaded, oldBytes, newBytes);
+            NamespaceIndexBundle bundle = bundleLookup.get(nsHash);
+            if (bundle != null) {
+                IndexBudgetManager.BytesBreakdown oldBreakdown = bundle.accountedBreakdown();
+                if (bundle.removeRecord(recordId)) {
+                    IndexBudgetManager.BytesBreakdown newBreakdown = bundle.computeCurrentBreakdown();
+                    if (!applyBundleBreakdownDeltaLocked(bundle, oldBreakdown, newBreakdown)) {
+                        evictBundleLocked(nsHash, true);
+                    } else if (!bundle.sealedSegments().isEmpty()) {
+                        segmentCatalog.updateTombstones(nsHash, bundle.sealedSegments());
+                        if (maxTombstoneRatio(bundle.sealedSegments()) > REBUILD_TOMBSTONE_THRESHOLD) {
+                            bundle.markDirty();
+                        }
+                    }
                 }
             }
             pruneIfEmptyLocked(nsHash);
         }
     }
 
-    /** 查询回查发现索引项 stale/过期时按版本条件惰性清理槽位（兼容旧签名）。 */
+    /**
+     * S5：确定性 consolidate apply 完成后同步目录元数据、递增 {@code namespaceGeneration} 并使旧 K3 段失效。
+     */
+    public long onConsolidateApplied(
+            String tenantId,
+            String agentId,
+            List<MemoryRecord> mergedWinners,
+            List<String> deletedLoserIds,
+            long nowMillis) {
+        String nsHash = NamespaceKeys.namespaceHash(tenantId, agentId);
+        synchronized (lock) {
+            if (closed) {
+                return 0L;
+            }
+            consolidateRunsTotal++;
+            consolidateMergedTotal += deletedLoserIds.size();
+            consolidateDeletedTotal += deletedLoserIds.size();
+
+            NamespaceState state = namespaces.get(nsHash);
+            if (state == null && !mergedWinners.isEmpty()) {
+                state = getOrCreateNamespaceLocked(nsHash, tenantId, agentId);
+            }
+            long newNsGen = 0L;
+            if (state != null) {
+                for (String loserId : deletedLoserIds) {
+                    boolean purged = state.purgeExpired(nowMillis, loserId);
+                    state.expiringDeadlines.remove(loserId);
+                    if (!purged && state.liveCount > 0) {
+                        state.liveCount--;
+                    }
+                }
+                for (MemoryRecord winner : mergedWinners) {
+                    if (winner.version() > state.maxVersion) {
+                        state.maxVersion = winner.version();
+                    }
+                    if (winner.expiresAtMillis() != MemoryRecord.NO_EXPIRY) {
+                        state.expiringDeadlines.put(winner.id(), winner.expiresAtMillis());
+                    } else {
+                        state.expiringDeadlines.remove(winner.id());
+                    }
+                    if (winner.hasEmbedding() && state.establishedDim == 0) {
+                        state.establishedDim = winner.embeddingDim();
+                    }
+                }
+                state.recomputeEarliestExpiry();
+                state.namespaceGeneration++;
+                state.mutationGeneration++;
+                state.overBudgetAtMutationGen = -1L;
+                newNsGen = state.namespaceGeneration;
+            }
+
+            if (!deletedLoserIds.isEmpty() || !mergedWinners.isEmpty()) {
+                // 逐出旧代际常驻句柄（在途读受 Pin 保护，完成后自动归还预算）并失效旧段清单元数据
+                evictBundleLocked(nsHash, false);
+                segmentCatalog.invalidateForGeneration(nsHash, newNsGen);
+            }
+            pruneIfEmptyLocked(nsHash);
+            return newNsGen;
+        }
+    }
+
     public void removeStaleFromLoadedIndex(String tenantId, String agentId, String recordId, long expectedVersion) {
         removeStaleFromLoadedIndex(tenantId, agentId, recordId, expectedVersion, -1L);
     }
 
-    /** 按（索引代际 + 记录版本）双重条件清理 stale 槽位（R4 + R7）。 */
     public void removeStaleFromLoadedIndex(
             String tenantId, String agentId, String recordId, long expectedVersion, long expectedIndexGeneration) {
         String nsHash = NamespaceKeys.namespaceHash(tenantId, agentId);
@@ -443,16 +539,21 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
             if (closed) {
                 return;
             }
-            LoadedIndex loaded = indexLookup.get(nsHash);
-            if (loaded == null) {
+            NamespaceIndexBundle bundle = bundleLookup.get(nsHash);
+            if (bundle == null) {
                 return;
             }
-            if (expectedIndexGeneration > 0L && loaded.generation != expectedIndexGeneration) {
+            if (expectedIndexGeneration > 0L && bundle.generation() != expectedIndexGeneration) {
                 return;
             }
-            long oldBytes = loaded.residentBytes;
-            if (loaded.index.removeIfVersionMatches(recordId, expectedVersion)) {
-                applyBytesDeltaLocked(tenantId, loaded, oldBytes, loaded.index.residentBytes());
+            IndexBudgetManager.BytesBreakdown oldBreakdown = bundle.accountedBreakdown();
+            if (bundle.removeIfVersionMatches(recordId, expectedVersion)) {
+                IndexBudgetManager.BytesBreakdown newBreakdown = bundle.computeCurrentBreakdown();
+                if (!applyBundleBreakdownDeltaLocked(bundle, oldBreakdown, newBreakdown)) {
+                    evictBundleLocked(nsHash, true);
+                } else if (!bundle.sealedSegments().isEmpty()) {
+                    segmentCatalog.updateTombstones(nsHash, bundle.sealedSegments());
+                }
             }
         }
     }
@@ -479,9 +580,6 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         }
     }
 
-    /**
-     * R6：若该 namespace 已在当前变更代际下证实超过全局预算，直接跳过重复构建与 256 MiB 垃圾分配。
-     */
     public boolean isKnownOverBudget(String nsHash) {
         synchronized (lock) {
             if (closed) {
@@ -494,194 +592,307 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         }
     }
 
-    /**
-     * P1-01：启动头扫描完成后若目录中不存在该 namespace，则 O(1) 确认其为空，避免无谓全扫与空条目泄漏。
-     */
     public boolean isKnownEmptyNamespace(String nsHash) {
         synchronized (lock) {
             if (closed || !scanCompleted) {
                 return false;
             }
             NamespaceState state = namespaces.get(nsHash);
-            return state == null && !indexLookup.containsKey(nsHash);
+            return state == null && !bundleLookup.containsKey(nsHash);
         }
     }
 
-    /** R5：在调用方已持 namespace 读锁内复核此前获取的句柄是否仍为当前有效且非 dirty 实例（不扰动 LRU）。 */
+    public boolean isColdEvicted(String nsHash) {
+        return segmentCatalog.isColdEvicted(nsHash);
+    }
+
     public boolean isHandleCurrentAndClean(String nsHash, long expectedGeneration) {
         synchronized (lock) {
             if (closed) {
                 return false;
             }
-            LoadedIndex loaded = indexLookup.get(nsHash);
-            return loaded != null
-                    && loaded.generation == expectedGeneration
-                    && !loaded.index.isDirty();
+            NamespaceIndexBundle bundle = bundleLookup.get(nsHash);
+            return bundle != null
+                    && bundle.generation() == expectedGeneration
+                    && !bundle.isDirty()
+                    && !bundle.isEvicted();
         }
     }
 
-    /** 若索引已加载且非 dirty 直接返回带代际号的句柄（刷新 LRU）；否则返回 {@code null}。 */
+    /** 获取当前常驻干净句柄的 Pin 租约（刷新 LRU）；未加载或脏则返回 {@code null}。 */
+    public NamespaceIndexBundle.IndexLease acquireLoadedLeaseIfClean(String nsHash) {
+        synchronized (lock) {
+            if (closed) {
+                return null;
+            }
+            NamespaceIndexBundle bundle = lruBundles.get(nsHash);
+            if (bundle == null || bundle.isDirty()) {
+                return null;
+            }
+            return bundle.tryPin();
+        }
+    }
+
+    /** 兼容既有调用点：返回干净句柄（非 Pin 语义，新代码请使用 {@link #acquireLoadedLeaseIfClean}）。 */
     public LoadedIndexHandle getLoadedIndexHandleIfClean(String nsHash) {
         synchronized (lock) {
             if (closed) {
                 return null;
             }
-            LoadedIndex loaded = lruIndexes.get(nsHash);
-            if (loaded == null || loaded.index.isDirty()) {
+            NamespaceIndexBundle bundle = lruBundles.get(nsHash);
+            if (bundle == null || bundle.isDirty()) {
                 return null;
             }
-            return new LoadedIndexHandle(loaded.index, loaded.generation, false);
+            return new LoadedIndexHandle(bundle.hotDelta(), bundle.generation(), false);
         }
     }
 
-    /** 兼容旧调用点：返回干净索引引用或 {@code null}。 */
     public ExactFlatIndex getLoadedIndexIfClean(String nsHash) {
         LoadedIndexHandle handle = getLoadedIndexHandleIfClean(nsHash);
         return handle == null ? null : handle.index();
     }
 
     /**
-     * 在调用方持有对应 namespace 写锁前提下，扫描权威 KV 重建该 namespace 的 {@link ExactFlatIndex} 并纳入预算账本。
-     *
-     * @return 成功常驻返回带代际号句柄；零记录返回 {@link LoadedIndexHandle#EMPTY}（不登记空条目，P1-01）；
-     *         单 namespace 超全局预算返回 {@code null} 并缓存超预算代际（R6）
+     * 显式逐出某常驻 namespace（供 Pin 并发逐出测试与运维排障使用）；返回是否触发了逐出。
      */
-    public LoadedIndexHandle buildAndRegisterIndexHandle(String tenantId, String agentId) {
+    public boolean evictNamespaceIfLoaded(String nsHash) {
+        synchronized (lock) {
+            return evictBundleLocked(nsHash, true);
+        }
+    }
+
+    /**
+     * S2 + S3 + S4 核心构建入口（调用方持 {@code ScopeLocks.writeLock(nsHash)}）：
+     * <ol>
+     *   <li>锁内估算最小常驻字节并在 {@link IndexBudgetManager} 分配前预留（{@code BUILD}/{@code LOADING}），
+     *       不足时先逐出同租户（或全局）未 pin 受害者，仍不足则立即拒建并缓存超预算代际（零无效 K1 扫描）；</li>
+     *   <li>锁外扫描 K1 并按 {@link IndexMode} / {@code segmentMaxRecords} 构建 {@link NamespaceIndexBundle}；</li>
+     *   <li>锁内复核 {@code closed}，将预留原子提交为精确 5 类常驻字节，Pin 租约后返回；任何异常/超限均在
+     *       {@code finally} 自动回滚预留字节。</li>
+     * </ol>
+     */
+    public NamespaceIndexBundle.IndexLease buildAndRegisterLease(String tenantId, String agentId) {
         if (closed) {
             throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE, "agent memory catalog is closed");
         }
         String nsHash = NamespaceKeys.namespaceHash(tenantId, agentId);
-        long now = repository.nowMillis();
-        ExactFlatIndex rebuilt = new ExactFlatIndex(config.maxRecordsPerNamespace());
-        Map<String, Long> rebuiltExpiring = new HashMap<>();
-        int[] liveScanned = new int[1];
-        int[] foundDim = new int[1];
-        long[] maxVerScanned = new long[1];
-        boolean[] budgetExceededDuringBuild = new boolean[1];
-        String[] mixedDimError = new String[1];
-        long globalBudget = config.indexBudgetBytes();
+        IndexMode mode = config.indexMode();
+        boolean reloadingCold = segmentCatalog.isColdEvicted(nsHash);
+        IndexBudgetManager.BudgetCategory reserveCategory = reloadingCold
+                ? IndexBudgetManager.BudgetCategory.LOADING
+                : IndexBudgetManager.BudgetCategory.BUILD;
 
-        repository.scanNamespaceRecords(tenantId, agentId, true, record -> {
-            liveScanned[0]++;
-            if (record.version() > maxVerScanned[0]) {
-                maxVerScanned[0] = record.version();
+        IndexBudgetManager.Reservation reservation;
+        long targetNsGen;
+        synchronized (lock) {
+            if (closed) {
+                throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE, "agent memory catalog is closed");
             }
-            if (record.expiresAtMillis() != MemoryRecord.NO_EXPIRY) {
-                rebuiltExpiring.put(record.id(), record.expiresAtMillis());
+            // 先释放本 ns 已脏旧句柄腾出自身配额（若仍在读则保留 pin 字节直至读完）
+            NamespaceIndexBundle existingDirty = bundleLookup.get(nsHash);
+            if (existingDirty != null) {
+                evictBundleLocked(nsHash, false);
             }
-            if (record.hasEmbedding()) {
-                if (foundDim[0] == 0) {
-                    foundDim[0] = record.embeddingDim();
+            NamespaceState state = namespaces.get(nsHash);
+            targetNsGen = state == null ? 0L : state.namespaceGeneration;
+            long estimatedMinBytes = estimateMinBuildBytes(state, mode);
+            reservation = reserveWithEvictionLocked(tenantId, nsHash, reserveCategory, estimatedMinBytes);
+            if (reservation == null) {
+                budgetManager.recordBudgetRejection();
+                markDegradedLocked(nsHash, tenantId, "index_budget_exceeded");
+                if (state != null) {
+                    state.overBudgetAtMutationGen = state.mutationGeneration;
                 }
-                if (!budgetExceededDuringBuild[0] && mixedDimError[0] == null) {
-                    try {
-                        rebuilt.upsert(record, now);
-                    } catch (IllegalArgumentException dimEx) {
-                        mixedDimError[0] = dimEx.getMessage();
-                        OpsStructuredLog.warn(log, OpsEventCode.GENERAL, dimEx,
+                fallbackScansTotal++;
+                return null;
+            }
+        }
+
+        // 锁外执行 K1 扫描与段/HNSW 图构建，异常/早退在 try-with-resources 中自动回滚预留
+        try (IndexBudgetManager.Reservation res = reservation) {
+            long now = repository.nowMillis();
+            List<MemoryRecord> withEmbeddings = new ArrayList<>();
+            Map<String, Long> rebuiltExpiring = new HashMap<>();
+            int[] liveScanned = new int[1];
+            int[] foundDim = new int[1];
+            long[] maxVerScanned = new long[1];
+            String[] mixedDimError = new String[1];
+
+            repository.scanNamespaceRecords(tenantId, agentId, true, record -> {
+                liveScanned[0]++;
+                if (record.version() > maxVerScanned[0]) {
+                    maxVerScanned[0] = record.version();
+                }
+                if (record.expiresAtMillis() != MemoryRecord.NO_EXPIRY) {
+                    rebuiltExpiring.put(record.id(), record.expiresAtMillis());
+                }
+                if (record.hasEmbedding()) {
+                    if (foundDim[0] == 0) {
+                        foundDim[0] = record.embeddingDim();
+                    } else if (foundDim[0] != record.embeddingDim()) {
+                        mixedDimError[0] = "embedding length " + record.embeddingDim()
+                                + " does not match established dimension " + foundDim[0];
+                        OpsStructuredLog.warn(log, OpsEventCode.GENERAL,
                                 "Mixed embedding dimensions encountered during namespace index build",
                                 OpsStructuredLog.KV_MODULE, "agent-memory",
                                 "tenant", tenantId,
                                 "agent", agentId);
                         return;
-                    } catch (MemoryException capEx) {
-                        budgetExceededDuringBuild[0] = true;
-                        rebuilt.trimToSize();
-                        return;
                     }
-                    if (rebuilt.residentBytes() > globalBudget) {
-                        budgetExceededDuringBuild[0] = true;
-                        rebuilt.trimToSize();
+                    withEmbeddings.add(record);
+                }
+            });
+
+            if (mixedDimError[0] != null) {
+                synchronized (lock) {
+                    if (!closed) {
+                        evictBundleLocked(nsHash, false);
+                        markDegradedLocked(nsHash, tenantId, "mixed_dimensions");
+                        fallbackScansTotal++;
                     }
                 }
+                throw new MemoryException(MemoryException.Code.CONFLICT,
+                        "mixed embedding dimensions in namespace: " + mixedDimError[0]);
             }
-        });
 
-        if (mixedDimError[0] != null) {
-            synchronized (lock) {
-                if (!closed) {
-                    evictNamespaceLocked(nsHash);
-                    markDegradedLocked(nsHash, tenantId, "mixed_dimensions");
-                    fallbackScansTotal++;
-                }
-            }
-            throw new MemoryException(MemoryException.Code.CONFLICT,
-                    "mixed embedding dimensions in namespace: " + mixedDimError[0]);
-        }
-
-        if (!budgetExceededDuringBuild[0]) {
-            rebuilt.trimToSize();
-        }
-        long builtBytes = budgetExceededDuringBuild[0] ? Long.MAX_VALUE : rebuilt.residentBytes();
-
-        synchronized (lock) {
-            // R7：锁内二次校验 closed，杜绝并发 close() 后回填注册
-            if (closed) {
-                throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE, "agent memory catalog is closed");
-            }
-            // P1-01：空 namespace 绝不登记 NamespaceState 与 0 字节 LoadedIndex
             if (liveScanned[0] == 0) {
-                evictNamespaceLocked(nsHash);
-                degradedNamespaces.remove(nsHash);
-                NamespaceState existing = namespaces.get(nsHash);
-                if (existing != null && !scanInProgress) {
-                    existing.liveCount = 0;
-                    existing.expiringDeadlines.clear();
-                    existing.recomputeEarliestExpiry();
-                    pruneIfEmptyLocked(nsHash);
+                res.rollback();
+                synchronized (lock) {
+                    if (closed) {
+                        throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE,
+                                "agent memory catalog is closed");
+                    }
+                    evictBundleLocked(nsHash, false);
+                    degradedNamespaces.remove(nsHash);
+                    NamespaceState existing = namespaces.get(nsHash);
+                    if (existing != null && !scanInProgress) {
+                        existing.liveCount = 0;
+                        existing.expiringDeadlines.clear();
+                        existing.recomputeEarliestExpiry();
+                        pruneIfEmptyLocked(nsHash);
+                    }
                 }
-                return LoadedIndexHandle.EMPTY;
+                return NamespaceIndexBundle.IndexLease.EMPTY;
             }
 
-            NamespaceState state = getOrCreateNamespaceLocked(nsHash, tenantId, agentId);
-            if (!scanInProgress) {
-                state.liveCount = liveScanned[0];
-                state.expiringDeadlines.clear();
-                state.expiringDeadlines.putAll(rebuiltExpiring);
-                state.recomputeEarliestExpiry();
-            }
-            if (foundDim[0] > 0) {
-                state.establishedDim = foundDim[0];
-            }
-            if (maxVerScanned[0] > state.maxVersion) {
-                state.maxVersion = maxVerScanned[0];
+            // 在锁外构建 ExactFlatIndex 或不可变 MemoryIndexSegment（含 HNSW/SQ8）
+            long effectiveQuota = budgetManager.tenantQuotaBytes(tenantId);
+            ExactFlatIndex hotDelta = new ExactFlatIndex(config.maxRecordsPerNamespace());
+            List<MemoryIndexSegment> sealedSegments = List.of();
+            boolean useSegmented = foundDim[0] > 0
+                    && (mode.isAnnEnabled() || withEmbeddings.size() > config.segmentMaxRecords());
+            boolean overflowDuringBuild = false;
+
+            if (!useSegmented) {
+                for (MemoryRecord rec : withEmbeddings) {
+                    try {
+                        hotDelta.upsert(rec, now);
+                    } catch (MemoryException capEx) {
+                        overflowDuringBuild = true;
+                        break;
+                    }
+                    if (hotDelta.residentBytes() > effectiveQuota * 2L) {
+                        // 防单超大 namespace 构造期间 OOM，先修剪检查
+                        hotDelta.trimToSize();
+                        if (hotDelta.residentBytes() > effectiveQuota) {
+                            overflowDuringBuild = true;
+                            break;
+                        }
+                    }
+                }
+                hotDelta.trimToSize();
+            } else {
+                int segSize = config.segmentMaxRecords();
+                List<MemoryIndexSegment> built = new ArrayList<>((withEmbeddings.size() + segSize - 1) / segSize);
+                long runningBytes = 0L;
+                for (int start = 0; start < withEmbeddings.size(); start += segSize) {
+                    int end = Math.min(withEmbeddings.size(), start + segSize);
+                    List<MemoryRecord> slice = withEmbeddings.subList(start, end);
+                    MemoryIndexSegment seg = MemoryIndexSegment.build(
+                            nextSegmentId.incrementAndGet(),
+                            targetNsGen,
+                            slice,
+                            foundDim[0],
+                            mode,
+                            config.hnswM(),
+                            config.hnswEfConstruction(),
+                            config.hnswEfSearch(),
+                            config.hnswExactThreshold());
+                    runningBytes += seg.segmentBytes() + seg.manifestBytes();
+                    if (runningBytes > effectiveQuota) {
+                        overflowDuringBuild = true;
+                        break;
+                    }
+                    built.add(seg);
+                }
+                sealedSegments = built;
             }
 
-            if (builtBytes > globalBudget) {
-                evictNamespaceLocked(nsHash);
-                markDegradedLocked(nsHash, tenantId, "index_budget_exceeded");
-                state.overBudgetAtMutationGen = state.mutationGeneration;
-                fallbackScansTotal++;
-                return null;
-            }
-
-            evictNamespaceLocked(nsHash);
-            while (totalResidentBytes + builtBytes > globalBudget && !lruIndexes.isEmpty()) {
-                String eldestKey = lruIndexes.keySet().iterator().next();
-                evictNamespaceLocked(eldestKey);
-                evictionsTotal++;
-            }
-            if (totalResidentBytes + builtBytes > globalBudget) {
-                markDegradedLocked(nsHash, tenantId, "index_budget_exceeded");
-                state.overBudgetAtMutationGen = state.mutationGeneration;
-                fallbackScansTotal++;
-                return null;
-            }
             long gen = nextIndexGeneration.incrementAndGet();
-            LoadedIndex entry = new LoadedIndex(tenantId, agentId, nsHash, rebuilt, builtBytes, gen);
-            lruIndexes.put(nsHash, entry);
-            indexLookup.put(nsHash, entry);
-            totalResidentBytes += builtBytes;
-            tenantResidentBytes.merge(tenantId, builtBytes, Long::sum);
-            // R8：仅清除当前 nsHash 的降级标记，绝不抹除同租户其他 namespace 的降级状态
-            degradedNamespaces.remove(nsHash);
-            state.overBudgetAtMutationGen = -1L;
-            rebuilt.clearDirty();
-            return new LoadedIndexHandle(rebuilt, gen, false);
+            NamespaceIndexBundle candidateBundle = new NamespaceIndexBundle(
+                    tenantId, agentId, nsHash, gen, targetNsGen, mode,
+                    hotDelta, sealedSegments, budgetManager, IndexBudgetManager.BytesBreakdown.ZERO);
+            IndexBudgetManager.BytesBreakdown actualBreakdown = candidateBundle.computeCurrentBreakdown();
+
+            synchronized (lock) {
+                if (closed) {
+                    throw new MemoryException(MemoryException.Code.SERVICE_UNAVAILABLE,
+                            "agent memory catalog is closed");
+                }
+                NamespaceState state = getOrCreateNamespaceLocked(nsHash, tenantId, agentId);
+                if (!scanInProgress) {
+                    state.liveCount = liveScanned[0];
+                    state.expiringDeadlines.clear();
+                    state.expiringDeadlines.putAll(rebuiltExpiring);
+                    state.recomputeEarliestExpiry();
+                }
+                if (foundDim[0] > 0) {
+                    state.establishedDim = foundDim[0];
+                }
+                if (maxVerScanned[0] > state.maxVersion) {
+                    state.maxVersion = maxVerScanned[0];
+                }
+
+                if (overflowDuringBuild || !commitReservationWithEvictionLocked(res, nsHash, actualBreakdown)) {
+                    res.rollback();
+                    evictBundleLocked(nsHash, false);
+                    budgetManager.recordBudgetRejection();
+                    markDegradedLocked(nsHash, tenantId, "index_budget_exceeded");
+                    state.overBudgetAtMutationGen = state.mutationGeneration;
+                    fallbackScansTotal++;
+                    return null;
+                }
+
+                candidateBundle.setAccountedBreakdown(actualBreakdown);
+                hotDelta.clearDirty();
+                lruBundles.put(nsHash, candidateBundle);
+                bundleLookup.put(nsHash, candidateBundle);
+                segmentCatalog.registerResident(nsHash, tenantId, state.namespaceGeneration, sealedSegments);
+                degradedNamespaces.remove(nsHash);
+                state.overBudgetAtMutationGen = -1L;
+
+                NamespaceIndexBundle.IndexLease lease = candidateBundle.tryPin();
+                if (lease == null) {
+                    return null;
+                }
+                return lease;
+            }
         }
     }
 
-    /** 兼容旧调用点：返回重建索引或 {@code null}。 */
+    /** 兼容既有调用点：构建并返回非 Pin 句柄（立即释放本次临时租约）。 */
+    public LoadedIndexHandle buildAndRegisterIndexHandle(String tenantId, String agentId) {
+        try (NamespaceIndexBundle.IndexLease lease = buildAndRegisterLease(tenantId, agentId)) {
+            if (lease == null) {
+                return null;
+            }
+            if (lease.isEmpty()) {
+                return LoadedIndexHandle.EMPTY;
+            }
+            return new LoadedIndexHandle(lease.bundle().hotDelta(), lease.generation(), false);
+        }
+    }
+
     public ExactFlatIndex buildAndRegisterIndex(String tenantId, String agentId) {
         LoadedIndexHandle handle = buildAndRegisterIndexHandle(tenantId, agentId);
         return (handle == null || handle.empty()) ? null : handle.index();
@@ -724,15 +935,37 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                     String nsHash = mapEntry.getKey();
                     recordEvictedVersionLocked(nsHash, state.maxVersion);
                     it.remove();
-                    evictNamespaceLocked(nsHash);
+                    evictBundleLocked(nsHash, false);
+                    segmentCatalog.removeNamespace(nsHash);
                     degradedNamespaces.remove(nsHash);
                 }
             }
-            long resident = tenantResidentBytes.getOrDefault(tenantId, 0L);
-            long budgetShare = tokenRegistry.budgetShareForTenant(tenantId, config.indexBudgetBytes());
+            IndexBudgetManager.Snapshot budgetSnap = budgetManager.snapshotForTenant(tenantId);
+            SegmentCatalog.Summary segSummary = segmentCatalog.summaryForTenant(tenantId);
             boolean degraded = hasDegradedNamespaceForTenantLocked(tenantId)
-                    || totalResidentBytes > config.indexBudgetBytes();
-            return new MemoryStats(records, resident, budgetShare, activeNamespaces, degraded);
+                    || budgetSnap.globalAccountedBytes() > config.indexBudgetBytes();
+            MemoryStats.Details details = new MemoryStats.Details(
+                    "tenant",
+                    config.indexMode().configValue(),
+                    indexScanState(),
+                    now,
+                    budgetSnap,
+                    fallbackScansTotal,
+                    lruBundles.size(),
+                    namespaces.size(),
+                    segSummary.residentSegments(),
+                    segSummary.coldEvictedNamespaces(),
+                    segSummary.tombstoneEntries(),
+                    consolidateRunsTotal,
+                    consolidateMergedTotal,
+                    consolidateDeletedTotal);
+            return new MemoryStats(
+                    records,
+                    budgetSnap.tenantAccountedBytes(),
+                    budgetSnap.tenantQuotaBytes(),
+                    activeNamespaces,
+                    degraded,
+                    details);
         }
     }
 
@@ -748,29 +981,48 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                 records = state.liveCount;
                 pruneIfEmptyLocked(nsHash);
             }
-            // Session 3：只读查询使用 indexLookup，严禁调用 accessOrder=true 的 lruIndexes.get() 扰动淘汰序
-            LoadedIndex loaded = indexLookup.get(nsHash);
-            long resident = loaded == null ? 0L : loaded.residentBytes;
-            long budgetShare = tokenRegistry.budgetShareForTenant(tenantId, config.indexBudgetBytes());
+            // Session 3：只读查询走 bundleLookup，绝不触碰 accessOrder=true 的 lruBundles
+            NamespaceIndexBundle loaded = bundleLookup.get(nsHash);
+            long resident = loaded == null ? 0L : loaded.accountedTotalBytes();
+            IndexBudgetManager.Snapshot budgetSnap = budgetManager.snapshotForTenant(tenantId);
+            SegmentCatalog.Summary segSummary = segmentCatalog.summaryForNamespace(nsHash);
             boolean degraded = degradedNamespaces.containsKey(nsHash)
-                    || totalResidentBytes > config.indexBudgetBytes();
-            return new MemoryStats(records, resident, budgetShare, records > 0 ? 1 : 0, degraded);
+                    || budgetSnap.globalAccountedBytes() > config.indexBudgetBytes();
+            MemoryStats.Details details = new MemoryStats.Details(
+                    "namespace",
+                    config.indexMode().configValue(),
+                    indexScanState(),
+                    now,
+                    budgetSnap,
+                    fallbackScansTotal,
+                    lruBundles.size(),
+                    namespaces.size(),
+                    segSummary.residentSegments(),
+                    segSummary.coldEvictedNamespaces(),
+                    segSummary.tombstoneEntries(),
+                    consolidateRunsTotal,
+                    consolidateMergedTotal,
+                    consolidateDeletedTotal);
+            return new MemoryStats(
+                    records,
+                    resident,
+                    budgetSnap.tenantQuotaBytes(),
+                    records > 0 ? 1 : 0,
+                    degraded,
+                    details);
         }
     }
 
     public long totalResidentBytes() {
-        synchronized (lock) {
-            return totalResidentBytes;
-        }
+        return budgetManager.totalAccountedBytes();
     }
 
     public int loadedNamespaceCount() {
         synchronized (lock) {
-            return lruIndexes.size();
+            return lruBundles.size();
         }
     }
 
-    /** 当前目录中追踪的活跃 namespace 元数据条目数（供 P1-01 门禁验证空 ns 回收）。 */
     public int trackedNamespaceCount() {
         synchronized (lock) {
             return namespaces.size();
@@ -778,14 +1030,30 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
     }
 
     public long evictionsTotal() {
-        synchronized (lock) {
-            return evictionsTotal;
-        }
+        return budgetManager.evictionsTotal();
     }
 
     public long fallbackScansTotal() {
         synchronized (lock) {
             return fallbackScansTotal;
+        }
+    }
+
+    public long consolidateRunsTotal() {
+        synchronized (lock) {
+            return consolidateRunsTotal;
+        }
+    }
+
+    public long consolidateMergedTotal() {
+        synchronized (lock) {
+            return consolidateMergedTotal;
+        }
+    }
+
+    public long consolidateDeletedTotal() {
+        synchronized (lock) {
+            return consolidateDeletedTotal;
         }
     }
 
@@ -802,7 +1070,8 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                     String nsHash = e.getKey();
                     recordEvictedVersionLocked(nsHash, state.maxVersion);
                     it.remove();
-                    evictNamespaceLocked(nsHash);
+                    evictBundleLocked(nsHash, false);
+                    segmentCatalog.removeNamespace(nsHash);
                     degradedNamespaces.remove(nsHash);
                 } else {
                     sum += state.liveCount;
@@ -810,6 +1079,141 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
             }
             return sum;
         }
+    }
+
+    // ---------- 内部预算预留、逐出与清理 ----------
+
+    private long estimateMinBuildBytes(NamespaceState state, IndexMode mode) {
+        if (state == null || state.liveCount <= 0L || state.establishedDim <= 0) {
+            return 64L;
+        }
+        long n = state.liveCount;
+        int dim = state.establishedDim;
+        long perVecBytes;
+        if (mode == IndexMode.HNSW_SQ8 && n > config.hnswExactThreshold()) {
+            perVecBytes = dim + 4L + 56L + 64L;
+        } else if (mode == IndexMode.HNSW_SQ8_RERANK && n > config.hnswExactThreshold()) {
+            perVecBytes = (long) dim * 4L + dim + 4L + 56L + 64L;
+        } else {
+            perVecBytes = (long) dim * 4L + 70L + 64L;
+        }
+        return 64L + n * perVecBytes;
+    }
+
+    private IndexBudgetManager.Reservation reserveWithEvictionLocked(
+            String tenantId,
+            String keepNsHash,
+            IndexBudgetManager.BudgetCategory category,
+            long neededBytes) {
+        IndexBudgetManager.Reservation res = budgetManager.tryReserve(tenantId, category, neededBytes);
+        if (res != null) {
+            return res;
+        }
+        if (neededBytes > budgetManager.tenantQuotaBytes(tenantId)
+                || neededBytes > budgetManager.globalBudgetBytes()) {
+            return null;
+        }
+        while (evictOneUnpinnedVictimLocked(tenantId, keepNsHash)) {
+            res = budgetManager.tryReserve(tenantId, category, neededBytes);
+            if (res != null) {
+                return res;
+            }
+        }
+        return null;
+    }
+
+    private boolean commitReservationWithEvictionLocked(
+            IndexBudgetManager.Reservation res,
+            String keepNsHash,
+            IndexBudgetManager.BytesBreakdown actual) {
+        if (budgetManager.tryCommitReservation(res, actual)) {
+            return true;
+        }
+        long actualTotal = actual.totalBytes();
+        if (actualTotal > budgetManager.tenantQuotaBytes(res.tenantId())
+                || actualTotal > budgetManager.globalBudgetBytes()) {
+            return false;
+        }
+        while (evictOneUnpinnedVictimLocked(res.tenantId(), keepNsHash)) {
+            if (budgetManager.tryCommitReservation(res, actual)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean applyBundleBreakdownDeltaLocked(
+            NamespaceIndexBundle bundle,
+            IndexBudgetManager.BytesBreakdown oldBreakdown,
+            IndexBudgetManager.BytesBreakdown newBreakdown) {
+        if (budgetManager.tryReplaceBreakdown(bundle.tenantId(), oldBreakdown, newBreakdown)) {
+            bundle.setAccountedBreakdown(newBreakdown);
+            return true;
+        }
+        while (evictOneUnpinnedVictimLocked(bundle.tenantId(), bundle.nsHash())) {
+            if (budgetManager.tryReplaceBreakdown(bundle.tenantId(), oldBreakdown, newBreakdown)) {
+                bundle.setAccountedBreakdown(newBreakdown);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 按 LRU 顺序挑选 1 个可立即释放的未 Pin 受害者逐出：
+     * <ul>
+     *   <li>当启用 {@code enforceTenantQuota=true} 时，仅允许逐出同一 {@code tenantId} 下的其他 namespace，
+     *       严守跨租户预算隔离（租户 A 绝不逐出租户 B）；</li>
+     *   <li>当 {@code enforceTenantQuota=false} 时，按全局 LRU 顺序逐出。</li>
+     * </ul>
+     */
+    private boolean evictOneUnpinnedVictimLocked(String tenantId, String keepNsHash) {
+        boolean tenantOnly = budgetManager.enforceTenantQuota();
+        Iterator<Map.Entry<String, NamespaceIndexBundle>> it = lruBundles.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, NamespaceIndexBundle> entry = it.next();
+            String key = entry.getKey();
+            NamespaceIndexBundle candidate = entry.getValue();
+            if (key.equals(keepNsHash)) {
+                continue;
+            }
+            if (tenantOnly && !tenantId.equals(candidate.tenantId())) {
+                continue;
+            }
+            if (candidate.pinCount() > 0) {
+                continue;
+            }
+            it.remove();
+            bundleLookup.remove(key);
+            candidate.markEvictedAndReleaseIfUnpinned();
+            budgetManager.recordEviction();
+            segmentCatalog.markEvictedCold(key, candidate.tenantId(), candidate.namespaceGeneration());
+            return true;
+        }
+        return false;
+    }
+
+    private boolean evictBundleLocked(String nsHash, boolean markColdAndCountEviction) {
+        NamespaceIndexBundle removed = lruBundles.remove(nsHash);
+        NamespaceIndexBundle fromLookup = bundleLookup.remove(nsHash);
+        NamespaceIndexBundle target = removed != null ? removed : fromLookup;
+        if (target == null) {
+            return false;
+        }
+        target.markEvictedAndReleaseIfUnpinned();
+        if (markColdAndCountEviction) {
+            budgetManager.recordEviction();
+            segmentCatalog.markEvictedCold(nsHash, target.tenantId(), target.namespaceGeneration());
+        }
+        return true;
+    }
+
+    private static double maxTombstoneRatio(List<MemoryIndexSegment> segments) {
+        double max = 0.0;
+        for (MemoryIndexSegment s : segments) {
+            max = Math.max(max, s.tombstoneRatio());
+        }
+        return max;
     }
 
     private NamespaceState getOrCreateNamespaceLocked(String nsHash, String tenantId, String agentId) {
@@ -829,7 +1233,8 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         if (state != null && state.liveCount == 0 && state.expiringDeadlines.isEmpty()) {
             recordEvictedVersionLocked(nsHash, state.maxVersion);
             namespaces.remove(nsHash);
-            evictNamespaceLocked(nsHash);
+            evictBundleLocked(nsHash, false);
+            segmentCatalog.removeNamespace(nsHash);
             degradedNamespaces.remove(nsHash);
         }
     }
@@ -862,56 +1267,6 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         return false;
     }
 
-    private void applyBytesDeltaLocked(String tenantId, LoadedIndex loaded, long oldBytes, long newBytes) {
-        long delta = newBytes - oldBytes;
-        loaded.residentBytes = newBytes;
-        totalResidentBytes = Math.max(0L, totalResidentBytes + delta);
-        long updatedTenant = Math.max(0L, tenantResidentBytes.getOrDefault(tenantId, 0L) + delta);
-        if (updatedTenant == 0L) {
-            tenantResidentBytes.remove(tenantId);
-        } else {
-            tenantResidentBytes.put(tenantId, updatedTenant);
-        }
-    }
-
-    private void evictIfOverBudgetLocked(String keepNsHash) {
-        long globalBudget = config.indexBudgetBytes();
-        if (totalResidentBytes <= globalBudget) {
-            return;
-        }
-        Iterator<Map.Entry<String, LoadedIndex>> it = lruIndexes.entrySet().iterator();
-        while (totalResidentBytes > globalBudget && it.hasNext()) {
-            Map.Entry<String, LoadedIndex> entry = it.next();
-            if (entry.getKey().equals(keepNsHash)) {
-                continue;
-            }
-            LoadedIndex evicted = entry.getValue();
-            it.remove();
-            indexLookup.remove(entry.getKey());
-            subtractResidentLocked(evicted);
-            evictionsTotal++;
-        }
-    }
-
-    private void evictNamespaceLocked(String nsHash) {
-        LoadedIndex removed = lruIndexes.remove(nsHash);
-        indexLookup.remove(nsHash);
-        if (removed != null) {
-            subtractResidentLocked(removed);
-        }
-    }
-
-    private void subtractResidentLocked(LoadedIndex removed) {
-        totalResidentBytes = Math.max(0L, totalResidentBytes - removed.residentBytes);
-        long updatedTenant = Math.max(0L,
-                tenantResidentBytes.getOrDefault(removed.tenantId, 0L) - removed.residentBytes);
-        if (updatedTenant == 0L) {
-            tenantResidentBytes.remove(removed.tenantId);
-        } else {
-            tenantResidentBytes.put(removed.tenantId, updatedTenant);
-        }
-    }
-
     @Override
     public void close() {
         closed = true;
@@ -925,18 +1280,21 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
             }
         }
         synchronized (lock) {
-            lruIndexes.clear();
-            indexLookup.clear();
-            tenantResidentBytes.clear();
+            for (NamespaceIndexBundle b : bundleLookup.values()) {
+                b.markEvictedAndReleaseIfUnpinned();
+            }
+            lruBundles.clear();
+            bundleLookup.clear();
             namespaces.clear();
             degradedNamespaces.clear();
             evictedNsMaxVersions.clear();
+            segmentCatalog.clear();
             if (scanDelta != null) {
                 scanDelta.clear();
                 scanDelta = null;
             }
             scanInProgress = false;
-            totalResidentBytes = 0L;
+            budgetManager.resetOnClose();
         }
         startupScanDone.countDown();
     }
@@ -948,6 +1306,7 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
         long liveCount;
         int establishedDim;
         long maxVersion;
+        long namespaceGeneration = 1L;
         long mutationGeneration;
         long overBudgetAtMutationGen = -1L;
         final Map<String, Long> expiringDeadlines = new HashMap<>();
@@ -963,7 +1322,6 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
             purgeExpired(nowMillis, null);
         }
 
-        /** 清理过期 TTL 项并返回 {@code targetRecordId} 是否在本次清理中被移除（AM-P2-08 + R3）。 */
         boolean purgeExpired(long nowMillis, String targetRecordId) {
             if (expiringDeadlines.isEmpty() || nowMillis < earliestExpiryMs) {
                 return false;
@@ -1000,25 +1358,6 @@ public final class NamespaceIndexCatalog implements AutoCloseable {
                 }
             }
             earliestExpiryMs = min;
-        }
-    }
-
-    private static final class LoadedIndex {
-        final String tenantId;
-        final String agentId;
-        final String nsHash;
-        final ExactFlatIndex index;
-        final long generation;
-        long residentBytes;
-
-        LoadedIndex(String tenantId, String agentId, String nsHash,
-                    ExactFlatIndex index, long residentBytes, long generation) {
-            this.tenantId = tenantId;
-            this.agentId = agentId;
-            this.nsHash = nsHash;
-            this.index = index;
-            this.residentBytes = residentBytes;
-            this.generation = generation;
         }
     }
 

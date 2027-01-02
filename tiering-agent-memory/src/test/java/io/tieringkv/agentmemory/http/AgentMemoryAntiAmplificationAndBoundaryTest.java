@@ -89,6 +89,41 @@ class AgentMemoryAntiAmplificationAndBoundaryTest {
             assertThat(warnOrError)
                     .as("200 次 401/403 突发（耗时 %d ms）WARN/ERROR 条数必须严格受限", elapsedMs)
                     .isLessThanOrEqualTo(maxAllowed);
+
+            // PR #10 增量抗放大门禁：1s 内对 POST /mcp 连打 200 次 401 + 非法 Origin 403 + 伪造 tenant_id 403，WARN/ERROR <= 2
+            appender.list.clear();
+            long mcpStartNs = System.nanoTime();
+            String mcpCall = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_stats\",\"arguments\":{\"agent_id\":\"agent-0\"}}}";
+            String mcpForged = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_stats\",\"arguments\":{\"tenant_id\":\"evil\",\"agent_id\":\"agent-0\"}}}";
+            for (int i = 0; i < 200; i++) {
+                HttpResponse<String> resp;
+                int kind = i % 3;
+                if (kind == 0) {
+                    resp = send("POST", base + "/mcp", "wrong-mcp-tok-" + i, mcpCall);
+                    assertThat(resp.statusCode()).isEqualTo(401);
+                } else if (kind == 1) {
+                    HttpRequest badOrigin = HttpRequest.newBuilder(URI.create(base + "/mcp"))
+                            .timeout(Duration.ofSeconds(5))
+                            .header("Authorization", "Bearer tok-valid-amp")
+                            .header("Origin", "https://evil.example.com")
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(mcpCall, StandardCharsets.UTF_8))
+                            .build();
+                    resp = HTTP.send(badOrigin, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                    assertThat(resp.statusCode()).isEqualTo(403);
+                } else {
+                    resp = send("POST", base + "/mcp", "tok-valid-amp", mcpForged);
+                    assertThat(resp.statusCode()).isEqualTo(403);
+                }
+            }
+            long mcpElapsedMs = (System.nanoTime() - mcpStartNs) / 1_000_000L;
+            long mcpWarnOrError = appender.list.stream()
+                    .filter(ev -> ev.getLevel().isGreaterOrEqual(Level.WARN))
+                    .count();
+            long mcpMaxAllowed = mcpElapsedMs < 1_000L ? 2L : 2L * ((mcpElapsedMs / 1_000L) + 1L);
+            assertThat(mcpWarnOrError)
+                    .as("200 次 /mcp 401/403 突发（耗时 %d ms）WARN/ERROR 条数必须严格受限", mcpElapsedMs)
+                    .isLessThanOrEqualTo(mcpMaxAllowed);
         } finally {
             amLogger.detachAppender(appender);
             appender.stop();
@@ -178,6 +213,56 @@ class AgentMemoryAntiAmplificationAndBoundaryTest {
                     .isLessThanOrEqualTo(32 * 1024);
             JsonNode json = MAPPER.readTree(search.body());
             assertThat(json.path("truncated").asBoolean()).isTrue();
+
+            // 6. PR #10 增量极端边界矩阵：/v1/memory/consolidate 与 /mcp（零 500 + JSON-RPC 最终响应 <= 32 KiB）
+            assertThat(send("PUT", base + "/v1/memory/consolidate", "tok-bnd", "{}").statusCode()).isEqualTo(405);
+            assertThat(send("POST", base + "/v1/memory/consolidate", "tok-bnd",
+                    "{\"agent_id\":\"a0\",\"unknown_x\":1}").statusCode()).isEqualTo(422);
+            assertThat(send("POST", base + "/v1/memory/consolidate", "tok-bnd",
+                    "{\"agent_id\":\"a0\",\"max_groups\":0}").statusCode()).isEqualTo(422);
+            assertThat(send("POST", base + "/v1/memory/consolidate", "tok-bnd",
+                    "{\"agent_id\":\"a0\",\"max_groups\":99999}").statusCode()).isEqualTo(422);
+
+            HttpResponse<String> mcpGet = send("GET", base + "/mcp", "tok-bnd", null);
+            assertThat(mcpGet.statusCode()).isEqualTo(405);
+            assertThat(mcpGet.headers().firstValue("Allow")).contains("POST");
+            assertThat(send("POST", base + "/mcp", "tok-bnd", "{broken").statusCode()).isEqualTo(400);
+            assertThat(send("POST", base + "/mcp", "tok-bnd", "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]").statusCode())
+                    .isEqualTo(400);
+            HttpRequest badProto = HttpRequest.newBuilder(URI.create(base + "/mcp"))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Authorization", "Bearer tok-bnd")
+                    .header("Content-Type", "application/json")
+                    .header("MCP-Protocol-Version", "2099-01-01")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", StandardCharsets.UTF_8))
+                    .build();
+            assertThat(HTTP.send(badProto, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)).statusCode())
+                    .isEqualTo(400);
+            assertThat(send("POST", base + "/mcp", "tok-bnd",
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"" + "a".repeat(over2MiB) + "\"}").statusCode())
+                    .isEqualTo(413);
+
+            // /mcp memory_search 越界 top_k 与 NaN -> 200 JSON-RPC isError / 400 parse error，零 500
+            for (String badRpc : new String[]{
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"top_k\":0}}}",
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"top_k\":1000}}}",
+                    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"agent_id\":\"a0\",\"query_embedding\":[\"NaN\",1.0],\"top_k\":5}}}"
+            }) {
+                HttpResponse<String> r = send("POST", base + "/mcp", "tok-bnd", badRpc);
+                assertThat(r.statusCode()).isIn(200, 400);
+                assertThat(r.body().getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(32 * 1024);
+            }
+
+            // /mcp memory_search 连同 JSON-RPC 2.0 + content + structuredContent 外壳最终字节严格 <= 32 KiB（护栏 3）
+            HttpResponse<String> mcpBigSearch = send("POST", base + "/mcp", "tok-bnd",
+                    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\","
+                            + "\"arguments\":{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"top_k\":20}}}");
+            assertThat(mcpBigSearch.statusCode()).isEqualTo(200);
+            assertThat(mcpBigSearch.body().getBytes(StandardCharsets.UTF_8).length)
+                    .as("含完整 JSON-RPC 2.0 外壳的 /mcp memory_search 响应必须严格 <= 32 KiB")
+                    .isLessThanOrEqualTo(32 * 1024);
+            JsonNode mcpSearchJson = MAPPER.readTree(mcpBigSearch.body());
+            assertThat(mcpSearchJson.path("result").path("structuredContent").path("truncated").asBoolean()).isTrue();
         }
     }
 

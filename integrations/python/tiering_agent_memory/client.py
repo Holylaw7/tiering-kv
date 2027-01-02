@@ -300,3 +300,24 @@ class AgentMemoryClient:
             + urllib.parse.urlencode(params)
         )
         return self._request("GET", path, idempotent=True)
+
+    def consolidate(
+        self,
+        *,
+        agent_id: str,
+        session_id: str | None = None,
+        kinds: Sequence[str] | None = None,
+        dry_run: bool = False,
+        max_groups: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "agent_id": agent_id,
+            "dry_run": bool(dry_run),
+        }
+        if session_id is not None:
+            body["session_id"] = session_id
+        if kinds is not None:
+            body["kinds"] = list(kinds)
+        if max_groups is not None:
+            body["max_groups"] = int(max_groups)
+        return self._request("POST", "/v1/memory/consolidate", body=body, idempotent=True)

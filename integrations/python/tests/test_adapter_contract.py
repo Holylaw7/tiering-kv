@@ -67,12 +67,50 @@ def _start_stub_server(token: str) -> tuple[ThreadingHTTPServer, _StubServerStat
             if self._maybe_drop_stale_socket():
                 return
             if self.path == "/v1/healthz":
-                self._send(200, {"status": "ok", "service": "tiering-agent-memory"})
+                self._send(200, {
+                    "status": "ok",
+                    "service": "tiering-agent-memory",
+                    "api_version": "1.1",
+                    "features": {
+                        "hnsw_sq8": True,
+                        "segmented_budget": True,
+                        "consolidate": True,
+                        "mcp_http": True,
+                        "ext_tlv_roundtrip": True,
+                        "slot_evolution": False,
+                        "explain": False,
+                        "max_context_bytes": False,
+                    },
+                })
                 return
             if not self._auth_ok():
                 return
             if self.path.startswith("/v1/memory/stats"):
-                self._send(200, {"records": len(state.records), "index_resident_bytes": 128, "index_budget_bytes": 1024, "namespaces": 1, "degraded": False})
+                self._send(200, {
+                    "records": len(state.records),
+                    "index_resident_bytes": 128,
+                    "index_budget_bytes": 1024,
+                    "namespaces": 1,
+                    "degraded": False,
+                    "schema_version": 2,
+                    "as_of": "2026-12-30T00:00:00.000Z",
+                    "scope": "tenant",
+                    "index_mode": "exact",
+                    "index_scan_state": "completed",
+                    "features": {"consolidate": True, "mcp_http": True},
+                    "budget": {
+                        "global_budget_bytes": 1024,
+                        "global_accounted_bytes": 128,
+                        "peak_accounted_bytes": 256,
+                        "tenant_quota_bytes": 1024,
+                        "tenant_accounted_bytes": 128,
+                        "enforce_tenant_quota": True,
+                        "by_category": {"hot": 64, "delta": 0, "segment": 0, "manifest": 64, "tombstone": 0, "build": 0, "loading": 0},
+                    },
+                    "eviction": {"evictions_total": 0, "budget_rejections_total": 0, "pinned_deferrals_total": 0, "streaming_fallbacks_total": 0},
+                    "segments": {"loaded_namespaces": 1, "tracked_namespaces": 1, "resident_segments": 0, "cold_evicted_namespaces": 0, "tombstone_entries": 0},
+                    "consolidate": {"supported": True, "runs_total": 0, "merged_records_total": 0, "deleted_records_total": 0},
+                })
                 return
             if self.path.startswith("/v1/memory/records/"):
                 path_part, _, query = self.path.partition("?")
@@ -134,11 +172,32 @@ def _start_stub_server(token: str) -> tuple[ThreadingHTTPServer, _StubServerStat
                         "importance": rec["importance"],
                         "created_at": rec["created_at"],
                         "updated_at": rec["updated_at"],
+                        "slot_key": "future-additive-slot",
+                        "explain": {"sim": 0.99, "source": "exact"},
                     }
                     for (ag, _rid), rec in state.records.items()
                     if ag == body["agent_id"]
                 ][: body.get("top_k", 5)]
-                self._send(200, {"items": items, "truncated": False, "degraded": False})
+                self._send(200, {
+                    "items": items,
+                    "truncated": False,
+                    "degraded": False,
+                    "context_bytes": 128,
+                    "context_truncated": False,
+                })
+                return
+            if self.path == "/v1/memory/consolidate":
+                dry_run = bool(body.get("dry_run", False))
+                self._send(200, {
+                    "dry_run": dry_run,
+                    "scanned_records": len(state.records),
+                    "duplicate_groups": 1,
+                    "merged_records": 1,
+                    "deleted_records": 0 if dry_run else 1,
+                    "namespace_generation": 1 if dry_run else 2,
+                    "groups": [],
+                    "truncated": False,
+                })
                 return
             if self.path.endswith("/events"):
                 ev_id = f"1000-{len(state.events)}"
@@ -251,6 +310,33 @@ class AdapterContractTests(unittest.TestCase):
                 idempotency_key="idem-reconnect-1",
             )
             self.assertTrue(res["id"].startswith("rec-"))
+
+    def test_forward_compat_additive_fields_and_consolidate(self) -> None:
+        with AgentMemoryClient(self.base_url, self.token) as client:
+            hz = client.healthz()
+            self.assertEqual(hz["status"], "ok")
+            self.assertEqual(hz["api_version"], "1.1")
+            self.assertTrue(hz["features"]["consolidate"])
+            self.assertFalse(hz["features"]["slot_evolution"])
+
+            st = client.stats()
+            self.assertEqual(st["schema_version"], 2)
+            self.assertIn("budget", st)
+            self.assertIn("segments", st)
+            self.assertTrue(st["consolidate"]["supported"])
+
+            client.put_record(agent_id="agent-01", kind="semantic", text="fact a", embedding=[1.0, 0.0])
+            res = client.search(agent_id="agent-01", query_embedding=[1.0, 0.0], top_k=3)
+            self.assertEqual(len(res["items"]), 1)
+            self.assertEqual(res["context_bytes"], 128)
+            self.assertEqual(res["items"][0]["slot_key"], "future-additive-slot")
+
+            dry = client.consolidate(agent_id="agent-01", dry_run=True)
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["deleted_records"], 0)
+            applied = client.consolidate(agent_id="agent-01", dry_run=False, max_groups=64)
+            self.assertFalse(applied["dry_run"])
+            self.assertEqual(applied["deleted_records"], 1)
 
 
 if __name__ == "__main__":
