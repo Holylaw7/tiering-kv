@@ -16,6 +16,8 @@ public final class PutMemory {
     private final double importance;
     private final long ttlMillis;
     private final String idempotencyKey;
+    private final String slotKey;
+    private final String supersedesId;
 
     public PutMemory(
             MemoryScope scope,
@@ -27,6 +29,21 @@ public final class PutMemory {
             double importance,
             long ttlMillis,
             String idempotencyKey) {
+        this(scope, id, kind, text, embedding, metadata, importance, ttlMillis, idempotencyKey, null, null);
+    }
+
+    public PutMemory(
+            MemoryScope scope,
+            String id,
+            MemoryKind kind,
+            String text,
+            float[] embedding,
+            Map<String, String> metadata,
+            double importance,
+            long ttlMillis,
+            String idempotencyKey,
+            String slotKey,
+            String supersedesId) {
         this.scope = Objects.requireNonNull(scope, "scope required");
         if (id != null) {
             MemoryKey.validateRecordId(id);
@@ -43,6 +60,24 @@ public final class PutMemory {
         }
         this.ttlMillis = ttlMillis;
         this.idempotencyKey = MemoryLimits.validateIdempotencyKey(idempotencyKey);
+        this.slotKey = MemoryLimits.validateSlotKey(slotKey);
+        if (supersedesId != null) {
+            try {
+                MemoryKey.validateRecordId(supersedesId);
+            } catch (IllegalArgumentException ex) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        "supersedes_id must match [A-Za-z0-9._:-]{1,128}");
+            }
+            if (this.slotKey == null) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        "supersedes_id requires slot_key");
+            }
+            if (id != null && id.equals(supersedesId)) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        "id must not equal supersedes_id");
+            }
+        }
+        this.supersedesId = supersedesId;
     }
 
     public MemoryScope scope() {
@@ -83,5 +118,13 @@ public final class PutMemory {
 
     public String idempotencyKey() {
         return idempotencyKey;
+    }
+
+    public String slotKey() {
+        return slotKey;
+    }
+
+    public String supersedesId() {
+        return supersedesId;
     }
 }

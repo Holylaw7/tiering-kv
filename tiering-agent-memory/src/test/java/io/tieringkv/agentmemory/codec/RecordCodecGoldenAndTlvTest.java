@@ -127,14 +127,42 @@ class RecordCodecGoldenAndTlvTest {
         int flags = ((encoded[3] & 0xFF) << 8) | (encoded[4] & 0xFF);
         assertThat(flags & RecordCodec.FLAG_HAS_EXT_TLV).isEqualTo(RecordCodec.FLAG_HAS_EXT_TLV);
 
-        // includeEmbedding=false 与 true 均按原序还原全部 TLV 条目
+        // includeEmbedding=false、true 与 decodeHeaderOnly 均准确还原全部 TLV 元数据（零向量分配）
         MemoryRecord decNoEmb = RecordCodec.decode(encoded, false);
         MemoryRecord decFull = RecordCodec.decode(encoded, true);
         assertThat(decNoEmb.extTlvEntries()).containsExactlyElementsOf(ordered);
         assertThat(decFull.extTlvEntries()).containsExactlyElementsOf(ordered);
+        assertThat(decFull.slotKey()).isEqualTo("user.pref.theme");
+        assertThat(decFull.supersedesId()).isEqualTo("mem-old-01");
+        assertThat(decFull.isSuperseded()).isFalse();
         assertThat(RecordCodec.encode(decFull)).isEqualTo(encoded);
 
-        // 未知关键位（>= 0x8000）必须 Fail-Closed 抛出 CorruptRecordException
+        RecordCodec.RecordHeader hdr = RecordCodec.decodeHeaderOnly(encoded);
+        assertThat(hdr.tenantId()).isEqualTo("t0");
+        assertThat(hdr.agentId()).isEqualTo("a0");
+        assertThat(hdr.recordId()).isEqualTo("r-tlv");
+        assertThat(hdr.hasEmbedding()).isTrue();
+        assertThat(hdr.embeddingDim()).isEqualTo(2);
+        assertThat(hdr.slotKey()).isEqualTo("user.pref.theme");
+        assertThat(hdr.supersedesId()).isEqualTo("mem-old-01");
+        assertThat(hdr.supersededById()).isNull();
+        assertThat(hdr.isSuperseded()).isFalse();
+
+        // 含 0x0103 superseded_by_id、session_id 与 idempotency_key 时 decodeHeaderOnly 同样精准解码
+        List<RecordTlv.Entry> supersededTlv = RecordTlv.withIdentityTags(
+                ordered, "user.pref.theme", "mem-old-01", "mem-new-02");
+        MemoryRecord supRec = new MemoryRecord(
+                new MemoryKey(new MemoryScope("t0", "a0", "s1"), "r-sup"),
+                MemoryKind.SEMANTIC, "body text", new float[]{1f, 0f, 0f}, 1.0,
+                Map.of("tags", "pref", "k2", "v2"), 0.8, 100L, 200L, 5000L, 3L, "idem-hdr", supersededTlv);
+        RecordCodec.RecordHeader supHdr = RecordCodec.decodeHeaderOnly(RecordCodec.encode(supRec));
+        assertThat(supHdr.slotKey()).isEqualTo("user.pref.theme");
+        assertThat(supHdr.supersedesId()).isEqualTo("mem-old-01");
+        assertThat(supHdr.supersededById()).isEqualTo("mem-new-02");
+        assertThat(supHdr.isSuperseded()).isTrue();
+        assertThat(supHdr.embeddingDim()).isEqualTo(3);
+
+        // 未知关键位（>= 0x8000）在 decode 与 decodeHeaderOnly 均必须 Fail-Closed 抛出 CorruptRecordException
         byte[] criticalTlv = RecordTlv.encode(List.of(
                 new RecordTlv.Entry(0x8001, "must-understand".getBytes(StandardCharsets.UTF_8))));
         byte[] withCritical = RecordCodec.encodeWithExtension(
@@ -142,6 +170,9 @@ class RecordCodecGoldenAndTlvTest {
                         0.5, 100L, 100L, MemoryRecord.NO_EXPIRY, 1L, null),
                 criticalTlv);
         assertThatThrownBy(() -> RecordCodec.decode(withCritical, true))
+                .isInstanceOf(CorruptRecordException.class)
+                .hasMessageContaining("critical TLV tag");
+        assertThatThrownBy(() -> RecordCodec.decodeHeaderOnly(withCritical))
                 .isInstanceOf(CorruptRecordException.class)
                 .hasMessageContaining("critical TLV tag");
 
@@ -164,7 +195,7 @@ class RecordCodecGoldenAndTlvTest {
         AtomicLong clock = new AtomicLong(10_000L);
 
         List<RecordTlv.Entry> tlv = List.of(
-                new RecordTlv.Entry(RecordTlv.TAG_SLOT_KEY, "slot:bio".getBytes(StandardCharsets.UTF_8)),
+                new RecordTlv.Entry(0x0201, "retrieval-hint".getBytes(StandardCharsets.UTF_8)),
                 new RecordTlv.Entry(0x0555, "future-payload".getBytes(StandardCharsets.UTF_8))
         );
 

@@ -18,7 +18,6 @@ import io.tieringkv.agentmemory.api.MemoryScope;
 import io.tieringkv.agentmemory.api.MemoryStats;
 import io.tieringkv.agentmemory.api.MemoryStore;
 import io.tieringkv.agentmemory.api.PutMemory;
-import io.tieringkv.agentmemory.api.SearchHit;
 import io.tieringkv.agentmemory.api.SearchResult;
 import io.tieringkv.agentmemory.api.SessionEvent;
 import io.tieringkv.agentmemory.api.SessionEventsPage;
@@ -279,12 +278,17 @@ public final class McpHttpHandler {
             JsonNode id, ObjectNode args, TokenPrincipal principal, String protoVer, int maxBytes) {
         MemoryQuery query = JsonApiCodec.parseSearchQuery(args, principal);
         SearchResult res = store.search(query);
-        // 护栏 3：连同完整 JSON-RPC 2.0 + MCP content/structuredContent 外壳一并严格钳制在 <= 32 KiB
-        List<SearchHit> retained = new ArrayList<>(res.hits());
+        // 护栏 3 + E4：与 REST 共享 max_context_bytes 预裁切与 explain/slot 编码，并连同 JSON-RPC 双份封装
+        // （content[0].text + structuredContent）一并严格钳制在 <= 32 KiB，绝不 500
+        JsonApiCodec.PreparedSearchResult prep =
+                JsonApiCodec.prepareSearchItems(res, maxBytes, query.maxContextBytes());
+        List<JsonApiCodec.PreparedSearchItem> retained = new ArrayList<>(prep.items());
         boolean dropped = false;
+        boolean contextTrunc = prep.contextTruncatedByBudget();
+        boolean anyTextTrunc = prep.anyTextTruncated();
         while (true) {
-            boolean truncated = res.truncated() || dropped;
-            ObjectNode payload = buildSearchPayload(retained, truncated, res.degraded(), res.notice());
+            ObjectNode payload = JsonApiCodec.buildSearchEnvelope(
+                    retained, res, prep.includeContextMeta(), contextTrunc, anyTextTrunc, dropped);
             McpResponse built = tryBuildToolSuccessResponse(id, payload, protoVer, maxBytes);
             if (built != null) {
                 return built;
@@ -292,6 +296,18 @@ public final class McpHttpHandler {
             if (retained.isEmpty()) {
                 return boundedErrorResponse(200, id, McpProtocol.ERR_RESPONSE_LIMIT,
                         "MCP response exceeds 32 KiB limit", protoVer, maxBytes);
+            }
+            if (retained.size() == 1 && retained.get(0).textUtf8Bytes() > 64) {
+                // 单条命中在 MCP 双份封装下超 32 KiB 时优先按 UTF-8 码点安全减半正文，尽量保留该条命中
+                JsonApiCodec.PreparedSearchItem single = retained.get(0);
+                int nextBudget = single.textUtf8Bytes() / 2;
+                String trimmed = JsonApiCodec.truncateUtf8Safe(single.text(), nextBudget);
+                if (trimmed.length() < single.text().length()) {
+                    retained.set(0, single.withTrimmedText(trimmed));
+                    contextTrunc = true;
+                    anyTextTrunc = true;
+                    continue;
+                }
             }
             retained.remove(retained.size() - 1);
             dropped = true;
@@ -467,38 +483,6 @@ public final class McpHttpHandler {
     }
 
     // ---------- 统一 ≤ 32 KiB 最终字节门禁（护栏 3） ----------
-
-    private static ObjectNode buildSearchPayload(
-            List<SearchHit> hits, boolean truncated, boolean degraded, String baseNotice) {
-        ObjectNode out = JsonApiCodec.newObject();
-        ArrayNode arr = out.putArray("items");
-        for (SearchHit hit : hits) {
-            ObjectNode item = arr.addObject();
-            item.put("id", hit.id());
-            item.put("score", hit.score());
-            item.put("similarity", hit.similarity());
-            item.put("kind", hit.kind().apiName());
-            item.put("text", hit.text());
-            item.put("text_truncated", hit.textTruncated());
-            ObjectNode meta = item.putObject("metadata");
-            hit.metadata().forEach(meta::put);
-            item.put("importance", hit.importance());
-            item.put("created_at", JsonApiCodec.formatUtcMs(hit.createdAtMillis()));
-            item.put("updated_at", JsonApiCodec.formatUtcMs(hit.updatedAtMillis()));
-        }
-        out.put("truncated", truncated);
-        out.put("degraded", degraded);
-        if (degraded && truncated) {
-            out.put("notice", "index budget exceeded; search results truncated");
-        } else if (degraded) {
-            out.put("notice", baseNotice != null ? baseNotice : "index budget exceeded; streaming exact fallback");
-        } else if (truncated) {
-            out.put("notice", "search results truncated");
-        } else if (baseNotice != null) {
-            out.put("notice", baseNotice);
-        }
-        return out;
-    }
 
     private static McpResponse tryBuildToolSuccessResponse(
             JsonNode id, ObjectNode structured, String protoVer, int maxBytes) {

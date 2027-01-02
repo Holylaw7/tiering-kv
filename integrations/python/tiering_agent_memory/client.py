@@ -52,6 +52,7 @@ class AgentMemoryClient:
         self._token = token
         self._embedder = embedder
         self._conn: http.client.HTTPConnection | None = None
+        self._features: dict[str, bool] | None = None
 
     def close(self) -> None:
         conn, self._conn = self._conn, None
@@ -136,8 +137,40 @@ class AgentMemoryClient:
             )
         raise AgentMemoryError(resp.status, "http_error", f"HTTP {resp.status}")
 
+    def _update_features(self, payload: Any) -> None:
+        if isinstance(payload, dict):
+            raw_features = payload.get("features")
+            if isinstance(raw_features, dict):
+                merged = dict(self._features or {})
+                for k, v in raw_features.items():
+                    merged[str(k)] = bool(v)
+                self._features = merged
+
     def healthz(self) -> dict[str, Any]:
-        return self._request("GET", "/v1/healthz", auth=False, idempotent=True)
+        res = self._request("GET", "/v1/healthz", auth=False, idempotent=True)
+        self._update_features(res)
+        return res
+
+    def features(self, *, refresh: bool = False) -> dict[str, bool]:
+        """Return server capability flags from /v1/healthz (cached per client)."""
+        if self._features is None or refresh:
+            res = self.healthz()
+            if self._features is None and isinstance(res, dict):
+                self._features = {}
+        return dict(self._features or {})
+
+    def supports(self, feature: str, *, refresh: bool = False) -> bool:
+        """Check whether the connected server advertises a specific feature flag."""
+        return bool(self.features(refresh=refresh).get(feature, False))
+
+    def _require_feature(self, feature: str, param_name: str) -> None:
+        if not self.supports(feature):
+            raise AgentMemoryError(
+                422,
+                "unsupported_feature",
+                f"server does not advertise feature '{feature}' required for '{param_name}'",
+                retryable=False,
+            )
 
     def put_record(
         self,
@@ -152,7 +185,11 @@ class AgentMemoryClient:
         importance: float = 0.0,
         ttl_ms: int | None = None,
         idempotency_key: str | None = None,
+        slot_key: str | None = None,
+        supersedes_id: str | None = None,
     ) -> dict[str, Any]:
+        if slot_key is not None or supersedes_id is not None:
+            self._require_feature("slot_evolution", "slot_key/supersedes_id")
         if embedding is None and self._embedder is not None:
             embedding = list(self._embedder(text))
         body: dict[str, Any] = {
@@ -173,6 +210,10 @@ class AgentMemoryClient:
             body["ttl_ms"] = int(ttl_ms)
         if idempotency_key is not None:
             body["idempotency_key"] = idempotency_key
+        if slot_key is not None:
+            body["slot_key"] = slot_key
+        if supersedes_id is not None:
+            body["supersedes_id"] = supersedes_id
         return self._request(
             "POST",
             "/v1/memory/records",
@@ -232,10 +273,23 @@ class AgentMemoryClient:
         kinds: Sequence[str] | None = None,
         required_tags: Sequence[str] | None = None,
         min_importance: float | None = None,
+        since_ms: int | None = None,
         metadata_equals: Mapping[str, str] | None = None,
         include_cold: bool = True,
         scoring: Mapping[str, Any] | None = None,
+        slot_key: str | None = None,
+        include_superseded: bool = False,
+        explain: bool = False,
+        max_context_bytes: int | None = None,
     ) -> dict[str, Any]:
+        if slot_key is not None:
+            self._require_feature("slot_evolution", "slot_key")
+        if include_superseded:
+            self._require_feature("slot_evolution", "include_superseded")
+        if explain:
+            self._require_feature("explain", "explain")
+        if max_context_bytes is not None:
+            self._require_feature("max_context_bytes", "max_context_bytes")
         if query_embedding is None:
             if query_text is not None and self._embedder is not None:
                 query_embedding = list(self._embedder(query_text))
@@ -256,17 +310,29 @@ class AgentMemoryClient:
             body["required_tags"] = list(required_tags)
         if min_importance is not None:
             body["min_importance"] = float(min_importance)
+        if since_ms is not None:
+            body["since_ms"] = int(since_ms)
         if metadata_equals is not None:
             body["metadata_equals"] = {str(k): str(v) for k, v in metadata_equals.items()}
         if scoring is not None:
             body["scoring"] = dict(scoring)
+        if slot_key is not None:
+            body["slot_key"] = slot_key
+        if include_superseded:
+            body["include_superseded"] = True
+        if explain:
+            body["explain"] = True
+        if max_context_bytes is not None:
+            body["max_context_bytes"] = int(max_context_bytes)
         return self._request("POST", "/v1/memory/search", body=body, idempotent=True)
 
     def stats(self, *, agent_id: str | None = None) -> dict[str, Any]:
         path = "/v1/memory/stats"
         if agent_id is not None:
             path += "?" + urllib.parse.urlencode([("agent_id", agent_id)])
-        return self._request("GET", path, idempotent=True)
+        res = self._request("GET", path, idempotent=True)
+        self._update_features(res)
+        return res
 
     def append_event(
         self,

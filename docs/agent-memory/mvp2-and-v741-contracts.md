@@ -78,7 +78,7 @@ Wire format inside existing AM v1 `FLAG_HAS_EXT_TLV` (`1 << 4`, no format versio
 | Range | Allocation | Reader Policy |
 | :--- | :--- | :--- |
 | `0x0000..0x00FF` | Test / reserved | Preserve in original order on round-trip |
-| `0x0100..0x01FF` | Identity / evolution (`0x0101 slot_key`, `0x0102 supersedes_id`) | Preserve in original order on round-trip |
+| `0x0100..0x01FF` | Identity / evolution (`0x0101 slot_key`, `0x0102 supersedes_id`, `0x0103 superseded_by_id`) | Preserve in original order on round-trip |
 | `0x0200..0x02FF` | Retrieval annotations | Preserve in original order on round-trip |
 | `0x0300..0x03FF` | Consolidation provenance | Preserve in original order on round-trip |
 | `0x0400..0x7FFF` | Future non-critical extensions | Preserve unknown tags verbatim on round-trip |
@@ -86,19 +86,22 @@ Wire format inside existing AM v1 `FLAG_HAS_EXT_TLV` (`1 << 4`, no format versio
 
 ---
 
-## 3. E4 Frozen v7.4.1 Retrieval & Slot Evolution Contract (Not Yet Active in v7.4.0)
+## 3. E4 v7.4.1 Retrieval & Slot Evolution Contract (Implemented in v7.4.1 PR-1)
 
-> In v7.4.0, `/v1/healthz` and `/v1/memory/stats` advertise `features.slot_evolution=false`, `features.explain=false`, `features.max_context_bytes=false`, and the server strictly rejects `slot_key`, `supersedes_id`, `explain`, and `max_context_bytes` with `422 validation_error` until v7.4.1 implements their semantics.
+> `/v1/healthz` and `/v1/memory/stats` now advertise `features.slot_evolution=true`, `features.explain=true`, `features.max_context_bytes=true`. Both REST (`/v1/memory/*`) and MCP (`POST /mcp`, tools `memory_put` and `memory_search`) enforce the same semantics, and the Python SDK (`integrations/python`) negotiates these capabilities via `features` before sending v7.4.1 parameters (failing closed with `unsupported_feature` against older v7.4.0 servers).
 
-- **Slot Evolution (`slot_key` / `supersedes_id`)**:
-  - Stored in K1 `HAS_EXT_TLV` (`0x0101` / `0x0102`), never stuffed into user `metadata`.
-  - Immutable-chain head model under `ScopeLocks.writeLock(nsHash)`: writing a new record with an existing `slot_key` creates a new record ID with `supersedes_id = previousHeadId` and marks the prior head superseded.
-  - Default search returns active heads only (`include_superseded=false`); explicit `include_superseded=true` exposes historical chain entries.
+- **Slot Evolution (`slot_key` / `supersedes_id` / `include_superseded`)**:
+  - Stored in K1 `HAS_EXT_TLV` (`0x0101 slot_key`, `0x0102 supersedes_id`, `0x0103 superseded_by_id`), never stuffed into user `metadata`.
+  - `RecordCodec.decodeHeaderOnly()` skips text and metadata without allocating embeddings to extract `0x0101`/`0x0102`/`0x0103` during startup scan, deterministically restoring active slot heads and superseded sets across restarts and `kill -9`.
+  - Immutable-chain head model under `ScopeLocks.writeLock(nsHash)`: writing a new record with an existing `slot_key` creates a new record ID with `supersedes_id = previousHeadId` and marks the prior head with `0x0103 superseded_by_id = newRecordId`. Explicit `supersedes_id` mismatch, overwriting an existing ID with `slot_key`, or mutating a superseded historical record returns `409 conflict`. Deleting or expiring an active head clears the slot without resurrecting superseded entries.
+  - Per-namespace slot metadata (`slotHeads` / `recordSlotKey` / `supersededIds`) is bounded by `maxRecordsPerNamespace`, accounted under `IndexBudgetManager` (`MANIFEST` category), and released when a namespace empties.
+  - `consolidate` isolates duplicate groups by `slot_key` and skips superseded historical records so lineage chains are never broken.
+  - Default search returns active heads only (`include_superseded=false`); explicit `include_superseded=true` exposes historical chain entries; `slot_key` filters hits to a specific logical slot.
 - **Explainable Scoring (`explain`)**:
-  - Optional boolean on `POST /v1/memory/search`; when enabled, attaches per-hit additive `explain: { similarity, importance_term, recency_term, total_score, source }` matching `HybridScorer.combinedScore`.
+  - Optional boolean on `POST /v1/memory/search` (and MCP `memory_search`); when enabled, attaches per-hit additive `explain: { similarity, similarity_term, importance_term, recency_term, total_score, source }` matching `HybridScorer.combinedScore` identically with zero tenant/token/vector leakage.
 - **Context Budget (`max_context_bytes`)**:
-  - Optional integer on `POST /v1/memory/search`, strictly enforced inside the existing `<= 32 KiB` serialization truncation loop (`min(max_context_bytes, maxSearchResponseBytes)`), reporting additive `context_bytes` and `context_truncated`.
-  - `max_context_tokens` is reserved in name only and MUST NOT ship with an uncalibrated tokenizer approximation.
+  - Optional integer (`[1, 1_048_576]`) on `POST /v1/memory/search` (and MCP `memory_search`), strictly enforced with UTF-8 codepoint/surrogate-safe truncation inside the unified `<= 32 KiB` response cap (`min(max_context_bytes, maxSearchResponseBytes)`), reporting additive `context_bytes` and `context_truncated`. MCP double-wrapping (`content[0].text` + `structuredContent`) shares the same truncation guard and never returns HTTP 500.
+  - `max_context_tokens` remains reserved in name only and is strictly rejected with `422 validation_error`.
 
 ---
 

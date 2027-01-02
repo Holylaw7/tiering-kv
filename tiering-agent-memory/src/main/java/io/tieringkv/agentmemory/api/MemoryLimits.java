@@ -18,6 +18,8 @@ public final class MemoryLimits {
     public static final int MAX_TAG_CHARS = 128;
     public static final int MAX_EMBEDDING_DIM = 4_096;
     public static final int MAX_IDEMPOTENCY_KEY_CHARS = 256;
+    public static final int MAX_SLOT_KEY_CHARS = 128;
+    public static final int MAX_CONTEXT_BYTES_LIMIT = 1_048_576;
     public static final int DEFAULT_TOP_K = 5;
     public static final int MAX_TOP_K = 20;
     public static final int MAX_BATCH_RECORDS = 500;
@@ -154,6 +156,42 @@ public final class MemoryLimits {
                     "idempotency_key must be a string of at most " + MAX_IDEMPOTENCY_KEY_CHARS + " characters");
         }
         return key;
+    }
+
+    /** 校验逻辑槽位键 {@code slot_key}（[A-Za-z0-9._:/-]{1,128}，杜绝控制字符与日志/协议注入）。 */
+    public static String validateSlotKey(String slotKey) {
+        if (slotKey == null) {
+            return null;
+        }
+        int len = slotKey.length();
+        if (len < 1 || len > MAX_SLOT_KEY_CHARS) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "slot_key must match [A-Za-z0-9._:/-]{1," + MAX_SLOT_KEY_CHARS + "}");
+        }
+        for (int i = 0; i < len; i++) {
+            char c = slotKey.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '_' || c == ':' || c == '/' || c == '-';
+            if (!ok) {
+                throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                        "slot_key must match [A-Za-z0-9._:/-]{1," + MAX_SLOT_KEY_CHARS + "}");
+            }
+        }
+        return slotKey;
+    }
+
+    /** 校验上下文文本字节上限 {@code max_context_bytes}（执行期再与 {@code maxSearchResponseBytes} 取最小值）。 */
+    public static Integer validateMaxContextBytes(Integer maxContextBytes) {
+        if (maxContextBytes == null) {
+            return null;
+        }
+        if (maxContextBytes < 1 || maxContextBytes > MAX_CONTEXT_BYTES_LIMIT) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "max_context_bytes must be an integer between 1 and " + MAX_CONTEXT_BYTES_LIMIT);
+        }
+        return maxContextBytes;
     }
 
     public static int validateTopK(int topK) {

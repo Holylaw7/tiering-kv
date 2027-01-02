@@ -2,6 +2,7 @@ package io.tieringkv.agentmemory.codec;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -36,6 +37,7 @@ public final class RecordTlv {
     public static final int TAG_IDENTITY_MIN = 0x0100;
     public static final int TAG_SLOT_KEY = 0x0101;
     public static final int TAG_SUPERSEDES_ID = 0x0102;
+    public static final int TAG_SUPERSEDED_BY_ID = 0x0103;
     public static final int TAG_IDENTITY_MAX = 0x01FF;
 
     public static final int TAG_RETRIEVAL_MIN = 0x0200;
@@ -120,6 +122,52 @@ public final class RecordTlv {
 
     public static boolean isCriticalTag(int tag) {
         return (tag & CRITICAL_TAG_MASK) != 0;
+    }
+
+    /** 按 tag 提取首个非空 UTF-8 字符串 TLV 值（缺省或空字节返回 {@code null}）。 */
+    public static String extractUtf8Tag(List<Entry> entries, int tag) {
+        if (entries == null || entries.isEmpty()) {
+            return null;
+        }
+        for (Entry e : entries) {
+            if (e != null && e.tag == tag && e.value.length > 0) {
+                return new String(e.value, StandardCharsets.UTF_8);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 生成更新指定身份/演化 tag 后的有序 TLV 列表（无损保留全部非目标 tag 原序；全空时返回空列表）。
+     */
+    public static List<Entry> withIdentityTags(
+            List<Entry> existing,
+            String slotKey,
+            String supersedesId,
+            String supersededById) {
+        List<Entry> out = new ArrayList<>((existing == null ? 0 : existing.size()) + 3);
+        if (existing != null) {
+            for (Entry e : existing) {
+                if (e == null) {
+                    continue;
+                }
+                int t = e.tag;
+                if (t == TAG_SLOT_KEY || t == TAG_SUPERSEDES_ID || t == TAG_SUPERSEDED_BY_ID) {
+                    continue;
+                }
+                out.add(e);
+            }
+        }
+        if (slotKey != null && !slotKey.isEmpty()) {
+            out.add(Entry.fromOwned(TAG_SLOT_KEY, slotKey.getBytes(StandardCharsets.UTF_8)));
+        }
+        if (supersedesId != null && !supersedesId.isEmpty()) {
+            out.add(Entry.fromOwned(TAG_SUPERSEDES_ID, supersedesId.getBytes(StandardCharsets.UTF_8)));
+        }
+        if (supersededById != null && !supersededById.isEmpty()) {
+            out.add(Entry.fromOwned(TAG_SUPERSEDED_BY_ID, supersededById.getBytes(StandardCharsets.UTF_8)));
+        }
+        return out.isEmpty() ? List.of() : List.copyOf(out);
     }
 
     /** 将有序 TLV 条目列表编码为扩展块字节；空列表返回 {@code null}（确保绝不置位 {@code FLAG_HAS_EXT_TLV}）。 */

@@ -87,6 +87,10 @@ final class MemoryConsolidator {
                 if (rec.isExpiredAt(now)) {
                     return;
                 }
+                // E4 槽位演化保护：已被覆盖的历史链记录绝不参与 consolidate，保持链式谱系完整
+                if (rec.isSuperseded() || catalog.isSuperseded(nsHash, rec.id())) {
+                    return;
+                }
                 if (sessionFilter != null && !sessionFilter.equals(rec.scope().sessionId())) {
                     return;
                 }
@@ -94,7 +98,8 @@ final class MemoryConsolidator {
                     return;
                 }
                 scanned[0]++;
-                GroupKey gk = new GroupKey(rec.scope().sessionId(), rec.kind(), canonicalizeText(rec.text()));
+                GroupKey gk = new GroupKey(
+                        rec.scope().sessionId(), rec.kind(), rec.slotKey(), canonicalizeText(rec.text()));
                 buckets.computeIfAbsent(gk, k -> new ArrayList<>(2)).add(rec);
             });
 
@@ -113,6 +118,10 @@ final class MemoryConsolidator {
                     return cmp;
                 }
                 cmp = Byte.compare(w1.kind().code(), w2.kind().code());
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = compareNullable(w1.slotKey(), w2.slotKey());
                 if (cmp != 0) {
                     return cmp;
                 }
@@ -331,6 +340,6 @@ final class MemoryConsolidator {
         return a.compareTo(b);
     }
 
-    private record GroupKey(String sessionId, MemoryKind kind, String canonicalText) {
+    private record GroupKey(String sessionId, MemoryKind kind, String slotKey, String canonicalText) {
     }
 }

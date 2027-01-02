@@ -57,13 +57,15 @@ public final class JsonApiCodec {
 
     private static final Set<String> RECORD_ALLOWED_FIELDS = Set.of(
             "tenant_id", "agent_id", "session_id", "id", "kind", "text",
-            "embedding", "metadata", "importance", "ttl_ms", "idempotency_key");
+            "embedding", "metadata", "importance", "ttl_ms", "idempotency_key",
+            "slot_key", "supersedes_id");
     private static final Set<String> BATCH_ALLOWED_FIELDS = Set.of(
             "tenant_id", "records", "atomic");
     private static final Set<String> SEARCH_ALLOWED_FIELDS = Set.of(
             "tenant_id", "agent_id", "session_id", "query_embedding", "query_text",
             "top_k", "kinds", "filters", "metadata_equals", "required_tags",
-            "min_importance", "since_ms", "include_cold", "scoring");
+            "min_importance", "since_ms", "include_cold", "scoring",
+            "slot_key", "include_superseded", "explain", "max_context_bytes");
     private static final Set<String> FILTER_ALLOWED_FIELDS = Set.of("session_id");
     private static final Set<String> SCORING_ALLOWED_FIELDS = Set.of(
             "sim_weight", "importance_weight", "recency_weight", "half_life_ms");
@@ -116,9 +118,13 @@ public final class JsonApiCodec {
         long ttlMillis = parseOptionalTtl(body.get("ttl_ms"));
         String idemKey = optionalNullableString(
                 body.get("idempotency_key"), "idempotency_key", MemoryLimits.MAX_IDEMPOTENCY_KEY_CHARS);
+        String slotKey = optionalNullableSlotKey(body.get("slot_key"));
+        String supersedesId = optionalNullableSupersedesId(body.get("supersedes_id"));
 
         MemoryScope scope = createValidatedScope(principal.tenantId(), agentId, sessionId);
-        return new PutMemory(scope, recordId, kind, text, embedding, metadata, importance, ttlMillis, idemKey);
+        return new PutMemory(
+                scope, recordId, kind, text, embedding, metadata,
+                importance, ttlMillis, idemKey, slotKey, supersedesId);
     }
 
     public static List<JsonNode> parseBatchItems(ObjectNode body, TokenPrincipal principal) {
@@ -171,6 +177,10 @@ public final class JsonApiCodec {
         boolean includeCold = parseOptionalBoolean(body.get("include_cold"), "include_cold", true);
         Map<String, String> metadataEquals = parseOptionalMetadata(body.get("metadata_equals"));
         ScoringWeights weights = parseOptionalScoring(body.get("scoring"));
+        String slotKey = optionalNullableSlotKey(body.get("slot_key"));
+        boolean includeSuperseded = parseOptionalBoolean(body.get("include_superseded"), "include_superseded", false);
+        boolean explain = parseOptionalBoolean(body.get("explain"), "explain", false);
+        Integer maxContextBytes = parseOptionalMaxContextBytes(body.get("max_context_bytes"));
 
         String topSession = optionalNullableString(body.get("session_id"), "session_id", MemoryScope.MAX_ID_LENGTH);
         String filterSession = null;
@@ -192,7 +202,8 @@ public final class JsonApiCodec {
         MemoryScope scope = createValidatedScope(principal.tenantId(), agentId, effectiveSession);
         return new MemoryQuery(
                 scope, queryEmbedding, topK, kinds, metadataEquals,
-                requiredTags, minImp, sinceMs, includeCold, weights);
+                requiredTags, minImp, sinceMs, includeCold, weights,
+                slotKey, includeSuperseded, explain, maxContextBytes);
     }
 
     public record ParsedEventInput(String agentId, String eventJson, Integer maxEventsPerBucket) {
@@ -250,10 +261,10 @@ public final class JsonApiCodec {
         f.put("consolidate", true);
         f.put("mcp_http", mcpEnabled);
         f.put("ext_tlv_roundtrip", true);
-        // E2/E4：未实现语义前严格声明 false 且维持请求白名单 422 拒收
-        f.put("slot_evolution", false);
-        f.put("explain", false);
-        f.put("max_context_bytes", false);
+        // E4（v7.4.1 PR-1 已完整落地语义）
+        f.put("slot_evolution", true);
+        f.put("explain", true);
+        f.put("max_context_bytes", true);
         return f;
     }
 
@@ -310,6 +321,12 @@ public final class JsonApiCodec {
         } else {
             out.put("expires_at", formatUtcMs(rec.expiresAtMillis()));
         }
+        if (rec.slotKey() != null) {
+            out.put("slot_key", rec.slotKey());
+        }
+        if (rec.supersedesId() != null) {
+            out.put("supersedes_id", rec.supersedesId());
+        }
         return out;
     }
 
@@ -337,6 +354,16 @@ public final class JsonApiCodec {
         } else {
             out.put("expires_at", formatUtcMs(rec.expiresAtMillis()));
         }
+        if (rec.slotKey() != null) {
+            out.put("slot_key", rec.slotKey());
+        }
+        if (rec.supersedesId() != null) {
+            out.put("supersedes_id", rec.supersedesId());
+        }
+        if (rec.isSuperseded()) {
+            out.put("superseded", true);
+            out.put("superseded_by", rec.supersededById());
+        }
         if (includeEmbedding) {
             float[] emb = rec.embeddingCopy();
             if (emb == null) {
@@ -351,21 +378,98 @@ public final class JsonApiCodec {
         return out;
     }
 
-    /** 构造搜索响应并严格将 UTF-8 序列化字节数钳制在 {@code maxResponseBytes}（≤ 32 KiB）以内。 */
-    public static byte[] encodeSearchResponseBounded(SearchResult result, int maxResponseBytes) {
-        List<ObjectNode> items = new ArrayList<>(result.hits().size());
+    /** 经过 {@code max_context_bytes} 预裁切的搜索命中条目（供 REST 与 MCP 共享编码与 <= 32 KiB 门禁）。 */
+    public record PreparedSearchItem(
+            SearchHit hit,
+            String text,
+            boolean textTruncated,
+            int textUtf8Bytes) {
+
+        public PreparedSearchItem withTrimmedText(String trimmedText) {
+            int bytes = trimmedText.getBytes(StandardCharsets.UTF_8).length;
+            return new PreparedSearchItem(hit, trimmedText, true, bytes);
+        }
+    }
+
+    /** 经 {@code max_context_bytes} 处理后的结果集视图。 */
+    public record PreparedSearchResult(
+            List<PreparedSearchItem> items,
+            boolean includeContextMeta,
+            boolean contextTruncatedByBudget,
+            boolean anyTextTruncated) {
+    }
+
+    /**
+     * 按 UTF-8 码点安全口径应用 {@code max_context_bytes}（取 {@code min(max_context_bytes, maxResponseBytes)}），
+     * 供 REST 与 MCP 统一调用，绝不劈裂多字节 UTF-8 字符或 UTF-16 代理对。
+     */
+    public static PreparedSearchResult prepareSearchItems(
+            SearchResult result, int maxResponseBytes, Integer maxContextBytes) {
+        boolean hasBudget = maxContextBytes != null;
+        int effectiveContextCap = hasBudget ? Math.min(maxContextBytes, maxResponseBytes) : Integer.MAX_VALUE;
+        List<PreparedSearchItem> prepared = new ArrayList<>(result.hits().size());
         boolean anyTextTruncated = result.truncated();
-        for (SearchHit hit : result.hits()) {
-            if (hit.textTruncated()) {
-                anyTextTruncated = true;
+        boolean contextTruncated = false;
+        int usedContextBytes = 0;
+
+        for (int i = 0; i < result.hits().size(); i++) {
+            SearchHit hit = result.hits().get(i);
+            String text = hit.text();
+            boolean textTrunc = hit.textTruncated();
+            int textBytes = text.getBytes(StandardCharsets.UTF_8).length;
+
+            if (!hasBudget) {
+                if (textTrunc) {
+                    anyTextTruncated = true;
+                }
+                prepared.add(new PreparedSearchItem(hit, text, textTrunc, textBytes));
+                continue;
             }
-            ObjectNode item = MAPPER.createObjectNode();
+
+            if (usedContextBytes + textBytes <= effectiveContextCap) {
+                if (textTrunc) {
+                    anyTextTruncated = true;
+                }
+                prepared.add(new PreparedSearchItem(hit, text, textTrunc, textBytes));
+                usedContextBytes += textBytes;
+            } else {
+                int remaining = effectiveContextCap - usedContextBytes;
+                String trimmed = truncateUtf8Safe(text, remaining);
+                int trimmedBytes = trimmed.getBytes(StandardCharsets.UTF_8).length;
+                contextTruncated = true;
+                anyTextTruncated = true;
+                if (trimmedBytes > 0) {
+                    prepared.add(new PreparedSearchItem(hit, trimmed, true, trimmedBytes));
+                    usedContextBytes += trimmedBytes;
+                }
+                break;
+            }
+        }
+        return new PreparedSearchResult(prepared, hasBudget, contextTruncated, anyTextTruncated);
+    }
+
+    /** 构造 REST 与 MCP 共享的标准搜索 JSON 载荷（含可选 {@code explain}、slot 演化与 context 预算元信息）。 */
+    public static ObjectNode buildSearchEnvelope(
+            List<PreparedSearchItem> items,
+            SearchResult result,
+            boolean includeContextMeta,
+            boolean contextTruncatedByBudget,
+            boolean anyTextTruncated,
+            boolean droppedForSize) {
+        boolean truncated = anyTextTruncated || contextTruncatedByBudget || droppedForSize;
+        ObjectNode envelope = MAPPER.createObjectNode();
+        ArrayNode arr = envelope.putArray("items");
+        int usedContextBytes = 0;
+        for (PreparedSearchItem pi : items) {
+            SearchHit hit = pi.hit();
+            usedContextBytes += pi.textUtf8Bytes();
+            ObjectNode item = arr.addObject();
             item.put("id", hit.id());
             item.put("score", hit.score());
             item.put("similarity", hit.similarity());
             item.put("kind", hit.kind().apiName());
-            item.put("text", hit.text());
-            item.put("text_truncated", hit.textTruncated());
+            item.put("text", pi.text());
+            item.put("text_truncated", pi.textTruncated());
             ObjectNode meta = item.putObject("metadata");
             for (Map.Entry<String, String> e : hit.metadata().entrySet()) {
                 meta.put(e.getKey(), e.getValue());
@@ -373,23 +477,85 @@ public final class JsonApiCodec {
             item.put("importance", hit.importance());
             item.put("created_at", formatUtcMs(hit.createdAtMillis()));
             item.put("updated_at", formatUtcMs(hit.updatedAtMillis()));
-            items.add(item);
+            if (hit.slotKey() != null) {
+                item.put("slot_key", hit.slotKey());
+            }
+            if (hit.supersedesId() != null) {
+                item.put("supersedes_id", hit.supersedesId());
+            }
+            if (hit.superseded()) {
+                item.put("superseded", true);
+            }
+            SearchHit.Explain exp = hit.explain();
+            if (exp != null) {
+                ObjectNode expNode = item.putObject("explain");
+                expNode.put("similarity", exp.similarity());
+                expNode.put("similarity_term", exp.similarityTerm());
+                expNode.put("importance_term", exp.importanceTerm());
+                expNode.put("recency_term", exp.recencyTerm());
+                expNode.put("total_score", exp.totalScore());
+                expNode.put("source", exp.source());
+            }
         }
+        envelope.put("truncated", truncated);
+        envelope.put("degraded", result.degraded());
+        if (includeContextMeta) {
+            envelope.put("context_bytes", usedContextBytes);
+            envelope.put("context_truncated", contextTruncatedByBudget || droppedForSize);
+        }
+        String notice = buildNotice(result.degraded(), truncated, result.notice());
+        if (notice != null) {
+            envelope.put("notice", notice);
+        }
+        return envelope;
+    }
 
+    /** 按 UTF-8 字节上限安全截断字符串，绝不切碎多字节码点或 UTF-16 代理对。 */
+    public static String truncateUtf8Safe(String text, int maxUtf8Bytes) {
+        if (text == null || text.isEmpty() || maxUtf8Bytes <= 0) {
+            return "";
+        }
+        int used = 0;
+        int i = 0;
+        int len = text.length();
+        while (i < len) {
+            int cp = text.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            int utf8Len;
+            if (cp <= 0x7F || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                utf8Len = 1;
+            } else if (cp <= 0x7FF) {
+                utf8Len = 2;
+            } else if (cp <= 0xFFFF) {
+                utf8Len = 3;
+            } else {
+                utf8Len = 4;
+            }
+            if (used + utf8Len > maxUtf8Bytes) {
+                break;
+            }
+            used += utf8Len;
+            i += charCount;
+        }
+        return i == len ? text : text.substring(0, i);
+    }
+
+    /** 向后兼容 2 参搜索编码（不施加额外 {@code max_context_bytes}，严格钳制 <= {@code maxResponseBytes}）。 */
+    public static byte[] encodeSearchResponseBounded(SearchResult result, int maxResponseBytes) {
+        return encodeSearchResponseBounded(result, maxResponseBytes, null);
+    }
+
+    /** 构造搜索响应并在同一循环内严格执行 {@code max_context_bytes} 与 <= {@code maxResponseBytes}（≤ 32 KiB）硬顶。 */
+    public static byte[] encodeSearchResponseBounded(
+            SearchResult result, int maxResponseBytes, Integer maxContextBytes) {
+        PreparedSearchResult prep = prepareSearchItems(result, maxResponseBytes, maxContextBytes);
+        List<PreparedSearchItem> items = new ArrayList<>(prep.items());
         boolean dropped = false;
+        boolean contextTrunc = prep.contextTruncatedByBudget();
+        boolean anyTextTrunc = prep.anyTextTruncated();
         while (true) {
-            boolean truncated = anyTextTruncated || dropped;
-            ObjectNode envelope = MAPPER.createObjectNode();
-            ArrayNode arr = envelope.putArray("items");
-            for (ObjectNode item : items) {
-                arr.add(item);
-            }
-            envelope.put("truncated", truncated);
-            envelope.put("degraded", result.degraded());
-            String notice = buildNotice(result.degraded(), truncated, result.notice());
-            if (notice != null) {
-                envelope.put("notice", notice);
-            }
+            ObjectNode envelope = buildSearchEnvelope(
+                    items, result, prep.includeContextMeta(), contextTrunc, anyTextTrunc, dropped);
             byte[] bytes = toJsonBytes(envelope);
             if (bytes.length <= maxResponseBytes) {
                 return bytes;
@@ -651,6 +817,43 @@ public final class JsonApiCodec {
             throw new MemoryException(MemoryException.Code.VALIDATION_ERROR, ex.getMessage());
         }
         return id;
+    }
+
+    public static String optionalNullableSlotKey(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (!node.isTextual()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "slot_key must match [A-Za-z0-9._:/-]{1," + MemoryLimits.MAX_SLOT_KEY_CHARS + "}");
+        }
+        return MemoryLimits.validateSlotKey(node.asText());
+    }
+
+    public static String optionalNullableSupersedesId(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (!node.isTextual()) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "supersedes_id must match [A-Za-z0-9._:-]{1,128}");
+        }
+        String id = node.asText();
+        try {
+            MemoryKey.validateRecordId(id);
+        } catch (IllegalArgumentException ex) {
+            throw new MemoryException(MemoryException.Code.VALIDATION_ERROR,
+                    "supersedes_id must match [A-Za-z0-9._:-]{1,128}");
+        }
+        return id;
+    }
+
+    private static Integer parseOptionalMaxContextBytes(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        int val = parseStrictInt(node, "max_context_bytes");
+        return MemoryLimits.validateMaxContextBytes(val);
     }
 
     private static MemoryKind parseRequiredKind(JsonNode node) {

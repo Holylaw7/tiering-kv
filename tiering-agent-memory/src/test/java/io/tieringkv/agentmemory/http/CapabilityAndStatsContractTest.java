@@ -30,8 +30,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * E2 + E3 + E4 契约门禁测试：
  * <ul>
  *   <li>{@code /v1/healthz} 与 {@code /v1/memory/stats} additive 能力广告与全量预算/逐出/分段/consolidate 真实指标；</li>
- *   <li>{@code slot_key}、{@code supersedes_id}、{@code explain}、{@code max_context_bytes} 在 v7.4.0 严禁提前放开白名单，
- *       必须维持 {@code 422 validation_error} Fail-Closed 拒收；</li>
+ *   <li>E4（{@code slot_evolution}、{@code explain}、{@code max_context_bytes}）已开启并校验严格参数边界，
+ *       保留占位名 {@code max_context_tokens} 继续维持 {@code 422 validation_error} Fail-Closed 拒收；</li>
  *   <li>{@link AgentMemoryExtension#prometheusMetrics()} 保留全部旧 10 项指标并暴露新增 MVP-2 指标。</li>
  * </ul>
  */
@@ -72,9 +72,9 @@ class CapabilityAndStatsContractTest {
             assertThat(features.path("consolidate").asBoolean()).isTrue();
             assertThat(features.path("mcp_http").asBoolean()).isTrue();
             assertThat(features.path("ext_tlv_roundtrip").asBoolean()).isTrue();
-            assertThat(features.path("slot_evolution").asBoolean()).isFalse();
-            assertThat(features.path("explain").asBoolean()).isFalse();
-            assertThat(features.path("max_context_bytes").asBoolean()).isFalse();
+            assertThat(features.path("slot_evolution").asBoolean()).isTrue();
+            assertThat(features.path("explain").asBoolean()).isTrue();
+            assertThat(features.path("max_context_bytes").asBoolean()).isTrue();
 
             // 2. /v1/memory/stats 保留全部旧 5 字段 + E3 additive 细粒度指标
             assertThat(send("POST", base + "/v1/memory/records", "tok-cap",
@@ -103,19 +103,34 @@ class CapabilityAndStatsContractTest {
             assertThat(stJson.path("eviction").has("pinned_deferrals_total")).isTrue();
             assertThat(stJson.path("segments").has("cold_evicted_namespaces")).isTrue();
             assertThat(stJson.path("consolidate").path("supported").asBoolean()).isTrue();
+            assertThat(stJson.path("features").path("slot_evolution").asBoolean()).isTrue();
+            assertThat(stJson.path("features").path("explain").asBoolean()).isTrue();
+            assertThat(stJson.path("features").path("max_context_bytes").asBoolean()).isTrue();
 
-            // 3. E2/E4 红线：未实现语义的 v7.4.1 请求字段严禁提前放开白名单，一律 422
+            // 3. E4 契约校验：合法 E4 参数放行，非法类型/组合与保留名 max_context_tokens 严守 422 Fail-Closed
             assertThat(send("POST", base + "/v1/memory/records", "tok-cap",
                     "{\"agent_id\":\"a0\",\"kind\":\"semantic\",\"text\":\"x\",\"slot_key\":\"k1\"}").statusCode())
-                    .isEqualTo(422);
+                    .isEqualTo(201);
             assertThat(send("POST", base + "/v1/memory/records", "tok-cap",
                     "{\"agent_id\":\"a0\",\"kind\":\"semantic\",\"text\":\"x\",\"supersedes_id\":\"r1\"}").statusCode())
                     .isEqualTo(422);
+            assertThat(send("POST", base + "/v1/memory/records", "tok-cap",
+                    "{\"agent_id\":\"a0\",\"kind\":\"semantic\",\"text\":\"x\",\"slot_key\":\"bad key!\"}").statusCode())
+                    .isEqualTo(422);
+            HttpResponse<String> expOk = send("POST", base + "/v1/memory/search", "tok-cap",
+                    "{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"explain\":true,\"max_context_bytes\":4096}");
+            assertThat(expOk.statusCode()).isEqualTo(200);
+            JsonNode expJson = MAPPER.readTree(expOk.body());
+            assertThat(expJson.path("items").get(0).path("explain").path("source").asText()).isEqualTo("exact_index");
+            assertThat(expJson.has("context_bytes")).isTrue();
+            assertThat(expJson.path("context_truncated").asBoolean()).isFalse();
+
+            // 保留名 max_context_tokens 严禁接受，必须继续 422 拒收；max_context_bytes <= 0 同样 422
             assertThat(send("POST", base + "/v1/memory/search", "tok-cap",
-                    "{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"explain\":true}").statusCode())
+                    "{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"max_context_tokens\":512}").statusCode())
                     .isEqualTo(422);
             assertThat(send("POST", base + "/v1/memory/search", "tok-cap",
-                    "{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"max_context_bytes\":4096}").statusCode())
+                    "{\"agent_id\":\"a0\",\"query_embedding\":[1.0,0.0],\"max_context_bytes\":0}").statusCode())
                     .isEqualTo(422);
 
             // 4. K3 include_cold=false HTTP notice 透传回归：冷逐出后 HTTP 必须返回明确 notice

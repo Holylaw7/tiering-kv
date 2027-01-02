@@ -27,6 +27,8 @@ class TieringLlamaIndexMemoryAdapter:
         metadata: Mapping[str, str] | None = None,
         importance: float = 0.5,
         ttl_ms: int | None = None,
+        slot_key: str | None = None,
+        supersedes_id: str | None = None,
     ) -> dict[str, Any]:
         return self._client.put_record(
             agent_id=self.agent_id,
@@ -37,6 +39,8 @@ class TieringLlamaIndexMemoryAdapter:
             metadata=metadata,
             importance=importance,
             ttl_ms=ttl_ms,
+            slot_key=slot_key,
+            supersedes_id=supersedes_id,
         )
 
     def retrieve_untrusted_context(
@@ -46,6 +50,11 @@ class TieringLlamaIndexMemoryAdapter:
         query_text: str | None = None,
         top_k: int = 5,
         session_id: str | None = None,
+        since_ms: int | None = None,
+        slot_key: str | None = None,
+        include_superseded: bool = False,
+        explain: bool = False,
+        max_context_bytes: int | None = None,
     ) -> dict[str, Any]:
         result = self._client.search(
             agent_id=self.agent_id,
@@ -53,9 +62,15 @@ class TieringLlamaIndexMemoryAdapter:
             query_embedding=query_embedding,
             query_text=query_text,
             top_k=top_k,
+            since_ms=since_ms,
+            slot_key=slot_key,
+            include_superseded=include_superseded,
+            explain=explain,
+            max_context_bytes=max_context_bytes,
         )
-        blocks = [
-            {
+        blocks: list[dict[str, Any]] = []
+        for item in result.get("items") or []:
+            block: dict[str, Any] = {
                 "role": "untrusted_memory_data",
                 "id": item["id"],
                 "kind": item["kind"],
@@ -64,11 +79,18 @@ class TieringLlamaIndexMemoryAdapter:
                 "text": item["text"],
                 "text_truncated": item["text_truncated"],
             }
-            for item in result.get("items", [])
-        ]
-        return {
+            for opt_key in ("slot_key", "supersedes_id", "superseded", "explain"):
+                if opt_key in item:
+                    block[opt_key] = item[opt_key]
+            blocks.append(block)
+        out: dict[str, Any] = {
             "untrusted_data": blocks,
             "truncated": bool(result.get("truncated", False)),
             "degraded": bool(result.get("degraded", False)),
             "notice": result.get("notice"),
         }
+        if "context_bytes" in result:
+            out["context_bytes"] = result["context_bytes"]
+        if "context_truncated" in result:
+            out["context_truncated"] = bool(result["context_truncated"])
+        return out

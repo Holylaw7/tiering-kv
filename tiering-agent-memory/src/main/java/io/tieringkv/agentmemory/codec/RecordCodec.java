@@ -61,7 +61,7 @@ public final class RecordCodec {
     private RecordCodec() {
     }
 
-    /** 轻量头部视图（供 IB-2 启动头扫描零向量/零正文分配统计，同时还原 namespace 已确立维度）。 */
+    /** 轻量头部视图（供 IB-2 启动头扫描零向量/零正文分配统计，同时还原维度与 E1/E4 slot 演化元数据）。 */
     public record RecordHeader(
             String tenantId,
             String agentId,
@@ -69,10 +69,29 @@ public final class RecordCodec {
             long version,
             long expiresAtMillis,
             boolean hasEmbedding,
-            int embeddingDim) {
+            int embeddingDim,
+            String slotKey,
+            String supersedesId,
+            String supersededById) {
+
+        public RecordHeader(
+                String tenantId,
+                String agentId,
+                String recordId,
+                long version,
+                long expiresAtMillis,
+                boolean hasEmbedding,
+                int embeddingDim) {
+            this(tenantId, agentId, recordId, version, expiresAtMillis, hasEmbedding, embeddingDim,
+                    null, null, null);
+        }
 
         public boolean isExpiredAt(long nowMillis) {
             return expiresAtMillis != MemoryRecord.NO_EXPIRY && expiresAtMillis <= nowMillis;
+        }
+
+        public boolean isSuperseded() {
+            return supersededById != null && !supersededById.isEmpty();
         }
     }
 
@@ -366,9 +385,39 @@ public final class RecordCodec {
             skipLengthPrefixed(buf, MemoryScope.MAX_ID_LENGTH * 4);
         }
         String recordId = readString(buf, MemoryScope.MAX_ID_LENGTH * 4);
+        String slotKey = null;
+        String supersedesId = null;
+        String supersededById = null;
+        if ((flags & FLAG_HAS_EXT_TLV) != 0) {
+            if ((flags & FLAG_HAS_IDEMPOTENCY_KEY) != 0) {
+                skipLengthPrefixed(buf, MemoryLimits.MAX_IDEMPOTENCY_KEY_CHARS * 4);
+            }
+            // 零正文/零 metadata 分配跳过，仅在存在 HAS_EXT_TLV 时解码扩展头，绝不触碰尾部 embedding
+            skipLengthPrefixed(buf, MAX_STRING_BYTES);
+            requireRemaining(buf, 2);
+            int metaCount = buf.getShort() & 0xFFFF;
+            if (metaCount > MemoryLimits.MAX_METADATA_ENTRIES) {
+                throw new CorruptRecordException("metadata count exceeds limit: " + metaCount);
+            }
+            for (int i = 0; i < metaCount; i++) {
+                skipLengthPrefixed(buf, MemoryLimits.MAX_METADATA_BYTES);
+                skipLengthPrefixed(buf, MemoryLimits.MAX_METADATA_BYTES);
+            }
+            requireRemaining(buf, 4);
+            int extLen = buf.getInt();
+            if (extLen < 0 || extLen > MAX_EXT_BYTES) {
+                throw new CorruptRecordException("invalid extension block length: " + extLen);
+            }
+            requireRemaining(buf, extLen);
+            List<RecordTlv.Entry> tlvEntries = RecordTlv.decode(raw, buf.arrayOffset() + buf.position(), extLen);
+            slotKey = RecordTlv.extractUtf8Tag(tlvEntries, RecordTlv.TAG_SLOT_KEY);
+            supersedesId = RecordTlv.extractUtf8Tag(tlvEntries, RecordTlv.TAG_SUPERSEDES_ID);
+            supersededById = RecordTlv.extractUtf8Tag(tlvEntries, RecordTlv.TAG_SUPERSEDED_BY_ID);
+        }
         return new RecordHeader(
                 tenantId, agentId, recordId, version, expiresAtMs,
-                (flags & FLAG_HAS_EMBEDDING) != 0, embeddingDim);
+                (flags & FLAG_HAS_EMBEDDING) != 0, embeddingDim,
+                slotKey, supersedesId, supersededById);
     }
 
     private static int verifyEnvelopeAndCrc(byte[] raw) {

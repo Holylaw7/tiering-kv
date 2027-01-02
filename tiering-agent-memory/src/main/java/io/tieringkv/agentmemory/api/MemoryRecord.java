@@ -29,6 +29,9 @@ public final class MemoryRecord {
     private final long version;
     private final String idempotencyKey;
     private final List<RecordTlv.Entry> extTlvEntries;
+    private final String slotKey;
+    private final String supersedesId;
+    private final String supersededById;
 
     public MemoryRecord(
             MemoryKey key,
@@ -135,6 +138,9 @@ public final class MemoryRecord {
         this.idempotencyKey = idempotencyKey;
         this.extTlvEntries = (extTlvEntries == null || extTlvEntries.isEmpty())
                 ? List.of() : List.copyOf(extTlvEntries);
+        this.slotKey = RecordTlv.extractUtf8Tag(this.extTlvEntries, RecordTlv.TAG_SLOT_KEY);
+        this.supersedesId = RecordTlv.extractUtf8Tag(this.extTlvEntries, RecordTlv.TAG_SUPERSEDES_ID);
+        this.supersededById = RecordTlv.extractUtf8Tag(this.extTlvEntries, RecordTlv.TAG_SUPERSEDED_BY_ID);
     }
 
     private static Map<String, String> immutableOrderedCopy(Map<String, String> metadata) {
@@ -233,5 +239,21 @@ public final class MemoryRecord {
     /** 有序不可变 TLV 扩展条目列表（E1 往返通道；空列表时绝不写 {@code FLAG_HAS_EXT_TLV}）。 */
     public List<RecordTlv.Entry> extTlvEntries() {
         return extTlvEntries;
+    }
+
+    public String slotKey() {
+        return slotKey;
+    }
+
+    public String supersedesId() {
+        return supersedesId;
+    }
+
+    public String supersededById() {
+        return supersededById;
+    }
+
+    public boolean isSuperseded() {
+        return supersededById != null && !supersededById.isEmpty();
     }
 }
